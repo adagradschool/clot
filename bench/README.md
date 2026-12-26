@@ -13,7 +13,7 @@ The fairest comparison this machine allows. The highest rate held for 30 s, in w
 | W1b: 10 steps in a row | 7,594 | 675 | 11× |
 | W3a: 8 steps side by side | 7,500 | 788 | 9.5× |
 | W3b: 8 branches of 3 steps | 8,438 | 300 | 28× |
-| W4: 8 child workflows of 3 steps | 3,375 | 150 | 23× |
+| W4: 8 child workflows of 3 steps | 4,641 | 150 | 31× |
 | A1: keyed counters, 100,000 keys | 8,438 | 2,362 | 3.6× |
 
 What was the same: the TypeScript steps (`bench/app.ts` runs the same function in both), Node.js v22, 2 Node processes that
@@ -25,14 +25,29 @@ They were picked with W1b. 1 and 6 partitions, and the default, were slower ther
 
 ### Read this before quoting it
 
-- **One small machine.** Restate is made for clusters, where it would have to do less per machine, and clot can't run as one yet.
+- **One small machine, one server each.** Restate is made for clusters, where it would have to do less per machine. This says nothing about
+  how the two compare as clusters.
 - **Not the same guarantees for a workflow's code.** Clot's workers do one workflow at a time and are sent its whole history when it
   moves to another. Restate calls the app over HTTP/2, which lets it run anywhere, also on serverless platforms.
 - **The load generator was usually clot's limit**: it couldn't keep up in any of the runs where clot failed. Restate's ended because all 3 cores were busy.
-- **30 s is short.** The real benchmark holds each rate for 10 minutes. Clot never forgets a workflow yet, so its memory grows all the time.
+- **30 s is short**, so W1b also ran for ten minutes, at 80% of what each had held. See below.
 - **W4's children run in the same processes as their parents.** The benchmark wants a separate pool.
-- Something else ran briefly while clot's W4 was being ramped up, though not during the holds. It's worth repeating.
+- Clot's W4 was measured twice, because something else ran briefly during the first, which gave 3,375. Restate's was measured once.
 - Flushes on this machine take about 0.13 ms. A slower disk would hurt clot's latency more.
+
+### Ten minutes, and the same rate for both
+
+W1b, 10 steps in a row:
+
+| | Rate | Half within | 99% within | Slowest | Cores |
+|---|---|---|---|---|---|
+| Clot, 10 minutes | 6,000 a second | 8.1 ms | 23 ms | 86 ms | 1.3 |
+| Restate, 10 minutes | 540 a second | 36 ms | 117 ms | 307 ms | 2.4 |
+| Clot, 1 minute | 500 a second | 3.4 ms | 6.6 ms | 23 ms | 0.5 |
+| Restate, 1 minute | 500 a second | 32 ms | 95 ms | 170 ms | 2.3 |
+
+Neither fell behind. But clot never forgets a workflow yet: after 3.6 million of them it used 1.6 GB of memory and 6 GB of disk, and
+both were still growing. Restate's memory levelled off at about 2.5 GB.
 
 ```sh
 bench/setup.sh
