@@ -71,10 +71,7 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
                 if Workers.result(kid)? is .Done { result } { "count $result" } else { "lost" }
             }
             .Calls => {
-                let saw = all<str>(3) { i => try { one_call("$id.$n", trace, i)? } }?
-                let out = "calls "
-                for i in 0..3u64 { match saw[i] { .Some(s) => out = "$out$s/", .None => out = if i == 1 { "${out}unsure/" } else { "${out}broken/" } } }
-                out
+                three_calls("$id.$n", trace)?
             }
         }
         trace = "$trace$saw;"
@@ -111,6 +108,20 @@ fn child(how: str) -> str needs { DurableShop, Timers } fails { Stop, Interrupte
 }
 
 /// Goes outside between reading and writing, so two of these at once would lose a count.
+fn three_calls(label: str, trace: str) -> str needs { Web, DurableShop, Journal } fails { Stop, Failure } {
+    let saw = all<str>(3) { i => try { one_call(label, trace, i)? } }?
+    let out = "calls "
+    for i in 0..3u64 { match saw[i] { .Some(s) => out = "$out$s/", .None => out = if i == 1 { "${out}unsure/" } else { "${out}broken/" } } }
+    out
+}
+
+fn stay() -> str needs { Values, Timers } fails { Stop, Failure } {
+    let n = std.num.parse_u64(Values.get("n")? ?? "0") ?? 0
+    if n % 2 == 1 { Timers.sleep(hours(1))? }
+    Values.set("n", "${n + 1}")?
+    "${n + 1}"
+}
+
 fn count_one() -> str needs { DurableShop, Values } fails { Stop, Interrupted, Failure } {
     let n = std.num.parse_u64(Values.get("n")? ?? "0") ?? 0
     let _ = DurableShop.charge("")?
@@ -147,9 +158,21 @@ struct Facts {
     crashes: u64 = 0
     errors: u64 = 0
     problem: Option<str> = .None
+    visits: Vec<Visits> = Vec.new()
+    /// What was still in the inboxes of workflows that ended, and the same for a frame that may be saved.
+    dropped: Vec<str> = Vec.new()
+    maybe: Vec<str> = Vec.new()
+    maybe_frame: u64 = 0
 }
 
+/// How often someone was let in, and how often they may have been.
+@derive(Copy, Default) struct Visits { accepted: u64 = 0, tried: u64 = 0, until: i64 = 0, unsure: bool = false }
+
 shareable service Outside {
+    fn visit_facts(x: u64) -> Visits
+    fn may_drop(frame: u64, letters: Vec<str>)
+    fn has_frames(frames: u64)
+    fn set_visits(x: u64, v: Visits)
     fn charge(key: str, note: str, at: i64)
     fn email(text: str)
     fn book(label: str, worked: bool)
@@ -165,11 +188,15 @@ shareable service Outside {
 
 fn new_facts(programs: Vec<Vec<Op>>) -> std.sync.Shared<std.sync.Mutex<Facts>> {
     let started = Vec.filled<bool>(programs.len(), false)
-    std.sync.Shared.new_mutex<Facts>(Facts { programs: programs.clone(), started: move started })
+    std.sync.Shared.new_mutex<Facts>(Facts { programs: programs.clone(), started: move started, visits: Vec.filled<Visits>(ROOMS, Visits {}) })
 }
 
 layer Recorder(programs: Vec<Vec<Op>>): Outside {
     let f: std.sync.Shared<std.sync.Mutex<Facts>> = new_facts(programs)
+    fn may_drop(frame: u64, letters: Vec<str>) { std.sync.Shared.with_mutex(f) { mut s => s.maybe = letters.clone(); s.maybe_frame = frame } }
+    fn has_frames(frames: u64) { std.sync.Shared.with_mutex(f) { mut s => { if s.maybe_frame <= frames { for m in s.maybe { s.dropped.push(m.clone()) } }; s.maybe = Vec.new() } } }
+    fn visit_facts(x: u64) -> Visits { std.sync.Shared.with_mutex(f) { mut s => s.visits[x] } }
+    fn set_visits(x: u64, v: Visits) { std.sync.Shared.with_mutex(f) { mut s => s.visits[x] = v } }
     fn charge(key: str, note: str, at: i64) { std.sync.Shared.with_mutex(f) { mut s => s.notes.push((key.clone(), note.clone())); if !s.charged_at.contains(key) { let _ = s.charged_at.insert(key.clone(), at) } } }
     fn email(text: str) { std.sync.Shared.with_mutex(f) { mut s => { let n = s.emails.get(text) ?? 0; let _ = s.emails.insert(text.clone(), n + 1) } } }
     fn book(label: str, worked: bool) { std.sync.Shared.with_mutex(f) { mut s => {
@@ -221,6 +248,7 @@ layer Programs: Workflows needs { Outside, DurableShop, Web, Timers, Signals, Wo
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
         if kind == "child" { return child(input)? }
         if kind == "count" { return count_one()? }
+        if kind == "visit" { return stay()? }
         interpret(input, Outside.program(std.num.parse_u64(input[1..input.len()]) ?? 0))?
     }
 }
@@ -296,13 +324,83 @@ fn observe(count: u64) needs { Outside, Store } fails { LogError } {
     }
 }
 
+/// Notes which letters nobody will read any more, because the workflow ended.
+layer Watched: Paper needs { Paper, Outside } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+    fn load() -> Log fails { LogError } {
+        let l = Paper.load()?
+        Outside.has_frames(l.frames)
+        std.sync.Shared.with_mutex(state) { mut s => s = l.state.clone() }
+        move l
+    }
+    fn add(number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError } {
+        Outside.may_drop(number, std.sync.Shared.with_mutex(state) { mut s => letters_dropped(mut s, records.view_of()) })
+        let end = Paper.add(number, at, records)?
+        Outside.has_frames(number)
+        end
+    }
+    fn confirm(certain: bool) fails { LogError } { Paper.confirm(certain)? }
+    fn is_big() -> bool { Paper.is_big() }
+    fn begin_copy(end: u64) -> bool { Paper.begin_copy(end) }
+    fn add_copy(records: std.bytes.Bytes) -> bool { Paper.add_copy(records) }
+    fn end_copy() -> Option<u64> fails { LogError } { Paper.end_copy()? }
+}
+
+fn letters_dropped(mut s: State, records: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let r = std.bytes.Reader.new(records)
+    while !r.is_empty() {
+        let record = try { decode(mut r)? } catch { _ => return out }
+        if record is .Close { who, until_ns, .. } && until_ns != 0 { for m in s.all[who].inbox { out.push(m.payload.clone()) } }
+        apply(mut s, record)
+    }
+    out
+}
+
+/// The programs are remembered, because everything is checked against them. Their children needn't be. A
+/// rewrite takes many rounds, so it's cut off at every point.
+fn rough_options() -> Options needs { Dice } {
+    let short = std.time.Duration { ns: Dice.roll(3).to_i64() * HOUR }
+    Options {
+        compact_over: if Dice.roll(3) > 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), compact_first: Dice.roll(3) == 0, round: 1 + Dice.roll(4)
+        keep: ALWAYS, keep_kinds: if Dice.roll(2) == 0 { Vec.new() } else { [("child", short), ("count", short)].to_vec() }
+    }
+}
+
+/// Visitors come back under the same name once they've been forgotten.
+const ROOMS: u64 = 3
+fn visit(x: u64) needs { Outside, Store, Dice, Calendar } fails { LogError } {
+    let keep = Dice.roll(6).to_i64() * HOUR
+    let now = Calendar.today()
+    let v = Outside.visit_facts(x)
+    // If this fails, nobody knows whether it's there. Then it has no `until` that means anything.
+    let earlier = v.unsure
+    v.tried += 1
+    v.unsure = true
+    Outside.set_visits(x, v)
+    let new = Store.start_at("v$x", "room$x", "visit", "", if Dice.roll(3) == 0 { now + HOUR } else { 0 }, keep)
+    Store.save()?
+    if new && !earlier && now < v.until { Outside.complain("v$x was let in again too early") }
+    if new { v.accepted += 1; v.until = now + keep; v.unsure = false } else if !earlier { v.tried -= 1; v.unsure = false } else { v.tried -= 1 }
+    Outside.set_visits(x, v)
+    if !new && Store.status("v$x") is .None { Outside.complain("v$x was turned away, but nobody remembers it") }
+}
+
 /// One process, from opening the database until it ends or something breaks it.
 fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
-    let options = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, round: 1 + Dice.roll(4) }
+    let options = rough_options()
     // Half the time in workers, which sometimes die.
     let apart = Dice.roll(2) == 0
     orphan_all()
-    provide { FileLog("/db/clot.log", options), Ledger(options) } {
+    provide { FileLog("/db/clot.log", options) } { watched(count, calm, apart, options)? }
+}
+
+fn watched(count: u64, calm: bool, apart: bool, options: Options) -> bool needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+    provide { Watched } { engine(count, calm, apart, options)? }
+}
+
+fn engine(count: u64, calm: bool, apart: bool, options: Options) -> bool needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+    provide { Ledger(options) } {
         if apart { provide { WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
         else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } { one_life(count, calm)? } }
     }
@@ -322,7 +420,9 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
         return false
     }
     for _ in 0..(1 + Dice.roll(12)) {
-        match Dice.roll(5) {
+        match Dice.roll(7) {
+            5 => visit(Dice.roll(ROOMS))?
+            6 => { Store.save()?; Store.save()? }
             4 => { let _ = drive()? }
             0 => Calendar.pass(Dice.roll(60).to_i64() * HOUR)
             1 => send_message()?
@@ -336,7 +436,15 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
 /// Runs until there's nothing to do, then says how far everything has got.
 fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
     orphan_all()
-    provide { FileLog("/db/clot.log", Options { round: 1 + Dice.roll(4) }), Ledger(Options { round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
+    provide { FileLog("/db/clot.log", Options { keep: ALWAYS }) } { watched_progress(count, letters)? }
+}
+
+fn watched_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+    provide { Watched } { engine_progress(count, letters)? }
+}
+
+fn engine_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+    provide { Ledger(Options { keep: ALWAYS, round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
         start_programs(count)?
         all_idle()?
         for _ in 0..letters { send_message()? }
@@ -381,8 +489,17 @@ fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, Van, Outside, Dice, No
 }
 
 /// Every message still waiting at the end.
-fn left_over() -> Vec<(str, str)> needs { std.sys.Fs, Now } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options {}), Ledger(Options {}) } { Store.unread() }
+fn left_over() -> Vec<(str, str)> needs { std.sys.Fs, Now, Outside } fails { LogError } {
+    provide { FileLog("/db/clot.log", Options { keep: ALWAYS }), Ledger(Options { keep: ALWAYS }) } {
+        for x in 0..ROOMS {
+            let came = std.num.parse_u64(Store.value("room$x", "n") ?? "0") ?? 0
+            let v = Outside.visit_facts(x)
+            if came < v.accepted || came > v.tried { Outside.complain("v$x came $came times, but was let in ${v.accepted} times and tried ${v.tried}") }
+        }
+        let left = Store.unread()
+        for m in Outside.facts().dropped { left.push(("", m.clone())) }
+        left
+    }
 }
 
 /// The first promise that was broken, if any.
@@ -522,7 +639,8 @@ fn play(seed: u64) -> Outcome fails { std.sys.IoError, LogError } {
         provide { Recorder(programs) } {
             simulate(count)?
             let facts = Outside.facts()
-            let problem = broken(facts, left_over()?)
+            let left = left_over()?
+            let problem = broken(Outside.facts(), left)
             Outcome { facts, problem }
         }
     }

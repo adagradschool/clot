@@ -11,7 +11,8 @@
 ///     GET  /health
 ///
 /// The first two take `wait=SECONDS`, to answer once it ended, or after that time. With `after=SECONDS`,
-/// the first one only begins after that time.
+/// the first one only begins after that time. With `keep=SECONDS`, its result is kept that long once it
+/// has ended. After that, nobody remembers it, and starting it again runs it again.
 namespace server
 
 pub enum Plan {
@@ -60,9 +61,9 @@ fn wait_of(a: Ask) -> Option<i64> {
     .Some(std.num.min(seconds.to_i64() * 1000000000, LONGEST_WAIT))
 }
 
-/// Up to 100 years. `.None` if it makes no sense.
-fn delay_of(a: Ask) -> Option<std.time.Duration> {
-    let Some(text) = a.param("after") else { return .Some(std.time.seconds(0)) }
+/// Up to 100 years, and `missing` if nobody says. `.None` if it makes no sense.
+fn length_of(a: Ask, name: str, missing: i64) -> Option<std.time.Duration> {
+    let Some(text) = a.param(name) else { return .Some(std.time.Duration { ns: missing }) }
     if !is_number(text) || text.len() > 10 { return .None }
     let seconds = std.num.parse_u64(text) ?? return .None
     if seconds > 3155760000 { .None } else { .Some(std.time.seconds(seconds.to_i64())) }
@@ -81,8 +82,9 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
                 let kind = a.param("kind") ?? ""
                 let key = a.param("key") ?? ""
                 if kind == "" { return refuse(400, "say which kind of workflow, with ?kind=") }
-                let after = delay_of(a) ?? return refuse(400, "after has to be a number of seconds")
-                let new = clot.Store.start_at(id, key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns })
+                let keep = length_of(a, "keep", -1) ?? return refuse(400, "keep has to be a number of seconds")
+                let after = length_of(a, "after", 0) ?? return refuse(400, "after has to be a number of seconds")
+                let new = clot.Store.start_at(id, key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns }, keep.ns)
                 if !new && !clot.Store.is_same(id, key, kind, a.body) { return refuse(409, "there's another workflow with this id") }
                 .Follow { id: id.clone(), status: if new { 201 } else { 200 }, wait_ns, plain: false }
             }

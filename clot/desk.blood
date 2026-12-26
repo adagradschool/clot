@@ -67,7 +67,7 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     put_places(mut b, unsaved)
     let w = l.state.all[who].clone()
     let key = if w.key is .Some(k) { l.state.keys[k].name.clone() } else { "" }
-    encode(mut b, .Start { id: w.id.clone(), key: key.clone(), kind: w.kind.clone(), input: w.input.clone(), at_ns: 0 })
+    encode(mut b, .Start { who: NEXT, id: w.id.clone(), key: key.clone(), kind: w.kind.clone(), input: w.input.clone(), at_ns: 0 })
     if w.key is .Some(k) { for (name, value) in l.state.keys[k].values { encode(mut b, .Keep { key: key.clone(), name: name.clone(), value: value.clone() }) } }
     let steps: Vec<Record> = Vec.new()
     write_lanes(l.state, who, 0, mut steps)
@@ -218,7 +218,7 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
         .Some(.Diverged { step }) => { b.push_byte(2); b.push_u64_le(step) }
         .None => { b.push_byte(3); b.push_u64_le(0) }
     }
-    encode(mut b, .Close { who: 0, status: ended.clone() })
+    encode(mut b, .Close { who: 0, status: ended.clone(), until_ns: 0 })
     put_places(mut b, untried(d.log.state, 0))
     b.push_u32_le(d.asks.len().to_u32())
     for a in d.asks {

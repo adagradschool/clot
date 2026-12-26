@@ -44,6 +44,11 @@ pub layer ClusterLog(term: u64): clot.Paper needs { replica.Office, clot.Now, Fl
         if !(replica.Office.ask(.Add { term, contents: move b }) is .Yes) { fail clot.LogError.Replaced }
         at
     }
+    // Not yet: every machine's log only grows.
+    fn is_big() -> bool { false }
+    fn begin_copy(_end: u64) -> bool { false }
+    fn add_copy(_records: std.bytes.Bytes) -> bool { false }
+    fn end_copy() -> Option<u64> fails { clot.LogError } { .Some(0) }
     fn confirm(certain: bool) fails { clot.LogError } {
         if replica.Office.lead().term != .Some(term) { fail clot.LogError.Replaced }
         if certain && !(replica.Office.ask(.Vouch { term }) is .Yes) { fail clot.LogError.Replaced }
@@ -54,6 +59,10 @@ pub layer ClusterLog(term: u64): clot.Paper needs { replica.Office, clot.Now, Fl
 priv layer Bystander: clot.Paper needs { replica.Office } {
     fn load() -> clot.Log fails { clot.LogError } { clot.empty_log() }
     fn add(_number: u64, at: u64, _records: std.bytes.Bytes) -> u64 fails { clot.LogError } { at }
+    fn is_big() -> bool { false }
+    fn begin_copy(_end: u64) -> bool { false }
+    fn add_copy(_records: std.bytes.Bytes) -> bool { false }
+    fn end_copy() -> Option<u64> fails { clot.LogError } { .Some(0) }
     fn confirm(_certain: bool) fails { clot.LogError } { if replica.Office.lead().term is .Some(_) { fail clot.LogError.Replaced } }
 }
 
@@ -74,7 +83,7 @@ priv layer InCharge: Front needs { Front, replica.Office } {
 }
 
 /// Leads whenever the others agree to it, and otherwise points to whoever does.
-fn take_part(options: Options) needs { replica.Office, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+fn take_part(options: Options, log: clot.Options) needs { replica.Office, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let door = open_door(options.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     let engine = options.clone()
@@ -83,7 +92,6 @@ fn take_part(options: Options) needs { replica.Office, std.sys.Clock, std.sys.St
     idle.guests = false
     idle.crew.workers = 0
     idle.courier.command = Vec.new()
-    let log = clot.Options { report: true }
     while true {
         try {
             if replica.Office.lead().term is .Some(term) {
@@ -102,7 +110,7 @@ fn take_part(options: Options) needs { replica.Office, std.sys.Clock, std.sys.St
 fn note(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes("clot: $text\n")? } catch { _ => () } }
 
 /// Runs one machine until something breaks. Every thread ends with the program.
-pub fn join_cluster(member: replica.KeeperOptions, options: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let fd = replica.open_shelf(member)?
     defer { try { std.sys.Fs.close(move fd)? } catch { _ => () } }
     let door = open_door(member.members[member.me - 1].address)?
@@ -118,7 +126,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options) needs { std
         scope {
             let writer = fork { replica.write_all(fd) }
             let engine = fork {
-                let ended = try { take_part(options)?; "it ended" } catch {
+                let ended = try { take_part(options, log)?; "it ended" } catch {
                     clot.LogError.InUse => why_log(.InUse)
                     clot.LogError.Damaged { at } => why_log(.Damaged { at })
                     clot.LogError.Broken => why_log(.Broken)

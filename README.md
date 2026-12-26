@@ -26,7 +26,7 @@ This is a prototype, on a pre-alpha language. Don't trust it with anything real.
 
 ## How it works
 
-The only storage is one append-only log file. What the engine knows is in memory, and is rebuilt from the log on start.
+The only storage is one append-only log file. What the engine knows is in memory, and is rebuilt from the log on start. The log is [rewritten](#how-long-workflows-are-remembered) when most of it is about the past.
 
 A workflow runs again from the top whenever there's something to do, and past effects are answered from its history. Before a workflow touches the outside world, everything that led to it must be on disk. So it stops, waits for the next flush, and replays. All the workflows in a round share that flush.
 
@@ -113,6 +113,27 @@ already on its way may still happen, and a child goes on unless you cancel it. I
 
 `start_after(wait, id, key, kind, input)` starts a workflow that begins after `wait`, and `Workers.start_after` does the same in a workflow. It gets in
 line for its key when it's due, so it doesn't hold up the others until then.
+
+## How long workflows are remembered
+
+Once a workflow has ended, its history is dropped, and its result is kept for 24 hours. Until then, starting it again does nothing and gives the same result. After that nobody remembers it, and **starting it again runs it again**.
+
+```sh
+./clot-server --log shop.log --keep 6h --keep payment=30d -- node orders.ts    # by kind
+```
+```ts
+await clot.start("pay-7", "payment", order, { keep: 90 * 24 * 3600_000 });      // or for one of them
+```
+
+In Blood, that's `Options { keep, keep_kinds }` and `start_kept`.
+
+- **Give outside services a key of your own too**, like the order's number. However long clot remembers, a payment service that knows the key can catch a repeat that comes later still.
+- **It counts from when the workflow ended.** Stuck ones haven't, so they stay.
+- **A child is remembered for as long as its parent runs**, so the parent can always ask how it ended.
+- **What a key keeps is never forgotten.** Those values stay until a workflow removes them.
+- **Results are in memory.** One takes a few hundred bytes, so at 1,000 workflows a second, a day of them is tens of gigabytes. Keep those for minutes.
+
+The log is rewritten once it has doubled, while everything goes on: each round writes some of what's still needed to a new file, which replaces the old one in the end. If the disk is too full for that, clot carries on with the old one.
 
 ## Isolation
 
@@ -216,7 +237,7 @@ It can be killed at any time. Start it again with the same log, and everything c
 
 | Request | |
 |---|---|
-| `PUT /workflows/ID?kind=KIND&key=KEY&after=SECONDS` | Start a workflow. The body is its input, as it is. `key` and `after` are optional |
+| `PUT /workflows/ID?kind=KIND&key=KEY&after=SECONDS&keep=SECONDS` | Start a workflow. The body is its input, as it is. Only `kind` is required |
 | `GET /workflows/ID` | `{"id":…,"status":…}`: `running`, `done` with a `result`, or `failed` or `stuck` with a `reason` |
 | `POST /workflows/ID/signals/NAME` | Send it a signal. The body is what's in it |
 | `POST /workflows/ID/rejections/NAME` | Tell it that a signal won't come. The body says why |
@@ -235,7 +256,7 @@ console.log(await clot.result("order-1"));
 ```
 
 - **Nothing is answered before it's on disk.**
-- **Starting is safe to repeat.** The same id with the same input is the same workflow. With something else, it's refused with a 409.
+- **Starting is safe to repeat**, for as long as the workflow is [remembered](#how-long-workflows-are-remembered). The same id with the same input is the same workflow. With something else, it's refused with a 409.
 - **Signals aren't.** Two are two. If the connection breaks while one is sent, the client raises `Unsure` rather than guess.
 - **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
 - **The engine is one thread.** Slow requests don't hold it up, but it can't use more than one core. Workers can be [anywhere](#workers-on-other-machines).
@@ -322,6 +343,7 @@ python3 conformance/check.py clot-conformance kill typescript   # the same, with
 python3 conformance/sdk_check.py python                         # mistakes in workflows, and speed
 python3 conformance/api_check.py ./clot-server bun python              # clients and workflows over HTTP, with `kill -9`
 python3 conformance/cluster_check.py ./clot-server typescript python 5000 60   # three machines: kills, freezes and cut links
+python3 conformance/forget_check.py ./clot-server                      # results kept for 3 seconds, with `kill -9`
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
 ```
 
@@ -339,14 +361,14 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 ## Limits
 
 - The engine is one thread, also in a [cluster](#running-a-cluster): more machines make it safer, not faster. A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
-- All histories are in memory, and finished workflows are never forgotten.
-- The log only shrinks when it's opened, and in a cluster it never does.
+- All that runs, and every result that's still remembered, is in memory.
+- In a cluster, the log never shrinks.
 - Changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
 
 ## Next, towards what Restate can do
 
-1. Forgetting finished workflows, shrinking the log while running, and starting a finished one over
+1. Shrinking the log in a cluster, and starting a finished workflow over
 2. Code versions
 3. Workers that only have some of the workflows, and serverless ones that the engine calls
 4. Concurrency limits

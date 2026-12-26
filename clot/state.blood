@@ -19,10 +19,13 @@ enum Step {
     Cancelled
 }
 
-/// Every way the state can change. `who` and `to` are positions in `State.all`.
+/// Every way the state can change. `who` and `to` are positions in `State.all`. A position is used
+/// again once the workflow there has ended, so whatever starts one says where.
 enum Record {
     /// With an `at_ns` other than 0, it begins with a `Due` some time later.
-    Start { id: str, key: str, kind: str, input: str, at_ns: i64 }
+    Start { who: u64, id: str, key: str, kind: str, input: str, at_ns: i64 }
+    /// How long its result is kept once it has ended, if that's not as usual.
+    Hold { who: u64, keep_ns: i64 }
     Due { who: u64 }
     /// `bad` means that whatever was waited for won't come, and `payload` says why.
     Signal { to: u64, name: str, payload: str, bad: bool }
@@ -36,12 +39,19 @@ enum Record {
     /// Splits a workflow into `count` branches, each with a history of its own.
     Fork { who: u64, lane: u64, step: u64, what: str, count: u64 }
     /// Starts another workflow and notes that it was started, together.
-    Call { who: u64, lane: u64, step: u64, what: str, id: str, key: str, kind: str, input: str, at_ns: i64 }
+    Call { who: u64, lane: u64, step: u64, what: str, to: u64, id: str, key: str, kind: str, input: str, at_ns: i64 }
     /// Changes a value that belongs to the workflow's key.
     Put { who: u64, lane: u64, step: u64, what: str, name: str, value: str }
     /// A key's value, when the log is rewritten.
     Keep { key: str, name: str, value: str }
-    Close { who: u64, status: Status }
+    /// If it can't run again, its result is kept until `until_ns`.
+    Close { who: u64, status: Status, until_ns: i64 }
+    /// These three are only in a rewritten log. The first is a workflow that has ended.
+    Past { id: str, mark: u64, status: Status, until_ns: i64 }
+    /// It's in its key's line, behind those with a lower `turn`.
+    Lined { who: u64, turn: u64 }
+    /// That was all. It stands for the first `frames` frames.
+    Sorted { frames: u64 }
     Retry { who: u64 }
     Cancel { who: u64 }
 }
@@ -58,6 +68,9 @@ struct Entry {
     tries: u64 = 0
 }
 
+/// In place of a position: the first one that has never been used.
+const NEXT: u64 = std.u64.MAX
+
 struct Letter { name: str, payload: str, bad: bool }
 
 /// One line of steps. A workflow has one, and one more for every branch it splits into.
@@ -69,8 +82,13 @@ struct Lane {
     last: u64 = 0
 }
 
+/// Someone to wake. Its position may have been used again since.
+@derive(Copy, Eq) struct Watcher { who: u64, born: u64 }
+
 struct Workflow {
     id: str
+    /// Which record started it. That's how it's told from others that had its position.
+    born: u64 = 0
     /// Position in `State.keys`, if it has a key.
     key: Option<u64> = .None
     kind: str
@@ -78,7 +96,7 @@ struct Workflow {
     status: Status = .Running
     lanes: Vec<Lane> = Vec.new()
     /// Who to wake when this one ends.
-    watchers: Vec<u64> = Vec.new()
+    watchers: Vec<Watcher> = Vec.new()
     inbox: Vec<Letter> = Vec.new()
     wake_ns: i64 = 0
     /// When it may begin, if that's later. Until then it isn't in its key's line.
@@ -92,12 +110,21 @@ struct Workflow {
     /// How many times in a row it took a worker down.
     crashes: u64 = 0
     /// Something changed it since a worker last saw it.
-    changed: bool = false
+    changed: bool = true
+    /// Its place in its key's line: behind those with a lower one.
+    turn: u64 = 0
+    /// How long to keep its result, or less than 0 for as long as usual.
+    keep_ns: i64 = -1
 }
+
+/// What's left of a workflow that has ended. `mark` stands for what it was started with.
+struct Past { mark: u64, status: Status, until_ns: i64 }
 
 /// A key's lasting values, and the unfinished workflows that share it. Only the first may run.
 struct Key {
     name: str
+    /// How many unfinished workflows have it, in line or not.
+    users: u64 = 0
     values: Vec<(str, str)> = Vec.new()
     line: std.VecDeque<u64> = std.VecDeque.new()
 }
@@ -106,13 +133,38 @@ struct Key {
 
 struct State {
     all: Vec<Workflow> = Vec.new()
+    /// Those that haven't ended.
     by_id: std.Map<str, u64> = std.Map.new()
+    past: std.Map<str, Past> = std.Map.new()
     keys: Vec<Key> = Vec.new()
     by_key: std.Map<str, u64> = std.Map.new()
+    free_keys: Vec<u64> = Vec.new()
     ready: std.VecDeque<u64> = std.VecDeque.new()
     alarms: std.BinaryHeap<std.Reverse<Alarm>> = std.BinaryHeap.new()
     /// Records applied so far.
     count: u64 = 0
+    /// The last turn that anyone got.
+    turns: u64 = 0
+    /// How many frames the rewritten log that this began with stands for.
+    stands_for: Option<u64> = .None
+}
+
+/// A position that nobody has.
+fn nobody() -> Workflow { Workflow { id: "", kind: "", input: "", status: .Done { result: "" } } }
+
+/// Whether nobody remembers how this one ended. Nobody can ask any more once it's too long ago, except
+/// the workflows that it worked for: those with the first part of its id.
+fn is_forgotten(s: State, id: str, until_ns: i64, now: i64) -> bool {
+    if until_ns > now { return false }
+    let b = std.bytes.of_str(id)
+    for i in 0..b.len() { if b[i] == 47 && s.by_id.contains(id[0..i].clone()) { return false } }
+    true
+}
+
+/// How `id` ended, if it did and that's still remembered.
+fn past_of(s: State, id: str, now: i64) -> Option<Past> {
+    let .Some(p) = s.past.get_view(id) else { return .None }
+    if is_forgotten(s, id, p.until_ns, now) { .None } else { .Some(p.to_owned()) }
 }
 
 fn is_running(s: State, who: u64) -> bool { s.all[who].status is .Running }
@@ -166,10 +218,16 @@ fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: 
 
 fn key_of(mut s: State, name: str) -> u64 {
     if s.by_key.get_cloned(name) is .Some(k) { return k }
-    let k = s.keys.len()
+    let k = s.free_keys.pop() ?? s.keys.len()
     let _ = s.by_key.insert(name.clone(), k)
-    s.keys.push(Key { name: name.clone() })
+    if k == s.keys.len() { s.keys.push(Key { name: name.clone() }) } else { s.keys[k] = Key { name: name.clone() } }
     k
+}
+
+fn get_in_line(mut s: State, who: u64, k: u64, turn: u64) {
+    s.turns = std.num.max(s.turns, turn)
+    s.all[who].turn = turn
+    s.keys[k].line.push_back(who)
 }
 
 fn put(mut s: State, k: u64, name: str, value: str) {
@@ -182,37 +240,78 @@ fn put(mut s: State, k: u64, name: str, value: str) {
     s.keys[k].values.push((name.clone(), value.clone()))
 }
 
-fn begin_workflow(mut s: State, id: str, key: str, kind: str, input: str, at_ns: i64) {
-    let who = s.all.len()
+fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: str, at_ns: i64) {
+    let who = if at == NEXT { s.all.len() } else { at }
+    while s.all.len() <= who { s.all.push(nobody()) }
     let _ = s.by_id.insert(id.clone(), who)
     let k: Option<u64> = if key == "" { .None } else { .Some(key_of(mut s, key)) }
     let lanes: Vec<Lane> = Vec.new()
     lanes.push(Lane { last: s.count })
-    s.all.push(Workflow { id: id.clone(), key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns })
+    // While a log is loaded nothing runs, so the one before may still be in `ready`. Once is enough.
+    let queued = s.all[who].queued
+    s.all[who] = Workflow { id: id.clone(), born: s.count, key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns, queued }
+    if k is .Some(i) { s.keys[i].users += 1 }
     if at_ns != 0 { s.alarms.push(std.Reverse { value: Alarm { at_ns, who } }); return }
-    if k is .Some(i) { s.keys[i].line.push_back(who) }
+    if k is .Some(i) { get_in_line(mut s, who, i, s.turns + 1) }
     wake(mut s, who)
 }
 
 /// Stands for what a finished workflow was started with.
-fn mark_of(kind: str, input: str) -> str { "${std.hash.xxh64(std.bytes.of_str("${kind.len()} $kind$input"), 0)}" }
+fn mark_of(key: str, kind: str, input: str) -> u64 { std.hash.xxh64(std.bytes.of_str("${std.hash.xxh64(std.bytes.of_str("${kind.len()} $kind$input"), 0)} $key"), 0) }
 
-fn end_workflow(mut s: State, who: u64, status: Status) {
-    s.all[who].status = status.clone()
-    // A stuck workflow might run again. A finished one never does, so only its result matters, and
-    // enough to tell whether someone starts the same one again. In a rewritten log, it's like that already.
-    if status is .Stuck { .. } { return }
-    s.all[who].lanes = Vec.new()
-    if s.all[who].kind != "" { s.all[who].input = mark_of(s.all[who].kind, s.all[who].input) }
-    s.all[who].kind = ""
-    let watchers = std.mem.replace<Vec<u64>>(mut s.all[who].watchers, Vec.new())
-    for w in watchers { wake(mut s, w) }
-    if s.all[who].key is .Some(k) && first_in_line(s, who) {
+fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
+    // A stuck workflow might run again.
+    if status is .Stuck { .. } { s.all[who].status = status.clone(); return }
+    // A finished one never does. So only its result matters, and enough to tell whether someone starts
+    // the same one again.
+    let id = s.all[who].id.clone()
+    let key = if s.all[who].key is .Some(k) { s.keys[k].name.clone() } else { "" }
+    // Logs that were rewritten by an earlier version only have the inner half of the mark.
+    let mark = if s.all[who].kind == "" { std.hash.xxh64(std.bytes.of_str("${s.all[who].input} $key"), 0) } else { mark_of(key, s.all[who].kind, s.all[who].input) }
+    let _ = s.by_id.remove(id)
+    let _ = s.past.insert(id.clone(), Past { mark, status: status.clone(), until_ns })
+    let old = std.mem.replace<Workflow>(mut s.all[who], nobody())
+    // Someone may still hold on to the position, so this much stays until nobody does.
+    s.all[who].id = id
+    s.all[who].born = old.born
+    s.all[who].queued = old.queued
+    s.all[who].away = old.away
+    for w in old.watchers { if s.all[w.who].born == w.born { wake(mut s, w.who) } }
+    if old.key is .Some(k) { leave_key(mut s, k, who) }
+}
+
+fn leave_key(mut s: State, k: u64, who: u64) {
+    if next_in_line(s, k) == .Some(who) {
         let _ = s.keys[k].line.pop_front()
-        // Those that were cancelled or killed while they waited in line.
-        while next_in_line(s, k) is .Some(next) && has_ended(s, next) { let _ = s.keys[k].line.pop_front() }
         if next_in_line(s, k) is .Some(next) { wake(mut s, next) }
+    } else {
+        // It was cancelled or killed before its turn, so it may be anywhere, or not in line yet.
+        let left: std.VecDeque<u64> = std.VecDeque.new()
+        while s.keys[k].line.pop_front() is .Some(w) { if w != who { left.push_back(w) } }
+        s.keys[k].line = move left
     }
+    s.keys[k].users -= 1
+    if s.keys[k].users == 0 { drop_key(mut s, k) }
+}
+
+/// Without values and users, a key is only a name.
+fn drop_key(mut s: State, k: u64) {
+    if s.keys[k].values.len() > 0 { return }
+    let _ = s.by_key.remove(s.keys[k].name)
+    s.free_keys.push(k)
+}
+
+/// After a rewritten log: puts everyone in line where they belong, and lets the first ones run.
+fn sort_lines(mut s: State) {
+    for k in 0..s.keys.len() {
+        if s.keys[k].line.len() < 2 { continue }
+        let line: Vec<(u64, u64)> = Vec.new()
+        while s.keys[k].line.pop_front() is .Some(w) { line.push((s.all[w].turn, w)) }
+        line.sort()
+        for (_, w) in line { s.keys[k].line.push_back(w) }
+    }
+    s.ready.clear()
+    for who in 0..s.all.len() { s.all[who].queued = false; wake(mut s, who) }
 }
 
 /// The position of the next unread signal called `name`.
@@ -225,11 +324,22 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Start { id, key, kind, input, at_ns } => begin_workflow(mut s, id, key, kind, input, at_ns)
+        .Start { who, id, key, kind, input, at_ns } => begin_workflow(mut s, who, id, key, kind, input, at_ns)
+        .Hold { who, keep_ns } => s.all[who].keep_ns = keep_ns
+        .Past { id, mark, status, until_ns } => { let _ = s.past.insert(id.clone(), Past { mark, status: status.clone(), until_ns }) }
+        .Lined { who, turn } => {
+            s.all[who].due_ns = 0
+            s.all[who].wake_ns = 0
+            if s.all[who].key is .Some(k) { get_in_line(mut s, who, k, turn) }
+        }
+        .Sorted { frames } => {
+            s.stands_for = .Some(frames)
+            sort_lines(mut s)
+        }
         .Due { who } => {
             s.all[who].due_ns = 0
             s.all[who].wake_ns = 0
-            if s.all[who].key is .Some(k) { s.keys[k].line.push_back(who) }
+            if s.all[who].key is .Some(k) { get_in_line(mut s, who, k, s.turns + 1) }
             wake(mut s, who)
         }
         .Signal { to, name, payload, bad } => deliver(mut s, to, name, payload, bad)
@@ -256,9 +366,9 @@ fn apply(mut s: State, r: Record) {
             write_entry(mut s, who, lane, step, what, "${s.all[who].lanes.len()}", .Done)
             for _ in 0..count { s.all[who].lanes.push(Lane { last }) }
         }
-        .Call { who, lane, step, what, id, key, kind, input, at_ns } => {
+        .Call { who, lane, step, what, to, id, key, kind, input, at_ns } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
-            begin_workflow(mut s, id, key, kind, input, at_ns)
+            begin_workflow(mut s, to, id, key, kind, input, at_ns)
         }
         .Put { who, lane, step, what, name, value } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
@@ -268,7 +378,7 @@ fn apply(mut s: State, r: Record) {
             let k = key_of(mut s, key)
             put(mut s, k, name, value)
         }
-        .Close { who, status } => end_workflow(mut s, who, status)
+        .Close { who, status, until_ns } => end_workflow(mut s, who, status, until_ns)
         .Retry { who } => {
             s.all[who].status = .Running
             wake(mut s, who)
@@ -307,43 +417,28 @@ fn abandon(mut s: State, who: u64, lane: u64) {
     }
 }
 
-/// Whether every position in `r` exists. The log's checksums make this true unless there's a bug.
+/// Whether someone has the position `who`.
+fn is_there(s: State, who: u64) -> bool { who < s.all.len() && !has_ended(s, who) }
+
+fn can_begin(s: State, at: u64, id: str) -> bool { !s.by_id.contains(id) && !is_there(s, at) && (at == NEXT || at < 1u64 << 32) }
+
+/// Whether `r` is about workflows that are there. The log's checksums make this true unless there's a bug.
 fn fits(s: State, r: Record) -> bool {
     match r {
-        .Start { id, .. } => !s.by_id.contains(id)
-        .Signal { to, .. } => to < s.all.len()
+        .Start { who, id, .. } => can_begin(s, who, id)
+        .Signal { to, .. } => is_there(s, to)
         .Set { who, lane, step, .. } | .Again { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } => has_place(s, who, lane, step)
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
-        .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && to < s.all.len()
-        .Call { who, lane, step, id, .. } => has_place(s, who, lane, step) && !s.by_id.contains(id)
-        .Close { who, .. } | .Retry { who } | .Cancel { who } => who < s.all.len()
-        .Due { who } => who < s.all.len() && s.all[who].due_ns != 0
-        .Keep { .. } => true
+        .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
+        .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
+        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Hold { who, .. } => is_there(s, who)
+        .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0
+        .Keep { .. } | .Past { .. } | .Sorted { .. } => true
     }
 }
 
 fn has_place(s: State, who: u64, lane: u64, step: u64) -> bool {
-    who < s.all.len() && lane < s.all[who].lanes.len() && step >= 1 && step <= s.all[who].lanes[lane].history.len() + 1
-}
-
-/// The fewest records that rebuild `s`.
-fn snapshot(s: State) -> Vec<Record> {
-    let out: Vec<Record> = Vec.new()
-    for w in s.all {
-        let key = if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
-        // Those with a key get in line below, because that needn't be the order they were started in.
-        let at_ns = if w.due_ns == 0 && w.key is .Some(_) { 1 } else { w.due_ns }
-        out.push(.Start { id: w.id.clone(), key, kind: w.kind.clone(), input: w.input.clone(), at_ns })
-    }
-    for k in s.keys { for i in 0..k.line.len() { if k.line.get(i) is .Some(who) && !has_ended(s, who.to_owned()) { out.push(.Due { who: who.to_owned() }) } } }
-    for k in s.keys { for (name, value) in k.values { out.push(.Keep { key: k.name.clone(), name: name.clone(), value: value.clone() }) } }
-    for who in 0..s.all.len() {
-        write_lanes(s, who, who, mut out)
-        for m in s.all[who].inbox { out.push(.Signal { to: who, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
-        if s.all[who].cancelled && !has_ended(s, who) { out.push(.Cancel { who }) }
-        if !is_running(s, who) { out.push(.Close { who, status: s.all[who].status.clone() }) }
-    }
-    out
+    is_there(s, who) && lane < s.all[who].lanes.len() && step >= 1 && step <= s.all[who].lanes[lane].history.len() + 1
 }
 
 /// Splits number their branches in the order they happened, so they have to be written in that

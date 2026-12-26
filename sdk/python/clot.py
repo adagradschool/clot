@@ -968,11 +968,14 @@ class Client:
         self._where, self._patience, self._mine = _Where(url), patience, _threading.local()
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-    def start(self, id, kind, input="", *, key="", after=0):
+    def start(self, id, kind, input="", *, key="", after=0, keep=None):
         """Starts a workflow. `False` if it was there already, so it's safe to repeat. If there's a different
         one with this id, that's `Refused`. One with a `key` waits until those before it with that key ended.
-        With `after`, it only begins after that many seconds, rounded up."""
-        query = {"kind": kind, **({"key": key} if key else {}), **({"after": str(-int(-after // 1))} if after > 0 else {})}
+        With `after`, it only begins after that many seconds, rounded up. With `keep`, its result is remembered
+        for that many seconds once it has ended, instead of a day or whatever the server was told. After that,
+        starting it again runs it again."""
+        query = {"kind": kind, **({"key": key} if key else {}), **({"after": str(-int(-after // 1))} if after > 0 else {}),
+                 **({} if keep is None else {"keep": str(-int(-max(keep, 0) // 1))})}
         return self._call("PUT", ["workflows", id], query, _as_text(input))[0] == 201
 
     def status(self, id):

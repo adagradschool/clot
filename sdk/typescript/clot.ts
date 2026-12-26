@@ -1238,9 +1238,14 @@ export class Client {
 
   /** Starts a workflow. `false` if it was there already, so it's safe to repeat. If there's a different one
    * with this id, that's `Refused`. One with a `key` waits until those before it with that key ended.
-   * With `after`, it only begins after that many milliseconds, rounded up to a second. */
-  async start(id: string, kind: string, input: unknown = "", { key = "", after = 0 } = {}): Promise<boolean> {
-    const query = { kind, ...(key && { key }), ...(after > 0 && { after: `${Math.ceil(after / 1000)}` }) };
+   * With `after`, it only begins after that many milliseconds, rounded up to a second. With `keep`, its result
+   * is remembered for that many milliseconds once it has ended, instead of a day or whatever the server was
+   * told. After that, starting it again runs it again. */
+  async start(id: string, kind: string, input: unknown = "", { key = "", after = 0, keep = undefined as number | undefined } = {}): Promise<boolean> {
+    const query = {
+      kind, ...(key && { key }), ...(after > 0 && { after: `${Math.ceil(after / 1000)}` }),
+      ...(keep !== undefined && { keep: `${Math.ceil(Math.max(keep, 0) / 1000)}` }),
+    };
     return (await this.#call("PUT", ["workflows", id], query, asText(input))).status === 201;
   }
 

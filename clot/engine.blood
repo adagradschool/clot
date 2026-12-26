@@ -163,8 +163,8 @@ pub struct Job { who: u64, kind: str, input: str }
 /// The engine's side of the log. Programs use the functions below instead.
 pub service Store {
     fn start(id: str, key: str, kind: str, input: str) -> bool
-    /// `at_ns` is 0 for now.
-    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64) -> bool
+    /// `at_ns` is 0 for now. `keep_ns` is how long to keep the result, or less than 0 for as long as usual.
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64) -> bool
     fn cancel_one(id: str) -> bool
     fn kill_one(id: str) -> bool
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool
@@ -204,13 +204,25 @@ pub service Store {
 }
 
 pub struct Options {
-    /// Opening a log bigger than this many bytes rewrites it, if that at least halves it.
+    /// How long to remember a workflow that has ended. Until then, starting it again does nothing. After
+    /// that, it runs again.
+    pub keep: std.time.Duration = ONE_DAY
+    /// The same, for some kinds of workflow.
+    pub keep_kinds: Vec<(str, std.time.Duration)> = Vec.new()
+    /// A log bigger than this many bytes is rewritten each time it has doubled.
     pub compact_over: u64 = 1048576
+    /// How much of that to do in one go. The engine works in between.
+    pub compact_bytes: u64 = 524288
+    /// Whether to do it all at once if it's needed when the log is opened.
+    pub compact_first: bool = true
     /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
     pub round: u64 = 1000
     /// Whether to keep a list for `Store.take_finished`.
     pub report: bool = false
 }
+
+/// How long the results of workflows are kept, unless something says otherwise.
+pub const ONE_DAY: std.time.Duration = std.time.Duration { ns: 86400000000000 }
 
 /// The engine, on top of a log.
 pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { LogError } {
@@ -250,28 +262,28 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
     fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
 
-    fn start(id: str, key: str, kind: str, input: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, 0) } }
-    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64) -> bool { std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, at_ns) } }
-    fn cancel_one(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => cancel_by_id(mut l, id) } }
-    fn kill_one(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => kill_by_id(mut l, id) } }
+    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, 0, -1, now) } }
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, at_ns, keep_ns, now) } }
+    fn cancel_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; cancel_by_id(mut l, id) } } }
+    fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; kill_by_id(mut l, id) } } }
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
-    fn status(id: str) -> Option<Status> { std.sync.Shared.with_mutex(log) { mut l => status_of(l.state, id) } }
-    fn is_same(id: str, key: str, kind: str, input: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => is_same(l.state, id, key, kind, input) } }
+    fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(l, id) } } }
+    fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; is_same(l, id, key, kind, input) } } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => take_ready(mut l, now, std.num.min(most, options.round)) }
+        std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_ready(mut l, now, std.num.min(most, options.round)) } }
     }
-    fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => l.run = Run { who } } }
-    fn leave(ended: Status) { std.sync.Shared.with_mutex(log) { mut l => leave(mut l, ended) } }
+    fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { l.run = Run { who }; l.in_run = true } } }
+    fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.in_run = false; leave(mut l, ended) } } }
     fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => confirm(mut l, certain)? } }
-    fn save() fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => save(mut l)? } }
+    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; save(mut l)?; tidy(mut l, options)? } } }
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes {
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; pack_job(mut l, who, now, place, has_it) } }
     }
-    fn hand_in(who: u64, reply: [u8]) { std.sync.Shared.with_mutex(log) { mut l => hand_in(mut l, who, reply) } }
+    fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply) } } }
     fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => lost(mut l, who, why, most) } }
     fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who) } } }
     fn take_calls(most: u64) -> Vec<Call> fails { LogError } {
@@ -288,16 +300,92 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => lasting(l.state, key, name) } }
 }
 
-fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper } fails { LogError } {
+fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper, Now } fails { LogError } {
     let l = Paper.load()?
     l.report = options.report
+    l.now = Now.ns()
+    l.keep = options.keep
+    l.keep_kinds = options.keep_kinds.clone()
+    settle_in(mut l)
+    if options.compact_first && Paper.is_big() {
+        let _ = tidy(mut l, options)?
+        while l.copying || l.joining { let _ = tidy(mut l, options)? }
+    }
     std.sync.Shared.new_mutex<Log>(move l)
 }
 
-fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) -> bool {
-    if l.state.by_id.contains(id) { return false }
-    commit(mut l, .Start { id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })
+/// After loading: which positions are free, and since when what isn't dated has ended.
+fn settle_in(mut l: Log) {
+    for who in 0..l.state.all.len() { if has_ended(l.state, who) { l.free.push(who) } }
+    let undated: Vec<str> = Vec.new()
+    for i in 0..l.state.past.len() { if std.Map.values_view(l.state.past)[i].until_ns == 0 { undated.push(std.Map.keys_view(l.state.past)[i].clone()) } }
+    for id in undated { if l.state.past.remove(id) is .Some(p) { p.until_ns = std.num.max(later(l.now, l.keep), 1); let _ = l.state.past.insert(id.clone(), p) } }
+}
+
+fn free_place(mut l: Log) -> u64 { l.free.pop() ?? l.state.all.len() }
+
+/// Whether starting `id` would be a repeat.
+fn is_known(l: Log, id: str) -> bool { l.state.by_id.contains(id) || past_of(l.state, id, l.now) is .Some(_) }
+
+fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64) -> bool {
+    l.now = now
+    if is_known(l, id) { return false }
+    let who = free_place(mut l)
+    commit(mut l, .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })
+    if keep_ns >= 0 { commit(mut l, .Hold { who, keep_ns }) }
     true
+}
+
+/// Positions of workflows that ended can be used again once nobody has them in hand any more.
+fn free_places(mut l: Log) {
+    if l.leaving.len() == 0 { return }
+    let later: Vec<u64> = Vec.new()
+    for who in std.mem.replace<Vec<u64>>(mut l.leaving, Vec.new()) {
+        if l.state.all[who].queued || l.state.all[who].away || l.in_run && l.run.who == who { later.push(who) } else { l.free.push(who) }
+    }
+    l.leaving = later
+}
+
+/// Drops results that have been kept long enough. Nobody could ask for them any more, so this only frees
+/// memory, and it's enough to look at a few each time.
+fn sweep_past(mut l: Log) {
+    let left = std.num.min(l.state.past.len(), 100 + l.state.past.len() / 1000)
+    while left > 0 && l.state.past.len() > 0 {
+        left -= 1
+        if l.broom >= l.state.past.len() { l.broom = 0 }
+        if std.Map.values_view(l.state.past)[l.broom].until_ns <= l.now {
+            let id = std.Map.keys_view(l.state.past)[l.broom].clone()
+            if is_forgotten(l.state, id, 0, l.now) { let _ = l.state.past.remove(id); continue }
+        }
+        l.broom += 1
+    }
+}
+
+/// Between rounds, when everything is saved.
+fn tidy(mut l: Log, options: Options) needs { Paper } fails { LogError } {
+    free_places(mut l)
+    if l.joining {
+        match finish_copy(mut l)? { .Some(end) => { l.end = end; l.joining = false }, .None => () }
+        return
+    }
+    if l.copying {
+        let all = copy_some(mut l.copy, l.state, l.now, options.compact_bytes)
+        let good = Paper.add_copy(l.copy.out)
+        l.copy.out.clear()
+        if !good || all { l.copying = false; l.copy = Copying {} }
+        l.joining = good && all
+        return
+    }
+    sweep_past(mut l)
+    if Paper.is_big() && Paper.begin_copy(l.end) { l.copy = new_copy(l.state, l.frames); l.copying = true }
+}
+
+/// Nobody knows which file is the log if this fails.
+fn finish_copy(mut l: Log) -> Option<u64> needs { Paper } fails { LogError } {
+    l.broken = true
+    let end = Paper.end_copy()?
+    l.broken = false
+    end
 }
 
 fn post(mut l: Log, id: str, name: str, payload: str, bad: bool) -> bool {
@@ -314,11 +402,11 @@ fn cancel_by_id(mut l: Log, id: str) -> bool {
 
 fn kill_by_id(mut l: Log, id: str) -> bool {
     let .Some(who) = l.state.by_id.get_cloned(id) else { return false }
-    if has_ended(l.state, who) { return false }
     // Those it waits for have no one to work for any more. It's rare, so looking at all is fine.
     let own = "$id/"
     let doomed: Vec<str> = Vec.new()
-    for w in l.state.all { if w.watchers.contains(who) && w.id.starts_with(own) { doomed.push(w.id.clone()) } }
+    let me = Watcher { who, born: l.state.all[who].born }
+    for w in l.state.all { if w.watchers.contains(me) && w.id.starts_with(own) { doomed.push(w.id.clone()) } }
     if l.run.who == who { l.run.killed = true }
     close(mut l, who, .Failed { reason: KILLED })
     for kid in doomed { let _ = kill_by_id(mut l, kid) }
@@ -335,16 +423,17 @@ fn unstick(mut l: Log, id: str) -> bool {
     true
 }
 
-fn status_of(s: State, id: str) -> Option<Status> {
-    let .Some(who) = s.by_id.get_cloned(id) else { return .None }
-    .Some(s.all[who].status.clone())
+fn status_of(l: Log, id: str) -> Option<Status> {
+    if l.state.by_id.get_cloned(id) is .Some(who) { return .Some(l.state.all[who].status.clone()) }
+    if past_of(l.state, id, l.now) is .Some(p) { .Some(p.status.clone()) } else { .None }
 }
 
-fn is_same(s: State, id: str, key: str, kind: str, input: str) -> bool {
-    let .Some(who) = s.by_id.get_cloned(id) else { return false }
-    let its = if s.all[who].key is .Some(k) { s.keys[k].name.clone() } else { "" }
-    let w = s.all[who]
-    its == key && ((w.kind == kind && w.input == input) || (w.kind == "" && w.input == mark_of(kind, input)))
+fn is_same(l: Log, id: str, key: str, kind: str, input: str) -> bool {
+    if l.state.by_id.get_cloned(id) is .Some(who) {
+        let its = if l.state.all[who].key is .Some(k) { l.state.keys[k].name.clone() } else { "" }
+        return its == key && l.state.all[who].kind == kind && l.state.all[who].input == input
+    }
+    if past_of(l.state, id, l.now) is .Some(p) { p.mark == mark_of(key, kind, input) } else { false }
 }
 
 /// Drops alarms that no longer matter, then says when the next one is.
@@ -374,10 +463,13 @@ fn take_jobs(mut s: State, most: u64) -> Vec<Job> {
     while jobs.len() < most {
         let .Some(who) = s.ready.pop_front() else { break }
         s.all[who].queued = false
-        s.all[who].wake_ns = 0
-        // After a restart, finished workflows are queued too. They mustn't use up the round, or
-        // a round full of them would look like there's nothing left to do.
-        if is_running(s, who) { jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone() }) }
+        // After a restart, workflows that ended since are queued too, or others that have their position
+        // now and may have to wait. They mustn't use up the round, or a round full of them would look
+        // like there's nothing left to do. And whatever they wait for still has to wake them.
+        if is_running(s, who) && has_turn(s, who) {
+            s.all[who].wake_ns = 0
+            jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone() })
+        }
     }
     jobs
 }
@@ -398,8 +490,17 @@ fn leave(mut l: Log, ended: Status) {
 }
 
 fn close(mut l: Log, who: u64, status: Status) {
-    commit(mut l, .Close { who, status: status.clone() })
+    let ends = !(status is .Stuck { .. })
+    let until_ns = if ends { std.num.max(later(l.now, keep_of(l, who)), 1) } else { 0 }
+    commit(mut l, .Close { who, status: status.clone(), until_ns })
+    if ends { l.leaving.push(who) }
     if l.report { l.finished.push((l.state.all[who].id.clone(), status.clone())) }
+}
+
+fn keep_of(l: Log, who: u64) -> std.time.Duration {
+    if l.state.all[who].keep_ns >= 0 { return std.time.Duration { ns: l.state.all[who].keep_ns } }
+    for (kind, keep) in l.keep_kinds { if kind == l.state.all[who].kind { return keep } }
+    l.keep
 }
 
 fn came_back(mut s: State, who: u64) {
@@ -462,7 +563,14 @@ pub fn start_with_key(id: str, key: str, kind: str, input: str) -> bool needs { 
 /// Starts a workflow that only begins after `wait`. `key` is `""` for none. It gets in line for its
 /// key when it's due.
 pub fn start_after(wait: std.time.Duration, id: str, key: str, kind: str, input: str) -> bool needs { Store, Now } fails { LogError } {
-    let new = Store.start_at(id, key, kind, input, later(Now.ns(), wait))
+    let new = Store.start_at(id, key, kind, input, later(Now.ns(), wait), -1)
+    Store.save()?
+    new
+}
+
+/// Starts a workflow and says how long to remember it once it has ended, instead of `Options.keep`.
+pub fn start_kept(keep: std.time.Duration, id: str, key: str, kind: str, input: str) -> bool needs { Store } fails { LogError } {
+    let new = Store.start_at(id, key, kind, input, 0, std.num.max(keep.ns, 0))
     Store.save()?
     new
 }

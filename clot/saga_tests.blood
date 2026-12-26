@@ -168,7 +168,7 @@ fn place(orders: Vec<Wish>) needs { Bank, Store, Calendar } fails { LogError } {
     for o in orders {
         let at = Calendar.today()
         // Nobody knows about the first try if it failed, so a later one may count from later.
-        let fresh = Store.start_at("s$i", o.key, "saga", o.ops, later(at, hours(o.after)))
+        let fresh = Store.start_at("s$i", o.key, "saga", o.ops, later(at, hours(o.after)), -1)
         Store.save()?
         if fresh && o.after > 0 { Bank.is_due("s$i", at + o.after * HOUR) }
         i += 1
@@ -241,7 +241,7 @@ fn sagas() -> Books needs { std.sys.Fs, std.sim.Disk, Bank, Dice, Now, Calendar 
             let reach = 15 * (life + 1)
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if calm { 0 } else { odds(4, reach) }, space: 0, short_write_at: if calm { 0 } else { odds(6, reach) } })
             let _ = std.sim.Disk.run(.Cut { at: if calm { 0 } else { odds(2, 40) }, before: Dice.roll(2) == 0 })?
-            let options = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, round: 1 + Dice.roll(4) }
+            let options = rough_options()
             let hurry = Dice.roll(2) == 0
             let ended = try {
                 provide { FileLog("/db/clot.log", options), Ledger(options) } {

@@ -51,20 +51,20 @@ fn idle_apart() needs { Store, Seat, Workflows, Dice } fails { LogError } { prov
 test "a worker can't change anyone else's history" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         let l = Log {}
-        for id in ["mine", "yours"] { let _ = add(mut l, id, "", "order", "tea", 0) }
+        for id in ["mine", "yours"] { let _ = add(mut l, id, "", "order", "tea", 0, -1, 0) }
         let set = Record.Set { who: 0, lane: 0, step: 1, what: "charge", answer: "1", state: .Done }
         // `0` is what a worker calls its own. The engine turns that into the real number.
         assert admit(l.state, 1, set) is .Some(.Set { who: 1, .. })
         assert admit(l.state, 1, .Set { who: 1, lane: 0, step: 1, what: "charge", answer: "1", state: .Done }) is .None
         assert admit(l.state, 0, .Set { who: 0, lane: 1, step: 1, what: "charge", answer: "1", state: .Done }) is .None
         assert admit(l.state, 0, .Set { who: 0, lane: 0, step: 2, what: "charge", answer: "1", state: .Done }) is .None
-        assert admit(l.state, 0, .Close { who: 0, status: .Done { result: "" } }) is .None
+        assert admit(l.state, 0, .Close { who: 0, status: .Done { result: "" }, until_ns: 0 }) is .None
         // Nor say that it was cancelled when it wasn't.
         let gave_in = Record.Set { who: 0, lane: 0, step: 1, what: "charge", answer: "", state: .Cancelled }
         assert admit(l.state, 1, gave_in) is .None
         let _ = cancel_by_id(mut l, "yours")
         assert admit(l.state, 1, gave_in) is .Some(_) && admit(l.state, 0, gave_in) is .None
-        assert admit(l.state, 0, .Start { id: "new", key: "", kind: "", input: "", at_ns: 0 }) is .None
+        assert admit(l.state, 0, .Start { who: NEXT, id: "new", key: "", kind: "", input: "", at_ns: 0 }) is .None
         assert admit(l.state, 0, .Signal { to: 1, name: "approval", payload: "yes", bad: false }) is .None
         assert admit(l.state, 0, .Fork { who: 0, lane: 0, step: 1, what: "${SPLIT}3", count: 3 }) is .Some(_)
         assert admit(l.state, 0, .Fork { who: 0, lane: 0, step: 1, what: "${SPLIT}3", count: 4 }) is .None
@@ -157,7 +157,7 @@ fn held(o: Office, lane: u64) -> bool { o.desks[1].log.state.all[0].lanes[lane].
 /// but the next one only has what the engine says.
 test "branches that follow branches wait for what those did" {
     let l = Log {}
-    let _ = add(mut l, "a", "", "order", "tea", 0)
+    let _ = add(mut l, "a", "", "order", "tea", 0, -1, 0)
     let split = "${SPLIT}2"
     commit(mut l, .Fork { who: 0, lane: 0, step: 1, what: split.clone(), count: 2 })
     commit(mut l, .Set { who: 0, lane: 1, step: 1, what: "charge", answer: "1", state: .Done })

@@ -1,0 +1,93 @@
+/// Whether a rewritten log says the same as the whole one.
+namespace clot
+
+/// Keeps everything the engine ever wrote, next to the copy and what came after it.
+struct Two { whole: Vec<std.bytes.Bytes> = Vec.new(), parts: Vec<std.bytes.Bytes> = Vec.new(), from: u64 = 0, copies: u64 = 0, wrong: Option<str> = .None }
+shareable service Both { fn look() -> Two }
+
+layer TwoLogs: Paper, Both needs { Dice, Now } {
+    let two: std.sync.Shared<std.sync.Mutex<Two>> = std.sync.Shared.new_mutex<Two>(Two {})
+    fn load() -> Log fails { LogError } { empty_log() }
+    fn add(_number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError } { std.sync.Shared.with_mutex(two) { mut t => t.whole.push(records.clone()) }; at + 1 }
+    fn confirm(_certain: bool) fails { LogError } { }
+    fn is_big() -> bool { Dice.roll(3) == 0 }
+    fn begin_copy(_end: u64) -> bool { std.sync.Shared.with_mutex(two) { mut t => { t.parts = Vec.new(); t.from = t.whole.len() } }; true }
+    fn add_copy(records: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(two) { mut t => t.parts.push(records.clone()) }; Dice.roll(40) > 0 }
+    fn end_copy() -> Option<u64> fails { LogError } {
+        if Dice.roll(3) > 0 { return .None }
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(two) { mut t => {
+            t.copies += 1
+            let a = State {}
+            let b = State {}
+            for r in t.whole { if !replay(mut a, r.view_of()) { t.wrong = .Some("the whole log makes no sense") } }
+            for r in t.parts { if !replay(mut b, r.view_of()) { t.wrong = .Some("the copy makes no sense") } }
+            if b.stands_for != .Some(t.from) { t.wrong = .Some("the copy stands for something else") }
+            for i in t.from..t.whole.len() { if !replay(mut b, t.whole[i].view_of()) { t.wrong = .Some("what comes after the copy makes no sense") } }
+            if t.wrong is .None { t.wrong = difference(a, b, now) }
+            .Some(t.whole.len())
+        } }
+    }
+    fn look() -> Two { std.sync.Shared.with_mutex(two) { mut t => t.clone() } }
+}
+
+fn describe(s: State, who: u64) -> str {
+    let w = s.all[who]
+    let key = if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
+    let out = "${w.id} $key ${w.kind} ${w.input} ${w.status} ${w.due_ns} ${w.cancelled} ${w.keep_ns}"
+    for lane in w.lanes {
+        // The engine finds out again which branches lost, so that needn't be the same.
+        out = "$out |"
+        for e in lane.history { out = "$out ${e.what}=${e.answer}:${e.state}:${e.tries}" }
+    }
+    for m in w.inbox { out = "$out <${m.name} ${m.payload} ${m.bad}>" }
+    out
+}
+
+fn difference(a: State, b: State, now: i64) -> Option<str> {
+    for who in 0..std.num.max(a.all.len(), b.all.len()) {
+        if is_there(a, who) != is_there(b, who) { return .Some("only one of them has $who") }
+        if !is_there(a, who) { continue }
+        if describe(a, who) != describe(b, who) { return .Some("${describe(a, who)}\n${describe(b, who)}") }
+        if b.by_id.get_cloned(b.all[who].id) != .Some(who) { return .Some("$who can't be found") }
+        if first_in_line(a, who) != first_in_line(b, who) || (a.all[who].queued && has_turn(a, who)) != (b.all[who].queued && has_turn(b, who)) { return .Some("${a.all[who].id} doesn't have the same turn: first ${first_in_line(a, who)} ${first_in_line(b, who)}, queued ${a.all[who].queued} ${b.all[who].queued}, ${describe(a, who)}") }
+        if a.all[who].lanes.len() == b.all[who].lanes.len() { for i in 0..a.all[who].lanes.len() { if a.all[who].lanes[i].lost != b.all[who].lanes[i].lost { return .Some("${a.all[who].id} lost another race") } } }
+    }
+    for k in a.keys {
+        let mine = values_of(a, k.name)
+        if mine != values_of(b, k.name) { return .Some("${k.name}: $mine is ${values_of(b, k.name)}") }
+    }
+    for k in b.keys { if values_of(b, k.name) != values_of(a, k.name) { return .Some("${k.name} is only in the copy") } }
+    for i in 0..a.past.len() {
+        let id = std.Map.keys_view(a.past)[i].clone()
+        let mine = past_of(a, id, now)
+        if (if mine is .Some(p) { "${p.mark} ${p.status} ${p.until_ns}" } else { "" }) != (if past_of(b, id, now) is .Some(p) { "${p.mark} ${p.status} ${p.until_ns}" } else { "" }) { return .Some("$id is remembered differently") }
+    }
+    for i in 0..b.past.len() { let id = std.Map.keys_view(b.past)[i]; if !a.past.contains(id) { return .Some("$id was never there") } }
+    .None
+}
+
+/// Its values and who is in line for it.
+fn values_of(s: State, name: str) -> str {
+    let .Some(k) = s.by_key.get_cloned(name) else { return "" }
+    let out = ""
+    for (n, v) in s.keys[k].values { out = "$out $n=$v" }
+    for i in 0..s.keys[k].line.len() { if s.keys[k].line.get(i) is .Some(w) { out = "$out ${s.all[w.to_owned()].id}" } }
+    out
+}
+
+test "a rewritten log says what the whole one says" (seed: u64) {
+    provide { Seeded(seed), TestTime, Road, std.sys.MemFs } {
+        let count = 1 + Dice.roll(4)
+        let programs = random_programs(count)
+        let options = rough_options()
+        provide { Recorder(programs), TwoLogs, Ledger(options), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
+            for _ in 0..4u64 { let _ = one_life(count, false)? }
+            let _ = one_life(count, true)?
+            for _ in 0..200u64 { Store.save()? }
+            let t = Both.look()
+            if t.wrong is .Some(w) { let _ = dbg("seed $seed, copy ${t.copies}: $w") }
+            assert t.wrong is .None && t.copies > 0
+        }
+    }
+}

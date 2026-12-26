@@ -1,0 +1,131 @@
+/// How long workflows are remembered.
+namespace clot
+
+layer Kinds: Workflows needs { Timers, Workers, Values } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "parent" => {
+                let kid = Workers.start("kid", "", "quick", "")?
+                Timers.sleep(hours(100))?
+                Workers.answer(kid)?
+            }
+            "count" => { let n = std.num.parse_u64(Values.get("n")? ?? "0") ?? 0; Values.set("n", "${n + 1}")?; "${n + 1}" }
+            "late" => { Timers.sleep(hours(30))?; "late" }
+            _ => "did $input"
+        }
+    }
+}
+
+fn keeps() -> Options { Options { keep_kinds: [("pay", hours(720)), ("quick", hours(0))].to_vec(), compact_over: 0, compact_bytes: 40 } }
+
+test "a workflow is remembered for a day, and then it can run again" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", keeps()), Ledger(keeps()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+        assert start_with_key("a", "k", "count", "x")?
+        run_until_idle()?
+        Calendar.pass(23 * HOUR)
+        assert !start_with_key("a", "k", "count", "x")? && status("a")? == .Some(Status.Done { result: "1" })
+        assert Store.is_same("a", "k", "count", "x") && !Store.is_same("a", "k", "count", "y") && !Store.is_same("a", "", "count", "x") && !Store.is_same("a", "k", "pay", "x")
+        Calendar.pass(HOUR)
+        assert status("a")? is .None && !Store.is_same("a", "k", "count", "x")
+        assert start_with_key("a", "k", "count", "x")?
+        run_until_idle()?
+        assert status("a")? == .Some(Status.Done { result: "2" })
+    }
+}
+
+test "some are remembered for longer: by kind, or because whoever started it says so" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", keeps()), Ledger(keeps()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+        Calendar.pass(HOUR)
+        assert start("p", "pay", "")? && start_kept(hours(48), "k", "", "pay", "")? && start_kept(hours(0), "z", "", "pay", "")? && start_kept(hours(48), "later", "", "late", "")?
+        run_until_idle()?
+        assert status("z")? is .None
+        Calendar.pass(47 * HOUR)
+        run_until_idle()?
+        assert status("k")? is .Some(_)
+        Calendar.pass(HOUR)
+        assert status("k")? is .None && status("p")? is .Some(_)
+        // It counts from when it ended, not from when it started.
+        Calendar.pass(46 * HOUR)
+        assert status("later")? is .Some(_)
+        Calendar.pass(2 * HOUR)
+        assert status("later")? is .None
+        Calendar.pass((719 - 96) * HOUR)
+        assert status("p")? is .Some(_)
+        Calendar.pass(HOUR)
+        assert status("p")? is .None
+    }
+}
+
+test "a workflow can always ask how one that it started ended" {
+    provide { std.sys.MemFs, TestTime } {
+        // Its result is kept for no time at all, and yet its parent finds it four days and a restart later.
+        for _ in 0..2u64 {
+            provide { FileLog("/clot.log", keeps()), Ledger(keeps()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+                let _ = start("a", "parent", "")?
+                run_until_idle()?
+                for _ in 0..50u64 { Store.save()? }
+                assert status("a/kid")? == .Some(Status.Done { result: "did " })
+            }
+        }
+        Calendar.pass(100 * HOUR)
+        provide { FileLog("/clot.log", keeps()), Ledger(keeps()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+            run_until_idle()?
+            assert status("a")? == .Some(Status.Done { result: "did " })
+            // After that, nobody is left to ask.
+            assert status("a/kid")? is .None
+        }
+    }
+}
+
+test "with everything forgotten, the log is as good as empty, however much there was" {
+    provide { std.sys.MemFs, TestTime } {
+        let biggest = 0u64
+        provide { FileLog("/clot.log", Options { compact_over: 20000 }), Ledger(Options { compact_over: 20000 }), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+            for i in 0..5000u64 {
+                let _ = start_with_key("w$i", "key$i", "quick", "some input that takes room")?
+                run_until_idle()?
+                Calendar.pass(HOUR)
+                biggest = std.num.max(biggest, std.sys.Fs.read("/clot.log")?.len())
+            }
+        }
+        // 24 of them are remembered at any time.
+        assert biggest < 45000
+        Calendar.pass(48 * HOUR)
+        provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }) } { assert Store.status("w4999") is .None }
+        assert std.sys.Fs.read("/clot.log")?.len() < 100
+    }
+}
+
+/// A log as the version before this one wrote it, both as it went and rewritten.
+fn old_log(rewritten: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    // The mark was only the inner half of what it is now.
+    let input = if rewritten { "${std.hash.xxh64(std.bytes.of_str("5 countx"), 0)}" } else { "x" }
+    encode(mut body, .Start { who: NEXT, id: "a", key: "k", kind: if rewritten { "" } else { "count" }, input, at_ns: 0 })
+    encode(mut body, .Start { who: NEXT, id: "b", key: "k", kind: "count", input: "x", at_ns: 0 })
+    encode(mut body, .Keep { key: "k", name: "n", value: "1" })
+    encode(mut body, .Close { who: 0, status: .Done { result: "1" }, until_ns: 0 })
+    let out = std.bytes.Bytes.new()
+    frame(mut out, MAGIC, 1, body.view_of())
+    std.slice.to_vec(out.view_of())
+}
+
+test "logs from before this carry on, and what ended then is remembered from now" (seed: u64) {
+    provide { std.sys.MemFs, TestTime } {
+        std.sys.Fs.write("/clot.log", old_log(seed % 2 == 0))?
+        Calendar.pass(1000 * HOUR)
+        for days in 0..2i64 {
+            provide { FileLog("/clot.log", keeps()), Ledger(keeps()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+                run_until_idle()?
+                assert Store.is_same("a", "k", "count", "x") && !Store.is_same("a", "k", "count", "y")
+                assert status("a")? == .Some(Status.Done { result: "1" }) && status("b")? == .Some(Status.Done { result: "2" })
+                assert start_with_key("c$days", "k", "count", "")?
+                run_until_idle()?
+                assert status("c$days")? == .Some(Status.Done { result: "${3 + days}" })
+            }
+            Calendar.pass(5 * HOUR)
+        }
+        Calendar.pass(24 * HOUR)
+        provide { FileLog("/clot.log", keeps()), Ledger(keeps()) } { assert status("a")? is .None && start("a", "count", "")? }
+    }
+}

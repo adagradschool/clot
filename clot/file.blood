@@ -5,6 +5,7 @@
 namespace clot
 
 const MAGIC: u32 = 0x544F4C43
+const PART_MAGIC: u32 = 0x50434C43
 const HEADER: u64 = 20
 
 @derive(Eq, Show)
@@ -26,6 +27,15 @@ pub service Paper {
     /// Adds a frame, and returns once nothing can take it away. `at` is where the last one ended.
     /// Gives where this one does.
     fn add(number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError }
+    /// Whether it's much bigger than it has to be.
+    fn is_big() -> bool
+    /// Starts a copy that stands for everything up to `end`. `false` if that isn't possible now. Whatever
+    /// is added meanwhile comes after the copy.
+    fn begin_copy(end: u64) -> bool
+    /// Adds a part. `false` if that didn't work, and then there's no copy any more. The log is as before.
+    fn add_copy(records: std.bytes.Bytes) -> bool
+    /// After the last part, until this gives where the log ends now.
+    fn end_copy() -> Option<u64> fails { LogError }
     /// Fails if someone else may be adding to it. With `certain`, nobody was when this was called.
     fn confirm(certain: bool) fails { LogError }
 }
@@ -34,16 +44,19 @@ pub service Paper {
 pub layer FileLog(path: str, options: Options): Paper needs { std.sys.Fs } fails { LogError } {
     let lock: std.os.Fd = lock_log(path)?
     defer close_file(move lock)
-    let fd: std.os.Fd = open_log(path, options)?
-    defer close_file(move fd)
+    let files: std.sync.Shared<std.sync.Mutex<Files>> = open_files(path)?
+    defer close_files(files)
 
-    fn load() -> Log fails { LogError } { load(fd)? }
+    fn load() -> Log fails { LogError } { std.sync.Shared.with_mutex(files) { mut f => load(mut f)? } }
     fn add(number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError } {
         let out = std.bytes.Bytes.new()
-        frame(mut out, number, records.view_of())
-        write_and_flush(fd, at, out.view_of())?
-        at + out.len()
+        frame(mut out, MAGIC, number, records.view_of())
+        std.sync.Shared.with_mutex(files) { mut f => { write_and_flush(f.log, at, out.view_of())?; f.end = at + out.len(); f.end } }
     }
+    fn is_big() -> bool { std.sync.Shared.with_mutex(files) { mut f => f.end > options.compact_over && f.end / 2 >= f.base } }
+    fn begin_copy(end: u64) -> bool { std.sync.Shared.with_mutex(files) { mut f => begin_copy(mut f, path, end) } }
+    fn add_copy(records: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(files) { mut f => add_copy(mut f, path, records.view_of()) } }
+    fn end_copy() -> Option<u64> fails { LogError } { std.sync.Shared.with_mutex(files) { mut f => end_copy(mut f, path, options.compact_bytes)? } }
     // The lock sees to it.
     fn confirm(_certain: bool) fails { LogError } { }
 }
@@ -65,10 +78,25 @@ fn put_entry(mut b: std.bytes.Bytes, tag: u8, who: u64, lane: u64, step: u64, wh
     put_text(mut b, what)
 }
 
+fn put_status(mut b: std.bytes.Bytes, s: Status) {
+    match s {
+        .Done { result } => { b.push_byte(0); put_text(mut b, result) }
+        .Failed { reason } => { b.push_byte(1); put_text(mut b, reason) }
+        .Stuck { reason } => { b.push_byte(2); put_text(mut b, reason) }
+        .Running => { b.push_byte(3); put_text(mut b, "") }
+    }
+}
+fn get_status(mut r: std.bytes.Reader) -> Status fails { Unreadable } {
+    let tag = get_byte(mut r)?
+    let text = get_text(mut r)?
+    match tag { 0 => .Done { result: text }, 1 => .Failed { reason: text }, 2 => .Stuck { reason: text }, _ => .Running }
+}
+
 fn encode(mut b: std.bytes.Bytes, r: Record) {
     match r {
-        .Start { id, key, kind, input, at_ns } => {
-            b.push_byte(if at_ns == 0 { 1 } else { 14 })
+        .Start { who, id, key, kind, input, at_ns } => {
+            b.push_byte(if who != NEXT { 18 } else if at_ns == 0 { 1 } else { 14 })
+            if who != NEXT { b.push_u64_le(who); b.push_u64_le(at_ns.to_u64()) } else
             if at_ns != 0 { b.push_u64_le(at_ns.to_u64()) }
             put_text(mut b, id)
             put_text(mut b, key)
@@ -101,15 +129,32 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             put_text(mut b, name)
             put_text(mut b, payload)
         }
-        .Close { who, status } => {
-            b.push_byte(6)
+        .Close { who, status, until_ns } => {
+            b.push_byte(if until_ns == 0 { 6 } else { 20 })
             b.push_u64_le(who)
-            match status {
-                .Done { result } => { b.push_byte(0); put_text(mut b, result) }
-                .Failed { reason } => { b.push_byte(1); put_text(mut b, reason) }
-                .Stuck { reason } => { b.push_byte(2); put_text(mut b, reason) }
-                .Running => { b.push_byte(3); put_text(mut b, "") }
-            }
+            if until_ns != 0 { b.push_u64_le(until_ns.to_u64()) }
+            put_status(mut b, status)
+        }
+        .Hold { who, keep_ns } => {
+            b.push_byte(21)
+            b.push_u64_le(who)
+            b.push_u64_le(keep_ns.to_u64())
+        }
+        .Past { id, mark, status, until_ns } => {
+            b.push_byte(22)
+            put_text(mut b, id)
+            b.push_u64_le(mark)
+            b.push_u64_le(until_ns.to_u64())
+            put_status(mut b, status)
+        }
+        .Lined { who, turn } => {
+            b.push_byte(23)
+            b.push_u64_le(who)
+            b.push_u64_le(turn)
+        }
+        .Sorted { frames } => {
+            b.push_byte(24)
+            b.push_u64_le(frames)
         }
         .Retry { who } => {
             b.push_byte(7)
@@ -127,9 +172,9 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             put_entry(mut b, 8, who, lane, step, what)
             b.push_u32_le(count.to_u32())
         }
-        .Call { who, lane, step, what, id, key, kind, input, at_ns } => {
-            put_entry(mut b, if at_ns == 0 { 9 } else { 17 }, who, lane, step, what)
-            if at_ns != 0 { b.push_u64_le(at_ns.to_u64()) }
+        .Call { who, lane, step, what, to, id, key, kind, input, at_ns } => {
+            put_entry(mut b, if to != NEXT { 19 } else if at_ns == 0 { 9 } else { 17 }, who, lane, step, what)
+            if to != NEXT { b.push_u64_le(to); b.push_u64_le(at_ns.to_u64()) } else if at_ns != 0 { b.push_u64_le(at_ns.to_u64()) }
             put_text(mut b, id)
             put_text(mut b, key)
             put_text(mut b, kind)
@@ -163,12 +208,13 @@ fn get_text(mut r: std.bytes.Reader) -> str fails { Unreadable } {
 fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
     let tag = get_byte(mut r)?
     match tag {
-        1 | 14 => {
-            let at_ns = if tag == 14 { get_u64(mut r)?.to_i64() } else { 0 }
+        1 | 14 | 18 => {
+            let who = if tag == 18 { get_u64(mut r)? } else { NEXT }
+            let at_ns = if tag != 1 { get_u64(mut r)?.to_i64() } else { 0 }
             let id = get_text(mut r)?
             let key = get_text(mut r)?
             let kind = get_text(mut r)?
-            .Start { id, key, kind, input: get_text(mut r)?, at_ns }
+            .Start { who, id, key, kind, input: get_text(mut r)?, at_ns }
         }
         2 | 12 => {
             let to = get_u64(mut r)?
@@ -200,13 +246,26 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let name = get_text(mut r)?
             .Send { who, lane, step, what, to, name, payload: get_text(mut r)? }
         }
-        6 => {
+        6 | 20 => {
             let who = get_u64(mut r)?
-            let tag = get_byte(mut r)?
-            let text = get_text(mut r)?
-            let status: Status = match tag { 0 => .Done { result: text }, 1 => .Failed { reason: text }, 2 => .Stuck { reason: text }, _ => .Running }
-            .Close { who, status }
+            let until_ns = if tag == 20 { get_u64(mut r)?.to_i64() } else { 0 }
+            .Close { who, status: get_status(mut r)?, until_ns }
         }
+        21 => {
+            let who = get_u64(mut r)?
+            .Hold { who, keep_ns: get_u64(mut r)?.to_i64() }
+        }
+        22 => {
+            let id = get_text(mut r)?
+            let mark = get_u64(mut r)?
+            let until_ns = get_u64(mut r)?.to_i64()
+            .Past { id, mark, status: get_status(mut r)?, until_ns }
+        }
+        23 => {
+            let who = get_u64(mut r)?
+            .Lined { who, turn: get_u64(mut r)? }
+        }
+        24 => .Sorted { frames: get_u64(mut r)? }
         7 => .Retry { who: get_u64(mut r)? }
         15 => .Due { who: get_u64(mut r)? }
         16 => .Cancel { who: get_u64(mut r)? }
@@ -217,16 +276,17 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let what = get_text(mut r)?
             .Fork { who, lane, step, what, count: get_u32(mut r)? }
         }
-        9 | 17 => {
+        9 | 17 | 19 => {
             let who = get_u64(mut r)?
             let lane = get_u32(mut r)?
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
-            let at_ns = if tag == 17 { get_u64(mut r)?.to_i64() } else { 0 }
+            let to = if tag == 19 { get_u64(mut r)? } else { NEXT }
+            let at_ns = if tag != 9 { get_u64(mut r)?.to_i64() } else { 0 }
             let id = get_text(mut r)?
             let key = get_text(mut r)?
             let kind = get_text(mut r)?
-            .Call { who, lane, step, what, id, key, kind, input: get_text(mut r)?, at_ns }
+            .Call { who, lane, step, what, to, id, key, kind, input: get_text(mut r)?, at_ns }
         }
         10 => {
             let who = get_u64(mut r)?
@@ -260,42 +320,52 @@ fn checksum(number: u64, body: [u8]) -> u32 {
     std.hash.crc32c_from(std.hash.crc32c(head.view_of()), body)
 }
 
-fn frame(mut out: std.bytes.Bytes, number: u64, body: [u8]) {
-    out.push_u32_le(MAGIC)
+fn frame(mut out: std.bytes.Bytes, magic: u32, number: u64, body: [u8]) {
+    out.push_u32_le(magic)
     out.push_u32_le(body.len.to_u32())
     out.push_u64_le(number)
     out.push_u32_le(checksum(number, body))
     out.push_bytes(body)
 }
 
-@derive(Copy) struct Frame { number: u64, from: u64, to: u64 }
+/// `part` if it's a part of the copy that a rewritten log begins with.
+@derive(Copy) struct Frame { part: bool, number: u64, from: u64, to: u64 }
 
 /// The frame at `at`, if there's a whole and undamaged one.
 fn frame_at(bytes: [u8], at: u64) -> Option<Frame> {
     let r = std.bytes.Reader.new(bytes)
     if r.seek(at) is .None { return .None }
     let .Some(magic) = r.u32_le() else { return .None }
-    if magic != MAGIC { return .None }
+    if magic != MAGIC && magic != PART_MAGIC { return .None }
     let .Some(length) = r.u32_le() else { return .None }
     let .Some(number) = r.u64_le() else { return .None }
     let .Some(sum) = r.u32_le() else { return .None }
     let .Some(body) = r.take(length.to_u64()) else { return .None }
     if checksum(number, body) != sum { return .None }
-    .Some(Frame { number, from: at + HEADER, to: at + HEADER + length.to_u64() })
+    .Some(Frame { part: magic == PART_MAGIC, number, from: at + HEADER, to: at + HEADER + length.to_u64() })
 }
 
 /// What was in the file.
-struct Loaded { state: State, frames: u64, end: u64, last_from: u64 }
+/// `parts` and `base` are how many parts the copy has that it began with, and where that ends.
+struct Loaded { state: State, frames: u64, end: u64, last_from: u64, parts: u64 = 0, base: u64 = 0 }
 
 fn read_log(bytes: [u8]) -> Loaded fails { LogError } {
     let l = Loaded { state: State {}, frames: 0, end: 0, last_from: 0 }
     while frame_at(bytes, l.end) is .Some(f) {
-        if f.number != l.frames + 1 { fail LogError.Damaged { at: l.end } }
+        if f.number != 1 + if f.part { l.parts } else { l.frames } { fail LogError.Damaged { at: l.end } }
+        // The copy comes first, and all of it.
+        if f.part && (l.frames > 0 || l.state.stands_for is .Some(_)) || !f.part && is_partial(l) { fail LogError.Damaged { at: l.end } }
         if !replay(mut l.state, bytes[f.from..f.to]) { fail LogError.Damaged { at: l.end } }
-        l.frames += 1
+        if f.part {
+            l.parts += 1
+            l.base = f.to
+            if l.state.stands_for is .Some(n) { l.frames = n }
+        } else { l.frames += 1 }
         l.last_from = l.end
         l.end = f.to
     }
+    // It was all on disk before it became the log.
+    if is_partial(l) { fail LogError.Damaged { at: l.end } }
     // The rest should be one frame that a crash cut short. A good frame further on means that
     // this one had been saved and then went bad, so it's not ours to throw away.
     for at in l.end + 1..bytes.len {
@@ -303,6 +373,8 @@ fn read_log(bytes: [u8]) -> Loaded fails { LogError } {
     }
     move l
 }
+
+fn is_partial(l: Loaded) -> bool { l.parts > 0 && l.state.stands_for is .None }
 
 /// Makes the changes in one frame. `false` if they make no sense.
 fn replay(mut s: State, records: [u8]) -> bool {
@@ -342,10 +414,26 @@ pub struct Log {
     finished: Vec<(str, Status)> = Vec.new()
     /// Calls that nobody has taken yet.
     calls: std.VecDeque<Call> = std.VecDeque.new()
+    /// As of the last time that anyone asked for something.
+    now: i64 = 0
+    /// A workflow is running in this process: `run`.
+    in_run: bool = false
+    keep: std.time.Duration = ONE_DAY
+    keep_kinds: Vec<(str, std.time.Duration)> = Vec.new()
+    /// Positions that can be used again, and those that someone may still have in hand.
+    free: Vec<u64> = Vec.new()
+    leaving: Vec<u64> = Vec.new()
+    /// Where `sweep_past` goes on.
+    broom: u64 = 0
+    /// The log is being rewritten. After that, what came meanwhile has to join it.
+    copying: bool = false
+    copy: Copying = Copying {}
+    joining: bool = false
 }
 
 /// Makes a change. It isn't on disk until `save`.
 fn commit(mut l: Log, r: Record) {
+    if l.copying { before_change(mut l.copy, l.state, r) }
     encode(mut l.pending, r)
     apply(mut l.state, r)
 }
@@ -370,7 +458,9 @@ fn confirm(mut l: Log, certain: bool) needs { Paper } fails { LogError } {
     l.proved = false
 }
 
-fn write_and_flush(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {
+fn write_and_flush(raw: i32, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
     let n = io(try { std.sys.Fs.write_at(fd, at, bytes)? })?
     if n != bytes.len { fail LogError.Broken }
     io(try { std.sys.Fs.sync(fd, .Stable)? })?
@@ -387,39 +477,131 @@ fn lock_log(path: str) -> std.os.Fd needs { std.sys.Fs } fails { LogError } {
     move fd
 }
 
-/// Makes sure there's a log at `path`, and rewrites it if it's mostly history nobody needs.
-fn open_log(path: str, options: Options) -> std.os.Fd needs { std.sys.Fs } fails { LogError } {
-    if !io(try { std.sys.Fs.exists(path)? })? { io(try { std.sys.Fs.write_durable(path, [], .Stable)? })? }
-    let bytes = io(try { std.sys.Fs.read(path)? })?
-    if bytes.len() > options.compact_over {
-        let small = compacted(read_log(bytes.view_of())?.state)
-        if small.len() * 2 < bytes.len() { io(try { std.sys.Fs.write_durable(path, small.view_of(), .Stable)? })? }
-    }
-    // An earlier process may have created or replaced the file and died before its name was safe.
-    // Without this, a power cut could take away the whole log.
+/// The log, and the copy that will take its place. As numbers, because they change while it's open.
+struct Files {
+    log: i32
+    end: u64 = 0
+    /// How big it was right after it was last rewritten.
+    base: u64 = 0
+    copy: Option<i32> = .None
+    parts: u64 = 0
+    /// How long the copy is, how much of that is flushed, and how long it was before anything joined it.
+    size: u64 = 0
+    flushed: u64 = 0
+    small: u64 = 0
+    /// Up to where the log is in the copy.
+    joined: u64 = 0
+}
+
+fn folder_is_safe(path: str) needs { std.sys.Fs } fails { LogError } {
     let whole = std.path.OsPath.from_str(path)
     if whole.parent() is .Some(folder) { io(try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(folder))? })? }
-    open_file(path, .ReadWrite)?
 }
 
-fn compacted(s: State) -> std.bytes.Bytes {
-    let body = std.bytes.Bytes.new()
-    for r in snapshot(s) { encode(mut body, r) }
-    let out = std.bytes.Bytes.new()
-    frame(mut out, 1, body.view_of())
-    move out
+/// Makes sure there's a log at `path`.
+fn open_files(path: str) -> std.sync.Shared<std.sync.Mutex<Files>> needs { std.sys.Fs } fails { LogError } {
+    if !io(try { std.sys.Fs.exists(path)? })? { io(try { std.sys.Fs.write_durable(path, [], .Stable)? })? }
+    // A copy that was never finished.
+    try { std.sys.Fs.remove("$path.new")? } catch { _ => () }
+    // An earlier process may have created or replaced the file and died before its name was safe.
+    // Without this, a power cut could take away the whole log.
+    folder_is_safe(path)?
+    let log = std.os.into_raw(open_file(path, .ReadWrite)?)
+    std.sync.Shared.new_mutex<Files>(Files { log })
 }
 
-fn load(fd: std.os.Fd) -> Log needs { std.sys.Fs } fails { LogError } {
+fn close_files(files: std.sync.Shared<std.sync.Mutex<Files>>) needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(files) { mut f => { close_file(std.os.from_raw(f.log)); if f.copy is .Some(raw) { close_file(std.os.from_raw(raw)) } } }
+}
+
+fn load(mut f: Files) -> Log needs { std.sys.Fs } fails { LogError } {
+    let fd = std.os.from_raw(f.log)
+    defer { let _ = std.os.into_raw(move fd) }
     let size = io(try { std.sys.Fs.size(fd)? })?
     let bytes = io(try { std.sys.Fs.read_exact_at(fd, 0, size)? })?
     let got = read_log(bytes.view_of())?
     if got.end < size { io(try { std.sys.Fs.truncate(fd, got.end)? })? }
     // The last frame may have been written but never flushed, or its flush may have failed.
     // Writing it again is the only way to be sure of it.
-    write_and_flush(fd, got.last_from, bytes[got.last_from..got.end])?
+    write_and_flush(f.log, got.last_from, bytes[got.last_from..got.end])?
+    f.end = got.end
+    f.base = got.base
     let saved = got.state.count
     Log { state: move got.state, frames: got.frames, end: got.end, saved }
+}
+
+fn begin_copy(mut f: Files, path: str, end: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = open_file("$path.new", .ReadWriteCreate)?
+        errdefer close_file(move fd)
+        std.sys.Fs.truncate(fd, 0)?
+        f.copy = .Some(std.os.into_raw(move fd))
+        f.parts = 0
+        f.size = 0
+        f.flushed = 0
+        f.joined = end
+        true
+    } catch { _ => { put_aside(mut f, path); false } }
+}
+
+/// There's no room for a copy, or its disk fails. The log is still what it was, so the engine can go on. It
+/// tries again when the log is twice as big.
+fn put_aside(mut f: Files, path: str) needs { std.sys.Fs } {
+    if f.copy is .Some(raw) { close_file(std.os.from_raw(raw)) }
+    f.copy = .None
+    f.base = f.end
+    try { std.sys.Fs.remove("$path.new")? } catch { _ => () }
+}
+
+/// How much to write between flushes, so that none of them takes long.
+const FLUSH_EVERY: u64 = 4194304
+
+fn append_copy(mut f: Files, raw: i32, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, LogError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    if std.sys.Fs.write_at(fd, f.size, bytes)? != bytes.len { fail LogError.Broken }
+    f.size += bytes.len
+    if f.size - f.flushed >= FLUSH_EVERY { std.sys.Fs.sync(fd, .Stable)?; f.flushed = f.size }
+}
+
+fn add_copy(mut f: Files, path: str, records: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(raw) = f.copy else { return false }
+    let out = std.bytes.Bytes.new()
+    f.parts += 1
+    frame(mut out, PART_MAGIC, f.parts, records)
+    try { append_copy(mut f, raw, out.view_of())?; f.small = f.size; true } catch { _ => { put_aside(mut f, path); false } }
+}
+
+/// Copies what the log got since the copy began. Once that's little enough to do in one go, the copy
+/// becomes the log.
+fn end_copy(mut f: Files, path: str, most: u64) -> Option<u64> needs { std.sys.Fs } fails { LogError } {
+    let .Some(raw) = f.copy else { return .Some(f.end) }
+    // More than it gets in a round, or this would never end.
+    let step = std.num.max(most, FLUSH_EVERY)
+    let good = try {
+        let log = std.os.from_raw(f.log)
+        defer { let _ = std.os.into_raw(move log) }
+        let bytes = std.sys.Fs.read_exact_at(log, f.joined, std.num.min(step, f.end - f.joined))?
+        append_copy(mut f, raw, bytes.view_of())?
+        f.joined += bytes.len()
+        if f.joined == f.end {
+            let fd = std.os.from_raw(raw)
+            defer { let _ = std.os.into_raw(move fd) }
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        true
+    } catch { _ => false }
+    if !good { put_aside(mut f, path); return .Some(f.end) }
+    if f.joined < f.end { return .None }
+    // From here on, only a restart can tell which of the two it is. They say the same.
+    io(try { std.sys.Fs.rename("$path.new", path)? })?
+    folder_is_safe(path)?
+    close_file(std.os.from_raw(f.log))
+    f.log = raw
+    f.copy = .None
+    f.end = f.size
+    f.base = f.small
+    .Some(f.end)
 }
 
 fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { try { std.sys.Fs.close(move fd)? } catch { _ => () } }

@@ -44,6 +44,7 @@ pub layer DurableWeb: Web needs { Journal } {
 /// A call that's on its way.
 pub struct Call {
     who: u64
+    born: u64
     lane: u64
     step: u64
     pub key: str
@@ -176,7 +177,7 @@ fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, bac
         }
     } else { set(mut l, what, "", if retry == .Never { .Asked } else { .Begun }) }
     l.state.all[who].lanes[lane].history[l.run.step - 1].out = true
-    l.calls.push_back(Call { who, lane, step: l.run.step, key: step_key(l), request: request.clone(), limit_ns, retry, backoff, again })
+    l.calls.push_back(Call { who, born: l.state.all[who].born, lane, step: l.run.step, key: step_key(l), request: request.clone(), limit_ns, retry, backoff, again })
     halt<str>(mut l, .Suspended { until_ns: FOREVER })?
 }
 
@@ -199,7 +200,8 @@ fn take_calls(mut l: Log, most: u64) -> Vec<Call> {
 
 /// Whether the workflow still waits for this call.
 fn awaited(s: State, c: Call) -> bool {
-    if c.lane >= s.all[c.who].lanes.len() || c.step > s.all[c.who].lanes[c.lane].history.len() { return false }
+    // Another one may have its position by now.
+    if s.all[c.who].born != c.born || c.lane >= s.all[c.who].lanes.len() || c.step > s.all[c.who].lanes[c.lane].history.len() { return false }
     s.all[c.who].lanes[c.lane].history[c.step - 1].out
 }
 

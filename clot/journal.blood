@@ -258,9 +258,9 @@ fn running(s: State, id: str) -> Option<u64> {
 fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { return }
-    if l.state.by_id.contains(id) { set(mut l, what, "", .Done) } else {
+    if is_known(l, id) { set(mut l, what, "", .Done) } else {
         commit(mut l, .Call {
-            who: l.run.who, lane: l.run.lane, step: l.run.step, what
+            who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: free_place(mut l)
             id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns
         })
     }
@@ -293,21 +293,21 @@ fn result(mut l: Log, id: str) -> Status fails { Stop, Failure } {
     let what = "result $id"
     if !advance(mut l, what)? {
         if l.state.by_id.get_cloned(id) is .Some(other) {
-            match l.state.all[other].status {
-                .Done { result } => set(mut l, what, "+$result", .Done)
-                .Failed { reason } => set(mut l, what, "-$reason", .Done)
-                .Running | .Stuck { .. } => {
-                    // Not written down: a run after a restart comes back here and watches again.
-                    let who = l.run.who
-                    if is_cancelled(l) {
-                        cancel_child(mut l, who, other)
-                        give_in<()>(mut l, what)?
-                    }
-                    if !l.state.all[other].watchers.contains(who) { l.state.all[other].watchers.push(who) }
-                    halt<()>(mut l, .Suspended { until_ns: FOREVER })?
-                }
+            // Not written down: a run after a restart comes back here and watches again.
+            let who = l.run.who
+            if is_cancelled(l) {
+                cancel_child(mut l, who, other)
+                give_in<()>(mut l, what)?
             }
-        } else { set(mut l, what, "?", .Done) }
+            let me = Watcher { who, born: l.state.all[who].born }
+            if !l.state.all[other].watchers.contains(me) { l.state.all[other].watchers.push(me) }
+            halt<()>(mut l, .Suspended { until_ns: FOREVER })?
+        }
+        match status_of(l, id) ?? Status.Running {
+            .Done { result } => set(mut l, what, "+$result", .Done)
+            .Failed { reason } => set(mut l, what, "-$reason", .Done)
+            _ => set(mut l, what, "?", .Done)
+        }
     }
     how_it_ended(answer(l))
 }

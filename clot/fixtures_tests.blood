@@ -2,6 +2,8 @@
 namespace clot
 
 const DAY: i64 = 86400000000000
+/// For tests that let more time pass than results are kept.
+const ALWAYS: std.time.Duration = std.time.Duration { ns: FOREVER }
 
 /// The outside world. It isn't on our disk, so a power cut doesn't undo it.
 @derive(Copy, Eq, Show) struct Seen { charges: u64 = 0, repeats: u64 = 0, emails: u64 = 0, packed: u64 = 0 }

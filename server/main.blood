@@ -12,6 +12,9 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --listen HOST:PORT   where to serve the API (127.0.0.1:7878)
     --workers N          how many copies of COMMAND to run (4)
     --limit SECONDS      how long a workflow may run without waiting (10)
+    --keep TIME          how long to remember a workflow that has ended (24h). Until then, starting
+                         it again does nothing. After that, it runs again. KIND=TIME is only for
+                         one kind of workflow, and can be repeated: --keep 6h --keep payment=30d
     --memory MB          how much memory a copy may use (512)
     --member N           which machine of a cluster this is, from 1
     --members LIST       all of them, the same everywhere: PEER=URL,PEER=URL,...
@@ -26,7 +29,7 @@ The machines of a cluster need the same CLOT_SECRET. What they tell each other i
 
 pub struct Usage { pub why: str }
 
-struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, command: Vec<str> }
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? 0
@@ -35,7 +38,7 @@ fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
 }
 
 fn understand(args: Vec<str>) -> Given fails { Usage } {
-    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, command: Vec.new() }
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, command: Vec.new() }
     let i = 0u64
     while i < args.len() {
         let name = args[i].clone()
@@ -48,7 +51,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--member" | "--members" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--member" | "--members" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -60,6 +63,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--workers" => g.workers = count(name, value, 1024)?
             "--member" => g.member = count(name, value, 7)?
             "--members" => g.members = everyone(value)?
+            "--keep" => keep_what(value, mut g.keep)?
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
         }
@@ -68,6 +72,23 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
     if g.members.len() == 0 && (g.member != 0 || g.first_time) { fail Usage { why: "a cluster needs --members" } }
     if g.command.len() == 0 { g.workers = 0 }
     g
+}
+
+/// A number and a unit, like `90s`, `15m`, `6h` or `30d`.
+fn length(text: str) -> std.time.Duration fails { Usage } {
+    let why = "$text isn't a time like 90s, 15m, 6h or 30d"
+    if text.len() < 2 { fail Usage { why } }
+    let unit = match text[text.len() - 1..text.len()] { "s" => 1i64, "m" => 60, "h" => 3600, "d" => 86400, _ => fail Usage { why } }
+    let n = std.num.parse_u64(text[0..text.len() - 1]) ?? fail Usage { why }
+    if n > 3155760000 / unit.to_u64() { fail Usage { why: "$text is more than 100 years" } }
+    std.time.seconds(n.to_i64() * unit)
+}
+
+fn keep_what(value: str, mut o: clot.Options) fails { Usage } {
+    let parts = value.split("=")
+    if parts.len() == 1 { o.keep = length(value)?; return }
+    if parts.len() != 2 || parts[0] == "" { fail Usage { why: "$value isn't like payment=30d" } }
+    o.keep_kinds.push((parts[0].clone(), length(parts[1])?))
 }
 
 fn everyone(list: str) -> Vec<replica.Member> fails { Usage } {
@@ -104,12 +125,12 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
         let secret = std.sys.Env.var("CLOT_SECRET") ?? ""
         if secret.len() < 16 { fail Usage { why: "a cluster needs a CLOT_SECRET of at least 16 characters, the same on every machine" } }
         let member = replica.KeeperOptions { file: g.log.clone(), me: g.member, members: g.members.clone(), secret, first_time: g.first_time }
-        join_cluster(member, options)?
+        join_cluster(member, options, g.keep)?
         return
     }
     let door = open_door(g.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
-    provide { clot.WallClock, clot.FileLog(g.log, clot.Options { report: true }), clot.Ledger(clot.Options { report: true }), Api, NoWorkflows } { serve(options, door)? }
+    provide { clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } { serve(options, door)? }
 }
 
 pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Usage, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
