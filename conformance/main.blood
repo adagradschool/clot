@@ -110,7 +110,7 @@ fn courier_command() -> Vec<str> needs { std.sys.Fs } {
 /// again it carries on. The log is `conformance.log`, here.
 fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let ids: Vec<str> = Vec.new()
-    provide { clot.WallClock, clot.FileLog("conformance.log", clot.Options { compact_over: 100000 }) } {
+    provide { clot.WallClock, clot.FileLog("conformance.log", clot.Options { compact_over: 100000 }), clot.Ledger(clot.Options { compact_over: 100000 }) } {
         for line in (std.sys.Fs.read_text(file) ?? "").split("\n") {
             let part = line.split("\t")
             // From outside: `signal` or `reject`, who, name and text.

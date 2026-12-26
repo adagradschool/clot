@@ -178,6 +178,9 @@ pub service Store {
     fn enter(who: u64)
     fn leave(ended: Status)
     fn save() fails { LogError }
+    /// Before telling anyone something that was only read: is this still the engine? In a cluster,
+    /// another machine may have taken over. Without `certain`, it only says what's known already.
+    fn confirm(certain: bool) fails { LogError }
     /// Everything a worker needs to run `who`. Nothing else runs it until one of the next three.
     /// `place` is where the worker should keep it. `has_it` says it's there since its last run.
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes
@@ -209,13 +212,9 @@ pub struct Options {
     pub report: bool = false
 }
 
-/// Keeps everything in one file at `path`. Only one process can have it open.
-pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.Fs, Now } fails { LogError } {
-    let lock: std.os.Fd = lock_log(path)?
-    defer close_file(move lock)
-    let fd: std.os.Fd = open_log(path, options)?
-    defer close_file(move fd)
-    let log: std.sync.Shared<std.sync.Mutex<Log>> = share(fd, options)?
+/// The engine, on top of a log.
+pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { LogError } {
+    let log: std.sync.Shared<std.sync.Mutex<Log>> = share(options)?
 
     fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted, Failure } {
         let now = Now.ns()
@@ -266,7 +265,8 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     }
     fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => l.run = Run { who } } }
     fn leave(ended: Status) { std.sync.Shared.with_mutex(log) { mut l => leave(mut l, ended) } }
-    fn save() fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => save(fd, mut l)? } }
+    fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => confirm(mut l, certain)? } }
+    fn save() fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => save(mut l)? } }
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes {
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; pack_job(mut l, who, now, place, has_it) } }
@@ -275,7 +275,7 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => lost(mut l, who, why, most) } }
     fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who) } } }
     fn take_calls(most: u64) -> Vec<Call> fails { LogError } {
-        std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { save(fd, mut l)? }; calls } }
+        std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { save(mut l)? }; calls } }
     }
     fn calls_waiting() -> u64 { std.sync.Shared.with_mutex(log) { mut l => l.calls.len() } }
     fn call_done(c: Call, answer: str) {
@@ -288,8 +288,8 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => lasting(l.state, key, name) } }
 }
 
-fn share(fd: std.os.Fd, options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { std.sys.Fs } fails { LogError } {
-    let l = load(fd)?
+fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper } fails { LogError } {
+    let l = Paper.load()?
     l.report = options.report
     std.sync.Shared.new_mutex<Log>(move l)
 }

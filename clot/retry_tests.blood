@@ -48,7 +48,7 @@ fn waits() -> Vec<i64> needs { Store, Workflows, Now, Calendar } fails { LogErro
 
 test "an effect is tried until it works, with longer waits each time" {
     for kind in ["safe", "never"] {
-        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
             let _ = start("o", kind, "")?
             let w = waits()?
             assert status("o")? == .Some(.Done { result: "table 4" })
@@ -60,7 +60,7 @@ test "an effect is tried until it works, with longer waits each time" {
 
 test "after its last attempt, or if trying again won't help, the workflow is told" {
     for (kind, attempts, ends, tries) in [("safe", "3", "full (3)", 3u64), ("never", "1", "full (1)", 1u64), ("closed", "", "closed", 1u64), ("undo", "2", "undone: full (2)", 2u64)] {
-        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
             let _ = start("o", kind, attempts)?
             assert waits()?.len() == tries - 1
             assert status("o")? == .Some(.Failed { reason: ends.clone() })
@@ -72,7 +72,7 @@ test "after its last attempt, or if trying again won't help, the workflow is tol
 test "attempts are counted across restarts, also after the log is rewritten" {
     provide { std.sys.MemFs, TestTime, FakeWorld } {
         for life in 0..3u64 {
-            provide { FileLog("/clot.log", Options { compact_over: if life == 1 { 0 } else { 1048576 } }), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+            provide { FileLog("/clot.log", Options { compact_over: if life == 1 { 0 } else { 1048576 } }), Ledger(Options { compact_over: if life == 1 { 0 } else { 1048576 } }), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
                 let _ = start("o", "never", "3")?
                 run_until_idle()?
                 assert status("o")? == .Some(if life < 2 { Status.Running } else { Status.Failed { reason: "full (3)" } })
@@ -85,7 +85,7 @@ test "attempts are counted across restarts, also after the log is rewritten" {
 }
 
 test "while one branch waits to try again, the others carry on" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
         let _ = start("o", "side by side", "")?
         assert waits()?[0] == 1
         assert status("o")? == .Some(.Done { result: "table 4, slept, " })
@@ -93,7 +93,7 @@ test "while one branch waits to try again, the others carry on" {
 }
 
 test "a workflow that swallows everything still waits for the next attempt" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
         let _ = start("o", "careless", "")?
         let _ = waits()?
         assert status("o")? == .Some(.Done { result: "table 4" })

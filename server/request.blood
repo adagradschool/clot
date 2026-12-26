@@ -6,6 +6,8 @@ pub struct Ask {
     pub method: str
     /// The parts of the path, decoded, without empty ones at the ends.
     pub path: Vec<str>
+    /// The path and what came after it, as they were sent.
+    pub target: str
     /// What came after the `?`, decoded.
     pub query: Vec<(str, str)>
     /// Names are in lower case.
@@ -127,5 +129,5 @@ fn hear(rx: [u8], biggest_body: u64) -> Heard {
             query.push((name, value))
         }
     }
-    .Whole { ask: Ask { method: first[0].clone(), path, query, headers, body, again: !close }, length: end + 4 + size }
+    .Whole { ask: Ask { method: first[0].clone(), target: first[1].clone(), path, query, headers, body, again: !close }, length: end + 4 + size }
 }

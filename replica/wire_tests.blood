@@ -1,0 +1,67 @@
+/// What one machine says is what the other hears, or nothing.
+namespace replica
+
+fn some_message(mut g: std.rand.Rng) -> Message {
+    let spot = Spot { term: g.below(9), index: g.below(1 << 40) }
+    let yes = g.below(2) == 1
+    let body: Body = match g.below(6) {
+        0 => .AskFirst { last: spot }
+        1 => .WouldVote { yes }
+        2 => .AskVote { last: spot }
+        3 => .GiveVote { yes }
+        4 => .Answer { ok: yes, upto: g.below(1 << 50), round: g.below(1 << 50) }
+        _ => {
+            let entries: Vec<Entry> = Vec.new()
+            for _ in 0..g.below(5) { let data = g.below(4); entries.push(Entry { term: 1 + g.below(9), data, size: data * 3 }) }
+            .Append { prev: spot, entries, commit: g.below(1 << 50), round: g.below(1 << 50) }
+        }
+    }
+    Message { from: 1 + g.below(3), to: 1 + g.below(3), term: g.below(1 << 50), body }
+}
+
+/// Entry `data` contains `data` three times.
+fn three_times(data: u64) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); for _ in 0..data * 3 { b.push_byte(data.to_u8()) }; move b }
+
+/// `None` if it's not all there. The number an entry gets here is what it contains.
+fn hear(mut have: std.bytes.Bytes) -> Option<str> {
+    try {
+        let got = take_message(mut have, { b => if b.len() == 0 { 99 } else { b.view_of()[0].to_u64() } })?
+        if got is .Some(m) { Option<str>.Some("$m") } else { Option<str>.None }
+    } catch { _ => Option<str>.Some("garbled") }
+}
+
+test "messages arrive as they were sent, in any number of pieces" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    let out = std.bytes.Bytes.new()
+    let said: Vec<str> = Vec.new()
+    for _ in 0..20u64 {
+        let m = some_message(mut g)
+        put_message(mut out, m) { data => three_times(data) }
+        said.push("$m")
+    }
+    let have = std.bytes.Bytes.new()
+    let heard: Vec<str> = Vec.new()
+    let at = 0u64
+    while at < out.len() {
+        let to = std.num.min(out.len(), at + 1 + g.below(200))
+        have.push_bytes(out.view_of()[at..to])
+        at = to
+        while hear(mut have) is .Some(m) { heard.push(m) }
+    }
+    assert heard == said && have.len() == 0
+}
+
+test "a changed message is never taken for another" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    for _ in 0..100u64 {
+        let m = some_message(mut g)
+        let out = std.bytes.Bytes.new()
+        put_message(mut out, m) { data => three_times(data) }
+        let at = g.below(out.len())
+        let was = out.view_of()[at]
+        out.set(at, was ^ (1 + g.below(255)).to_u8())
+        // Or it waits for more, if it's the length that changed.
+        let got = hear(mut out)
+        assert got is .None || got == .Some("garbled")
+    }
+}

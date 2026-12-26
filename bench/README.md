@@ -58,4 +58,19 @@ worker processes ("isolated"), and Restate calls Node.js. Restate also ran with 
 All 4 cores were shared with the load generator, which was often clot's limit. For A1, every counter was compared with what was
 acknowledged: clot at 17,000 a second, isolated at 12,000, Restate at 500.
 
-Not run: W2, soak and overload tests, and the failover tests, which need several machines.
+Not run: W2, soak and overload tests, and the real failover tests, which need several machines.
+
+## When the leader dies
+
+`bench/failover.py ./clot-server` runs three steps of the same TypeScript in each workflow, on 2 Node.js processes, first with one machine and then with
+a cluster of three. All of it shares this computer's 4 cores, so **there's no network between the machines, and this isn't Restate's failover test.**
+
+| | One machine | Three |
+|---|---|---|
+| One workflow at a time | 0.7–0.8 ms | 1.4 ms |
+| 200 at a time | 23,000–30,000 a second | 21,000–22,000 a second |
+
+Then half of that load goes on for 35 s, while the leader gets a `kill -9` six times. In three such runs, all 1,150,000 workflows were done
+and no request failed, because clients try again. Something new was done between 0.5 and 1.7 s after a kill. The new leader reads the whole log first, so this
+gets slower as the log grows, and in a cluster it never shrinks yet. When a machine loses power or its network, nobody hears that
+its connections are gone, so that can take longer than here.

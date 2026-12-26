@@ -1,14 +1,14 @@
 namespace clot
 
 fn fill(count: u64) needs { std.sys.Fs, Now, Shop } fails { LogError } {
-    provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         for i in 0..count { let _ = start("a$i", "order", "tea")? }
         run_until_idle()?
     }
 }
 
 fn reopen(options: Options) -> Vec<Option<Status>> needs { std.sys.Fs, Now } fails { LogError } {
-    provide { FileLog("/clot.log", options) } {
+    provide { FileLog("/clot.log", options), Ledger(options) } {
         let out: Vec<Option<Status>> = Vec.new()
         for i in 0..3u64 { out.push(status("a$i")?) }
         out
@@ -48,7 +48,7 @@ test "a frame cut short anywhere is dropped, and only that frame" {
 
 test "only one process can have the log open" {
     provide { std.sim.SimDisk, std.sys.SimFs, TestTime, FakeWorld } {
-        provide { FileLog("/clot.log", Options {}) } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } {
             let second = try { let _ = reopen(Options {})?; "opened" } catch { LogError.InUse => "in use", _ => "other" }
             assert second == "in use"
         }
@@ -60,7 +60,7 @@ test "shrinking the log keeps what matters" {
     provide { std.sys.MemFs, TestTime, FakeWorld } {
         fill(3)?
         // Plenty of finished work to throw away.
-        provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             for i in 0..20u64 {
                 let _ = start("old$i", "order", "tea")?
                 run_until_idle()?
@@ -69,14 +69,14 @@ test "shrinking the log keeps what matters" {
             run_until_idle()?
         }
         // One finishes, one has a letter waiting, one is still waiting for approval.
-        provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             assert signal("a0", "approval", "no")? && signal("a1", "gossip", "psst")?
             run_until_idle()?
         }
         let before = std.sys.Fs.read("/clot.log")?.len()
         assert reopen(Options { compact_over: 0 })? == [.Some(Status.Done { result: "cancelled: no" }), .Some(Status.Running), .Some(Status.Running)]
         assert std.sys.Fs.read("/clot.log")?.len() < before
-        provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             assert Store.unread() == [("a1", "psst")]
             assert signal("a2", "approval", "yes")?
             run_until_idle()?

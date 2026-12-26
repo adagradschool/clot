@@ -49,7 +49,7 @@ fn idle() needs { Runs } fails { LogError } { while Runs.due()? > 0 { } }
 fn idle_apart() needs { Store, Seat, Workflows, Dice } fails { LogError } { provide { Memory, Apart(1000000) } { idle()? } }
 
 test "a worker can't change anyone else's history" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}) } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         let l = Log {}
         for id in ["mine", "yours"] { let _ = add(mut l, id, "", "order", "tea", 0) }
         let set = Record.Set { who: 0, lane: 0, step: 1, what: "charge", answer: "1", state: .Done }
@@ -76,7 +76,7 @@ test "a worker can't change anyone else's history" {
 }
 
 test "nonsense from a worker sets only that workflow aside" (seed: u64) {
-    provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(seed), FileLog("/clot.log", Options {}) } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(seed), FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             for id in ["a", "b"] { let _ = start(id, "order", "tea")? }
             let jobs = Store.take_ready(1)
@@ -101,7 +101,7 @@ test "nonsense from a worker sets only that workflow aside" (seed: u64) {
 }
 
 test "a workflow that keeps killing its worker is set aside, and can be tried again" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}) } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         let _ = start("bad", "order", "tea")?
         for i in 0..3u64 {
             assert status("bad")? == .Some(.Running)
@@ -118,7 +118,7 @@ test "a workflow that keeps killing its worker is set aside, and can be tried ag
 }
 
 test "a signal that comes while a worker has the workflow isn't missed" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1), FileLog("/clot.log", Options {}) } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1), FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             let _ = start("a", "order", "tea")?
             idle_apart()?
@@ -136,7 +136,7 @@ test "a signal that comes while a worker has the workflow isn't missed" {
 }
 
 test "an effect that was put off isn't taken for one that was interrupted" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}) } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             let _ = start("a", "order", "tea")?
             let _ = signal("a", "approval", "yes")?
@@ -149,4 +149,26 @@ test "an effect that was put off isn't taken for one that was interrupted" {
             assert World.seen().emails == 1
         }
     }
+}
+
+fn held(o: Office, lane: u64) -> bool { o.desks[1].log.state.all[0].lanes[lane].last > o.desks[1].log.saved }
+
+/// What comes after a split has ended depends on all its branches. The worker that saw it end knows that,
+/// but the next one only has what the engine says.
+test "branches that follow branches wait for what those did" {
+    let l = Log {}
+    let _ = add(mut l, "a", "", "order", "tea", 0)
+    let split = "${SPLIT}2"
+    commit(mut l, .Fork { who: 0, lane: 0, step: 1, what: split.clone(), count: 2 })
+    commit(mut l, .Set { who: 0, lane: 1, step: 1, what: "charge", answer: "1", state: .Done })
+    l.saved = l.state.count
+    commit(mut l, .Set { who: 0, lane: 2, step: 1, what: "charge", answer: "2", state: .Done })
+    commit(mut l, .Fork { who: 0, lane: 0, step: 2, what: split, count: 2 })
+    let office = Office {}
+    let at = seat(mut office, pack_job(mut l, 0, 0, 0, false).view_of())?
+    // The first branch was saved. The new ones did nothing yet, but they'd act on what the second did.
+    assert at == 1 && !held(office, 1) && held(office, 2) && held(office, 3) && held(office, 4)
+    l.saved = l.state.count
+    let _ = seat(mut office, pack_job(mut l, 0, 0, 0, false).view_of())?
+    for lane in 0..5u64 { assert !held(office, lane) }
 }

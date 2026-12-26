@@ -11,17 +11,21 @@ pub const BEAT: u64 = 20
 pub const PATIENCE: u64 = 150
 /// How often a node notes down what it has flushed.
 const NOTE_EVERY: u64 = 50
-const MOST_ENTRIES: u64 = 64
+const MOST_ENTRIES: u64 = 256
+/// A message has at least one entry, and no more than this unless it is that one.
+const MOST_BYTES: u64 = 1048576
 
 /// A place in the log. A later term counts for more than a longer log.
 @derive(Copy, Eq, Show) pub struct Spot { pub term: u64 = 0, pub index: u64 = 0 }
 
 pub fn before(a: Spot, b: Spot) -> bool { a.term < b.term || (a.term == b.term && a.index < b.index) }
 
-@derive(Eq, Show) pub struct Entry { pub term: u64, pub data: str }
+/// `data` stands for what's in it. Only whoever does the I/O knows what that is, and may use other
+/// numbers on each machine. 0 is an entry with nothing in it. `size` is in bytes.
+@derive(Copy, Eq, Show) pub struct Entry { pub term: u64, pub data: u64, pub size: u64 = 0 }
 
 /// An entry as it is on disk.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Slot {
     pub term: u64
     /// The term of the entry before it. A power cut can keep a later write and lose an earlier
@@ -30,7 +34,8 @@ pub struct Slot {
     /// How much of the log was surely on disk when this was written. If anything before that is
     /// unreadable later, it was damaged, and not just cut off by a crash.
     pub flushed: u64
-    pub data: str
+    pub data: u64
+    pub size: u64 = 0
 }
 
 @derive(Show)
@@ -128,6 +133,10 @@ pub fn last(n: Node) -> Spot {
 
 fn term_at(n: Node, index: u64) -> u64 { if index == 0 { 0 } else { n.log[index - 1].term } }
 
+/// Whether it leads and knows everything that was committed before. A new leader has it all, but only
+/// knows that it's committed once something of its own is.
+pub fn is_in_charge(n: Node) -> bool { n.role == .Leader && n.commit > 0 && term_at(n, n.commit) == n.term }
+
 /// What this node votes by.
 fn vouched(n: Node) -> Spot { if before(last(n), n.promised) { n.promised } else { last(n) } }
 
@@ -170,7 +179,7 @@ pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
         if slot.prev_term != prev_term { break }
         prev_term = slot.term
         known = std.num.max(known, slot.flushed)
-        n.log.push(Entry { term: slot.term, data: slot.data.clone() })
+        n.log.push(Entry { term: slot.term, data: slot.data, size: slot.size })
     }
     let len = n.log.len()
     if disk.mark.index > 0 && disk.mark.index <= len && term_at(n, disk.mark.index) == disk.mark.term { known = std.num.max(known, disk.mark.index) }
@@ -200,7 +209,10 @@ pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
     write(mut n, .Vote { term: n.term, vote: n.vote })
     for i in known..len { if disk.slots[i] is .Some(slot) { write(mut n, .Put { index: i + 1, slot: slot.clone() }) } }
     // What's past a gap is the only sign of damage, so it stays until it's repaired.
-    if !is_damaged(n) { write(mut n, .Cut { len }) } else {
+    if !is_damaged(n) {
+        write(mut n, .Cut { len })
+        if n.mark.index > len { lower_note(mut n, len) }
+    } else {
         // A repair overwrites those, so what they say has to be safe somewhere else first.
         n.mark = n.promised
         write(mut n, .Mark { at: n.promised })
@@ -213,8 +225,8 @@ pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
 }
 
 fn put(mut n: Node, index: u64) {
-    let e = n.log[index - 1].clone()
-    write(mut n, .Put { index, slot: Slot { term: e.term, prev_term: term_at(n, index - 1), flushed: n.durable, data: e.data } })
+    let e = n.log[index - 1]
+    write(mut n, .Put { index, slot: Slot { term: e.term, prev_term: term_at(n, index - 1), flushed: n.durable, data: e.data, size: e.size } })
 }
 
 /// Call this when the writes in `writes` have been handed to the disk. `true` if a flush should
@@ -321,11 +333,11 @@ fn lead(mut n: Node) {
         n.heard_from[p] = n.now
     }
     // Entries from earlier terms only count as committed once one from this term is.
-    add(mut n, "")
+    add(mut n, 0, 0)
 }
 
-fn add(mut n: Node, data: str) {
-    n.log.push(Entry { term: n.term, data: data.clone() })
+fn add(mut n: Node, data: u64, size: u64) {
+    n.log.push(Entry { term: n.term, data, size })
     put(mut n, n.log.len())
     beat(mut n)
 }
@@ -339,7 +351,14 @@ fn beat(mut n: Node) {
 fn append_to(mut n: Node, p: u64) {
     let from = n.next[p]
     let entries: Vec<Entry> = Vec.new()
-    for i in from..std.num.min(n.log.len(), from + MOST_ENTRIES - 1) + 1 { entries.push(n.log[i - 1].clone()) }
+    let bytes = 0u64
+    for i in from..std.num.min(n.log.len(), from + MOST_ENTRIES - 1) + 1 {
+        bytes += n.log[i - 1].size
+        if bytes > MOST_BYTES && i > from { break }
+        entries.push(n.log[i - 1])
+    }
+    // Don't send them again until it says that it missed them.
+    n.next[p] = from + entries.len()
     let body = Body.Append { prev: Spot { term: term_at(n, from - 1), index: from - 1 }, entries, commit: n.commit, round: n.round }
     // Not held back: the others can flush it at the same time. This node's own copy only counts
     // once it's flushed here.
@@ -348,9 +367,9 @@ fn append_to(mut n: Node, p: u64) {
 
 /// Adds to the log. Gives its position, or `.None` if this node isn't the leader. It's only sure
 /// once `commit` has reached it and the entry there is still from this term.
-pub fn propose(mut n: Node, data: str) -> Option<u64> {
+pub fn propose(mut n: Node, data: u64, size: u64) -> Option<u64> {
     if n.role != .Leader { return .None }
-    add(mut n, data)
+    add(mut n, data, size)
     .Some(n.log.len())
 }
 
@@ -431,8 +450,9 @@ pub fn receive(mut n: Node, m: Message) {
             n.round_of[m.from] = std.num.max(n.round_of[m.from], round)
             if ok {
                 n.matched[m.from] = std.num.max(n.matched[m.from], upto)
-                n.next[m.from] = n.matched[m.from] + 1
+                n.next[m.from] = std.num.max(n.next[m.from], n.matched[m.from] + 1)
                 count_up(mut n)
+                if n.next[m.from] <= n.log.len() { append_to(mut n, m.from) }
             } else {
                 n.next[m.from] = std.num.min(upto, n.log.len()) + 1
                 append_to(mut n, m.from)
@@ -456,13 +476,30 @@ fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, 
         if at <= n.log.len() {
             if term_at(n, at) == e.term { continue }
             if at <= n.commit { n.broken = .Some("told to replace entry $at, which is committed"); return }
+            // The note says that what's replaced here was safe. If it still said so after a power cut in the
+            // middle of replacing it, that would look like damage. So the note goes first, and the leader asks again.
+            if n.mark.index >= at && !is_damaged(n) { lower_note(mut n, at - 1); return }
+            // The old entries say it too. If they were still there next to half of the new ones, that would
+            // look the same. So they have to be gone before the first new one is written.
+            let was_safe = at <= n.durable
             cut(mut n, at - 1)
+            if was_safe && !is_damaged(n) { n.repair_after = n.written; return }
         }
-        n.log.push(e.clone())
+        n.log.push(e)
         put(mut n, at)
     }
     n.commit = std.num.max(n.commit, std.num.min(commit, at))
     post(mut n, leader, n.term, .Answer { ok: true, upto: at, round })
+}
+
+/// Only for a node that has everything it vouched for. Then what's past `len` was never committed, because the
+/// leader, which has all that was, says so. A damaged one may have vouched for more than it knows.
+fn lower_note(mut n: Node, len: u64) {
+    let at = Spot { term: term_at(n, len), index: len }
+    n.mark = at
+    n.promised = at
+    write(mut n, .Mark { at })
+    n.repair_after = n.written
 }
 
 fn cut(mut n: Node, len: u64) {

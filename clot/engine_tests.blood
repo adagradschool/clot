@@ -1,7 +1,7 @@
 namespace clot
 
 test "an approval arrives and the order reaches the warehouse" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         assert start("warehouse", "warehouse", "2")?
         assert start("a", "order", "tea")? && start("b", "order", "ink")?
         assert !start("a", "order", "something else")?
@@ -20,7 +20,7 @@ test "an approval arrives and the order reaches the warehouse" {
 }
 
 test "no approval in three days cancels the order, and not a moment sooner" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         let _ = start("a", "order", "tea")?
         run_until_idle()?
         Calendar.set(3 * DAY - 1)
@@ -33,7 +33,7 @@ test "no approval in three days cancels the order, and not a moment sooner" {
 }
 
 test "a signal sent before anyone waits for it is kept, and signals stay in order" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         let _ = start("warehouse", "warehouse", "3")?
         for item in ["one", "two", "three"] { let _ = signal("warehouse", "order", item)? }
         run_until_idle()?
@@ -42,7 +42,7 @@ test "a signal sent before anyone waits for it is kept, and signals stay in orde
 }
 
 test "a workflow that swallows Stop still stops" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         let _ = start("c", "careless", "")?
         run_until_idle()?
         assert status("c")? == .Some(Status.Running) && World.seen().charges == 0
@@ -53,7 +53,7 @@ test "a workflow that swallows Stop still stops" {
 }
 
 test "changed code gets stuck instead of guessing, and carries on once it's put back" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals } {
         let _ = start("s", "subscription", "")?
         provide { ShopWorkflows } { run_until_idle()? }
         Calendar.set(30 * DAY)
@@ -72,7 +72,7 @@ test "changed code gets stuck instead of guessing, and carries on once it's put 
 }
 
 test "2,000 sleeping workflows on one thread" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         for i in 0..2000u64 { let _ = start("s$i", "subscription", "")? }
         for month in 0..4i64 {
             Calendar.set(month * 30 * DAY)
@@ -94,7 +94,7 @@ fn naps() -> str needs { Timers, Journal } fails { Stop, Failure } {
 test "branches wake at the earliest time any of them needs" {
     provide { std.sim.SimDisk, std.sys.SimFs, TestTime } {
         std.sys.Fs.make_dir_all("/db")?
-        provide { FileLog("/db/clot.log", Options {}), DurableTimers, Naps } {
+        provide { FileLog("/db/clot.log", Options {}), Ledger(Options {}), DurableTimers, Naps } {
             let _ = start("n", "naps", "")?
             for hours in 1..4i64 {
                 run_until_idle()?
@@ -113,11 +113,11 @@ test "a backlog doesn't leave more than a round in doubt" {
     for rounds in 1..60u64 {
         provide { std.sys.MemFs, TestTime, FakeWorld } {
             let options = Options { round: 10 }
-            provide { FileLog("/clot.log", options), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            provide { FileLog("/clot.log", options), Ledger(options), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
                 for i in 0..100u64 { let _ = start("o$i", "order", "tea")?; let _ = signal("o$i", "approval", "yes")? }
                 for _ in 0..rounds { let _ = run_due()? }
             }
-            provide { FileLog("/clot.log", options), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            provide { FileLog("/clot.log", options), Ledger(options), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
                 run_until_idle()?
                 let unsure = 0u64
                 for i in 0..100u64 {

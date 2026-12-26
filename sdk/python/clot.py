@@ -754,8 +754,38 @@ _PROTOCOL = "clot-worker-1"
 _HERE, _GOODBYE = b"\0\0\0\0", b"\xff\xff\xff\xff"
 
 
+class _Where:
+    """Where the engine is. Any machine of a cluster says which one leads."""
+
+    def __init__(self, urls):
+        self.all = [u.rstrip("/") for u in ([urls] if isinstance(urls, str) else urls)]
+        for u in self.all:
+            at = _urls.urlsplit(u)
+            if at.scheme not in ("http", "https") or not at.hostname:
+                raise ValueError(f"{u!r} isn't the address of an engine")
+        if not self.all:
+            raise ValueError("there's no address")
+        self.at = self.all[0]
+
+    def next(self):
+        self.at = self.all[(self.all.index(self.at) + 1) % len(self.all) if self.at in self.all else 0]
+
+    def follow(self, to, target):
+        """After an answer that says to go to `to` for `target`. The token goes along, so never to an unsafe place."""
+        if not to or not to.endswith(target) or not to.startswith("https://" if self.at.startswith("https:") else ("http://", "https://")):
+            return False
+        self.at = to[:len(to) - len(target)]
+        return True
+
+
+class _Moved(Exception):
+    pass
+
+
 def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1):
     """Runs workflows for an engine somewhere else, until this program is told to stop.
+
+    For a cluster, give a list with the addresses of all its machines.
 
     It connects again whenever the connection breaks. It only raises if the engine says no. On SIGTERM and
     SIGINT it finishes the steps it's on, and then returns. Call it from the main thread.
@@ -763,12 +793,9 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1):
     `at_once` is how many workflows to run at the same time, each in a thread with its own connection. More
     than one helps if they wait inside `run` steps. But if one crashes this process, the engine can't tell
     which one it was. `token` is what the engine has as `CLOT_TOKEN`."""
-    at = _urls.urlsplit(url)
-    if at.scheme not in ("http", "https") or not at.hostname:
-        raise ValueError(f"{url!r} isn't the address of an engine")
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, no = _threading.Event(), []
-    lines = [_Line(at, token, workflows, leaving) for _ in range(at_once)]
+    lines = [_Line(_Where(url), token, workflows, leaving) for _ in range(at_once)]
 
     def stay(line):
         try:
@@ -797,8 +824,8 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1):
 class _Line:
     """One connection to an engine, and the thread that works for it."""
 
-    def __init__(self, at, token, workflows, leaving):
-        self.at, self.token, self.workflows, self.leaving = at, token, workflows, leaving
+    def __init__(self, where, token, workflows, leaving):
+        self.where, self.token, self.workflows, self.leaving = where, token, workflows, leaving
         self.since = self.limit = None
 
     def look(self):
@@ -813,14 +840,21 @@ class _Line:
         pause = 0.1
         while not self.leaving.is_set():
             began = _time.monotonic()
+            self.at = _urls.urlsplit(self.where.at)
             try:
                 self.visit()
+            except _Moved as e:
+                # Unless it's sent back and forth, it can go there at once.
+                if self.where.follow(e.args[0], "/worker") and pause < 0.4:
+                    pause *= 2
+                    continue
             except OSError as e:
                 if self.leaving.is_set():
                     return
                 print(f"clot: {self.at.netloc}: {e}. Connecting again", file=_sys.stderr, flush=True)
+                self.where.next()
             # They shouldn't all come back at the same moment.
-            pause = 0.1 if _time.monotonic() - began > 10 else min(pause * 2, 5)
+            pause = 0.1 if _time.monotonic() - began > 10 else min(pause * 2, 1 if len(self.where.all) > 1 else 5)
             self.leaving.wait(pause * (0.5 + _random.random() / 2))
 
     def visit(self):
@@ -839,6 +873,8 @@ class _Line:
                 have += data
             first, *headers = have[:stop].decode("latin-1").split("\r\n")
             status = int(first.split(" ")[1]) if first.startswith("HTTP/1.1 ") else 500
+            if status == 307:
+                raise _Moved(next((h[9:].strip() for h in headers if h.lower().startswith("location:")), None))
             # A proxy says 5xx while the engine is away.
             if status >= 500:
                 raise ConnectionError(first)
@@ -926,13 +962,10 @@ class Client:
         clot.signal("order-1", "approval", "yes")
         print(clot.result("order-1"))
 
-    If the server can't be reached, it keeps trying for `patience` seconds."""
+    For a cluster, give a list with the addresses of all its machines. If the server can't be reached, it keeps trying for `patience` seconds."""
 
     def __init__(self, url="http://127.0.0.1:7878", token=None, patience=30):
-        at = _urls.urlsplit(url)
-        if at.scheme not in ("http", "https") or not at.hostname:
-            raise ValueError(f"{url!r} isn't the address of a server")
-        self._at, self._patience, self._mine = at, patience, _threading.local()
+        self._where, self._patience, self._mine = _Where(url), patience, _threading.local()
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     def start(self, id, kind, input="", *, key="", after=0):
@@ -993,24 +1026,49 @@ class Client:
         return None if status == 404 else body
 
     def _call(self, method, path, query, body, *fine):
-        target = self._at.path.rstrip("/") + "".join("/" + _urls.quote(p, safe="") for p in path) + ("?" + _urls.urlencode(query) if query else "")
-        end, pause = _time.monotonic() + self._patience, 0.05
+        target = "".join("/" + _urls.quote(p, safe="") for p in path) + ("?" + _urls.urlencode(query) if query else "")
+        where, end, pause, sent_on = self._where, _time.monotonic() + self._patience, 0.05, 0
         while True:
+            # Another thread may move it meanwhile.
+            here = where.at
+            at = _urls.urlsplit(here)
             # A signal can't be repeated, so it doesn't risk a connection that the server may have closed.
             c = None if method == "POST" else getattr(self._mine, "connection", None)
+            if c and self._mine.at != here:
+                c.close()
+                c = None
             sent = False
             try:
                 if c is None:
-                    c = (_http.HTTPSConnection if self._at.scheme == "https" else _http.HTTPConnection)(self._at.hostname, self._at.port, timeout=75)
+                    c = (_http.HTTPSConnection if at.scheme == "https" else _http.HTTPConnection)(at.hostname, at.port, timeout=15 + float(query.get("wait", 0)))
                     c.connect()
                 sent = True
-                c.request(method, target, body.encode(), self._headers)
+                c.request(method, at.path + target, body.encode(), self._headers)
                 r = c.getresponse()
                 status, text = r.status, r.read().decode()
-                break
+                if status not in (307, 503) or _time.monotonic() >= end:
+                    break
+                if status == 307:
+                    if where.at == here and not where.follow(r.getheader("location"), target):
+                        break
+                    sent_on += 1
+                    wait = sent_on % 3 == 0
+                else:
+                    if '"again":true' not in text:
+                        break
+                    if where.at == here:
+                        where.next()
+                    wait = True
+                c.close()
+                self._mine.connection = None
+                if wait:
+                    _time.sleep(pause)
+                    pause = min(pause * 2, 1)
             except (OSError, _http.HTTPException) as e:
                 c.close()
                 self._mine.connection = None
+                if where.at == here:
+                    where.next()
                 if sent and method == "POST" and len(path) == 4:
                     raise Unsure(str(e)) from e
                 if _time.monotonic() >= end:
@@ -1020,7 +1078,7 @@ class Client:
         if method == "POST":
             c.close()
         else:
-            self._mine.connection = c
+            self._mine.connection, self._mine.at = c, here
         if status < 300 or status in fine:
             return status, text
         try:

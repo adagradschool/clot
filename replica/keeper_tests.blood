@@ -1,0 +1,108 @@
+/// The keeper by hand: the test is the other machines, the engine and the disk.
+namespace replica
+
+shareable service Hand { fn answers() -> Vec<str>; fn finish_writes(n: u64) }
+struct Notes { answers: Vec<str> = Vec.new(), asked: u64 = 0, done: u64 = 0 }
+
+layer ByHand: Office, Hand {
+    let s: std.sync.Shared<std.sync.Mutex<Notes>> = std.sync.Shared.new_mutex<Notes>(Notes {})
+    fn answers() -> Vec<str> { std.sync.Shared.with_mutex(s) { mut n => std.mem.replace<Vec<str>>(mut n.answers, Vec.new()) } }
+    fn finish_writes(count: u64) { std.sync.Shared.with_mutex(s) { mut n => n.done += count } }
+    fn ask(move _o: Order) -> Answer { .Replaced }
+    fn lead() -> Lead { Lead {} }
+    fn take_orders() -> Vec<Order> { Vec.new() }
+    fn answer(move a: Answer) {
+        let what = match a { .Yes => "yes", .Replaced => "replaced", .Contents { entries, .. } => "${entries.len()} entries" }
+        std.sync.Shared.with_mutex(s) { mut n => n.answers.push(what.clone()) }
+    }
+    fn announce(_l: Lead) { }
+    fn write(move _j: Job) { std.sync.Shared.with_mutex(s) { mut n => n.asked += 1 } }
+    fn written() -> (u64, Option<std.sys.IoError>) { std.sync.Shared.with_mutex(s) { mut n => (n.done, Option<std.sys.IoError>.None) } }
+    fn next_job() -> Option<Job> { .None }
+    fn did_write(_failed: Option<std.sys.IoError>) { }
+    fn close() { }
+}
+
+fn first_of_three() -> KeeperOptions {
+    let members: Vec<Member> = Vec.new()
+    for i in 1..4u16 { members.push(Member { address: std.sys.SocketAddr.localhost(i), url: "http://$i" }) }
+    KeeperOptions { file: "/k.log", me: 1, members, secret: "a secret for tests", first_time: true }
+}
+
+fn new_keeper() -> Keeper {
+    let found = read_shelf([])
+    let Found { disk, shelf, places, next, .. } = move found
+    let k = Keeper { options: first_of_three(), node: open(1, 3, disk, 0, 7), shelf: move shelf, places: move places, next_key: next }
+    for _ in 0..4u64 { k.lines.push(Line {}) }
+    move k
+}
+
+fn sent(mut k: Keeper) -> Vec<Message> { std.mem.replace<Vec<Message>>(mut k.node.send, Vec.new()) }
+
+/// What the keeper does after everything that happens.
+fn go_on(mut k: Keeper) needs { Office } fails { KeeperError } { arrange_all(mut k); start_flush(mut k); end_flush(mut k)?; report(mut k) }
+
+fn flush(mut k: Keeper) needs { Office, Hand } fails { KeeperError } { for _ in 0..3u64 { go_on(mut k)?; if k.node.flushing != 0 { Hand.finish_writes(1) }; go_on(mut k)? } }
+
+/// Machine 2 agrees to everything.
+fn win(mut k: Keeper) needs { Office, Hand } fails { KeeperError } {
+    let from = k.node.term
+    for _ in 0..4000u64 {
+        if k.node.role == .Leader && k.node.term > from { return }
+        k.now += 1
+        tick(mut k.node, k.now)
+        flush(mut k)?
+        for m in sent(mut k) {
+            if m.to != 2 { continue }
+            if m.body is .AskFirst { .. } { receive(mut k.node, Message { from: 2, to: 1, term: m.term, body: .WouldVote { yes: true } }) }
+            if m.body is .AskVote { .. } { receive(mut k.node, Message { from: 2, to: 1, term: m.term, body: .GiveVote { yes: true } }) }
+        }
+    }
+}
+
+test "a vote is only given once it's on disk" {
+    provide { ByHand } {
+        let k = new_keeper()
+        receive(mut k.node, Message { from: 2, to: 1, term: 1, body: .AskVote { last: Spot { term: 0, index: 0 } } })
+        for _ in 0..3u64 { go_on(mut k)? }
+        for m in sent(mut k) { assert !(m.body is .GiveVote { yes: true }) }
+        Hand.finish_writes(1)
+        go_on(mut k)?
+        let gave = false
+        for m in sent(mut k) { if m.body is .GiveVote { yes: true } { gave = true } }
+        assert gave
+    }
+}
+
+test "only the engine of this very term may add, and hears yes when two machines have it" {
+    provide { std.sys.MemFs, ByHand } {
+        let fd = open_shelf(first_of_three())?
+        let done = try only_this_term(fd)
+        std.sys.Fs.close(move fd)?
+        let _ = done?
+    }
+}
+
+fn only_this_term(fd: std.os.Fd) needs { Office, Hand, std.sys.Fs } fails { KeeperError } {
+    {
+        let k = new_keeper()
+        win(mut k)?
+        assert k.node.role == .Leader
+        let term = k.node.term
+        let _ = Hand.answers()
+        let had = k.node.log.len()
+        // It led before, lost the lead, and has it again. The engine from back then hasn't noticed.
+        take_order(mut k, fd, .Add { term: term - 1, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("old")) })?
+        assert Hand.answers() == ["replaced"] && k.node.log.len() == had
+        take_order(mut k, fd, .Add { term, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("new")) })?
+        flush(mut k)?
+        assert Hand.answers().len() == 0 && k.node.log.len() == had + 1
+        // A follower without what was before says nothing about this one.
+        receive(mut k.node, Message { from: 2, to: 1, term, body: .Answer { ok: true, upto: had, round: 1 } })
+        flush(mut k)?
+        assert Hand.answers().len() == 0
+        receive(mut k.node, Message { from: 2, to: 1, term, body: .Answer { ok: true, upto: had + 1, round: 1 } })
+        flush(mut k)?
+        assert Hand.answers() == ["yes"]
+    }
+}

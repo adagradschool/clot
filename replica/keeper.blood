@@ -1,0 +1,490 @@
+/// One machine of a real cluster: connections to the others, a disk and a clock around a `Node`.
+///
+/// Three threads: this one, one that only writes to disk, and the one with the engine. A slow disk or a
+/// slow engine then can't keep this one from telling the others that it's still here.
+namespace replica
+
+pub struct Member {
+    /// Where the other machines reach it.
+    pub address: std.sys.SocketAddr
+    /// Where clients and workers do.
+    pub url: str
+}
+
+pub struct KeeperOptions {
+    pub file: str
+    /// Which of the members this is, from 1.
+    pub me: u64
+    pub members: Vec<Member>
+    /// The same on all machines. Whoever has it can change anything.
+    pub secret: str
+    /// Allow starting without a file. Only for a machine that has never been in this cluster.
+    pub first_time: bool = false
+}
+
+/// What the engine asks for. The answer comes once it's certain.
+pub enum Order {
+    /// Add this to the log.
+    Add { term: u64, contents: std.bytes.Bytes }
+    /// Is this machine still the leader? Then nothing it knows is out of date.
+    Vouch { term: u64 }
+    /// Everything that was committed when this machine became the leader, a part at a time.
+    Fetch { term: u64, from: u64 }
+}
+
+pub enum Answer {
+    Yes
+    /// Another machine leads now, or may. What was asked for may still happen.
+    Replaced
+    /// `next` is 0 when that was all.
+    Contents { entries: Vec<std.bytes.Bytes>, next: u64 }
+}
+
+@derive(Eq, Show)
+pub struct Lead {
+    /// Set while this machine leads and knows everything that was committed before.
+    pub term: Option<u64> = .None
+    /// Where the leader is, if there's one.
+    pub url: Option<str> = .None
+}
+
+pub struct Job { ops: Vec<Op> }
+
+/// How the threads talk to each other.
+pub shareable service Office {
+    /// For the engine. Waits for the answer.
+    fn ask(move o: Order) -> Answer
+    fn lead() -> Lead
+    /// For the keeper.
+    fn take_orders() -> Vec<Order>
+    fn answer(move a: Answer)
+    fn announce(l: Lead)
+    fn write(move j: Job)
+    /// The last write that's done, and whether one has failed.
+    fn written() -> (u64, Option<std.sys.IoError>)
+    /// For the writer. `.None` when it's over.
+    fn next_job() -> Option<Job>
+    fn did_write(failed: Option<std.sys.IoError>)
+    fn close()
+}
+
+struct Desk { orders: Vec<Order> = Vec.new(), lead: Lead = Lead {}, written: u64 = 0, failed: Option<std.sys.IoError> = .None }
+
+pub layer OpenOffice(waker: std.sys.Waker, answers: std.sync.Channel<Answer>, jobs: std.sync.Channel<Job>): Office {
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk {})
+
+    fn ask(move o: Order) -> Answer {
+        std.sync.Shared.with_mutex(desk) { mut d => d.orders.push(move o) }
+        waker.wake()
+        try { answers.recv()? } catch { _ => .Replaced }
+    }
+    fn lead() -> Lead { std.sync.Shared.with_mutex(desk) { mut d => d.lead.clone() } }
+    fn take_orders() -> Vec<Order> { std.sync.Shared.with_mutex(desk) { mut d => std.mem.replace<Vec<Order>>(mut d.orders, Vec.new()) } }
+    fn answer(move a: Answer) { let _ = answers.send(move a) }
+    fn announce(l: Lead) { std.sync.Shared.with_mutex(desk) { mut d => d.lead = l.clone() } }
+    fn write(move j: Job) { let _ = jobs.send(move j) }
+    fn written() -> (u64, Option<std.sys.IoError>) { std.sync.Shared.with_mutex(desk) { mut d => (d.written, d.failed.clone()) } }
+    fn next_job() -> Option<Job> { try { Option<Job>.Some(jobs.recv()?) } catch { _ => .None } }
+    fn did_write(failed: Option<std.sys.IoError>) {
+        std.sync.Shared.with_mutex(desk) { mut d => { d.written += 1; if failed is .Some(e) { d.failed = .Some(e.clone()) } } }
+        waker.wake()
+    }
+    fn close() { jobs.close(); answers.close() }
+}
+
+fn do_all(fd: std.os.Fd, ops: Vec<Op>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for op in ops {
+        match op {
+            .Write { at, bytes } => { let n = std.sys.Fs.write_at(fd, at, bytes.view_of())?; if n != bytes.len() { fail std.sys.IoError { kind: .Other { code: 0 }, path: "" } } }
+            .Truncate { len } => std.sys.Fs.truncate(fd, len)?
+        }
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// The writer's thread. After a failed flush nobody knows what's on disk, so it stops there.
+pub fn write_all(fd: std.os.Fd) needs { Office, std.sys.Fs } {
+    while move Office.next_job() is .Some(job) {
+        let failed: Option<std.sys.IoError> = try {
+            do_all(fd, job.ops)?
+            Option<std.sys.IoError>.None
+        } catch { e => Option<std.sys.IoError>.Some(e.clone()) }
+        let stop = failed is .Some(_)
+        Office.did_write(failed)
+        if stop { return }
+    }
+}
+
+/// A connection to another machine. Each machine makes its own to every other, and only talks on those.
+struct Line { fd: Option<i32> = .None, up: bool = false, tx: std.bytes.Bytes = std.bytes.Bytes.new(), sent: u64 = 0, wants_write: bool = false, again_at: u64 = 0, complained: bool = false }
+
+/// One that another machine made. It says who it is first.
+struct Ear { fd: i32, from: u64 = 0, open: bool = true, since: u64, rx: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+struct Keeper {
+    options: KeeperOptions
+    node: Node
+    shelf: Shelf
+    lines: Vec<Line> = Vec.new()
+    ears: Vec<Ear> = Vec.new()
+    /// What each `data` in the node stands for: here, or where it is on disk.
+    cache: std.Map<u64, std.bytes.Bytes> = std.Map.new()
+    places: std.Map<u64, Place>
+    next_key: u64
+    /// Those that are on disk, oldest first, so they can be dropped from the cache.
+    settled: std.VecDeque<u64> = std.VecDeque.new()
+    unsettled: Vec<u64> = Vec.new()
+    in_job: Vec<u64> = Vec.new()
+    cached: u64 = 0
+    ops: Vec<Op> = Vec.new()
+    jobs: u64 = 0
+    /// What the engine is waiting for.
+    adding: Option<(u64, u64)> = .None
+    vouching: Option<(u64, u64)> = .None
+    reads: u64 = 0
+    said: Lead = Lead {}
+    now: u64 = 0
+}
+
+const LISTENING: u64 = 1
+const WAKING: u64 = 2
+const LINES: u64 = 1000
+const EARS: u64 = 1000000
+const CACHE: u64 = 67108864
+/// More than this waiting for one machine is thrown away. It will ask again.
+const BACKLOG: u64 = 67108864
+const PART: u64 = 4194304
+
+pub const WAKE_KEEPER: std.sys.Token = std.sys.Token { raw: WAKING }
+
+@derive(Show)
+pub enum KeeperError {
+    Io { error: std.sys.IoError }
+    /// There's no file, and nobody said that this is the first time.
+    NoFile
+    InUse
+    /// The disk failed. What's on it is only known after a restart.
+    DiskFailed { error: std.sys.IoError }
+    /// Something that can't happen has happened.
+    Broken { why: str }
+}
+
+fn say(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes("clot: $text\n")? } catch { _ => () } }
+
+fn greeting(o: KeeperOptions, to: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("CLOTPEER1")
+    b.push_byte(o.me.to_u8())
+    b.push_byte(to.to_u8())
+    b.push_byte(o.members.len().to_u8())
+    b.push_u32_le(o.secret.len().to_u32())
+    b.push_str(o.secret)
+    move b
+}
+
+/// Who it is. `.None` if it hasn't said everything yet, and 0 if it's nobody we know.
+fn who_is(o: KeeperOptions, have: std.bytes.Bytes) -> Option<(u64, u64)> {
+    let r = std.bytes.Reader.new(have.view_of())
+    let .Some(magic) = r.take(9).map({ move m => std.crypto.ct_eq(m, std.bytes.of_str("CLOTPEER1")) }) else { return .None }
+    let .Some(from) = r.u8() else { return .None }
+    let .Some(to) = r.u8() else { return .None }
+    let .Some(count) = r.u8() else { return .None }
+    let .Some(n) = r.u32_le() else { return .None }
+    if n.to_u64() != o.secret.len() { return .Some((0, 0)) }
+    let .Some(secret) = r.take(n.to_u64()) else { return .None }
+    let good = std.crypto.ct_eq(secret, std.bytes.of_str(o.secret)) && magic
+    let who = from.to_u64()
+    if !good || to.to_u64() != o.me || count.to_u64() != o.members.len() || who == 0 || who > o.members.len() || who == o.me { return .Some((0, 0)) }
+    .Some((who, 16 + n.to_u64()))
+}
+
+/// Never gives anything but what was put there: the others would believe it.
+fn contents(k: Keeper, fd: std.os.Fd, data: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { KeeperError } {
+    if data == 0 { return std.bytes.Bytes.new() }
+    if k.cache.get_cloned(data) is .Some(b) { return move b }
+    let .Some(p) = k.places.get_cloned(data) else { fail KeeperError.Broken { why: "an entry has no place" } }
+    let b = std.bytes.Bytes.from_vec(try { std.sys.Fs.read_exact_at(fd, p.at, p.size)? } catch { error => fail KeeperError.Io { error: error.clone() } })
+    // A restart finds out what's damaged, and the others repair it.
+    if std.hash.crc32c(b.view_of()) != p.sum { fail KeeperError.Broken { why: "the disk lost an entry that it had" } }
+    move b
+}
+
+fn keep(mut k: Keeper, move b: std.bytes.Bytes) -> u64 {
+    let key = k.next_key
+    k.next_key += 1
+    k.cached += b.len()
+    let _ = k.cache.insert(key, move b)
+    key
+}
+
+fn forget(mut k: Keeper, key: u64) { if k.cache.remove(key) is .Some(b) { k.cached -= b.len() } }
+
+fn hang_up(mut k: Keeper, p: u64) needs { std.sys.Net } {
+    if k.lines[p].fd is .Some(raw) { try { std.sys.Net.close(std.os.from_raw(raw))? } catch { _ => () } }
+    k.lines[p] = Line { again_at: k.now + 100 + roll(mut k.node, 200), complained: k.lines[p].complained }
+}
+
+fn ring(mut k: Keeper, mut poll: std.sys.Poller, p: u64) needs { std.sys.Net, std.sys.Poll } {
+    let got = try std.sys.Net.connect_start(k.options.members[p - 1].address)
+    match move got {
+        .Err(_) => k.lines[p].again_at = k.now + 200
+        .Ok(start) => {
+            let raw = match move start { .Connected { fd } => std.os.into_raw(move fd), .InProgress { fd } => std.os.into_raw(move fd) }
+            k.lines[p] = Line { fd: .Some(raw), tx: greeting(k.options, p), wants_write: true, again_at: k.now + 2000, complained: k.lines[p].complained }
+            try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: LINES + p }, std.sys.Interest.of(.Readable).with(.Writable))? } catch { _ => hang_up(mut k, p) }
+        }
+    }
+}
+
+/// The connection is ready for something, or broken.
+fn attend(mut k: Keeper, mut poll: std.sys.Poller, p: u64, readable: bool, writable: bool) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(raw) = k.lines[p].fd else { return }
+    if !k.lines[p].up && writable {
+        let fd = std.os.from_raw(raw)
+        let ok = (try std.sys.Net.connect_finish(fd)) is .Ok(_)
+        let _ = std.os.into_raw(move fd)
+        if !ok { hang_up(mut k, p); return }
+        k.lines[p].up = true
+        k.lines[p].complained = false
+    }
+    // The other side never says anything here, so this is only ever the end.
+    if readable {
+        let fd = std.os.from_raw(raw)
+        let into = std.bytes.Bytes.new()
+        let gone = match try std.sys.Net.recv_upto(fd, mut into, 64) { .Ok(_) => true, .Err(e) => !(e.kind is .WouldBlock) }
+        let _ = std.os.into_raw(move fd)
+        if gone { hang_up(mut k, p); return }
+    }
+    push_out(mut k, mut poll, p)
+}
+
+fn push_out(mut k: Keeper, mut poll: std.sys.Poller, p: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(raw) = k.lines[p].fd else { return }
+    if !k.lines[p].up { return }
+    if k.lines[p].sent < k.lines[p].tx.len() {
+        let fd = std.os.from_raw(raw)
+        let got = try std.sys.Net.send_from(fd, k.lines[p].tx, k.lines[p].sent)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(n) => k.lines[p].sent += n
+            .Err(e) => if !(e.kind is .WouldBlock) { hang_up(mut k, p); return }
+        }
+    }
+    let done = k.lines[p].sent == k.lines[p].tx.len()
+    if done { k.lines[p].tx.clear(); k.lines[p].sent = 0 }
+    if done == k.lines[p].wants_write {
+        k.lines[p].wants_write = !done
+        let want = if done { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+        try { std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: LINES + p }, want)? } catch { _ => hang_up(mut k, p) }
+    }
+}
+
+fn answer_the_door(mut k: Keeper, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let raw = match try std.sys.Net.accept_nonblocking(listener) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => return }
+        let slot = k.ears.len()
+        for i in 0..k.ears.len() { if !k.ears[i].open { slot = i; break } }
+        let ear = Ear { fd: raw, since: k.now }
+        if slot == k.ears.len() { k.ears.push(move ear) } else { k.ears[slot] = move ear }
+        try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: EARS + slot }, std.sys.Interest.of(.Readable))? } catch { _ => cover(mut k, slot) }
+    }
+}
+
+fn cover(mut k: Keeper, slot: u64) needs { std.sys.Net } {
+    if !k.ears[slot].open { return }
+    k.ears[slot].open = false
+    k.ears[slot].rx = std.bytes.Bytes.new()
+    try { std.sys.Net.close(std.os.from_raw(k.ears[slot].fd))? } catch { _ => () }
+}
+
+fn listen_to(mut k: Keeper, slot: u64) needs { std.sys.Net } {
+    if !k.ears[slot].open { return }
+    let fd = std.os.from_raw(k.ears[slot].fd)
+    let gone = false
+    let more = true
+    let read = 0u64
+    while more {
+        match try std.sys.Net.recv_upto(fd, mut k.ears[slot].rx, 262144) {
+            .Ok(0) => { gone = true; more = false }
+            // The others want to be heard too.
+            .Ok(n) => { read += n; more = n == 262144 && read < 4194304 }
+            .Err(e) => { gone = !(e.kind is .WouldBlock); more = false }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if k.ears[slot].from == 0 {
+        if who_is(k.options, k.ears[slot].rx) is .Some(w) {
+            let (who, length) = w
+            if who == 0 { cover(mut k, slot); return }
+            k.ears[slot].from = who
+            k.ears[slot].rx.consume(length)
+            // It has started again, so the old one is dead.
+            for i in 0..k.ears.len() { if i != slot && k.ears[i].open && k.ears[i].from == who { cover(mut k, i) } }
+        } else if k.ears[slot].rx.len() > 4096 { cover(mut k, slot); return }
+    }
+    while k.ears[slot].open && k.ears[slot].from != 0 {
+        let kept: Vec<std.bytes.Bytes> = Vec.new()
+        let first = k.next_key
+        let from = k.ears[slot].from
+        let got = try take_message(mut k.ears[slot].rx) { b => { kept.push(b.clone()); first + kept.len() - 1 } }
+        match got {
+            .Err(_) => cover(mut k, slot)
+            .Ok(.None) => break
+            .Ok(.Some(m)) => {
+                if m.from != from || m.to != k.options.me { cover(mut k, slot); return }
+                for b in move kept { let _ = keep(mut k, move b) }
+                receive(mut k.node, m)
+                arrange_all(mut k)
+                // What it had already isn't written again, so nothing refers to it.
+                for key in first..k.next_key { if !k.unsettled.contains(key) { forget(mut k, key) } }
+            }
+        }
+    }
+    if gone { cover(mut k, slot) }
+}
+
+/// Decides where everything goes that the node wants written.
+fn arrange_all(mut k: Keeper) {
+    for w in std.mem.replace<Vec<Write>>(mut k.node.writes, Vec.new()) {
+        let what = if w is .Put { slot, .. } { k.cache.get_cloned(slot.data) ?? std.bytes.Bytes.new() } else { std.bytes.Bytes.new() }
+        if arrange(mut k.shelf, w, mut k.ops, { _ => what.clone() }) is .Some(got) {
+            let (key, place) = got
+            if key != 0 { let _ = k.places.insert(key, place); k.unsettled.push(key) }
+        }
+    }
+}
+
+fn start_flush(mut k: Keeper) needs { Office } {
+    if !begin_flush(mut k.node) { return }
+    next_batch(mut k.shelf)
+    k.in_job = std.mem.replace<Vec<u64>>(mut k.unsettled, Vec.new())
+    k.jobs += 1
+    Office.write(Job { ops: std.mem.replace<Vec<Op>>(mut k.ops, Vec.new()) })
+}
+
+fn end_flush(mut k: Keeper) needs { Office } fails { KeeperError } {
+    let (done, failed) = Office.written()
+    if failed is .Some(error) { fail KeeperError.DiskFailed { error: error.clone() } }
+    if done < k.jobs || k.node.flushing == 0 { return }
+    flushed(mut k.node)
+    for key in std.mem.replace<Vec<u64>>(mut k.in_job, Vec.new()) { k.settled.push_back(key) }
+    while k.cached > CACHE { if k.settled.pop_front() is .Some(old) { forget(mut k, old) } else { break } }
+}
+
+fn mail(mut k: Keeper, mut poll: std.sys.Poller, fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { KeeperError } {
+    for m in std.mem.replace<Vec<Message>>(mut k.node.send, Vec.new()) {
+        if k.lines[m.to].fd is .None || k.lines[m.to].tx.len() - k.lines[m.to].sent > BACKLOG { continue }
+        let out = std.bytes.Bytes.new()
+        let texts: std.Map<u64, std.bytes.Bytes> = std.Map.new()
+        if m.body is .Append { entries, .. } { for e in entries { if e.data != 0 { let _ = texts.insert(e.data, contents(k, fd, e.data)?) } } }
+        put_message(mut out, m) { data => texts.get_cloned(data) ?? std.bytes.Bytes.new() }
+        k.lines[m.to].tx.push_bytes(out.view_of())
+    }
+    for p in 1..k.lines.len() { if k.lines[p].tx.len() > k.lines[p].sent && !k.lines[p].wants_write { push_out(mut k, mut poll, p) } }
+}
+
+fn take_order(mut k: Keeper, fd: std.os.Fd, move o: Order) needs { Office, std.sys.Fs } fails { KeeperError } {
+    match move o {
+        .Add { term, contents: b } => {
+            if k.node.role != .Leader || k.node.term != term { Office.answer(.Replaced); return }
+            let size = b.len()
+            let key = keep(mut k, move b)
+            if propose(mut k.node, key, size) is .Some(index) { k.adding = .Some((term, index)) } else { Office.answer(.Replaced) }
+            arrange_all(mut k)
+        }
+        .Vouch { term } => {
+            k.reads += 1
+            if k.node.term == term && ask_read(mut k.node, k.reads) { k.vouching = .Some((term, k.reads)) } else { Office.answer(.Replaced) }
+        }
+        .Fetch { term, from } => {
+            if k.node.term != term || !is_in_charge(k.node) { Office.answer(.Replaced); return }
+            let entries: Vec<std.bytes.Bytes> = Vec.new()
+            let bytes = 0u64
+            let i = from
+            while i <= k.node.commit && bytes < PART {
+                let e = k.node.log[i - 1]
+                let b = contents(k, fd, e.data)?
+                bytes += b.len() + 1
+                entries.push(move b)
+                i += 1
+            }
+            Office.answer(.Contents { entries, next: if i > k.node.commit { 0 } else { i } })
+        }
+    }
+}
+
+/// Tells the engine what became certain.
+fn report(mut k: Keeper) needs { Office } {
+    let vouched: Vec<Read> = std.mem.replace<Vec<Read>>(mut k.node.answered, Vec.new())
+    if k.adding is .Some(a) {
+        let (term, index) = a
+        let there = index <= k.node.log.len() && term_at(k.node, index) == term
+        if there && k.node.commit >= index { k.adding = .None; Office.answer(.Yes) } else if !there || k.node.role != .Leader || k.node.term != term { k.adding = .None; Office.answer(.Replaced) }
+    }
+    if k.vouching is .Some(v) {
+        let (term, id) = v
+        let yes = false
+        for r in vouched { if r.id == id { yes = true } }
+        if yes { k.vouching = .None; Office.answer(.Yes) } else if k.node.role != .Leader || k.node.term != term { k.vouching = .None; Office.answer(.Replaced) }
+    }
+    let url = if k.node.leader == 0 { Option<str>.None } else { Option<str>.Some(k.options.members[k.node.leader - 1].url.clone()) }
+    let now = Lead { term: if is_in_charge(k.node) { .Some(k.node.term) } else { .None }, url }
+    if now != k.said { k.said = now.clone(); Office.announce(now) }
+}
+
+pub fn open_shelf(o: KeeperOptions) -> std.os.Fd needs { std.sys.Fs } fails { KeeperError } {
+    try {
+        if !std.sys.Fs.exists(o.file)? {
+            if !o.first_time { fail KeeperError.NoFile }
+            std.sys.Fs.write_durable(o.file, [], .Stable)?
+        }
+        let fd = std.sys.Fs.open(o.file, .ReadWrite)?
+        errdefer { try { std.sys.Fs.close(move fd)? } catch { _ => () } }
+        try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch { _ => fail KeeperError.InUse }
+        move fd
+    } catch { std.sys.IoError { kind, path } => fail KeeperError.Io { error: std.sys.IoError { kind, path } }, _ => ? }
+}
+
+/// Runs until something breaks that only a restart can fix. Being killed is fine at any time.
+pub fn run(options: KeeperOptions, fd: std.os.Fd, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Office, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { KeeperError } {
+
+    let found = try { read_shelf(std.sys.Fs.read_exact_at(fd, 0, std.sys.Fs.size(fd)?)?.view_of()) } catch { e => fail KeeperError.Io { error: e.clone() } }
+    let Found { disk, shelf, places, next, again } = move found
+    try { do_all(fd, again)? } catch { error => fail KeeperError.DiskFailed { error: error.clone() } }
+    let now = std.sys.Clock.now() / 1000000
+    let seed = std.bytes.Reader.new(std.sys.Random.bytes(8) catch { _ => fail KeeperError.Broken { why: "there are no random numbers" } })
+    let node = open(options.me, options.members.len(), disk, now, seed.u64_le() ?? 1)
+    if is_damaged(node) { say("part of the log on this disk was damaged. The other machines will repair it") }
+    let k = Keeper { options: options.clone(), node: move node, shelf: move shelf, places: move places, next_key: next, now }
+    for _ in 0..options.members.len() + 1 { k.lines.push(Line {}) }
+    // What's on disk but may not be flushed is written again, so its contents are needed.
+    for w in k.node.writes.clone() { if w is .Put { slot, .. } { if slot.data != 0 { let b = contents(k, fd, slot.data)?; k.cached += b.len(); let _ = k.cache.insert(slot.data, move b) } } }
+    arrange_all(mut k)
+    try { std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENING }, std.sys.Interest.of(.Readable))? } catch { e => fail KeeperError.Io { error: e.clone() } }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    while true {
+        let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(5000000))? } catch { e => fail KeeperError.Io { error: e.clone() } }
+        k.now = std.sys.Clock.now() / 1000000
+        k.node.now = k.now
+        for e in events {
+            let raw = e.token.raw
+            if raw == LISTENING { answer_the_door(mut k, mut poll, listener) }
+            else if raw >= EARS { listen_to(mut k, raw - EARS) }
+            else if raw > LINES { attend(mut k, mut poll, raw - LINES, e.readable || e.hangup || e.error, e.writable) }
+        }
+        for o in move Office.take_orders() { take_order(mut k, fd, move o)? }
+        end_flush(mut k)?
+        tick(mut k.node, k.now)
+        arrange_all(mut k)
+        start_flush(mut k)
+        for p in 1..k.lines.len() {
+            if p == options.me { continue }
+            if k.lines[p].fd is .None { if k.now >= k.lines[p].again_at { ring(mut k, mut poll, p) } }
+            else if !k.lines[p].up && k.now >= k.lines[p].again_at { hang_up(mut k, p) }
+        }
+        for i in 0..k.ears.len() { if k.ears[i].open && k.ears[i].from == 0 && k.now > k.ears[i].since + 5000 { cover(mut k, i) } }
+        mail(mut k, mut poll, fd)?
+        report(mut k)
+        if k.node.broken is .Some(why) { fail KeeperError.Broken { why: why.clone() } }
+    }
+}

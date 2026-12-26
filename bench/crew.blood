@@ -43,7 +43,7 @@ layer Mail: clot.Workflows needs { clot.Journal, std.sys.Stdio } {
 fn mail(count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, std.sys.IoError } {
     let ids: Vec<str> = Vec.new()
     for i in 0..count { ids.push("m$i") }
-    provide { clot.WallClock, clot.FileLog("mail.log", clot.Options {}) } {
+    provide { clot.WallClock, clot.FileLog("mail.log", clot.Options {}), clot.Ledger(clot.Options {}) } {
         for id in ids { let _ = clot.Store.start(id, "", "mail", id) }
         clot.Store.save()?
         let crew = clot.assemble(crew_of(3, 5000, 64))?
@@ -67,7 +67,7 @@ fn ms_since(t: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - t) /
 fn check() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, std.sys.IoError } {
     let ids: Vec<str> = Vec.new()
     for i in 0..5000u64 { ids.push("good$i") }
-    provide { clot.WallClock, clot.FileLog("check.log", clot.Options {}) } {
+    provide { clot.WallClock, clot.FileLog("check.log", clot.Options {}), clot.Ledger(clot.Options {}) } {
         clot.start_all(ids, "fine", "1")?
         for kind in ["crash", "loop", "eat", "deep"] { let _ = clot.start(kind, kind, "1")? }
         let crew = clot.assemble(crew_of(3, 300, 64))?
@@ -94,14 +94,14 @@ fn cost() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys
     for i in 0..50000u64 { ids.push("w$i") }
     provide { clot.WallClock } {
         for steps in ["3", "10"] {
-            provide { clot.FileLog("cost-0-$steps.log", clot.Options {}) } {
+            provide { clot.FileLog("cost-0-$steps.log", clot.Options {}), clot.Ledger(clot.Options {}) } {
                 clot.start_all(ids, "seq", steps)?
                 let t = std.sys.Clock.now()
                 provide { clot.DurableWorkers, clot.DurableValues, Workloads } { clot.run_until_idle()? }
                 std.sys.Stdio.write_out("$steps steps, no isolation: ${ids.len() * 1000 / ms_since(t)} workflows/s\n")?
             }
             for (workers, ahead) in [(1u64, 64u64), (1, 256), (1, 1024), (3, 64), (3, 256), (3, 1024)] {
-                provide { clot.FileLog("cost-$workers-$ahead-$steps.log", clot.Options {}) } {
+                provide { clot.FileLog("cost-$workers-$ahead-$steps.log", clot.Options {}), clot.Ledger(clot.Options {}) } {
                     clot.start_all(ids, "seq", steps)?
                     let crew = clot.assemble(crew_of(workers, 10000, ahead))?
                     defer clot.dismiss(move crew)

@@ -1,10 +1,12 @@
 # replica
 
-Keeps one log on several machines. This is the protocol only: it isn't connected to clot's engine yet,
-and there's no real network. [DISTRIBUTED.md](../DISTRIBUTED.md) says why it's built this way.
+Keeps one log on several machines, for clot's [clusters](../README.md#running-a-cluster). It knows nothing about workflows. [DISTRIBUTED.md](../DISTRIBUTED.md) says why it's built this way.
 
 - `node.blood`: one machine's part. It does no I/O. You hand it messages, ticks and finished flushes,
   and it leaves messages to send and writes to make.
+- `shelf.blood`: where everything goes in the file, and what a file still says after a crash.
+- `wire.blood`: messages as bytes.
+- `keeper.blood`: the real thing around those three: connections, clocks, the file, and an `Office` where the engine leaves its orders.
 - `cluster_tests.blood`: a whole cluster in one thread, where one seed decides everything.
 - `tla/`: a model of the same rules, for TLC.
 
@@ -19,7 +21,7 @@ Each seed makes 3 or 5 machines and goes on for a few simulated seconds. Message
 repeated and out of order. Links are cut in one direction or both. Machines crash, freeze, lose power
 alone or together, and have clocks up to 10% fast or slow. Flushes are slow or fail. After a power cut, each
 unflushed write is there, gone or torn, in any combination. Half the seeds have one disk that keeps going bad,
-and a quarter lose one machine for good.
+and a quarter lose one machine for good. In every other seed the disks are real bytes, in the real file format.
 
 It checks all the time that:
 
@@ -30,6 +32,12 @@ It checks all the time that:
 
 A second test tries all 64 ways to cut the links between 3 machines, with each machine leading. If any two
 can still talk both ways, work has to go on.
+
+`keeper_tests.blood` plays the other machines and the disk by hand. `shelf_tests.blood` crashes the file alone, thousands of times a second:
+
+```
+blood test replica/shelf_tests.blood --release --seeds 0:60000
+```
 
 ## The model
 
@@ -64,12 +72,33 @@ What this found, before there was any network:
 - During a repair, the routine note of how far the disk was good went backwards, and hid that anything was missing.
   That could lose committed entries. 40,000 seeds had missed it, until the simulator was made rougher.
 
+What it found once there was a real file, before anyone used it:
+
+- Votes are written in two places in turn, so that a power cut in the middle of one leaves the other. But two votes before the
+  same flush went to both places, so a power cut could take the old one too. A machine could then vote twice.
+- After the log had been cut and written again, an old entry could be found behind the new ones and taken for the next one.
+
+31 more mistakes were planted, in the file format, the notes, the messages, the keeper and the server's side. Many got past the tests at
+first, so there are more tests now, and 29 are caught. Of the other two, one changes nothing, and one lets a machine speak in
+another's name, which only one that has the secret could do.
+
+Once it cut the power in the middle of flushes more often, the simulator found one in the protocol too:
+
+- The note about how far the disk was good outlived the part of the log it was about. If a leader had the end of a log replaced and the
+  power went in the middle of that, it looked like damage. Such a machine won't lead until it's repaired. With real damage on another
+  one, nobody could lead any more, and the cluster stood still for good. Now the note is taken back first, but
+  only by a machine that has everything it vouched for.
+- The test of the file alone then found the same thing by another way: entries that had been cut off could still be there after a
+  power cut, next to half of the new ones, and they say how far the disk was good too. So the cut now has a flush of its own, before
+  the first new entry is written. Both only happen when a new leader has something replaced that was already on disk.
+
+`conformance/cluster_check.py` runs three real processes and kills, freezes and isolates them. It also stops only the keeper's
+thread, so that the engine goes on without knowing that it was replaced: that's how it finds a leader that gives old answers.
+
 ## What it assumes
 
 - **The newest flushed entries don't go bad in the short time before they're noted down.** A bad last slot is
   either a write that a power cut broke off, or damage. The node writes down how far it has flushed about
   every 50 ms, without anything waiting for it, and that tells the two apart. In between, it can't.
-- Slots have checksums, and the notes and votes are each written in two places in turn. Whoever connects a
-  real disk has to do that.
 - Only one machine's disk goes bad at a time.
 - A machine whose whole disk is gone is a new machine. There's no way to add one yet.

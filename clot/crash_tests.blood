@@ -3,7 +3,7 @@ namespace clot
 
 /// Opens the database as a new process would, and carries on. Safe to repeat.
 fn whole_story() needs { std.sys.Fs, Shop, Now, Calendar } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { FileLog("/db/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         let _ = start("warehouse", "warehouse", "1")?
         let _ = start("a", "order", "tea")?
         let _ = start("b", "order", "ink")?
@@ -18,7 +18,7 @@ fn whole_story() needs { std.sys.Fs, Shop, Now, Calendar } fails { LogError } {
 @derive(Eq) struct Ending { a: Option<Status>, b: Option<Status>, warehouse: Option<Status> }
 
 fn ending() -> Ending needs { std.sys.Fs, Now } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options {}) } {
+    provide { FileLog("/db/clot.log", Options {}), Ledger(Options {}) } {
         Ending { a: status("a")?, b: status("b")?, warehouse: status("warehouse")? }
     }
 }

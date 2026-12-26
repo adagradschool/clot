@@ -1,0 +1,171 @@
+/// One machine of a cluster. While it leads, it's the engine. Otherwise it only tells clients and
+/// workers who does.
+namespace server
+
+/// Raised to the last time in the log, so that a new leader whose clock is behind doesn't go back.
+pub shareable service Floor { fn raise(ns: i64) }
+
+pub layer ClusterClock: clot.Now, Floor needs { std.sys.Clock } {
+    let floor: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0)
+    fn ns() -> i64 {
+        let wall = std.sys.Clock.wall().ns
+        std.sync.Shared.with_mutex(floor) { mut f => { f = std.num.max(f, wall); f } }
+    }
+    fn raise(ns: i64) { std.sync.Shared.with_mutex(floor) { mut f => { f = std.num.max(f, ns) } } }
+}
+
+/// The log that most of the machines agree on, for as long as this one leads in `term`. Every
+/// frame says when it was made, and one without anything only marks the start of a term.
+pub layer ClusterLog(term: u64): clot.Paper needs { replica.Office, clot.Now, Floor } {
+    fn load() -> clot.Log fails { clot.LogError } {
+        let l = clot.empty_log()
+        let from = 1u64
+        while from != 0 {
+            match replica.Office.ask(.Fetch { term, from }) {
+                .Contents { entries, next } => {
+                    for i in 0..entries.len() {
+                        if entries[i].len() == 0 { continue }
+                        let r = std.bytes.Reader.new(entries[i].view_of())
+                        let at = r.u64_le() ?? 0
+                        Floor.raise(at.to_i64())
+                        if !clot.add_frame(mut l, entries[i].view_of()[8..entries[i].len()]) { fail clot.LogError.Damaged { at: from + i } }
+                    }
+                    from = next
+                }
+                _ => fail clot.LogError.Replaced
+            }
+        }
+        move l
+    }
+    fn add(_number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { clot.LogError } {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(clot.Now.ns().to_u64())
+        b.push_bytes(records.view_of())
+        if !(replica.Office.ask(.Add { term, contents: move b }) is .Yes) { fail clot.LogError.Replaced }
+        at
+    }
+    fn confirm(certain: bool) fails { clot.LogError } {
+        if replica.Office.lead().term != .Some(term) { fail clot.LogError.Replaced }
+        if certain && !(replica.Office.ask(.Vouch { term }) is .Yes) { fail clot.LogError.Replaced }
+    }
+}
+
+/// An engine with nothing to do, for a machine that doesn't lead. It ends when that changes.
+priv layer Bystander: clot.Paper needs { replica.Office } {
+    fn load() -> clot.Log fails { clot.LogError } { clot.empty_log() }
+    fn add(_number: u64, at: u64, _records: std.bytes.Bytes) -> u64 fails { clot.LogError } { at }
+    fn confirm(_certain: bool) fails { clot.LogError } { if replica.Office.lead().term is .Some(_) { fail clot.LogError.Replaced } }
+}
+
+fn health(role: str) -> Plan needs { replica.Office } {
+    let leader = if replica.Office.lead().url is .Some(url) { quoted(url) } else { "null" }
+    .Json { status: 200, body: "{\"ok\":true,\"role\":\"$role\",\"leader\":$leader}" }
+}
+
+priv layer Elsewhere: Front needs { replica.Office } {
+    fn plan(a: Ask) -> Plan {
+        if a.path.len() == 1 && a.path[0] == "health" { return health("follower") }
+        if replica.Office.lead().url is .Some(url) { .Moved { to: "$url${a.target}" } } else { .Json { status: 503, body: "{\"error\":\"the cluster is choosing a leader\",\"again\":true}" } }
+    }
+}
+
+priv layer InCharge: Front needs { Front, replica.Office } {
+    fn plan(a: Ask) -> Plan { if a.path.len() == 1 && a.path[0] == "health" { health("leader") } else { Front.plan(a) } }
+}
+
+/// Leads whenever the others agree to it, and otherwise points to whoever does.
+fn take_part(options: Options) needs { replica.Office, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    let door = open_door(options.address)?
+    defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
+    let engine = options.clone()
+    engine.longest_nap = std.time.millis(10)
+    let idle = engine.clone()
+    idle.guests = false
+    idle.crew.workers = 0
+    idle.courier.command = Vec.new()
+    let log = clot.Options { report: true }
+    while true {
+        try {
+            if replica.Office.lead().term is .Some(term) {
+                note("leads now, in term $term")
+                provide { ClusterClock, ClusterLog(term), clot.Ledger(log), Api, NoWorkflows } { provide { InCharge } { serve(engine, door)? } }
+            } else {
+                provide { clot.WallClock, Bystander, clot.Ledger(log), Elsewhere, NoWorkflows } { serve(idle, door)? }
+            }
+        } catch {
+            clot.LogError.Replaced => ()
+            _ => ?
+        }
+    }
+}
+
+fn note(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes("clot: $text\n")? } catch { _ => () } }
+
+/// Runs one machine until something breaks. Every thread ends with the program.
+pub fn join_cluster(member: replica.KeeperOptions, options: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    let fd = replica.open_shelf(member)?
+    defer { try { std.sys.Fs.close(move fd)? } catch { _ => () } }
+    let door = open_door(member.members[member.me - 1].address)?
+    defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(replica.WAKE_KEEPER)?
+    defer std.sys.Waker.release(move waker)
+    let answers = std.sync.Channel.unbounded<replica.Answer>()
+    defer { let _ = std.sync.Channel.into_vec<replica.Answer>(move answers) }
+    let jobs = std.sync.Channel.unbounded<replica.Job>()
+    defer { let _ = std.sync.Channel.into_vec<replica.Job>(move jobs) }
+    provide { replica.OpenOffice(waker, answers, jobs) } {
+        scope {
+            let writer = fork { replica.write_all(fd) }
+            let engine = fork {
+                let ended = try { take_part(options)?; "it ended" } catch {
+                    clot.LogError.InUse => why_log(.InUse)
+                    clot.LogError.Damaged { at } => why_log(.Damaged { at })
+                    clot.LogError.Broken => why_log(.Broken)
+                    clot.LogError.Io { error } => why_log(.Io { error: error.clone() })
+                    clot.LogError.Replaced => why_log(.Replaced)
+                    clot.WorkersWontStart {} => NO_WORKERS
+                    clot.CourierWontStart {} => NO_COURIER
+                    std.sys.IoError { kind, path } => why_io(kind, path)
+                }
+                note(ended)
+                std.sys.Process.exit(1)
+            }
+            let why = try { replica.run(member, fd, mut poll, door)?; "it ended" } catch {
+                replica.KeeperError.Io { error } => why_keeper(.Io { error: error.clone() })
+                replica.KeeperError.NoFile => why_keeper(.NoFile)
+                replica.KeeperError.InUse => why_keeper(.InUse)
+                replica.KeeperError.DiskFailed { error } => why_keeper(.DiskFailed { error: error.clone() })
+                replica.KeeperError.Broken { why: what } => why_keeper(.Broken { why: what.clone() })
+            }
+            note(why)
+            std.sys.Process.exit(1)
+            engine.join_ok()
+            writer.join_ok()
+        }
+    }
+}
+
+const NO_WORKERS: str = "the program with the workflows keeps ending before it's ready"
+const NO_COURIER: str = "the process that makes calls won't start"
+fn why_io(kind: std.sys.IoKind, path: str) -> str { if path == "" { "$kind" } else { "$path: $kind" } }
+
+fn why_log(e: clot.LogError) -> str {
+    match e {
+        .InUse => "another clot has this log open"
+        .Damaged { at } => "the log is damaged at $at. Something changed it, or the disk lost part of it"
+        .Broken => "an earlier write to the log failed. Start again to see what's there"
+        .Io { error } => "can't use the log: $error"
+        .Replaced => "another machine leads now"
+    }
+}
+
+fn why_keeper(e: replica.KeeperError) -> str {
+    match e {
+        .Io { error } => "can't use the log: $error"
+        .NoFile => "there's no log here. If this machine has never been in the cluster, start it with --first-time. If it has lost its log, don't: it may have promised something that it no longer knows"
+        .InUse => "another clot has this log open"
+        .DiskFailed { error } => "writing the log failed: $error. Start again to see what's there"
+        .Broken { why } => "this shouldn't happen: $why"
+    }
+}

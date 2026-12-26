@@ -1,4 +1,4 @@
 Package {
     name: "replica"
-    caps: []
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
 }

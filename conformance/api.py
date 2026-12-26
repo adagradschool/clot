@@ -44,7 +44,7 @@ def big(ctx, two):
 
 
 def client(url, count):
-    c, say, names = clot.Client(url), threading.Lock(), iter(range(count))
+    c, say, names = clot.Client(url.split(",")), threading.Lock(), iter(range(count))
 
     def one(n):
         id, sent = f"w/{n} é", []
@@ -89,6 +89,6 @@ def client(url, count):
 if sys.argv[1] == "worker":
     clot.serve({"collect": collect})
 elif sys.argv[1] == "far":
-    clot.connect({"collect": collect, "spin": spin, "nap": nap, "once": once, "big": big}, sys.argv[2], at_once=int(sys.argv[3]))
+    clot.connect({"collect": collect, "spin": spin, "nap": nap, "once": once, "big": big}, sys.argv[2].split(","), at_once=int(sys.argv[3]))
 else:
     client(sys.argv[2], int(sys.argv[3]))

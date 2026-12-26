@@ -302,7 +302,7 @@ fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Van, Outside, Dic
     // Half the time in workers, which sometimes die.
     let apart = Dice.roll(2) == 0
     orphan_all()
-    provide { FileLog("/db/clot.log", options) } {
+    provide { FileLog("/db/clot.log", options), Ledger(options) } {
         if apart { provide { WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
         else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } { one_life(count, calm)? } }
     }
@@ -336,7 +336,7 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
 /// Runs until there's nothing to do, then says how far everything has got.
 fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
     orphan_all()
-    provide { FileLog("/db/clot.log", Options { round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
+    provide { FileLog("/db/clot.log", Options { round: 1 + Dice.roll(4) }), Ledger(Options { round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
         start_programs(count)?
         all_idle()?
         for _ in 0..letters { send_message()? }
@@ -382,7 +382,7 @@ fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, Van, Outside, Dice, No
 
 /// Every message still waiting at the end.
 fn left_over() -> Vec<(str, str)> needs { std.sys.Fs, Now } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options {}) } { Store.unread() }
+    provide { FileLog("/db/clot.log", Options {}), Ledger(Options {}) } { Store.unread() }
 }
 
 /// The first promise that was broken, if any.
@@ -571,7 +571,7 @@ test "the simulation is rough enough to mean something" {
 }
 
 fn seen_after_opening() -> Vec<str> needs { std.sys.Fs, Now } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options {}) } {
+    provide { FileLog("/db/clot.log", Options {}), Ledger(Options {}) } {
         let out: Vec<str> = Vec.new()
         for i in 0..4u64 { if status("w$i")? is .Some(_) { out.push("w$i") } }
         out
@@ -586,7 +586,7 @@ test "what a restart shows survives a power cut, whichever write or flush failed
                 std.sys.Fs.make_dir_all("/db")?
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: dropped })
                 try {
-                    provide { FileLog("/db/clot.log", Options {}) } {
+                    provide { FileLog("/db/clot.log", Options {}), Ledger(Options {}) } {
                         for i in 0..4u64 { let _ = start("w$i", "x", "")? }
                     }
                 } catch { _ => mattered += 1 }

@@ -4,8 +4,62 @@ namespace replica
 
 /// What a machine's disk holds: what's surely there, what a program reads back, and the writes
 /// in between that no flush has covered.
-struct SimDisk { sure: Disk = Disk {}, seen: Disk = Disk {}, open: Vec<Pending> = Vec.new() }
-struct Pending { number: u64, write: Write }
+struct SimDisk {
+    sure: Disk = Disk {}, seen: Disk = Disk {}, open: Vec<Pending> = Vec.new()
+    /// With `real`, it's a file in the format that `shelf.blood` writes, and these are its bytes.
+    real: bool = false, shelf: Shelf = Shelf {}, sure_file: std.bytes.Bytes = std.bytes.Bytes.new(), seen_file: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What the program holds back until the flush before it is done.
+    queue: Vec<Pending> = Vec.new()
+}
+struct Pending { number: u64, write: Write, ops: Vec<Op> }
+
+/// What an entry contains, so that it can be told what it was: its number, its size, and some more.
+fn text_of(e: Slot) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if e.data == 0 { return move b }
+    b.push_u64_le(e.data)
+    b.push_u64_le(e.size)
+    for k in 0..e.data * 7 % 90 { b.push_byte(((k * 31 + e.data) % 256).to_u8()) }
+    move b
+}
+
+fn read_file(file: std.bytes.Bytes) -> (Disk, Shelf) {
+    let Found { disk, shelf, places, .. } = read_shelf(file.view_of())
+    for i in 0..disk.slots.len() {
+        if disk.slots[i].clone() is .Some(slot) {
+            if places.get_cloned(slot.data) is .Some(p) {
+                let r = std.bytes.Reader.new(file.view_of()[p.at..p.at + p.size])
+                let data = r.u64_le() ?? 0
+                disk.slots[i] = .Some(Slot { term: slot.term, prev_term: slot.prev_term, flushed: slot.flushed, data, size: r.u64_le() ?? 0 })
+            }
+        }
+    }
+    (move disk, move shelf)
+}
+
+fn on_disk(d: SimDisk, surely: bool) -> Disk {
+    if !d.real { return if surely { d.sure.clone() } else { d.seen.clone() } }
+    let (disk, _) = read_file(if surely { d.sure_file } else { d.seen_file })
+    move disk
+}
+
+/// Only the bytes from `from` up to `to` get there.
+fn do_op(mut file: std.bytes.Bytes, o: Op, from: u64, to: u64) {
+    match o {
+        .Truncate { len } => if len < file.len() { file.truncate(len) }
+        .Write { at, bytes } => {
+            let end = at + std.num.min(to, bytes.len())
+            if from >= bytes.len() || end <= at + from { return }
+            if file.len() < end { file.resize(end, 0) }
+            let v = bytes.view_of()
+            for k in at + from..end { file.set(k, v[k - at]) }
+        }
+    }
+}
+
+fn reach_disk(mut d: SimDisk, p: Pending) {
+    if d.real { for o in p.ops { do_op(mut d.sure_file, o, 0, std.u64.MAX) } } else { do_write(mut d.sure, p.write, false) }
+}
 
 fn do_write(mut d: Disk, w: Write, torn: bool) {
     match w {
@@ -32,6 +86,8 @@ struct Machine {
     /// When it starts again, and until when it's frozen.
     back_at: u64 = 0
     frozen_until: u64 = 0
+    /// When the power goes, in the middle of a flush.
+    fuse: u64 = 0
     gone: bool = false
     /// Its clock runs this many percent fast or slow.
     speed: u64 = 100
@@ -40,7 +96,7 @@ struct Machine {
 
 @derive(Copy, Eq, Show) enum Trouble { Usual, OneGone, BadDisk }
 
-struct Waiting { machine: u64, term: u64, index: u64, data: str }
+struct Waiting { machine: u64, term: u64, index: u64, data: u64 }
 struct Asked { id: u64, floor: u64 }
 
 struct Counts {
@@ -65,6 +121,8 @@ struct World {
     waiting: Vec<Waiting> = Vec.new()
     asked: Vec<Asked> = Vec.new()
     next_id: u64 = 1
+    /// How big the next entry is. Some are too big to share a message.
+    next_size: u64 = 1
     /// The furthest anyone outside has been told about.
     floor: u64 = 0
     problem: Option<str> = .None
@@ -78,7 +136,7 @@ fn new_world(seed: u64, count: u64) -> World {
     let w = World { rng: std.rand.seeded(seed) }
     for _ in 0..64u64 { w.blocked.push(false) }
     for _ in 0..count + 1 { w.machines.push(Machine {}) }
-    for i in 1..count + 1 { w.machines[i].speed = 90 + w.rng.below(21); start(mut w, i) }
+    for i in 1..count + 1 { w.machines[i].speed = 90 + w.rng.below(21); w.machines[i].disk.real = seed % 2 == 1; start(mut w, i) }
     w
 }
 
@@ -87,7 +145,14 @@ fn local_time(w: World, i: u64) -> u64 { w.now * w.machines[i].speed / 100 }
 fn start(mut w: World, i: u64) {
     // The next flush also covers what the last program left unflushed.
     for k in 0..w.machines[i].disk.open.len() { w.machines[i].disk.open[k].number = 0 }
-    let n = open(i, w.machines.len() - 1, w.machines[i].disk.seen, local_time(w, i), w.rng.below(1 << 60))
+    let n = open(i, w.machines.len() - 1, on_disk(w.machines[i].disk, false), local_time(w, i), w.rng.below(1 << 60))
+    if w.machines[i].disk.real {
+        let found = read_shelf(w.machines[i].disk.seen_file.view_of())
+        for o in found.again { do_op(mut w.machines[i].disk.sure_file, o, 0, std.u64.MAX) }
+        w.machines[i].disk.queue = Vec.new()
+        let (_, shelf) = read_file(w.machines[i].disk.seen_file)
+        w.machines[i].disk.shelf = move shelf
+    }
     if is_damaged(n) { w.counts.found_damage += 1 }
     w.machines[i].node = move n
     w.machines[i].up = true
@@ -99,20 +164,26 @@ fn start(mut w: World, i: u64) {
 fn stop(mut w: World, i: u64, power: bool, back_in: u64) {
     w.machines[i].up = false
     w.machines[i].flush = .None
+    w.machines[i].fuse = 0
     w.machines[i].back_at = w.now + back_in
     w.counts.crashes += 1
     if !power { return }
     w.counts.power_cuts += 1
     // Any of the unflushed writes may have reached the disk, in any order, whole or in part.
     let open = std.mem.replace<Vec<Pending>>(mut w.machines[i].disk.open, Vec.new())
-    let all_or_none = w.rng.below(4)
+    let all_or_none = w.rng.below(8)
     for p in open {
         let luck = if all_or_none < 2 { all_or_none } else { w.rng.below(3) }
         if luck == 2 && p.write is .Put { .. } { w.counts.torn += 1 }
-        if luck == 1 { do_write(mut w.machines[i].disk.sure, p.write, false) }
-        if luck == 2 && p.write is .Put { .. } { do_write(mut w.machines[i].disk.sure, p.write, true) }
+        if luck == 1 { reach_disk(mut w.machines[i].disk, p) }
+        else if w.machines[i].disk.real {
+            // The start, the end, or something in the middle.
+            if luck == 2 { for o in p.ops { let a = w.rng.below(70); let b = w.rng.below(160); do_op(mut w.machines[i].disk.sure_file, o, if a < 30 { 0 } else { a - 30 }, if b > 130 { std.u64.MAX } else { b }) } }
+        }
+        else if luck == 2 && p.write is .Put { .. } { do_write(mut w.machines[i].disk.sure, p.write, true) }
     }
     w.machines[i].disk.seen = w.machines[i].disk.sure.clone()
+    w.machines[i].disk.seen_file = w.machines[i].disk.sure_file.clone()
 }
 
 fn finish_flush(mut w: World, i: u64, f: Flush) {
@@ -120,7 +191,7 @@ fn finish_flush(mut w: World, i: u64, f: Flush) {
     let open = std.mem.replace<Vec<Pending>>(mut w.machines[i].disk.open, Vec.new())
     for p in open {
         if p.number > f.covers { w.machines[i].disk.open.push(p.clone()) } else if !f.fails || w.rng.below(2) == 0 {
-            do_write(mut w.machines[i].disk.sure, p.write, false)
+            reach_disk(mut w.machines[i].disk, p)
         }
     }
     if f.fails {
@@ -152,11 +223,25 @@ fn settle(mut w: World, i: u64) {
         let k = first
         for x in writes {
             if x is .Cut { .. } { w.counts.truncated += 1 }
-            do_write(mut w.machines[i].disk.seen, x, false)
-            w.machines[i].disk.open.push(Pending { number: k, write: x.clone() })
+            let ops: Vec<Op> = Vec.new()
+            if w.machines[i].disk.real {
+                let what = if x is .Put { slot, .. } { text_of(slot) } else { std.bytes.Bytes.new() }
+                let _ = arrange(mut w.machines[i].disk.shelf, x, mut ops, { _ => what.clone() })
+                w.machines[i].disk.queue.push(Pending { number: k, write: x.clone(), ops })
+            } else {
+                do_write(mut w.machines[i].disk.seen, x, false)
+                w.machines[i].disk.open.push(Pending { number: k, write: x.clone(), ops })
+            }
             k += 1
         }
         begin = begin_flush(mut w.machines[i].node)
+        if begin && w.machines[i].disk.real {
+            next_batch(mut w.machines[i].disk.shelf)
+            for p in std.mem.replace<Vec<Pending>>(mut w.machines[i].disk.queue, Vec.new()) {
+                for o in p.ops { do_op(mut w.machines[i].disk.seen_file, o, 0, std.u64.MAX) }
+                w.machines[i].disk.open.push(p.clone())
+            }
+        }
         sends = std.mem.replace<Vec<Message>>(mut w.machines[i].node.send, Vec.new())
         answers = std.mem.replace<Vec<Read>>(mut w.machines[i].node.answered, Vec.new())
         broken = w.machines[i].node.broken.clone()
@@ -166,6 +251,7 @@ fn settle(mut w: World, i: u64) {
         let fails = !w.calm && chance(mut w, 300)
         let covers = if w.machines[i].up { w.machines[i].node.flushing } else { 0 }
         w.machines[i].flush = .Some(Flush { covers, at: w.now + took, fails })
+        if !w.calm && chance(mut w, 70) { w.machines[i].fuse = w.now + 1 + w.rng.below(took) }
     }
     for m in sends { pass_on(mut w, m) }
     if broken is .Some(b) { complain(mut w, "machine $i: $b") }
@@ -187,7 +273,10 @@ fn check_claims(mut w: World, i: u64) {
     let new_leader: Option<(u64, u64)> = .None
     let missing: Option<u64> = .None
     let lost_own = false
+    let early = false
     if w.machines[i].up {
+        // The engine starts from what's committed, so that has to be everything from before its term.
+        if is_in_charge(w.machines[i].node) { let c = w.machines[i].node.commit; early = c < w.truth.len() && w.truth[c].term < w.machines[i].node.term }
         if w.machines[i].node.commit > w.machines[i].node.log.len() { lost_own = true } else { for k in from..w.machines[i].node.commit { said.push(w.machines[i].node.log[k].clone()) } }
         if w.machines[i].node.role == .Leader && !w.leaders.contains(w.machines[i].node.term) || w.machines[i].node.role == .Leader && w.leaders.get_cloned(w.machines[i].node.term) != .Some(i) {
             new_leader = .Some((w.machines[i].node.term, i))
@@ -197,6 +286,7 @@ fn check_claims(mut w: World, i: u64) {
             }
         }
     }
+    if early { complain(mut w, "machine $i takes charge without knowing everything that was committed"); return }
     if lost_own { complain(mut w, "machine $i says more is committed than it has"); return }
     if new_leader is .Some(t) {
         let (term, who) = t
@@ -225,9 +315,10 @@ fn clients(mut w: World) {
     let sent: Option<Waiting> = .None
     let reading = false
     let act = w.rng.below(16)
+    w.next_size = if chance(mut w, 4) { w.rng.below(1500000) } else { 100 }
     if w.machines[i].up {
         if act < 3 {
-            if propose(mut w.machines[i].node, "v$id") is .Some(index) { sent = .Some(Waiting { machine: i, term: w.machines[i].node.term, index, data: "v$id" }) }
+            if propose(mut w.machines[i].node, id, w.next_size) is .Some(index) { sent = .Some(Waiting { machine: i, term: w.machines[i].node.term, index, data: id }) }
         } else if act == 3 { reading = ask_read(mut w.machines[i].node, id) }
     }
     if sent is .Some(s) { w.next_id += 1; w.waiting.push(s.clone()) }
@@ -274,6 +365,12 @@ fn step(mut w: World) {
             if w.now >= w.machines[i].back_at { start(mut w, i) }
             continue
         }
+        if w.machines[i].fuse != 0 && w.now >= w.machines[i].fuse {
+            w.machines[i].fuse = 0
+            let back = 1 + w.rng.below(400)
+            stop(mut w, i, true, back)
+            continue
+        }
         let ready: Option<Flush> = .None
         if w.machines[i].flush is .Some(f) { if w.now >= f.at { ready = .Some(Flush { covers: f.covers, at: f.at, fails: f.fails }) } }
         if ready is .Some(f) { finish_flush(mut w, i, f) }
@@ -292,7 +389,7 @@ fn trouble(mut w: World, kind: Trouble, victim: u64) {
     let i = if chance(mut w, 3) { victim } else { anyone(mut w) }
     let up = w.machines[i].up
     match w.rng.below(10) {
-        0 | 1 => if up { let power = chance(mut w, 2); let back = 1 + w.rng.below(400); stop(mut w, i, power, back) }
+        0 | 1 => if up || w.machines[i].disk.open.len() > 0 { let power = chance(mut w, 2) || !up; let back = 1 + w.rng.below(400); stop(mut w, i, power, back) }
         2 => if chance(mut w, 4) {
             w.counts.blackouts += 1
             for k in 1..w.machines.len() { if !w.machines[k].gone { let back = 1 + w.rng.below(300); stop(mut w, k, true, back) } }
@@ -312,14 +409,28 @@ fn trouble(mut w: World, kind: Trouble, victim: u64) {
         _ => if kind == .BadDisk {
             // Something that was safely on disk can't be read any more. The running program
             // doesn't notice. The next one will.
-            let mark = w.machines[victim].disk.sure.mark
-            let covered = mark.index > 0 && if w.machines[victim].disk.sure.slots.get_cloned(mark.index - 1) is .Some(.Some(s)) { s.term == mark.term } else { false }
+            let sure = on_disk(w.machines[victim].disk, true)
+            let seen = on_disk(w.machines[victim].disk, false)
+            let mark = sure.mark
+            let covered = mark.index > 0 && if sure.slots.get_cloned(mark.index - 1) is .Some(.Some(s)) { s.term == mark.term } else { false }
             // Damage to something newer than the last note looks just like a write that a power cut
             // broke off. Nothing can tell those apart, so that's not simulated.
             if covered {
                 for _ in 0..1 + w.rng.below(3) {
                     let at = w.rng.below(mark.index)
-                    if at < w.machines[victim].disk.sure.slots.len() && at < w.machines[victim].disk.seen.slots.len() {
+                    if at < sure.slots.len() && at < seen.slots.len() {
+                        if w.machines[victim].disk.real {
+                            let (_, shelf) = read_file(w.machines[victim].disk.sure_file)
+                            // The first bytes of that slot, or a few further on.
+                            if at >= shelf.ends.len() { continue }
+                            let from = if at == 0 { SLOTS } else { shelf.ends[at - 1] }
+                            let hit = from + w.rng.below(shelf.ends[at] - from)
+                            w.counts.damaged += 1
+                            let was = w.machines[victim].disk.sure_file.view_of()[hit]
+                            w.machines[victim].disk.sure_file.set(hit, was ^ 85)
+                            if hit < w.machines[victim].disk.seen_file.len() { let old = w.machines[victim].disk.seen_file.view_of()[hit]; w.machines[victim].disk.seen_file.set(hit, old ^ 85) }
+                            continue
+                        }
                         w.counts.damaged += 1
                         w.machines[victim].disk.sure.slots[at] = .None
                         w.machines[victim].disk.seen.slots[at] = .None
@@ -340,14 +451,16 @@ fn heal(mut w: World) {
 fn recover(mut w: World) {
     heal(mut w)
     let goal: Option<u64> = .None
+    // A leader that's replaced may take it along, so the next one is asked again.
+    let of = 0u64
     let until = w.now + 6000
     while w.now < until && w.problem is .None {
         step(mut w)
-        if goal is .None && w.now % 50 == 0 {
+        if w.now % 50 == 0 {
             for i in 1..w.machines.len() {
                 let at: Option<u64> = .None
-                if w.machines[i].up { if term_at(w.machines[i].node, w.machines[i].node.commit) == w.machines[i].node.term { at = propose(mut w.machines[i].node, "the end") } }
-                if at is .Some(x) { goal = .Some(x); settle(mut w, i) }
+                if w.machines[i].up && w.machines[i].node.term > of { if is_in_charge(w.machines[i].node) { at = propose(mut w.machines[i].node, 1 << 40, 1) } }
+                if at is .Some(x) { goal = .Some(x); of = w.machines[i].node.term; settle(mut w, i) }
             }
         }
         if goal is .Some(g) {
@@ -364,7 +477,7 @@ fn recover(mut w: World) {
 fn describe(m: Machine) -> str {
     if m.gone { return "gone" }
     let n = m.node
-    "${n.role} in term ${n.term}, voted ${n.vote}, last ${last(n)}, vouched for ${n.promised}, committed ${n.commit}, flushed ${n.durable}, mark ${m.disk.sure.mark}, ${n.safe}/${n.written} writes"
+    "${n.role} in term ${n.term}, voted ${n.vote}, last ${last(n)}, vouched for ${n.promised}, committed ${n.commit}, flushed ${n.durable}, mark ${on_disk(m.disk, true).mark}, ${n.safe}/${n.written} writes"
 }
 
 fn play(seed: u64) -> World {
@@ -437,7 +550,7 @@ fn leads(w: World, i: u64) -> bool { if w.machines[i].up { w.machines[i].node.ro
 fn offer(mut w: World) {
     for i in 1..w.machines.len() {
         let sent = false
-        if w.machines[i].up { sent = propose(mut w.machines[i].node, "x") is .Some(_) }
+        if w.machines[i].up { sent = propose(mut w.machines[i].node, 1 << 41, 1) is .Some(_) }
         if sent { settle(mut w, i) }
     }
 }
@@ -481,7 +594,7 @@ test "a leader that was replaced doesn't answer reads" {
     elect(mut v, 3, 2)
     assert v[3].role == .Follower || v[3].role == .Candidate
     elect(mut v, 2, 3)
-    let _ = propose(mut v[2], "new")
+    let _ = propose(mut v[2], 1002, 1)
     talk(mut v, 2, 3)
     assert v[2].commit == 3 && v[1].role == .Leader
     assert ask_read(mut v[1], 7)
@@ -514,7 +627,7 @@ test "an older term's entry isn't committed just because most have it" {
 test "a follower doesn't commit entries the leader hasn't checked" {
     let v = three()
     elect(mut v, 1, 2)
-    for _ in 0..3u64 { let _ = propose(mut v[1], "lost") }
+    for _ in 0..3u64 { let _ = propose(mut v[1], 1001, 1) }
     v[1].send.clear()
     save(mut v[1])
     // The leader of a later term has only said that nothing comes before the first entry.
@@ -525,7 +638,7 @@ test "a follower doesn't commit entries the leader hasn't checked" {
 /// Writing a slot again with other contents would let a power cut destroy what was already safe.
 test "a restart writes back exactly what it found" {
     let slots: Vec<Option<Slot>> = Vec.new()
-    for i in 0..5u64 { slots.push(.Some(Slot { term: 1, prev_term: if i == 0 { 0 } else { 1 }, flushed: i / 2, data: "v$i" })) }
+    for i in 0..5u64 { slots.push(.Some(Slot { term: 1, prev_term: if i == 0 { 0 } else { 1 }, flushed: i / 2, data: i + 1 })) }
     let n = open(1, 3, Disk { slots: slots.clone(), term: 1, vote: 2, mark: Spot { term: 1, index: 1 } }, 0, 1)
     let again = 0u64
     for w in n.writes {
@@ -534,7 +647,7 @@ test "a restart writes back exactly what it found" {
     assert again == 3
 }
 
-fn slot(term: u64, prev_term: u64, flushed: u64) -> Option<Slot> { .Some(Slot { term, prev_term, flushed, data: "x" }) }
+fn slot(term: u64, prev_term: u64, flushed: u64) -> Option<Slot> { .Some(Slot { term, prev_term, flushed, data: 7 }) }
 
 test "a slot that doesn't follow the one before it isn't used" {
     // The second slot was replaced in term 2, and so was the first, but a power cut lost that.
@@ -575,7 +688,7 @@ test "a repair that's cut short doesn't make it forget what it vouched for" {
     let disk = Disk { slots, term: 1, vote: 0, mark: Spot {} }
     let n = open(1, 3, disk.clone(), 0, 1)
     let more: Vec<Entry> = Vec.new()
-    for _ in 0..4u64 { more.push(Entry { term: 1, data: "x" }) }
+    for _ in 0..4u64 { more.push(Entry { term: 1, data: 7 }) }
     let repair = Message { from: 2, to: 1, term: 1, body: .Append { prev: Spot { term: 1, index: 1 }, entries: more, commit: 0, round: 1 } }
     // What it promised has to be on disk before anything is overwritten.
     receive(mut n, repair)
@@ -589,4 +702,73 @@ test "a repair that's cut short doesn't make it forget what it vouched for" {
     for w in n.writes { if !(w is .Put { .. }) && !(w is .Cut { .. }) { do_write(mut disk, w, false) } }
     disk.slots[2] = .None
     assert open(1, 3, disk, 0, 1).promised == Spot { term: 1, index: 3 }
+}
+
+/// The note says how far the disk was good. If it still did after a leader had what's there replaced, a power
+/// cut in the middle of that would look like damage, and a machine that isn't damaged wouldn't dare to lead.
+test "the note goes before what it's about is replaced" {
+    let slots: Vec<Option<Slot>> = Vec.new()
+    for i in 1..5u64 { slots.push(.Some(Slot { term: 1, prev_term: if i == 1 { 0 } else { 1 }, flushed: 0, data: i, size: 1 })) }
+    let n = open(1, 3, Disk { term: 1, vote: 0, slots, mark: Spot { term: 1, index: 4 } }, 0, 7)
+    let _ = begin_flush(mut n)
+    flushed(mut n)
+    n.writes = Vec.new()
+    let news = Message { from: 2, to: 1, term: 2, body: .Append { prev: Spot { term: 1, index: 2 }, entries: [Entry { term: 2, data: 9, size: 1 }].to_vec(), commit: 0, round: 1 } }
+    receive(mut n, news)
+    // First only the note, then only the cut, however often the leader asks.
+    receive(mut n, news)
+    let noted = false
+    for w in n.writes {
+        assert !(w is .Cut { .. } || w is .Put { .. })
+        if w is .Mark { at } { noted = at == Spot { term: 1, index: 2 } }
+    }
+    assert noted && n.log.len() == 4
+    for _ in 0..2u64 { if begin_flush(mut n) { flushed(mut n) } }
+    n.writes = Vec.new()
+    receive(mut n, news)
+    receive(mut n, news)
+    assert n.log.len() == 2 && n.writes.len() == 1 && n.writes[0] is .Cut { len: 2 }
+    for _ in 0..2u64 { if begin_flush(mut n) { flushed(mut n) } }
+    n.writes = Vec.new()
+    receive(mut n, news)
+    assert n.log.len() == 3 && n.writes.len() == 1 && !is_damaged(n)
+}
+
+test "a damaged machine never takes back what it vouched for" {
+    let slots: Vec<Option<Slot>> = Vec.new()
+    for i in 1..6u64 { slots.push(if i == 4 { Option<Slot>.None } else { Option<Slot>.Some(Slot { term: 1, prev_term: if i == 1 { 0 } else { 1 }, flushed: i - 1, data: i, size: 1 }) }) }
+    let n = open(1, 3, Disk { term: 1, vote: 0, slots, mark: Spot { term: 1, index: 5 } }, 0, 7)
+    assert is_damaged(n) && begin_flush(mut n)
+    flushed(mut n)
+    n.writes = Vec.new()
+    receive(mut n, Message { from: 2, to: 1, term: 2, body: .Append { prev: Spot { term: 1, index: 2 }, entries: [Entry { term: 2, data: 9, size: 1 }].to_vec(), commit: 0, round: 1 } })
+    // The fourth and fifth may have been committed because of this machine. It can't know.
+    assert n.promised == Spot { term: 1, index: 5 }
+    for w in n.writes { assert !(w is .Mark { at } && before(at, n.promised)) }
+}
+
+test "nobody gets a vote from a machine that knows more" {
+    // Of the same term but shorter, or longer but of an older term. The last two are as good, and better.
+    for (last, fine) in [(Spot { term: 2, index: 2 }, false), (Spot { term: 1, index: 9 }, false), (Spot { term: 2, index: 3 }, true), (Spot { term: 3, index: 1 }, true)] {
+        let slots: Vec<Option<Slot>> = Vec.new()
+        for i in 1..4u64 { slots.push(.Some(Slot { term: 2, prev_term: if i == 1 { 0 } else { 2 }, flushed: 0, data: i, size: 1 })) }
+        let n = open(1, 3, Disk { term: 3, vote: 0, slots, mark: Spot {} }, 0, 7)
+        receive(mut n, Message { from: 2, to: 1, term: 4, body: .AskVote { last } })
+        for _ in 0..2u64 { if begin_flush(mut n) { flushed(mut n) } }
+        let answers = 0u64
+        for m in n.send { if m.body is .GiveVote { yes } { assert yes == fine; answers += 1 } }
+        assert answers == 1 && n.vote == (if fine { 2 } else { 0 })
+    }
+}
+
+/// Otherwise it would come back with a high term and throw over a leader that works.
+test "a machine that nobody hears doesn't raise its term" {
+    let n = open(1, 3, Disk { term: 4, vote: 0, slots: Vec.new(), mark: Spot {} }, 0, 7)
+    let asked = 0u64
+    for t in 1..5000u64 {
+        tick(mut n, t)
+        if begin_flush(mut n) { flushed(mut n) }
+        for m in std.mem.replace<Vec<Message>>(mut n.send, Vec.new()) { if m.body is .AskFirst { .. } { asked += 1 } }
+    }
+    assert asked > 10 && n.term == 4
 }

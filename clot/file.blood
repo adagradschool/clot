@@ -16,6 +16,36 @@ pub enum LogError {
     Damaged { at: u64 }
     /// An earlier write failed, so nobody knows what's on disk. Open the log again to find out.
     Broken
+    /// Another machine leads the cluster now. Whatever wasn't saved yet may still happen there.
+    Replaced
+}
+
+/// Where the log is kept: in a file, or on several machines.
+pub service Paper {
+    fn load() -> Log fails { LogError }
+    /// Adds a frame, and returns once nothing can take it away. `at` is where the last one ended.
+    /// Gives where this one does.
+    fn add(number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError }
+    /// Fails if someone else may be adding to it. With `certain`, nobody was when this was called.
+    fn confirm(certain: bool) fails { LogError }
+}
+
+/// Keeps everything in one file at `path`. Only one process can have it open.
+pub layer FileLog(path: str, options: Options): Paper needs { std.sys.Fs } fails { LogError } {
+    let lock: std.os.Fd = lock_log(path)?
+    defer close_file(move lock)
+    let fd: std.os.Fd = open_log(path, options)?
+    defer close_file(move fd)
+
+    fn load() -> Log fails { LogError } { load(fd)? }
+    fn add(number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError } {
+        let out = std.bytes.Bytes.new()
+        frame(mut out, number, records.view_of())
+        write_and_flush(fd, at, out.view_of())?
+        at + out.len()
+    }
+    // The lock sees to it.
+    fn confirm(_certain: bool) fails { LogError } { }
 }
 
 fn io<T>(move got: Result<T, std.sys.IoError>) -> T fails { LogError } {
@@ -261,12 +291,7 @@ fn read_log(bytes: [u8]) -> Loaded fails { LogError } {
     let l = Loaded { state: State {}, frames: 0, end: 0, last_from: 0 }
     while frame_at(bytes, l.end) is .Some(f) {
         if f.number != l.frames + 1 { fail LogError.Damaged { at: l.end } }
-        let r = std.bytes.Reader.new(bytes[f.from..f.to])
-        while !r.is_empty() {
-            let record = try { decode(mut r)? } catch { _ => fail LogError.Damaged { at: l.end } }
-            if !fits(l.state, record) { fail LogError.Damaged { at: l.end } }
-            apply(mut l.state, record)
-        }
+        if !replay(mut l.state, bytes[f.from..f.to]) { fail LogError.Damaged { at: l.end } }
         l.frames += 1
         l.last_from = l.end
         l.end = f.to
@@ -279,8 +304,29 @@ fn read_log(bytes: [u8]) -> Loaded fails { LogError } {
     move l
 }
 
-/// Everything about an open log except its file.
-struct Log {
+/// Makes the changes in one frame. `false` if they make no sense.
+fn replay(mut s: State, records: [u8]) -> bool {
+    let r = std.bytes.Reader.new(records)
+    while !r.is_empty() {
+        let record = try { decode(mut r)? } catch { _ => return false }
+        if !fits(s, record) { return false }
+        apply(mut s, record)
+    }
+    true
+}
+
+/// For those that keep the log elsewhere: start with an empty one, and add every frame's records.
+pub fn empty_log() -> Log { Log {} }
+/// `false` if they make no sense.
+pub fn add_frame(mut l: Log, records: [u8]) -> bool {
+    if !replay(mut l.state, records) { return false }
+    l.frames += 1
+    l.saved = l.state.count
+    true
+}
+
+/// Everything about an open log except where it's kept.
+pub struct Log {
     state: State = State {}
     /// Records not yet written.
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -289,6 +335,8 @@ struct Log {
     /// Records known to be on disk.
     saved: u64 = 0
     broken: bool = false
+    /// Something was saved since the last `confirm`, which proves as much.
+    proved: bool = false
     run: Run = Run {}
     report: bool = false
     finished: Vec<(str, Status)> = Vec.new()
@@ -303,19 +351,23 @@ fn commit(mut l: Log, r: Record) {
 }
 
 /// Writes everything pending as one frame, and waits until it's safely on disk.
-fn save(fd: std.os.Fd, mut l: Log) needs { std.sys.Fs } fails { LogError } {
+fn save(mut l: Log) needs { Paper } fails { LogError } {
     if l.broken { fail LogError.Broken }
     if l.pending.len() == 0 { return }
     // Until this works, assume it didn't. After a failed flush, a second one proves nothing.
     l.broken = true
-    let out = std.bytes.Bytes.new()
-    frame(mut out, l.frames + 1, l.pending.view_of())
-    write_and_flush(fd, l.end, out.view_of())?
+    l.end = Paper.add(l.frames + 1, l.end, l.pending)?
     l.broken = false
+    l.proved = true
     l.frames += 1
-    l.end += out.len()
     l.saved = l.state.count
     l.pending.clear()
+}
+
+fn confirm(mut l: Log, certain: bool) needs { Paper } fails { LogError } {
+    if l.broken { fail LogError.Broken }
+    Paper.confirm(certain && !l.proved)?
+    l.proved = false
 }
 
 fn write_and_flush(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {

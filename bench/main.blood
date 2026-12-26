@@ -90,7 +90,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
     }
     let options = server.Options { address: std.sys.SocketAddr.localhost(port), crew, guests: std.sys.Env.arg(2) == .Some("far"), courier: clot.CourierOptions { command: Vec.new() }, connections: 100000 }
     provide {
-        clot.WallClock, clot.FileLog(path, clot.Options { report: true })
+        clot.WallClock, clot.FileLog(path, clot.Options { report: true }), clot.Ledger(clot.Options { report: true })
         clot.DurableWorkers, clot.DurableValues, Workloads, LoadgenApi
     } { server.serve(options)? }
 }

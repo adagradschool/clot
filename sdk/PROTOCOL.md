@@ -162,6 +162,9 @@ The engine answers with `101`, and `Clot-Limit-Ms` says how long a workflow may 
 the connection takes the place of stdin and stdout: first `ELLO`, then the same frames. Any other 4xx means
 no, and trying again won't help. After a 5xx, or when the connection breaks, connect again after a moment.
 
+In a cluster, a machine that doesn't lead answers `307` with the leader's address in `Location`, or `503` while there's none.
+Go there with the same token, but never from `https` to `http`. When a connection breaks, try the next address you were given.
+
 Two frames without contents are new:
 
 | Length | From | |

@@ -153,7 +153,7 @@ const LOG: str = "/clot.log"
 
 test "CallOrdering.ordering: background and waited calls to one key run in order" {
     for how in ["b w w", "w b w", "b b w"] {
-        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start("m", "manyCalls", "list $how")?
             finish_all()?
             assert Store.value("list", "list") == .Some("0,1,2,")
@@ -162,7 +162,7 @@ test "CallOrdering.ordering: background and waited calls to one key run in order
 }
 
 test "Sleep.sleep" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start("s", "sleeps", "10")?
         run_until_idle()?
         Calendar.set(9999999)
@@ -175,7 +175,7 @@ test "Sleep.sleep" {
 }
 
 test "Sleep.manySleeps: 50 workflows with 20 sleeps each" (seed: u64) {
-    provide { std.sys.MemFs, TestTime, Seeded(seed), Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Seeded(seed), Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         for i in 0..50u64 {
             let ms = "${10 + Dice.roll(41)}"
             for _ in 1..20u64 { ms = "$ms ${10 + Dice.roll(41)}" }
@@ -189,12 +189,12 @@ test "Sleep.manySleeps: 50 workflows with 20 sleeps each" (seed: u64) {
 
 test "SleepWithFailures: a restart in the middle doesn't shorten or lose a sleep" {
     provide { std.sys.MemFs, TestTime, Counting } {
-        provide { FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        provide { FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start("s", "sleeps", "4000")?
             run_until_idle()?
             Calendar.set(1500000000)
         }
-        provide { FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        provide { FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             run_until_idle()?
             assert next_wake() == .Some(4000000000)
             finish_all()?
@@ -205,12 +205,12 @@ test "SleepWithFailures: a restart in the middle doesn't shorten or lose a sleep
 
 test "KillRuntime and StopRuntime: a restart keeps the state" {
     provide { std.sys.MemFs, TestTime, Counting } {
-        provide { FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        provide { FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start_with_key("one", "my-key", "add", "1")?
             finish_all()?
             assert result_of("one")? == "0 1"
         }
-        provide { FileLog(LOG, Options { compact_over: 0 }), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        provide { FileLog(LOG, Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start_with_key("two", "my-key", "add", "2")?
             finish_all()?
             assert result_of("two")? == "1 3"
@@ -220,7 +220,7 @@ test "KillRuntime and StopRuntime: a restart keeps the state" {
 
 test "NonDeterminismErrors.method: code that changes its mind is caught" {
     for how in ["eitherSleepOrCall", "callDifferentMethod", "backgroundInvokeWithDifferentTargets", "setDifferentKey"] {
-        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start_with_key("first", how, "add", "1")?
             finish_all()?
             let _ = start("n", "wavering", how)?
@@ -232,7 +232,7 @@ test "NonDeterminismErrors.method: code that changes its mind is caught" {
 }
 
 test "ServiceToServiceCommunication: regularCall, oneWayCall, and both with an idempotency key" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start("p", "proxyCall", "ping")?
         let _ = start("q", "proxyOneWay", "c1")?
         finish_all()?
@@ -246,7 +246,7 @@ test "ServiceToServiceCommunication: regularCall, oneWayCall, and both with an i
 }
 
 test "Signals: one signal, and the same signal twice while waiting for another" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start("a", "one signal", "")?
         let _ = start("b", "same signal twice", "")?
         run_until_idle()?
@@ -262,7 +262,7 @@ test "Signals: one signal, and the same signal twice while waiting for another" 
 }
 
 test "Combinators: wait for all of three signals, in any order, and a signal or a timeout" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start("a", "three signals", "")?
         let _ = start("t", "awakeable or timeout", "")?
         run_until_idle()?
@@ -277,7 +277,7 @@ test "Combinators: wait for all of three signals, in any order, and a signal or 
 }
 
 test "State.add and State.proxyOneWayAdd" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start_with_key("a", "noReturnValue", "add", "1")?
         for i in 0..3u64 { let _ = start("p$i", "proxyOneWay", "noReturnValue")? }
         finish_all()?
@@ -286,7 +286,7 @@ test "State.add and State.proxyOneWayAdd" {
 }
 
 test "WorkflowAPI: a promise resolved from outside completes the workflow" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         assert start_with_key("w", "w", "block and wait", "Francesco")?
         run_until_idle()?
         assert Store.value("w", "my-state") == .Some("Francesco")
@@ -299,7 +299,7 @@ test "WorkflowAPI: a promise resolved from outside completes the workflow" {
 }
 
 test "IngressTest: repeating a service call or a send does it once" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         assert start("call", "proxyOneWay", "c1")? && !start("call", "proxyOneWay", "c1")?
         assert start_with_key("send", "c2", "add", "2")? && !start_with_key("send", "c2", "add", "2")?
         finish_all()?
@@ -312,7 +312,7 @@ test "IngressTest: repeating a service call or a send does it once" {
 }
 
 test "IngressTest and AwakeableIngressEndpointTest: send, look, resolve from outside, look again" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         assert start("held", "one signal", "")?
         finish_all()?
         assert status("held")? == .Some(Status.Running)
@@ -323,7 +323,7 @@ test "IngressTest and AwakeableIngressEndpointTest: send, look, resolve from out
 }
 
 test "UserErrors: a failure ends the workflow, passes to its parent, and comes from a side effect" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         // `failSeveralTimes`: and it keeps working after that.
         for n in 0..3u64 {
             for kind in ["fail", "propagate", "failing run, for good"] {
@@ -336,7 +336,7 @@ test "UserErrors: a failure ends the workflow, passes to its parent, and comes f
 }
 
 test "UserErrors.setStateThenFailShouldPersistState" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start_with_key("c", "my-failure-counter", "add then fail", "1")?
         finish_all()?
         assert status("c")? == .Some(.Failed { reason: "c" })
@@ -346,7 +346,7 @@ test "UserErrors.setStateThenFailShouldPersistState" {
 
 test "RunRetry: withSuccess, executedOnlyOnce and withExhaustedAttempts" {
     for (kind, input, ends) in [("run that works in the end", "3", Status.Done { result: "3" }), ("failing run", "1", Status.Failed { reason: "attempt 1" }), ("failing run", "3", Status.Failed { reason: "attempt 3" })] {
-        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start("r", kind, input)?
             finish_all()?
             assert status("r")? == .Some(ends.clone())
@@ -355,7 +355,7 @@ test "RunRetry: withSuccess, executedOnlyOnce and withExhaustedAttempts" {
 }
 
 test "Signals.reject, and AwakeableIngressEndpointTest.completeWithFailure" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start("s", "one signal", "")?
         finish_all()?
         assert reject("s", "sig", "my bad")?
@@ -379,7 +379,7 @@ test "Combinators: first completed, first succeeded or all failed, all succeeded
         ("run and signal", "sig yes", Status.Done { result: "1,yes" }),
         ("run, signal and failed run", "sig yes", Status.Done { result: "|1|yes|err:boom" }),
     ] {
-        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start("c", "combine", kind)?
             run_until_idle()?
             for one in arrives.split("|") {
@@ -398,7 +398,7 @@ test "Combinators: first completed, first succeeded or all failed, all succeeded
 test "Cancellation: from outside and from another workflow, and the singleton is unlocked" {
     for how in ["CALL", "SLEEP", "AWAKEABLE"] {
         for inside in [false, true] {
-            provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
                 let _ = start_with_key("runner", "test", "cancel test", how)?
                 run_until_idle()?
                 if inside { let _ = start("canceller", "cancels", "runner")? } else { assert cancel("runner")? }
@@ -415,7 +415,7 @@ test "Cancellation: from outside and from another workflow, and the singleton is
 }
 
 test "KillInvocation: the whole call tree ends, and the singleton is unlocked" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start_with_key("runner", "test", "cancel test", "CALL")?
         run_until_idle()?
         assert kill("runner")?
@@ -427,7 +427,7 @@ test "KillInvocation: the whole call tree ends, and the singleton is unlocked" {
 }
 
 test "ServiceToServiceCommunication.oneWayCallWithDelay: ten to one key, all delayed at once" {
-    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start("p", "ten delayed adds", "delayed")?
         run_until_idle()?
         Calendar.set(4999999999)
@@ -552,7 +552,7 @@ test "SignalsFuzz: random waits and deliveries give what the model says" (seed: 
         while !over {
             life += 1
             // The process ends every now and then, and sometimes the log was rewritten.
-            provide { FileLog(LOG, Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 } }), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            provide { FileLog(LOG, Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 } }), Ledger(Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 } }), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
                 if life == 1 { let _ = start("f", "fuzz", program)? }
                 for _ in 0..1 + Dice.roll(6) {
                     let q = Dice.roll(3)

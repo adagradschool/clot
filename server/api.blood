@@ -20,6 +20,8 @@ pub enum Plan {
     Follow { id: str, status: u64, wait_ns: i64, plain: bool }
     Json { status: u64, body: str }
     Text { body: str }
+    /// The same request belongs there.
+    Moved { to: str }
 }
 
 /// Decides what to do about a request. Whatever it changes is on disk before the answer goes out.

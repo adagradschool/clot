@@ -56,9 +56,14 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     b.push_byte(0)
     l.state.all[who].changed = false
     put_places(mut b, untried(l.state, who))
-    // Lanes that did something since the last flush. They may not touch the outside world yet.
+    // Lanes that did something since the last flush. They may not touch the outside world yet. Nor may a
+    // branch that did nothing so far: it may follow others that did, and only a worker knows which.
     let unsaved: Vec<Place> = Vec.new()
-    for lane in 0..l.state.all[who].lanes.len() { if l.state.all[who].lanes[lane].last > l.saved { unsaved.push(Place { lane, step: 0 }) } }
+    let any = false
+    for lane in l.state.all[who].lanes { if lane.last > l.saved { any = true } }
+    for lane in 0..l.state.all[who].lanes.len() {
+        if l.state.all[who].lanes[lane].last > l.saved || any && l.state.all[who].lanes[lane].history.len() == 0 { unsaved.push(Place { lane, step: 0 }) }
+    }
     put_places(mut b, unsaved)
     let w = l.state.all[who].clone()
     let key = if w.key is .Some(k) { l.state.keys[k].name.clone() } else { "" }

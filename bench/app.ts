@@ -46,5 +46,5 @@ const workflows: Record<string, Workflow> = {
   },
 };
 // Started by clot, or on its own like Restate's.
-if (process.env.ENGINE) void connect(workflows, process.env.ENGINE);
+if (process.env.ENGINE) void connect(workflows, process.env.ENGINE.split(","));
 else void serve(workflows);

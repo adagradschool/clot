@@ -4,7 +4,9 @@
 
 With FAR=N, two workers connect to the server, with N connections each. They're killed too, or told to stop.
 """
-import collections, json, os, random, signal, socket, subprocess, sys, tempfile, time
+import collections, os, random, signal, socket, subprocess, sys, tempfile, time
+
+from outcome import judge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLOT, CLIENT, WORKER = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -45,20 +47,6 @@ with tempfile.TemporaryDirectory() as d:
         if client.poll() != 0: sys.exit(f"the client {'failed' if client.poll() else 'hangs'}: {open(f'{d}/server').read()[-500:]}")
     finally:
         for x in [p, client, *helpers]: x.kill()
-    did = collections.Counter(open(f"{d}/effects").read().split("\n")[:-1])
-    lines = [json.loads(x) for x in open(f"{d}/out")]
-    wrong, unsure = [], 0
-    for n, sent, out, kept, again in lines:
-        unsure += sum(ok is None for _, ok in sent)
-        # What was acknowledged arrived once and in order. What wasn't may have.
-        left, fine = list(kept), True
-        for m, ok in sent:
-            if left and left[0] == m: left.pop(0)
-            elif ok: fine = False
-        if left or not fine or any(ok is False for _, ok in sent): wrong.append(f"{n}: sent {sent}, got {kept}")
-        if out != ("seven" if n % 10 == 7 else kept): wrong.append(f"{n}: ended with {out}, not {kept}")
-        if again: wrong.append(f"{n}: started twice")
-        if did[str(n)] > 1 or did[str(n)] + (did[f"{n} unsure"] > 0) == 0: wrong.append(f"{n}: did it {did[str(n)]} times")
-    if sorted(x[0] for x in lines) != list(range(COUNT)): wrong.append(f"{len(lines)} of {COUNT} finished")
-    print(f"{CLIENT} -> {WORKER}: {len(lines)} workflows in {took:.0f} s, {kills} kills{f", {ends[False]} workers killed and {ends[True]} stopped" if FAR else ""}, {unsure} signals and {sum(k.endswith('unsure') for k in did)} effects unsure:", "ok" if not wrong else f"{len(wrong)} WRONG {wrong[:4]}")
+    wrong, ended, unsure, maybe = judge(d, COUNT)
+    print(f"{CLIENT} -> {WORKER}: {ended} workflows in {took:.0f} s, {kills} kills{f", {ends[False]} workers killed and {ends[True]} stopped" if FAR else ""}, {unsure} signals and {maybe} effects unsure:", "ok" if not wrong else f"{len(wrong)} WRONG {wrong[:4]}")
     sys.exit(bool(wrong))

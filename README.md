@@ -39,7 +39,8 @@ A workflow runs again from the top whenever there's something to do, and past ef
 | `clot/crew.blood`, `clot/desk.blood` | Running workflows in other processes |
 | `clot/web.blood`, `clot/courier.blood` | HTTP calls, from the engine's side |
 | `courier/` | The process that makes them |
-| `replica/` | A protocol for keeping the log on several machines. Not connected yet |
+| `replica/` | Keeping the log on several machines |
+| `server/` | The HTTP API, workers that connect, and [clusters](#running-a-cluster) |
 
 ## Failing and trying again
 
@@ -237,7 +238,36 @@ console.log(await clot.result("order-1"));
 - **Starting is safe to repeat.** The same id with the same input is the same workflow. With something else, it's refused with a 409.
 - **Signals aren't.** Two are two. If the connection breaks while one is sent, the client raises `Unsure` rather than guess.
 - **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
-- **The engine is one thread on one machine.** Slow requests don't hold it up, but it can't use more than one core. Workers can be [anywhere](#workers-on-other-machines).
+- **The engine is one thread.** Slow requests don't hold it up, but it can't use more than one core. Workers can be [anywhere](#workers-on-other-machines).
+
+## Running a cluster
+
+With three machines, clot goes on when one of them dies, and nothing it acknowledged is lost with it. Start the same program on each:
+
+```sh
+export CLOT_SECRET=...        # 16 characters or more, the same on all of them
+export CLOT_TOKEN=...
+M=10.0.0.1:7900=http://10.0.0.1:7878,10.0.0.2:7900=http://10.0.0.2:7878,10.0.0.3:7900=http://10.0.0.3:7878
+./clot-server --log shop.log --listen 0.0.0.0:7878 --members $M --member 1 --first-time    # 2 and 3 on the others
+```
+
+`--members` has the address where the machines talk to each other, and the URL where clients and workers reach it. Workers and clients get all the URLs:
+
+```ts
+await connect(workflows, ["http://10.0.0.1:7878", "http://10.0.0.2:7878", "http://10.0.0.3:7878"], { token });
+const clot = new Client([...]);
+```
+
+- **One machine leads and does the work.** The others keep the log, and send whoever asks them on to the leader. `GET /health` says who that is.
+- **Nothing is answered before two of three have it on disk**, and before the leader has made sure that it still leads.
+- **When the leader dies, another one takes over**, [in under a second here](bench/README.md#when-the-leader-dies). It reads the log and carries on, like after a restart, so a long log makes that slower. Clients and workers find it by themselves.
+- **Without a majority everything stops**, and goes on when it's back. Five machines survive two failures, and seven survive three.
+- **`--first-time` is only for a machine that never was in the cluster.** Without it, a machine whose log is missing refuses to start. If it started with an empty one, it could forget what it had promised, and that can lose data. There's no way to replace a machine yet.
+- **A `never` step may still be happening when its workflow hears `Interrupted`.** On one machine, the program that did it is dead by then. In a cluster, the old leader's workers may only be cut off.
+- **What the machines tell each other isn't encrypted.** The secret keeps strangers out, but not from listening. Use a private network.
+- **It runs on addresses, not names**, and has only been tried with three processes on one computer. Try it with your own network before you trust it.
+
+[DISTRIBUTED.md](DISTRIBUTED.md) has what it promises and why it's built like this.
 
 ## Slow calls
 
@@ -291,6 +321,7 @@ python3 conformance/check.py clot-conformance same python       # or typescript,
 python3 conformance/check.py clot-conformance kill typescript   # the same, with `kill -9`
 python3 conformance/sdk_check.py python                         # mistakes in workflows, and speed
 python3 conformance/api_check.py ./clot-server bun python              # clients and workflows over HTTP, with `kill -9`
+python3 conformance/cluster_check.py ./clot-server typescript python 5000 60   # three machines: kills, freezes and cut links
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
 ```
 
@@ -307,9 +338,9 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Limits
 
-- The engine is one thread, on one machine. A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
+- The engine is one thread, also in a [cluster](#running-a-cluster): more machines make it safer, not faster. A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
 - All histories are in memory, and finished workflows are never forgotten.
-- The log only shrinks when it's opened.
+- The log only shrinks when it's opened, and in a cluster it never does.
 - Changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
 
@@ -320,4 +351,4 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 3. Workers that only have some of the workflows, and serverless ones that the engine calls
 4. Concurrency limits
 5. Listing and inspecting workflows
-6. Several machines: the [protocol](replica/README.md) is built and tested in simulation. Next are a real network, and connecting it to the engine. See [DISTRIBUTED.md](DISTRIBUTED.md)
+6. Clusters: replacing a machine, shrinking the log, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)

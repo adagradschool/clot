@@ -1,0 +1,155 @@
+/// The file on its own: whatever a crash leaves of the last writes, what was flushed is still there, and
+/// nothing comes back that was gone.
+namespace replica
+
+/// What may be found after a crash. The first is what's there if everything was written.
+/// `hidden` is what an earlier crash left behind: until a cut has been flushed, it can still turn up, but only
+/// past something that can't be read.
+struct Maybe { now: Option<Slot>, before: Vec<Option<Slot>> = Vec.new(), hidden: Vec<Option<Slot>> = Vec.new() }
+
+fn note(mut m: Maybe, s: Option<Slot>) { m.before.push(m.now.clone()); m.now = s.clone() }
+
+test "a crash takes nothing that was flushed, and brings nothing back" (seed: u64) {
+    let g = std.rand.seeded(seed)
+    let file = std.bytes.Bytes.new()
+    let next = 1u64
+    let slots: Vec<Maybe> = Vec.new()
+    let votes: Vec<(u64, u64)> = [(0u64, 0u64)].to_vec()
+    let marks: Vec<(u64, u64)> = [(0u64, 0u64)].to_vec()
+    for life in 0..6u64 {
+        let (disk, shelf) = read_file(file)
+        assert votes.contains((disk.term, disk.vote))
+        assert marks.contains((disk.mark.term, disk.mark.index))
+        for o in read_shelf(file.view_of()).again { do_op(mut file, o, 0, std.u64.MAX) }
+        // The one that was found is safe now, so the one before it mustn't come back. Those that never were can:
+        // one that was torn long ago can be completed by chance. Nobody was told about it, so that's fine.
+        votes[0] = (disk.term, disk.vote)
+        marks[0] = (disk.mark.term, disk.mark.index)
+        let gap = false
+        for i in 0..std.num.max(slots.len(), disk.slots.len()) {
+            assert i < slots.len()
+            let found: Option<Slot> = if i < disk.slots.len() { disk.slots[i].clone() } else { .None }
+            assert found == slots[i].now || slots[i].before.contains(found) || gap && slots[i].hidden.contains(found)
+            if found is .None { gap = true }
+        }
+        // As a node does: what comes after a gap goes away first.
+        let len = 0u64
+        while len < disk.slots.len() && disk.slots[len] is .Some(_) { len += 1 }
+        let old = std.mem.replace<Vec<Maybe>>(mut slots, Vec.new())
+        for i in 0..old.len() {
+            let m = Maybe { now: if i < disk.slots.len() { disk.slots[i].clone() } else { .None } }
+            for b in old[i].before { m.hidden.push(b.clone()) }
+            for b in old[i].hidden { m.hidden.push(b.clone()) }
+            m.hidden.push(old[i].now.clone())
+            slots.push(move m)
+        }
+        let voted = false
+        let marked = false
+        let ops: Vec<Op> = Vec.new()
+        let _ = arrange(mut shelf, .Cut { len }, mut ops, { _ => std.bytes.Bytes.new() })
+        for i in len..slots.len() { note(mut slots[i], .None) }
+        for _ in 0..g.below(40) {
+            let w: Write = match g.below(12) {
+                0 => .Vote { term: 1 + g.below(50), vote: g.below(4) }
+                1 => .Mark { at: Spot { term: g.below(50), index: g.below(50) } }
+                2 => .Cut { len: g.below(len + 1) }
+                3 => {
+                    // A flush: from here on, only what's there now may be found.
+                    for o in ops { do_op(mut file, o, 0, std.u64.MAX) }
+                    ops = Vec.new()
+                    for i in 0..slots.len() { slots[i].before = Vec.new(); slots[i].hidden = Vec.new() }
+                    // The first is the one that's safe.
+                    if voted { votes = [votes[votes.len() - 1]].to_vec() }
+                    if marked { marks = [marks[marks.len() - 1]].to_vec() }
+                    voted = false
+                    marked = false
+                    next_batch(mut shelf)
+                    continue
+                }
+                _ => { next += 1; .Put { index: len + 1, slot: Slot { term: 1 + g.below(9), prev_term: g.below(9), flushed: g.below(9), data: next, size: g.below(99) } } }
+            }
+            match w {
+                .Vote { term, vote } => { votes.push((term, vote)); voted = true }
+                .Mark { at } => { marks.push((at.term, at.index)); marked = true }
+                .Cut { len: to } => { for i in to..slots.len() { note(mut slots[i], .None) }; len = to }
+                .Put { index, slot } => {
+                    if slots.len() < index { slots.push(Maybe { now: .None }) }
+                    note(mut slots[index - 1], .Some(slot.clone()))
+                    // Half of it may be there.
+                    note(mut slots[index - 1], .None)
+                    note(mut slots[index - 1], .Some(slot.clone()))
+                    len = index
+                }
+            }
+            let what = if w is .Put { slot, .. } { text_of(slot) } else { std.bytes.Bytes.new() }
+            let _ = arrange(mut shelf, w, mut ops, { _ => what.clone() })
+        }
+        // Each write since the last flush got there whole, or not at all, or in part.
+        let mood = g.below(4)
+        for o in ops {
+            match if mood < 2 { mood } else { g.below(3) } {
+                0 => ()
+                1 => do_op(mut file, o, 0, std.u64.MAX)
+                _ => { let from = if g.below(2) == 0 { 0 } else { g.below(60) }; do_op(mut file, o, from, if g.below(3) == 0 { std.u64.MAX } else { g.below(120) }) }
+            }
+        }
+        let _ = life
+    }
+}
+
+fn put_all(mut file: std.bytes.Bytes, mut shelf: Shelf, from: u64, term: u64, size: u64) {
+    let ops: Vec<Op> = Vec.new()
+    for index in from..6u64 {
+        let slot = Slot { term, prev_term: term, flushed: 0, data: index * 10 + term, size }
+        let _ = arrange(mut shelf, .Put { index, slot }, mut ops, { _ => text_of(slot) })
+    }
+    for o in ops { do_op(mut file, o, 0, std.u64.MAX) }
+}
+
+fn terms(d: Disk) -> Vec<u64> { let t: Vec<u64> = Vec.new(); for s in d.slots { t.push(if s is .Some(x) { x.term } else { 0 }) }; t }
+
+test "what's behind a damaged entry is still found, until it's replaced" {
+    let file = std.bytes.Bytes.new()
+    let (_, first) = read_file(file)
+    put_all(mut file, mut first, 1, 1, 40)
+    let hit = first.ends[1] - 3
+    file.set(hit, file.view_of()[hit] ^ 1)
+    let (disk, shelf) = read_file(file)
+    assert terms(disk) == [1, 0, 1, 1, 1]
+    // Someone else has other ones, of another length.
+    put_all(mut file, mut shelf, 2, 2, 75)
+    assert terms(read_file(file).0) == [1, 2, 2, 2, 2]
+}
+
+test "the newest notes are written again as they are" {
+    let file = std.bytes.Bytes.new()
+    let (_, shelf) = read_file(file)
+    let ops: Vec<Op> = Vec.new()
+    let _ = arrange(mut shelf, .Vote { term: 3, vote: 2 }, mut ops, { _ => std.bytes.Bytes.new() })
+    let _ = arrange(mut shelf, .Mark { at: Spot { term: 3, index: 9 } }, mut ops, { _ => std.bytes.Bytes.new() })
+    for o in ops { do_op(mut file, o, 0, std.u64.MAX) }
+    // Their flush failed, so they may be in memory only. Another flush alone wouldn't help.
+    let found = read_shelf(file.view_of())
+    let disk = std.bytes.Bytes.new()
+    for o in found.again { do_op(mut disk, o, 0, std.u64.MAX) }
+    let (d, _) = read_file(disk)
+    assert d.term == 3 && d.vote == 2 && d.mark == Spot { term: 3, index: 9 }
+}
+
+test "an entry with an impossible number is no entry" {
+    let file = std.bytes.Bytes.new()
+    let (_, shelf) = read_file(file)
+    put_all(mut file, mut shelf, 1, 1, 40)
+    let good = file.len()
+    let ops: Vec<Op> = Vec.new()
+    let slot = Slot { term: 1, prev_term: 1, flushed: 0, data: 0, size: 0 }
+    let _ = arrange(mut shelf, .Put { index: 6, slot }, mut ops, { _ => std.bytes.Bytes.new() })
+    for o in ops { do_op(mut file, o, 0, std.u64.MAX) }
+    let forged = std.bytes.Bytes.new()
+    for n in [1u64 << 60, 1, 1, 0] { forged.push_u64_le(n) }
+    for i in 0..32u64 { file.set(good + 12 + i, forged.view_of()[i]) }
+    let sum = std.bytes.Bytes.new()
+    sum.push_u32_le(std.hash.crc32c(file.view_of()[good + 12..file.len()]))
+    for i in 0..4u64 { file.set(good + 8 + i, sum.view_of()[i]) }
+    assert terms(read_file(file).0) == [1, 1, 1, 1, 1]
+}

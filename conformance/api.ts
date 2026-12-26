@@ -60,9 +60,9 @@ const workflows: Record<string, Workflow> = {
     big: (_, two) => two.repeat(150000),
 };
 if (process.argv[2] === "worker") void serve(workflows);
-else if (process.argv[2] === "far") void connect(workflows, process.argv[3], { atOnce: Number(process.argv[4]) });
+else if (process.argv[2] === "far") void connect(workflows, process.argv[3].split(","), { atOnce: Number(process.argv[4]) });
 else {
-  const c = new Client(process.argv[3]);
+  const c = new Client(process.argv[3].split(","));
   let next = 0;
   const count = Number(process.argv[4]);
   for (let i = 0; i < 16; i++) (async () => { while (next < count) await one(c, next++); })();

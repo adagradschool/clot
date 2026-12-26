@@ -105,7 +105,7 @@ test "a cancelled workflow is told at its next wait, whatever it waits for, and 
             provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1) } {
                 for part in 0..3u64 {
                     // A new process each time, with a log that was rewritten.
-                    provide { FileLog("/clot.log", Options { compact_over: 0 }) } {
+                    provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }) } {
                         if part == 0 { let _ = start("w", "undoing", op)? }
                         if part == 1 { assert cancel("w")? && cancel("w")? }
                         if apart { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { idle_apart()? } }
@@ -118,7 +118,7 @@ test "a cancelled workflow is told at its next wait, whatever it waits for, and 
                         }
                     }
                 }
-                provide { FileLog("/clot.log", Options {}) } {
+                provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } {
                     match op {
                         "side by side" => assert status("w")? == .Some(Status.Done { result: "true true" })
                         "race" => assert status("w")? == .Some(Status.Done { result: "0 true" })
@@ -132,7 +132,7 @@ test "a cancelled workflow is told at its next wait, whatever it waits for, and 
 }
 
 test "being told is for those that would wait, and what only a loser was told counts for nothing" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
         let _ = start("w", "contests", "a loser knows")?
         let _ = start("x", "contests", "last attempt")?
         run_until_idle()?
@@ -144,7 +144,7 @@ test "being told is for those that would wait, and what only a loser was told co
 }
 
 test "killing ends a workflow and the child it waits for at once, and frees their keys" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
         let _ = start("w", "undoing", "child")?
         run_until_idle()?
         let _ = start_with_key("next", "desk", "lasts", "0")?
@@ -171,7 +171,7 @@ layer KillsItself: Workflows needs { Store, Timers, Journal } { fn run(_kind: st
 test "a workflow that's killed in the middle of its run stays that way" {
     provide { std.sys.MemFs, TestTime } {
         for _ in 0..2u64 {
-            provide { FileLog("/clot.log", Options {}), DurableTimers, KillsItself } {
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableTimers, KillsItself } {
                 for id in ["last thing", "not the last"] { let _ = start(id, "", id)? }
                 run_until_idle()?
                 for id in ["last thing", "not the last"] { assert failure_of(id)? == KILLED }
@@ -181,7 +181,7 @@ test "a workflow that's killed in the middle of its run stays that way" {
 }
 
 test "a stuck workflow can be killed, and its answer comes too late if a worker has it" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
         // The second does nothing but end.
         for (id, kind) in [("w", "lasts"), ("v", "?")] {
             let _ = start(id, kind, "0")?
@@ -207,7 +207,7 @@ test "a stuck workflow can be killed, and its answer comes too late if a worker 
 
 test "one that starts later gets in line for its key when it's due, also after a restart" {
     provide { std.sys.MemFs, TestTime, FakeWorld } {
-        provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
             assert start_after(hours(2), "later", "k", "lasts", "1")?
             assert !start_after(hours(9), "later", "k", "lasts", "1")?
             assert start_after(hours(3), "never", "k", "lasts", "1")?
@@ -223,7 +223,7 @@ test "one that starts later gets in line for its key when it's due, also after a
             assert failure_of("never")? == CANCELLED
         }
         for t in [5i64, 6, 7] {
-            provide { FileLog("/clot.log", Options { compact_over: 0 }), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+            provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
                 run_until_idle()?
                 Calendar.set(t * HOUR)
                 run_until_idle()?
@@ -242,7 +242,7 @@ test "races" {
         ] {
             provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1) } {
                 for hour in 0..14u64 {
-                    provide { FileLog("/clot.log", Options { compact_over: if hour % 2 == 0 { 0 } else { 1048576 } }) } {
+                    provide { FileLog("/clot.log", Options { compact_over: if hour % 2 == 0 { 0 } else { 1048576 } }), Ledger(Options { compact_over: if hour % 2 == 0 { 0 } else { 1048576 } }) } {
                         if hour == 0 { let _ = start("w", "contests", how)? }
                         if hour == 2 { let _ = signal("w", "go", "now")? }
                         if hour == 3 { let _ = signal("w", "sig1", "b")? }
@@ -255,7 +255,7 @@ test "races" {
                         Calendar.pass(HOUR)
                     }
                 }
-                provide { FileLog("/clot.log", Options {}) } {
+                provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } {
                     if status("w")? != .Some(Status.Done { result: ends.clone() }) { let _ = dbg("$how apart=$apart: ${status("w")?}") }
                     assert status("w")? == .Some(Status.Done { result: ends.clone() })
                 }
@@ -265,7 +265,7 @@ test "races" {
 }
 
 test "a race that's cancelled ends at once, and the workflow isn't told twice" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
         let _ = start("w", "contests", "sleeps")?
         run_until_idle()?
         assert cancel("w")?
@@ -279,7 +279,7 @@ test "a race that's cancelled ends at once, and the workflow isn't told twice" {
 }
 
 test "a cancelled workflow still learns how its call went, and it isn't tried again" {
-    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", Options {}), DurableWeb, DurableTimers, Caller } {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, Caller } {
         let _ = start("w", "", "")?
         run_until_idle()?
         let calls = Store.take_calls(9)?

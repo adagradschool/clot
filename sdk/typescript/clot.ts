@@ -987,6 +987,27 @@ const PROTOCOL = "clot-worker-1";
 const HERE = Buffer.alloc(4);
 const GOODBYE = Buffer.alloc(4, 255);
 
+/** Where the engine is. Any machine of a cluster says which one leads. */
+class Where {
+  all: string[];
+  at: string;
+  constructor(urls: string | string[]) {
+    this.all = [urls].flat().map(u => new URL(u).href.replace(/\/+$/, ""));
+    for (const u of this.all) if (!/^https?:/.test(u)) throw new TypeError(`${u} isn't the address of an engine`);
+    if (!this.all.length) throw new TypeError("there's no address");
+    this.at = this.all[0];
+  }
+  next() {
+    this.at = this.all[(this.all.indexOf(this.at) + 1) % this.all.length];
+  }
+  /** After an answer that says to go to `to` for `target`. The token goes along, so never to an unsafe place. */
+  follow(to: string | null | undefined, target: string): boolean {
+    if (!to?.endsWith(target) || !/^https?:/.test(to) || (this.at.startsWith("https:") && !to.startsWith("https:"))) return false;
+    this.at = to.slice(0, to.length - target.length);
+    return true;
+  }
+}
+
 export type ConnectOptions = {
   /** What the engine has as `CLOT_TOKEN`. */
   token?: string;
@@ -997,11 +1018,10 @@ export type ConnectOptions = {
 
 /** Runs workflows for an engine somewhere else, until this program is told to stop.
  *
- * It connects again whenever the connection breaks. It only throws if the engine says no. On SIGTERM and
+ * For a cluster, give the addresses of all its machines. It connects again whenever the connection breaks. It only throws if the engine says no. On SIGTERM and
  * SIGINT it finishes the steps it's on, and then exits. */
-export async function connect(workflows: Record<string, Workflow>, url = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
-  const at = new URL(url);
-  if (at.protocol !== "http:" && at.protocol !== "https:") throw new TypeError(`${url} isn't the address of an engine`);
+export async function connect(workflows: Record<string, Workflow>, url: string | string[] = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
+  new Where(url);
   const life: Life = { leaving: false, watched: false, wake: new Set() };
   const leave = () => {
     life.leaving = true;
@@ -1010,7 +1030,7 @@ export async function connect(workflows: Record<string, Workflow>, url = "http:/
   process.once("SIGTERM", leave).once("SIGINT", leave);
   const token = options.token ?? process.env.CLOT_TOKEN ?? "";
   try {
-    await Promise.all(Array.from({ length: options.atOnce ?? 1 }, () => stay(at, token, workflows, life)));
+    await Promise.all(Array.from({ length: options.atOnce ?? 1 }, () => stay(new Where(url), token, workflows, life)));
   } catch (e) {
     leave();
     throw e;
@@ -1021,19 +1041,26 @@ export async function connect(workflows: Record<string, Workflow>, url = "http:/
 type Life = { leaving: boolean; watched: boolean; wake: Set<() => void> };
 
 /** Keeps one connection. */
-async function stay(at: URL, token: string, workflows: Record<string, Workflow>, life: Life) {
+async function stay(where: Where, token: string, workflows: Record<string, Workflow>, life: Life) {
   let pause = 100;
   while (!life.leaving) {
     const began = Date.now();
+    const at = new URL(where.at);
     try {
-      await visit(at, token, workflows, life);
+      const to = await visit(at, token, workflows, life);
+      // Unless it's sent back and forth, it can go there at once.
+      if (to && where.follow(to, "/worker") && pause < 400) {
+        pause *= 2;
+        continue;
+      }
     } catch (e) {
       if (e instanceof Refused) throw e;
       if (life.leaving) return;
       console.error(`clot: ${at.host}: ${(e as Error).message}. Connecting again`);
+      where.next();
     }
     // They shouldn't all come back at the same moment.
-    pause = Date.now() - began > 10000 ? 100 : Math.min(pause * 2, 5000);
+    pause = Date.now() - began > 10000 ? 100 : Math.min(pause * 2, where.all.length > 1 ? 1000 : 5000);
     await new Promise<void>(done => {
       const over = () => (clearTimeout(timer), life.wake.delete(over), done());
       const timer = setTimeout(over, pause * (0.5 + Math.random() / 2));
@@ -1042,8 +1069,8 @@ async function stay(at: URL, token: string, workflows: Record<string, Workflow>,
   }
 }
 
-/** One connection, from beginning to end. */
-function visit(at: URL, token: string, workflows: Record<string, Workflow>, life: Life): Promise<void> {
+/** One connection, from beginning to end. Gives where to go instead, if it's told to. */
+function visit(at: URL, token: string, workflows: Record<string, Workflow>, life: Life): Promise<string | undefined> {
   return new Promise((done, broken) => {
     const secure = at.protocol === "https:";
     const host = at.hostname.replace(/^\[|\]$/g, "");
@@ -1053,14 +1080,14 @@ function visit(at: URL, token: string, workflows: Record<string, Workflow>, life
     const line = new Line();
     let have: Buffer = Buffer.alloc(0);
     let [open, busy, left, heard] = [false, false, false, Date.now()];
-    const end = (why?: Error) => {
+    const end = (why?: Error, to?: string) => {
       clearInterval(beat);
       life.wake.delete(leave);
       socket.destroy();
       // Whatever it's still doing can't tell anyone any more.
       for (const d of [line.now, ...line.desks.values()]) if (d) d.run++;
       if (why) broken(why);
-      else done();
+      else done(to);
     };
     const leave = () => {
       if (busy || left) return;
@@ -1103,6 +1130,7 @@ function visit(at: URL, token: string, workflows: Record<string, Workflow>, life
       const status = Number(first.split(" ")[1]);
       if (status !== 101) {
         const why = have.toString("utf8", stop + 4);
+        if (status === 307) return end(undefined, headers.find(h => /^location:/i.test(h))?.slice(9).trim());
         // A proxy says these while the engine is away.
         return end(status >= 500 ? new Error(first) : new Refused(status, why || first));
       }
@@ -1194,14 +1222,16 @@ export interface ClientOptions {
  *     await clot.start("order-1", "order", "a book");
  *     await clot.signal("order-1", "approval", "yes");
  *     console.log(await clot.result("order-1"));
+ *
+ * For a cluster, give the addresses of all its machines.
  */
 export class Client {
-  #url: string;
+  #where: Where;
   #headers: Record<string, string>;
   #patience: number;
 
-  constructor(url = "http://127.0.0.1:7878", { token, patience = 30_000 }: ClientOptions = {}) {
-    this.#url = new URL(url).href.replace(/\/+$/, "");
+  constructor(url: string | string[] = "http://127.0.0.1:7878", { token, patience = 30_000 }: ClientOptions = {}) {
+    this.#where = new Where(url);
     this.#headers = { "content-type": "text/plain; charset=utf-8", ...(token ? { authorization: `Bearer ${token}` } : {}) };
     this.#patience = patience;
   }
@@ -1268,16 +1298,33 @@ export class Client {
 
   async #call(method: string, path: string[], query: Record<string, string>, body?: string, ...fine: number[]): Promise<{ status: number; text: string }> {
     const asked = new URLSearchParams(query).toString();
-    const url = `${this.#url}/${path.map(encodeURIComponent).join("/")}${asked && `?${asked}`}`;
+    const target = `/${path.map(encodeURIComponent).join("/")}${asked && `?${asked}`}`;
+    const where = this.#where;
     // A signal can't be repeated, so it doesn't risk a connection that the server may have closed.
     const once = method === "POST" && path.length === 4;
     const end = performance.now() + this.#patience;
+    let sentOn = 0;
     for (let pause = 50; ; pause = Math.min(pause * 2, 1000)) {
       let status: number, text: string;
+      // Another call may move it meanwhile.
+      const at = where.at;
       try {
-        const r = await fetch(url, { method, body, headers: this.#headers, keepalive: false, signal: AbortSignal.timeout(75_000) });
+        const patience = 15_000 + 1000 * Number(query.wait ?? 0);
+        const r = await fetch(at + target, { method, body, headers: this.#headers, keepalive: false, redirect: "manual", signal: AbortSignal.timeout(patience) });
         [status, text] = [r.status, await r.text()];
+        if (status === 307 && performance.now() < end) {
+          if (where.at === at && !where.follow(r.headers.get("location"), target)) throw new Refused(status, "it points to nowhere");
+          if (sentOn++ % 3 === 2) await new Promise(done => setTimeout(done, pause));
+          continue;
+        }
+        if (status === 503 && JSON.parse(text).again && performance.now() < end) {
+          if (where.at === at) where.next();
+          await new Promise(done => setTimeout(done, pause));
+          continue;
+        }
       } catch (e) {
+        if (e instanceof Refused) throw e;
+        if (where.at === at) where.next();
         const code = `${(e as { code?: string }).code} ${((e as Error).cause as { code?: string } | undefined)?.code}`;
         const sent = !/ECONNREFUSED|ConnectionRefused|ENOTFOUND/.test(code);
         if (once && sent) throw new Unsure(String((e as Error).cause ?? e));

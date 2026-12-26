@@ -13,14 +13,20 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --workers N          how many copies of COMMAND to run (4)
     --limit SECONDS      how long a workflow may run without waiting (10)
     --memory MB          how much memory a copy may use (512)
+    --member N           which machine of a cluster this is, from 1
+    --members LIST       all of them, the same everywhere: PEER=URL,PEER=URL,...
+                         PEER is where the others reach it, like 10.0.0.1:7979, and URL is
+                         where clients and workers do, like http://10.0.0.1:7878
+    --first-time         start without a log. Only for a machine that's new to the cluster
     --allow-http         let `fetch` use http://, which isn't secret
     --allow-private      let `fetch` reach addresses inside your network
 
-If CLOT_TOKEN is set, clients have to send it. Listening on anything but this machine needs that."
+If CLOT_TOKEN is set, clients have to send it. Listening on anything but this machine needs that.
+The machines of a cluster need the same CLOT_SECRET. What they tell each other isn't encrypted."
 
 pub struct Usage { pub why: str }
 
-struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, allow_http: bool, allow_private: bool, command: Vec<str> }
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? 0
@@ -29,7 +35,7 @@ fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
 }
 
 fn understand(args: Vec<str>) -> Given fails { Usage } {
-    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, allow_http: false, allow_private: false, command: Vec.new() }
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, command: Vec.new() }
     let i = 0u64
     while i < args.len() {
         let name = args[i].clone()
@@ -37,11 +43,12 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
         match name {
             "--allow-http" => { g.allow_http = true; continue }
             "--allow-private" => { g.allow_private = true; continue }
+            "--first-time" => { g.first_time = true; continue }
             "--" => {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--member" | "--members" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -51,12 +58,30 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--log" => g.log = value
             "--listen" => g.address = std.sys.SocketAddr.parse(value.replace("localhost", "127.0.0.1")) ?? fail Usage { why: "$value isn't an address like 127.0.0.1:7878" }
             "--workers" => g.workers = count(name, value, 1024)?
+            "--member" => g.member = count(name, value, 7)?
+            "--members" => g.members = everyone(value)?
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
         }
     }
+    if g.members.len() > 0 && (g.member == 0 || g.member > g.members.len()) { fail Usage { why: "--member has to say which of the ${g.members.len()} members this is" } }
+    if g.members.len() == 0 && (g.member != 0 || g.first_time) { fail Usage { why: "a cluster needs --members" } }
     if g.command.len() == 0 { g.workers = 0 }
     g
+}
+
+fn everyone(list: str) -> Vec<replica.Member> fails { Usage } {
+    let out: Vec<replica.Member> = Vec.new()
+    for one in list.split(",") {
+        let equals = try { std.text.find(one, "=")? } catch { _ => fail Usage { why: "$one isn't like 10.0.0.1:7979=http://10.0.0.1:7878" } }
+        let peer: str = one[0..equals].clone()
+        let url: str = one[equals + 1..one.len()].clone()
+        let address = std.sys.SocketAddr.parse(peer.replace("localhost", "127.0.0.1")) ?? fail Usage { why: "$peer isn't an address like 10.0.0.1:7979" }
+        if !url.starts_with("http://") && !url.starts_with("https://") || url.ends_with("/") { fail Usage { why: "$url isn't like http://10.0.0.1:7878" } }
+        out.push(replica.Member { address, url })
+    }
+    if out.len() % 2 == 0 || out.len() > 7 { fail Usage { why: "a cluster has 3, 5 or 7 machines. An even number survives no more failures than one less" } }
+    out
 }
 
 /// The workers have the workflows.
@@ -64,7 +89,7 @@ layer NoWorkflows: clot.Workflows { fn run(kind: str, _input: str) -> str fails 
 
 fn is_here(a: std.sys.SocketAddr) -> bool { let s = "${a.ip()}"; s.starts_with("127.") || s == "::1" }
 
-fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { Usage, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Usage, replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let token = std.sys.Env.var("CLOT_TOKEN") ?? ""
     if token == "" && !is_here(g.address) { fail Usage { why: "set CLOT_TOKEN to listen on ${g.address.ip()}, or anyone who reaches it could start workflows" } }
     let courier: Vec<str> = [std.sys.Fs.resolve("/proc/self/exe")?, "courier"]
@@ -75,7 +100,16 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
         crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }
     }
-    provide { clot.WallClock, clot.FileLog(g.log, clot.Options { report: true }), Api, NoWorkflows } { serve(options)? }
+    if g.members.len() > 0 {
+        let secret = std.sys.Env.var("CLOT_SECRET") ?? ""
+        if secret.len() < 16 { fail Usage { why: "a cluster needs a CLOT_SECRET of at least 16 characters, the same on every machine" } }
+        let member = replica.KeeperOptions { file: g.log.clone(), me: g.member, members: g.members.clone(), secret, first_time: g.first_time }
+        join_cluster(member, options)?
+        return
+    }
+    let door = open_door(g.address)?
+    defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
+    provide { clot.WallClock, clot.FileLog(g.log, clot.Options { report: true }), clot.Ledger(clot.Options { report: true }), Api, NoWorkflows } { serve(options, door)? }
 }
 
 pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Usage, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
@@ -88,15 +122,21 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(rules)? }
         return
     }
-    let why = try { start(understand(args)?)?; "it ended" } catch {
+    let why = try { let g = understand(args)?; provide { std.tasks.PoolTasks } { start(g)? }; "it ended" } catch {
         Usage { why } => why
-        clot.LogError.InUse => "another clot has this log open"
-        clot.LogError.Damaged { at } => "the log is damaged at byte $at. Something changed it, or the disk lost part of it"
-        clot.LogError.Broken => "an earlier write to the log failed. Start again to see what's there"
-        clot.LogError.Io { error } => "can't use the log: $error"
-        clot.WorkersWontStart {} => "the program with the workflows keeps ending before it's ready"
-        clot.CourierWontStart {} => "the process that makes calls won't start"
-        std.sys.IoError { kind, path } => if path == "" { "$kind" } else { "$path: $kind" }
+        clot.LogError.InUse => why_log(.InUse)
+        clot.LogError.Damaged { at } => why_log(.Damaged { at })
+        clot.LogError.Broken => why_log(.Broken)
+        clot.LogError.Io { error } => why_log(.Io { error: error.clone() })
+        clot.LogError.Replaced => why_log(.Replaced)
+        replica.KeeperError.Io { error } => why_keeper(.Io { error: error.clone() })
+        replica.KeeperError.NoFile => why_keeper(.NoFile)
+        replica.KeeperError.InUse => why_keeper(.InUse)
+        replica.KeeperError.DiskFailed { error } => why_keeper(.DiskFailed { error: error.clone() })
+        replica.KeeperError.Broken { why: what } => why_keeper(.Broken { why: what.clone() })
+        clot.WorkersWontStart {} => NO_WORKERS
+        clot.CourierWontStart {} => NO_COURIER
+        std.sys.IoError { kind, path } => why_io(kind, path)
     }
     std.sys.Stdio.write_err_bytes("clot: $why\n")?
     std.sys.Process.exit(1)

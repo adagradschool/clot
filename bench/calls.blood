@@ -35,7 +35,7 @@ fn calls(url: str, count: u64, kind: str, most: u64, workers: u64) needs { std.s
     let command: Vec<str> = Vec.new()
     command.push(std.sys.Fs.resolve("/proc/self/exe") ?? "clot-bench")
     command.push("courier")
-    provide { clot.WallClock, clot.FileLog("calls.log", clot.Options {}), clot.DurableWeb, Calls(url) } {
+    provide { clot.WallClock, clot.FileLog("calls.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.DurableWeb, Calls(url) } {
         for id in ids { let _ = clot.Store.start(id, "", kind, id) }
         clot.Store.save()?
         let c = clot.call_courier(clot.CourierOptions { command, most })?

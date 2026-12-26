@@ -28,7 +28,7 @@ fn told(r: Response) -> str {
 fn got(body: str) -> str { write_response(.Got { status: 200, body: body.clone() }) }
 
 test "a workflow gets the answer to its own call, in whatever order they come" {
-    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
         let _ = start("a", "two", "a")?
         let _ = start("b", "once", "b")?
         run_until_idle()?
@@ -46,7 +46,7 @@ test "a workflow gets the answer to its own call, in whatever order they come" {
 }
 
 test "handing over calls first saves the history behind them" {
-    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
         for job in ["once", "often"] { let _ = start(job, job, "x")? }
         for job in Store.take_ready(10) {
             Store.enter(job.who)
@@ -55,7 +55,7 @@ test "handing over calls first saves the history behind them" {
         assert Store.take_calls(10)?.len() == 2
     }
     // Both are known to have begun: the one that can be repeated is, and the other is in doubt.
-    provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+    provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
         run_until_idle()?
         assert status("once")? == .Some(.Done { result: "in doubt" })
         let again = Store.take_calls(10)?
@@ -65,13 +65,13 @@ test "handing over calls first saves the history behind them" {
 
 test "after a crash, only calls that were handed over are in doubt" {
     provide { std.sys.MemFs, TestTime } {
-        provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
             for i in 0..10u64 { let _ = start("o$i", "once", "x")? }
             run_until_idle()?
             assert Store.take_calls(3)?.len() == 3
             assert Store.calls_waiting() == 7
         }
-        provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
             run_until_idle()?
             let calls = Store.take_calls(100)?
             assert calls.len() == 7
@@ -88,12 +88,12 @@ test "after a crash, only calls that were handed over are in doubt" {
 test "a call that was sent before a crash is made again, with the same key, and can't claim it wasn't sent" {
     provide { std.sys.MemFs, TestTime } {
         let key = ""
-        provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
             let _ = start("o", "often", "x")?
             run_until_idle()?
             key = Store.take_calls(1)?[0].key.clone()
         }
-        provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
             run_until_idle()?
             let calls = Store.take_calls(1)?
             assert calls[0].key == key
@@ -105,7 +105,7 @@ test "a call that was sent before a crash is made again, with the same key, and 
 }
 
 test "a call that keeps ending the courier isn't made for ever" {
-    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
         let _ = start("o", "often", "x")?
         run_until_idle()?
         for _ in 0..3u64 { Store.call_lost(Store.take_calls(1)?[0], true); run_until_idle()? }
@@ -115,7 +115,7 @@ test "a call that keeps ending the courier isn't made for ever" {
 }
 
 test "a call the courier never began goes first, and isn't in doubt" {
-    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
         for i in 0..3u64 { let _ = start("o$i", "once", "$i")? }
         run_until_idle()?
         let first = Store.take_calls(1)?
@@ -125,7 +125,7 @@ test "a call the courier never began goes first, and isn't in doubt" {
 }
 
 test "an answer that comes twice, or makes no sense, does no harm" {
-    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
         let _ = start("o", "once", "x")?
         run_until_idle()?
         let c = Store.take_calls(1)?
@@ -145,7 +145,7 @@ test "a request comes out of the log as it went in" {
 }
 
 test "a busy server is asked again, later each time, and the last answer counts" {
-    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
         let _ = start("o", "patient", "x")?
         run_until_idle()?
         let last = Now.ns()
@@ -169,7 +169,7 @@ test "a busy server is asked again, later each time, and the last answer counts"
 }
 
 test "a call that wasn't sent is tried again even if it mustn't be repeated, but one that's in doubt isn't" {
-    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
         let _ = start("o", "patient once", "x")?
         for answer in [Response.NotSent { reason: "refused" }, Response.Unsure { reason: "broke off" }] {
             run_until_idle()?
@@ -185,7 +185,7 @@ test "a call that wasn't sent is tried again even if it mustn't be repeated, but
 test "'not sent' takes every attempt into account, also across a restart" {
     provide { std.sys.MemFs, TestTime } {
         for (n, answer) in [(0u64, Response.Unsure { reason: "broke off" }), (1u64, Response.NotSent { reason: "refused" }), (2u64, Response.NotSent { reason: "refused" })] {
-            provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableWeb, Mailer } {
                 let _ = start("o", "patient", "x")?
                 run_until_idle()?
                 if next_wake() is .Some(at) { Calendar.set(at) }

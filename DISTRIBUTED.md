@@ -1,7 +1,8 @@
-# Clot on several machines: a design
+# Clot on several machines
 
-The protocol is built and tested in simulation, in [replica/](replica/README.md). It isn't connected to
-the engine, and there's no real network yet. Clot still runs on one machine.
+It works: [how to run one](README.md#running-a-cluster). This is what it has to promise, why it's built the way
+it is, and what's missing. The protocol is in [replica/](replica/README.md), and `server/cluster.blood` connects it
+to the engine.
 
 ## What "reliable" has to mean
 
@@ -9,15 +10,15 @@ With 3 machines in 3 zones:
 
 | | Promise | Checked by |
 |---|---|---|
-| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation |
+| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation. Real processes are killed, but keep their disk |
 | 2 | Anything acknowledged survives all machines losing power at once | simulation |
-| 3 | A recorded step never runs again, and its answer never changes | simulation |
+| 3 | A recorded step never runs again, and its answer never changes | real processes |
 | 4 | Two machines never both get to decide what happened | simulation, and a model of the protocol |
-| 5 | An answer to "how is my workflow doing?" is never older than one already given | simulation, history checker |
+| 5 | An answer to "how is my workflow doing?" is never older than one already given | simulation |
 | 6 | One damaged disk loses nothing and is repaired from the others. Damage that can't be repaired stops the machine and says so | simulation |
 | 7 | With any two machines able to talk, work goes on, whatever the third can or can't reach | simulation |
-| 8 | After losing a zone at half load: no failed requests, and new work accepted within 15 s | Restate's F2 test |
-| 9 | Overload ends when the load does | Restate's S3 test |
+| 8 | After losing a zone at half load: no failed requests, and new work accepted within 15 s | Restate's F2 test, not run yet |
+| 9 | Overload ends when the load does | Restate's S3 test, not run yet |
 
 For 8, Restate's published result is no failures in 3.5 million requests, and up to 13 to 16 s before
 new work was accepted again. That's the bar.
@@ -84,12 +85,29 @@ numbered and in order, as Raft needs. On top of the basic protocol:
 
 **The protocol does no I/O.** It's a function from a message, a finished flush or a tick to messages
 to send and frames to write. The simulator then owns all of the network, the clocks and the disks.
-Blood's simulated network can cut links in one direction. Its simulated disk seems to be one per
-test, so losing power on one machine alone probably needs a small disk model of our own.
+Half of the simulations keep the machines' disks as real bytes, in the format of the real file.
 
 **Partitions come after replication.** Each workflow belongs to one, by a hash of its key or id. A
 message between partitions is kept in the sender's log until the receiver's log has it, and the
 receiver drops repeats by number.
+
+## One machine
+
+Each machine runs one program with three threads:
+
+| Thread | Does |
+|---|---|
+| the engine | HTTP, workers and workflows. Only on the leader. On the others it sends everyone there |
+| the keeper | the protocol, and the connections to the other machines |
+| the writer | writes and flushes, so that a slow disk doesn't keep the keeper from answering |
+
+The engine doesn't know that there are other machines. It saves a round by handing it to a `Paper`, which is either a
+file or the keeper. The keeper answers when most of the machines have flushed it. If it answers that this
+machine has been replaced, the engine is thrown away, and with it everything it had only in memory.
+
+**Reads need it too.** A leader that was replaced without noticing would give old answers. So before a round's
+answers go out, the keeper makes sure that most of the machines still follow this one. If the round
+saved something, that already proves it.
 
 ## Order of work
 
@@ -98,11 +116,13 @@ receiver drops repeats by number.
 2. ~~The protocol, in that simulation, with planted bugs to test the tests~~ Done
 3. ~~A TLA+ model~~ Done. Checking the real code's traces against it isn't.
 4. ~~Damaged disks, slow disks and partly broken networks~~ Done, but a slow leader doesn't hand over yet
-5. A real network, then real `kill -9` and cut links on 3 processes
+5. ~~A real network, then real `kill -9` and cut links on 3 processes~~ Done, on one computer. The engine on top of the
+   simulated cluster isn't
 6. Fencing numbers for effects
-7. Partitions and messages between them
-8. Adding and replacing machines
-9. Restate's F2 and S3 tests
+7. Shrinking the log: a new machine, or one that was away for long, then needs a snapshot
+8. Partitions and messages between them
+9. Adding and replacing machines
+10. Restate's F2 and S3 tests
 
 ## Telling damage from a write that was cut off
 
@@ -123,5 +143,5 @@ starts before the promise is on disk.
 ## Not settled
 
 - **What two zones' distance costs.** Each round adds a trip to another zone. Not measured.
-- **Slow effects.** HTTP calls have a process of their own now. Other effects run on the engine's thread, so one could stop a leader from answering
-  and cost it the lead. They have to move off that thread first.
+- **Slow effects.** HTTP calls have a process of their own now. In a cluster, all other effects happen in workers, so
+  nothing slow is left on the engine's thread. The keeper has a thread of its own anyway, so a busy engine doesn't cost the lead.
