@@ -80,7 +80,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         _ => ()
     }
     let port = std.num.parse_u16(std.sys.Env.arg(1) ?? "3000") ?? 3000
-    // How many workers, and what they run. Without a command, it's this program.
+    // How many workers, and what they run. Without a command, it's this program. With `far`, they connect.
     let crew = crew_of(number(std.sys.Env.arg(2) ?? "0"), 10000, 256)
     if std.sys.Env.arg(3) is .Some(_) {
         crew.command = Vec.new()
@@ -88,7 +88,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         let i = 3u64
         while std.sys.Env.arg(i) is .Some(word) { crew.command.push(word); i += 1 }
     }
-    let options = server.Options { address: std.sys.SocketAddr.localhost(port), crew, courier: clot.CourierOptions { command: Vec.new() }, connections: 100000 }
+    let options = server.Options { address: std.sys.SocketAddr.localhost(port), crew, guests: std.sys.Env.arg(2) == .Some("far"), courier: clot.CourierOptions { command: Vec.new() }, connections: 100000 }
     provide {
         clot.WallClock, clot.FileLog(path, clot.Options { report: true })
         clot.DurableWorkers, clot.DurableValues, Workloads, LoadgenApi

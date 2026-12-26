@@ -94,7 +94,7 @@ A worker runs one workflow at a time and answers before it starts the next. So:
 
 The others lose nothing and repeat nothing. If it died in the middle of an effect that mustn't be repeated, the workflow is told so.
 
-**Compared with Restate's Node.js processes:** one Node process runs many workflows at once, so a crash or an endless loop there stops all of them. Here it stops one. But Restate's processes can be on other machines, and can run other code versions side by side. Workers here can't yet.
+**Compared with Restate's Node.js processes:** one Node process runs many workflows at once, so a crash or an endless loop there stops all of them. Here it stops one. But Restate's processes can run other code versions side by side, and can be serverless. Workers here can't yet.
 
 **Why not green threads?** They make waiting cheap, and here waiting is already free: a workflow that waits is only a history, with no stack or thread. They wouldn't isolate anything, because they share one memory and one crash ends them all.
 
@@ -139,7 +139,28 @@ what Blood workflows can: effects, retries, sleeps, signals, children, values, b
 - **A mistake in the code sets the workflow aside** as `Stuck`. Fix it, then `retry(id)`.
 - **Input and answers are text.** Anything else you return or send becomes JSON.
 - **Slow work belongs in `ctx.fetch`.** A `ctx.run` step keeps its worker busy, also in a branch, and has to fit in the crew's `limit`.
-- **They're slower than Blood.** One process does about 25,000 one-step workflows a second in Python, 35,000 in Node and 45,000 in Bun, without the engine's part.
+- **They're slower than Blood.** One process does about 40,000 one-step workflows a second in Python and 100,000 in Node or Bun, without the engine's part.
+
+## Workers on other machines
+
+With `connect` instead of `serve`, you start the workers yourself, wherever you like:
+
+```ts
+await connect(workflows, "https://clot.example.com", { token });   // clot.connect(workflows, url, token) in Python
+```
+
+```sh
+CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command: it waits for workers
+```
+
+- **Workers connect to the engine**, never the other way around. So only the engine needs an address, and workers can be behind a firewall. It also means that they can't be serverless functions.
+- **It's the same as over a pipe after that**: one workflow at a time for each connection, and the same rules when one crashes. A broken connection counts as a crash, because nobody can tell the difference.
+- **Stopping one is safe.** On SIGTERM it finishes the steps it's on, and the engine gives the rest to others. So you can replace workers while everything runs.
+- **They connect again by themselves**, after the engine or the network was away.
+- **Let something restart them**, like systemd or Kubernetes. If a workflow never pauses for longer than `--limit`, its worker ends itself.
+- **`atOnce` (`at_once`) runs several workflows at once in one process**, for steps that wait a lot. Then a crash takes down as many, and after three in a row the engine may set aside one that did nothing wrong. `ctx.fetch` doesn't need it.
+- **All workers have to have all the workflows.** The engine doesn't look at which one has what.
+- **The engine speaks no TLS.** Put a proxy that does in front of it, one that lets `Upgrade` through, or use a private network. The token lets workers and clients in alike.
 
 ## Running it as a server
 
@@ -173,7 +194,7 @@ console.log(await clot.result("order-1"));
 - **Starting is safe to repeat.** The same id with the same input is the same workflow. With something else, it's refused with a 409.
 - **Signals aren't.** Two are two. If the connection breaks while one is sent, the client raises `Unsure` rather than guess.
 - **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
-- **It's one thread and one machine.** Slow requests don't hold it up, but it can't use more cores than the engine's one and the workers'.
+- **The engine is one thread on one machine.** Slow requests don't hold it up, but it can't use more than one core. Workers can be [anywhere](#workers-on-other-machines).
 
 ## Slow calls
 

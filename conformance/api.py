@@ -26,6 +26,23 @@ def collect(ctx, name):
     return got
 
 
+def spin(ctx, _):
+    while True:
+        pass
+
+
+def nap(ctx, _):
+    return ctx.run("nap", lambda key: time.sleep(0.5) or "ok", retry="safe")
+
+
+def once(ctx, _):
+    return ctx.run("once", lambda key: time.sleep(0.3) or "ok", retry="never")
+
+
+def big(ctx, two):
+    return two * 150000
+
+
 def client(url, count):
     c, say, names = clot.Client(url), threading.Lock(), iter(range(count))
 
@@ -71,5 +88,7 @@ def client(url, count):
 
 if sys.argv[1] == "worker":
     clot.serve({"collect": collect})
+elif sys.argv[1] == "far":
+    clot.connect({"collect": collect, "spin": spin, "nap": nap, "once": once, "big": big}, sys.argv[2], at_once=int(sys.argv[3]))
 else:
     client(sys.argv[2], int(sys.argv[3]))

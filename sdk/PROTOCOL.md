@@ -6,6 +6,8 @@ the original. `python/clot.py` and `typescript/clot.ts` do the same in other lan
 The engine starts the program and talks to it over stdin and stdout. So nothing else may be printed to
 stdout. When stdin ends, the worker should exit. It can be killed at any time, and has nothing to save.
 
+A worker can also be started by someone else, on any machine, and [connect to the engine](#from-another-machine).
+
 ## Frames
 
 The worker first sends the four bytes `ELLO`. If this protocol ever changes in a way that old workers
@@ -123,7 +125,37 @@ status, or `not sent`, why, or `unsure`, why.
 
 The engine checks everything. A reply that makes no sense only sets that workflow aside.
 
+## From another machine
+
+The worker opens a connection to the engine's HTTP port and sends:
+
+```
+GET /worker HTTP/1.1
+Host: ...
+Connection: Upgrade
+Upgrade: clot-worker-1
+Authorization: Bearer TOKEN      (if the engine has a CLOT_TOKEN)
+```
+
+The engine answers with `101`, and `Clot-Limit-Ms` says how long a workflow may run without waiting. From then on
+the connection takes the place of stdin and stdout: first `ELLO`, then the same frames. Any other 4xx means
+no, and trying again won't help. After a 5xx, or when the connection breaks, connect again after a moment.
+
+Two frames without contents are new:
+
+| Length | From | |
+|---|---|---|
+| 0 | worker | "Still here." Send it every 5 seconds. The engine sends one back. After 20 seconds of silence without work, either side can hang up |
+| `0xFFFFFFFF` | worker | "Goodbye. I won't start on anything I haven't answered." Then wait for the engine to hang up |
+
+- **One connection has one job at a time**, like a process does. To run several at once, open several.
+- **When a connection breaks, the engine counts its first unanswered job as crashed.** The others go to
+  other workers as if nothing happened. So does everything after a goodbye.
+- **After `Clot-Limit-Ms` without an answer, the engine hangs up**, but it can't stop the process. The worker
+  should see to that itself, also if a workflow never pauses.
+- **The engine keeps nothing about a connection that's closed.** Workflows it had kept there are sent whole to the next one.
+
 ## Is yours right?
 
 `conformance/check.py` makes up programs and runs them in your worker and in Blood at the same time. The
-replies have to be the same, byte for byte.
+replies have to be the same, byte for byte. `conformance/far_check.py` does things to workers that connect.

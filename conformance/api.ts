@@ -1,6 +1,6 @@
 /** The same as `api.py`. */
 import { appendFileSync } from "node:fs";
-import { Client, Failure, Interrupted, serve, Unsure } from "../sdk/typescript/clot.ts";
+import { Client, connect, Failure, Interrupted, serve, Unsure, type Workflow } from "../sdk/typescript/clot.ts";
 
 const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
 const effect = async (name: string) => {
@@ -40,8 +40,7 @@ async function one(c: Client, n: number) {
   console.log(JSON.stringify([n, sent, out, JSON.parse((await c.value(`k${n}`, "got"))!), await start()]));
 }
 
-if (process.argv[2] === "worker")
-  serve({
+const workflows: Record<string, Workflow> = {
     async collect(ctx, name) {
       try {
         await ctx.run("once", { retry: "never" }, () => effect(name));
@@ -55,7 +54,13 @@ if (process.argv[2] === "worker")
       if (name.endsWith("7")) throw new Failure("seven");
       return got;
     },
-  });
+    spin: () => { for (;;); },
+    nap: ctx => ctx.run("nap", { retry: "safe" }, () => sleep(500).then(() => "ok")),
+    once: ctx => ctx.run("once", { retry: "never" }, () => sleep(300).then(() => "ok")),
+    big: (_, two) => two.repeat(150000),
+};
+if (process.argv[2] === "worker") void serve(workflows);
+else if (process.argv[2] === "far") void connect(workflows, process.argv[3], { atOnce: Number(process.argv[4]) });
 else {
   const c = new Client(process.argv[3]);
   let next = 0;

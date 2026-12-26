@@ -16,12 +16,17 @@
  *
  * A workflow runs again from the top whenever there's something to do, and every step it already did is
  * answered from its history. So all it does to the outside, and all it learns from there, has to go
- * through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says.
+ * through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says. With `connect` instead
+ * of `serve`, you start it yourself, on any machine that can reach the engine.
  *
  * When a run has to wait, the step it's at never settles, and the run is dropped there. So nothing can
  * catch that by mistake, and `finally` doesn't run either.
  */
 import { writeSync } from "node:fs";
+import inspector from "node:inspector";
+import net from "node:net";
+import tls from "node:tls";
+import { Worker as Thread } from "node:worker_threads";
 
 /** It can't be done, and trying again won't help. A workflow that throws this ends as failed. */
 export class Failure extends Error {
@@ -124,12 +129,16 @@ class Desk {
   now = 0n;
   asked = 0;
   stop: Stop | undefined;
+  line: Line;
+  constructor(line: Line) {
+    this.line = line;
+  }
   /** Counts runs, so that one that was dropped can't change anything later. */
   run = 0;
 
   /** Applies a record, the way the engine will, and sends it along. */
   change(lane: number, step: number, c: Change) {
-    const w = pending.entry(c.tag, lane, step, c.what);
+    const w = this.line.pending.entry(c.tag, lane, step, c.what);
     if (c.tag === 3) w.text(c.answer).u8(c.state);
     else if (c.tag === 4) w.text(c.name);
     else if (c.tag === 8) w.u32(c.count);
@@ -166,6 +175,7 @@ class Desk {
   /** With its length in front. */
   reply(status: number, text: string): Uint8Array {
     const stop = this.stop ?? { how: How.Ended, detail: 0n };
+    const { pending, asks, reply } = this.line;
     if (stop.how === How.Ended) this.asked = asks.clear().at;
     const w = reply.clear().u32(0).u8(stop.how).u64(stop.detail).u8(6).u64(0n).u8(status).text(text);
     const count = w.u32(0).at;
@@ -474,7 +484,7 @@ export class Context {
 
   #ask(tag: number, what: string, rest: (w: Writer) => void): never {
     this.#desk.asked++;
-    rest(asks.entry(tag, this.#lane, this.#step, what));
+    rest(this.#desk.line.asks.entry(tag, this.#lane, this.#step, what));
     this.#halt(How.Suspended, FOREVER);
   }
 
@@ -695,11 +705,17 @@ class Writer {
   }
 }
 
-// There's one job at a time, and a run that's over can't get at these any more.
-/** The records since the last reply. */
-const pending = new Writer();
-const asks = new Writer();
-const reply = new Writer();
+/** What one connection to the engine needs. It has one job at a time, so each can have one of these. */
+class Line {
+  /** The records since the last reply. */
+  pending = new Writer();
+  asks = new Writer();
+  reply = new Writer();
+  /** The workflow it's running. */
+  now: Desk | undefined;
+  /** Workflows that the engine asked to keep. */
+  desks = new Map<number, Desk>();
+}
 
 class Reader {
   at: number;
@@ -731,8 +747,8 @@ class Reader {
   }
 }
 
-function unpack(r: Reader): Desk {
-  const d = new Desk();
+function unpack(r: Reader, line: Line): Desk {
+  const d = new Desk(line);
   const fresh = r.places();
   const unsaved = r.places();
   if (r.u8() !== 1) throw new Error("a job starts with its workflow");
@@ -760,19 +776,20 @@ function unpack(r: Reader): Desk {
   return d;
 }
 
-async function runJob(r: Reader, desks: Map<number, Desk>, workflows: Record<string, Workflow>): Promise<Uint8Array> {
+async function runJob(r: Reader, line: Line, workflows: Record<string, Workflow>): Promise<Uint8Array> {
   r.u64();
-  pending.clear();
-  asks.clear();
+  line.pending.clear();
+  line.asks.clear();
   const [place, now, carryOn] = [r.u32(), r.u64(), r.u8()];
   let d: Desk;
   if (carryOn) {
-    d = desks.get(place)!;
+    d = line.desks.get(place)!;
     [d.asked, d.stop] = [0, undefined];
   } else {
-    d = unpack(r);
-    if (place !== NOWHERE) desks.set(place, d);
+    d = unpack(r, line);
+    if (place !== NOWHERE) line.desks.set(place, d);
   }
+  line.now = d;
   [d.now, d.saved] = [now, d.count];
   d.run++;
   let [status, text] = [3, ""];
@@ -804,14 +821,14 @@ function say(data: Uint8Array) {
   }
 }
 
-/** Runs workflows for the engine until it goes away. */
+/** Runs workflows for the engine that started this program, until it goes away. */
 export async function serve(workflows: Record<string, Workflow>): Promise<void> {
   // Anything else that prints would garble what the engine hears, so that goes to stderr.
   process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
   // Bun's console doesn't go through there.
   console.log = console.info = console.debug = console.error;
   say(utf8.encode("ELLO"));
-  const desks = new Map<number, Desk>();
+  const line = new Line();
   let have: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin) {
     have = have.length ? Buffer.concat([have, chunk]) : chunk;
@@ -820,13 +837,183 @@ export async function serve(workflows: Record<string, Workflow>): Promise<void> 
       const end = at + 4 + have.readUInt32LE(at);
       if (have.length < end) break;
       // Before the next one starts, because that might be the last thing this process does.
-      say(await runJob(new Reader(have, at + 4, end), desks, workflows));
+      say(await runJob(new Reader(have, at + 4, end), line, workflows));
       at = end;
     }
     have = have.subarray(at);
   }
   // A step that never settles can't keep it, but a timer or a socket could.
   process.exit(0);
+}
+
+const PROTOCOL = "clot-worker-1";
+/** Instead of a length: "still here", and "I won't start on anything I haven't answered". */
+const HERE = Buffer.alloc(4);
+const GOODBYE = Buffer.alloc(4, 255);
+
+export type ConnectOptions = {
+  /** What the engine has as `CLOT_TOKEN`. */
+  token?: string;
+  /** How many workflows to run at once, each over its own connection. More than one helps if they wait
+   * inside `run` steps. But if one crashes this process, the engine can't tell which one it was. */
+  atOnce?: number;
+};
+
+/** Runs workflows for an engine somewhere else, until this program is told to stop.
+ *
+ * It connects again whenever the connection breaks. It only throws if the engine says no. On SIGTERM and
+ * SIGINT it finishes the steps it's on, and then exits. */
+export async function connect(workflows: Record<string, Workflow>, url = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
+  const at = new URL(url);
+  if (at.protocol !== "http:" && at.protocol !== "https:") throw new TypeError(`${url} isn't the address of an engine`);
+  const life: Life = { leaving: false, watched: false, wake: new Set() };
+  const leave = () => {
+    life.leaving = true;
+    for (const w of life.wake) w();
+  };
+  process.once("SIGTERM", leave).once("SIGINT", leave);
+  const token = options.token ?? process.env.CLOT_TOKEN ?? "";
+  try {
+    await Promise.all(Array.from({ length: options.atOnce ?? 1 }, () => stay(at, token, workflows, life)));
+  } catch (e) {
+    leave();
+    throw e;
+  }
+  process.exit(0);
+}
+
+type Life = { leaving: boolean; watched: boolean; wake: Set<() => void> };
+
+/** Keeps one connection. */
+async function stay(at: URL, token: string, workflows: Record<string, Workflow>, life: Life) {
+  let pause = 100;
+  while (!life.leaving) {
+    const began = Date.now();
+    try {
+      await visit(at, token, workflows, life);
+    } catch (e) {
+      if (e instanceof Refused) throw e;
+      if (life.leaving) return;
+      console.error(`clot: ${at.host}: ${(e as Error).message}. Connecting again`);
+    }
+    // They shouldn't all come back at the same moment.
+    pause = Date.now() - began > 10000 ? 100 : Math.min(pause * 2, 5000);
+    await new Promise<void>(done => {
+      const over = () => (clearTimeout(timer), life.wake.delete(over), done());
+      const timer = setTimeout(over, pause * (0.5 + Math.random() / 2));
+      life.wake.add(over);
+    });
+  }
+}
+
+/** One connection, from beginning to end. */
+function visit(at: URL, token: string, workflows: Record<string, Workflow>, life: Life): Promise<void> {
+  return new Promise((done, broken) => {
+    const secure = at.protocol === "https:";
+    const host = at.hostname.replace(/^\[|\]$/g, "");
+    const port = Number(at.port) || (secure ? 443 : 80);
+    const socket = secure ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host }) : net.connect({ host, port });
+    socket.setNoDelay(true);
+    const line = new Line();
+    let have: Buffer = Buffer.alloc(0);
+    let [open, busy, left, heard] = [false, false, false, Date.now()];
+    const end = (why?: Error) => {
+      clearInterval(beat);
+      life.wake.delete(leave);
+      socket.destroy();
+      // Whatever it's still doing can't tell anyone any more.
+      for (const d of [line.now, ...line.desks.values()]) if (d) d.run++;
+      if (why) broken(why);
+      else done();
+    };
+    const leave = () => {
+      if (busy || left) return;
+      if (!open) return end();
+      // The engine hangs up. If we did, it might not get the last answers.
+      left = true;
+      socket.end(GOODBYE);
+      setTimeout(end, 2000);
+    };
+    life.wake.add(leave);
+    const beat = setInterval(() => {
+      if (Date.now() - heard > 20000 && !busy) end(new Error("it's gone silent"));
+      else if (open && !left) socket.write(HERE);
+    }, 5000);
+    const work = async () => {
+      if (busy) return;
+      busy = true;
+      let at = 0;
+      while (have.length - at >= 4) {
+        const size = have.readUInt32LE(at);
+        const to = at + 4 + size;
+        if (have.length < to) break;
+        if (size > 0) {
+          if (life.leaving) break;
+          const out = await runJob(new Reader(have, at + 4, to), line, workflows);
+          if (socket.destroyed) return;
+          // It keeps what it's given, and the next job writes over this one's.
+          socket.write(Buffer.from(out));
+        }
+        at = to;
+      }
+      have = have.subarray(at);
+      [busy, heard] = [false, Date.now()];
+      if (life.leaving) leave();
+    };
+    const greet = () => {
+      const stop = have.indexOf("\r\n\r\n");
+      if (stop < 0) return have.length > 65536 ? end(new Error("that's not an engine")) : undefined;
+      const [first, ...headers] = have.toString("latin1", 0, stop).split("\r\n");
+      const status = Number(first.split(" ")[1]);
+      if (status !== 101) {
+        const why = have.toString("utf8", stop + 4);
+        // A proxy says these while the engine is away.
+        return end(status >= 500 ? new Error(first) : new Refused(status, why || first));
+      }
+      const limit = headers.find(h => /^clot-limit-ms:/i.test(h));
+      if (limit) watch(life, Number(limit.split(":")[1]));
+      have = have.subarray(stop + 4);
+      open = true;
+      socket.write("ELLO");
+    };
+    socket.on(secure ? "secureConnect" : "connect", () => {
+      const auth = token ? `Authorization: Bearer ${token}\r\n` : "";
+      socket.write(`GET ${at.pathname.replace(/\/$/, "")}/worker HTTP/1.1\r\nHost: ${at.host}\r\nConnection: Upgrade\r\nUpgrade: ${PROTOCOL}\r\n${auth}\r\n`);
+    });
+    socket.on("data", (chunk: Buffer) => {
+      heard = Date.now();
+      if (left) return;
+      // `work` may be reading from the old one, so it has to stay as it is.
+      have = have.length ? Buffer.concat([have, chunk]) : chunk;
+      if (!open) greet();
+      if (open) void work();
+    });
+    socket.on("error", end);
+    socket.on("close", () => end(left ? undefined : new Error("the connection closed")));
+  });
+}
+
+/** Ends this process if a workflow keeps it busy without a pause for longer than the engine allows. A timer
+ * couldn't, because it would have to wait for that too. */
+function watch(life: Life, limit: number) {
+  // Someone is stepping through it.
+  if (life.watched || inspector.url()) return;
+  life.watched = true;
+  const ticks = new Int32Array(new SharedArrayBuffer(4));
+  setInterval(() => Atomics.add(ticks, 0, 1), 200).unref();
+  const code = `const { workerData: { ticks, limit } } = require("node:worker_threads");
+    for (let last = -1, since = 0; ; ) {
+      const now = Atomics.load(ticks, 0);
+      since = now === last ? since + 1 : 0;
+      last = now;
+      if (since * 200 > limit) {
+        require("node:fs").writeSync(2, "clot: a workflow ran for more than " + limit + " ms without waiting, so this process ends\\n");
+        process.kill(process.pid, "SIGKILL");
+      }
+      Atomics.wait(ticks, 0, now, 200);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    }`;
+  new Thread(code, { eval: true, workerData: { ticks, limit } }).unref();
 }
 
 /** The workflow was set aside: its code has a mistake, or kept crashing. Fix it, then `retry`. */

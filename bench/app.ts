@@ -1,7 +1,7 @@
 /** The workloads again, in TypeScript, so that clot and Restate run the same language on the same Node.js. The
  * steps are the benchmark's own function. See restate/src/app.ts in .work/upstream for the other side. */
 import { step } from "./.work/upstream/restate/dist/bench.js";
-import { type Context, serve } from "../sdk/typescript/clot.ts";
+import { connect, type Context, serve, type Workflow } from "../sdk/typescript/clot.ts";
 
 const safe = { retry: "safe" } as const;
 const eight = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -13,7 +13,7 @@ async function threeSteps(ctx: Context, i: number): Promise<string> {
   return ctx.run("3", safe, () => step(i));
 }
 
-serve({
+const workflows: Record<string, Workflow> = {
   // W1a, W1b
   async seq(ctx, n) {
     let r = "";
@@ -44,4 +44,7 @@ serve({
     await ctx.set(`c${idx}`, `${value}`);
     return `${value}`;
   },
-});
+};
+// Started by clot, or on its own like Restate's.
+if (process.env.ENGINE) void connect(workflows, process.env.ENGINE);
+else void serve(workflows);

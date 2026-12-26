@@ -13,12 +13,16 @@
 
 A workflow runs again from the top whenever there's something to do, and every step it already did is
 answered from its history. So all it does to the outside, and all it learns from there, has to go
-through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says.
+through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says. With `connect` instead of
+`serve`, you start it yourself, on any machine that can reach the engine.
 """
 import http.client as _http
 import json as _json
 import os as _os
 import random as _random
+import signal as _signal
+import socket as _socket
+import ssl as _ssl
 import struct as _struct
 import sys as _sys
 import threading as _threading
@@ -26,7 +30,7 @@ import time as _time
 import traceback as _traceback
 import urllib.parse as _urls
 
-__all__ = ["serve", "Failure", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
+__all__ = ["serve", "connect", "Failure", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
 
 FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
@@ -593,7 +597,7 @@ def _run_job(job, desks, workflows):
 
 
 def serve(workflows):
-    """Runs workflows for the engine until it goes away. `workflows` maps each kind to a function that gets
+    """Runs workflows for the engine that started this program, until it goes away. `workflows` maps each kind to a function that gets
     a `Context` and the input, and returns the answer."""
     # Anything else that prints would garble what the engine hears, so that goes to stderr.
     hears, says = _os.dup(0), _os.dup(1)
@@ -625,6 +629,159 @@ def _say(to, data):
             data = data[_os.write(to, data):]
         except BrokenPipeError:
             _sys.exit(0)  # The engine is gone, and it has all that matters.
+
+
+_PROTOCOL = "clot-worker-1"
+# Instead of a length: "still here", and "I won't start on anything I haven't answered".
+_HERE, _GOODBYE = b"\0\0\0\0", b"\xff\xff\xff\xff"
+
+
+def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1):
+    """Runs workflows for an engine somewhere else, until this program is told to stop.
+
+    It connects again whenever the connection breaks. It only raises if the engine says no. On SIGTERM and
+    SIGINT it finishes the steps it's on, and then returns. Call it from the main thread.
+
+    `at_once` is how many workflows to run at the same time, each in a thread with its own connection. More
+    than one helps if they wait inside `run` steps. But if one crashes this process, the engine can't tell
+    which one it was. `token` is what the engine has as `CLOT_TOKEN`."""
+    at = _urls.urlsplit(url)
+    if at.scheme not in ("http", "https") or not at.hostname:
+        raise ValueError(f"{url!r} isn't the address of an engine")
+    token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
+    leaving, no = _threading.Event(), []
+    lines = [_Line(at, token, workflows, leaving) for _ in range(at_once)]
+
+    def stay(line):
+        try:
+            line.stay()
+        except Refused as e:
+            no.append(e)
+            leaving.set()
+
+    before = [(s, _signal.signal(s, lambda *_: leaving.set())) for s in (_signal.SIGTERM, _signal.SIGINT)]
+    threads = [_threading.Thread(target=stay, args=(line,), daemon=True) for line in lines]
+    try:
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            _time.sleep(0.1)
+            for line in lines:
+                line.look()
+    finally:
+        for s, was in before:
+            _signal.signal(s, was)
+    _sys.stderr.flush()
+    if no:
+        raise no[0]
+
+
+class _Line:
+    """One connection to an engine, and the thread that works for it."""
+
+    def __init__(self, at, token, workflows, leaving):
+        self.at, self.token, self.workflows, self.leaving = at, token, workflows, leaving
+        self.since = self.limit = None
+
+    def look(self):
+        """The main thread calls this all the time, also while this line's own thread is busy."""
+        since = self.since
+        if since and self.limit and _time.monotonic() - since > self.limit:
+            # Nothing else can stop a thread. The engine has given up on it already.
+            print(f"clot: a workflow ran for more than {self.limit:g} s without waiting, so this process ends", file=_sys.stderr, flush=True)
+            _os._exit(1)
+
+    def stay(self):
+        pause = 0.1
+        while not self.leaving.is_set():
+            began = _time.monotonic()
+            try:
+                self.visit()
+            except OSError as e:
+                if self.leaving.is_set():
+                    return
+                print(f"clot: {self.at.netloc}: {e}. Connecting again", file=_sys.stderr, flush=True)
+            # They shouldn't all come back at the same moment.
+            pause = 0.1 if _time.monotonic() - began > 10 else min(pause * 2, 5)
+            self.leaving.wait(pause * (0.5 + _random.random() / 2))
+
+    def visit(self):
+        secure = self.at.scheme == "https"
+        s = _socket.create_connection((self.at.hostname, self.at.port or (443 if secure else 80)), timeout=10)
+        try:
+            s.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+            if secure:
+                s = _ssl.create_default_context().wrap_socket(s, server_hostname=self.at.hostname)
+            auth = f"Authorization: Bearer {self.token}\r\n" if self.token else ""
+            s.sendall(f"GET {self.at.path.rstrip('/')}/worker HTTP/1.1\r\nHost: {self.at.netloc}\r\nConnection: Upgrade\r\nUpgrade: {_PROTOCOL}\r\n{auth}\r\n".encode())
+            have = bytearray()
+            while (stop := have.find(b"\r\n\r\n")) < 0:
+                if len(have) > 65536 or not (data := s.recv(65536)):
+                    raise ConnectionError("that's not an engine")
+                have += data
+            first, *headers = have[:stop].decode("latin-1").split("\r\n")
+            status = int(first.split(" ")[1]) if first.startswith("HTTP/1.1 ") else 500
+            # A proxy says 5xx while the engine is away.
+            if status >= 500:
+                raise ConnectionError(first)
+            if status != 101:
+                raise Refused(status, have[stop + 4:].decode(errors="replace") or first)
+            for name, value in (h.split(":", 1) for h in headers if ":" in h):
+                if name.lower() == "clot-limit-ms":
+                    self.limit = int(value) / 1000
+            del have[:stop + 4]
+            s.sendall(b"ELLO")
+            self.work(s, have)
+        finally:
+            s.close()
+
+    def work(self, s, have):
+        desks, heard = {}, _time.monotonic()
+        spoke = heard
+        s.settimeout(0.5)
+        while True:
+            at = 0
+            while len(have) - at >= 4 and not self.leaving.is_set():
+                size = int.from_bytes(have[at:at + 4], "little")
+                if len(have) - at - 4 < size:
+                    break
+                if size:
+                    self.since = _time.monotonic()
+                    out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, self.workflows)
+                    self.since = None
+                    s.settimeout(30)
+                    s.sendall(_struct.pack("<I", len(out)) + out)
+                    s.settimeout(0.5)
+                at += 4 + size
+            if at:
+                heard = _time.monotonic()
+            del have[:at]
+            if self.leaving.is_set():
+                break
+            try:
+                data = s.recv(1 << 20)
+            except TimeoutError:
+                if _time.monotonic() - heard > 20:
+                    raise ConnectionError("it's gone silent") from None
+                data = None
+            # While there's work, nobody expects this.
+            if _time.monotonic() - spoke > 5:
+                spoke = _time.monotonic()
+                s.sendall(_HERE)
+            if data is None:
+                continue
+            if not data:
+                raise ConnectionError("the connection closed")
+            heard = _time.monotonic()
+            have += data
+        s.sendall(_GOODBYE)
+        # The engine hangs up. If we did, it might not get the last answers.
+        s.settimeout(2)
+        try:
+            while s.recv(1 << 20):
+                pass
+        except OSError:
+            pass
 
 
 class Stuck(Exception):

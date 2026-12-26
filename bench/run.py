@@ -4,7 +4,8 @@
     bench/setup.sh
     bench/run.py max clot w1b          # find the highest rate it holds
     bench/run.py at clot w1b 100       # latency at one rate
-    bench/run.py max clot-ts w1b       # the same workflows in TypeScript, on NODE_PROCESSES copies of Node.js
+    bench/run.py max clot-far w1b      # in TypeScript, on NODE_PROCESSES of Node.js that connect to clot
+    bench/run.py max clot-ts w1b       # the same, but clot starts them and talks to them over pipes
     WORKERS=3 bench/run.py max clot w1b # with every workflow run in one of 3 other processes
 
 The rules for passing are the benchmark's own (WORKLOAD.md 3.3). The steps are much shorter:
@@ -43,16 +44,21 @@ class System:
     """A fresh server with an empty disk."""
 
     def __init__(self, name):
-        self.name, self.dir, self.procs = name.removesuffix('-ts'), tempfile.mkdtemp(dir=WORK, prefix=name + '-'), []
+        self.name, self.dir, self.procs = name.split('-')[0], tempfile.mkdtemp(dir=WORK, prefix=name + '-'), []
         if name == 'clot':
             self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000', os.environ.get('WORKERS', '0')])
         elif name == 'clot-ts':
             self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000', NODE_PROCESSES, 'node', f'{HERE}/app.ts'])
+        elif name == 'clot-far':
+            self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000', 'far'])
+            for _ in range(int(NODE_PROCESSES)):
+                self.start(['node', f'{HERE}/app.ts'], ENGINE='http://127.0.0.1:3000')
         if self.name == 'clot':
             until(lambda: http('http://127.0.0.1:3000/Counter/x/get', b''))
         else:
             binary = glob.glob(f'{WORK}/server/node_modules/@restatedev/restate-server-*/bin/restate-server')[0]
-            self.start([binary, '--base-dir', f'{self.dir}/data', '--node-name', 'n1', '--bind-ip', '127.0.0.1'], DO_NOT_TRACK='1')
+            self.start([binary, '--base-dir', f'{self.dir}/data', '--node-name', 'n1', '--bind-ip', '127.0.0.1'], DO_NOT_TRACK='1',
+                       RESTATE_DEFAULT_NUM_PARTITIONS=os.environ.get('RESTATE_DEFAULT_NUM_PARTITIONS', '3'))
             self.start(['node', f'{WORK}/upstream/restate/dist/app.js'], RESTATE_SERVICES='W,Branch,Counter',
                        NODE_PROCESSES=NODE_PROCESSES, RESTATE_LOGGING='WARN')
             until(lambda: http('http://127.0.0.1:9070/deployments', b'{"uri":"http://127.0.0.1:9080"}'))

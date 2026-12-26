@@ -1,0 +1,203 @@
+"""Pretends to be a worker that connects to the server, and does everything it shouldn't.
+
+    guest_check.py CLOT
+"""
+import http.client, json, os, signal, socket, struct, subprocess, sys, tempfile, time
+
+CLOT = os.path.abspath(sys.argv[1])
+SAVING, ENDED = 1, 3
+
+
+def text(s): return struct.pack("<I", len(s.encode())) + s.encode()
+def frame(b): return struct.pack("<I", len(b)) + b
+def reply(how, status, said="", fresh=b"\0\0\0\0", records=b""):
+    return frame(struct.pack("<BQ", how, 0) + b"\x06" + struct.pack("<QB", 0, status) + text(said) + fresh + b"\0\0\0\0" + records)
+
+
+BEGUN = struct.pack("<BQII", 3, 0, 0, 1) + text("pay") + text("") + b"\0"
+FRESH = struct.pack("<III", 1, 0, 1)
+
+
+class Server:
+    def __init__(self, d, *more, token=None):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.log = open(f"{d}/server", "a")
+        self.args = [CLOT, "--log", f"{d}/log", "--listen", f"127.0.0.1:{self.port}", "--limit", "1", *more]
+        self.env = {k: v for k, v in os.environ.items() if k != "CLOT_TOKEN"} | ({"CLOT_TOKEN": token} if token else {})
+        self.start()
+
+    def start(self):
+        self.p = subprocess.Popen(self.args, env=self.env, stdout=self.log, stderr=self.log)
+        for _ in range(200):
+            try: return socket.create_connection(("127.0.0.1", self.port)).close()
+            except OSError: time.sleep(0.02)
+        sys.exit("the server doesn't start")
+
+    def http(self, method, path, body="", **headers):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        c.request(method, path, body, headers)
+        r = c.getresponse()
+        return r.status, r.read().decode()
+
+    def begin(self, id): assert self.http("PUT", f"/workflows/{id}?kind=k", "in")[0] == 201
+    def how(self, id, wait=0):
+        r = json.loads(self.http("GET", f"/workflows/{id}?wait={wait}")[1])
+        return r["status"], r.get("result", r.get("reason", ""))
+
+
+class Guest:
+    def __init__(self, server, hello=b"ELLO", **headers):
+        self.s = socket.create_connection(("127.0.0.1", server.port), timeout=10)
+        head = {"Connection": "Upgrade", "Upgrade": "clot-worker-1", "Host": "localhost"} | {k.replace("_", "-"): v for k, v in headers.items()}
+        self.s.sendall(("GET /worker HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in head.items() if v) + "\r\n").encode() + hello)
+        self.got = b""
+        while b"\r\n\r\n" not in self.got: self.got += self.more()
+        head, self.got = self.got.split(b"\r\n\r\n", 1)
+        self.status, self.head = int(head.split()[1]), head.decode()
+
+    def more(self):
+        d = self.s.recv(65536)
+        if not d: raise EOFError
+        return d
+
+    def job(self, wait=10):
+        """The next job, `None` if there's none yet, or `EOFError` if the server hung up."""
+        self.s.settimeout(wait)
+        try:
+            while True:
+                if len(self.got) >= 4:
+                    n = int.from_bytes(self.got[:4], "little")
+                    if len(self.got) >= 4 + n:
+                        b, self.got = self.got[4:4 + n], self.got[4 + n:]
+                        return b
+                self.got += self.more()
+        except TimeoutError: return None
+        except ConnectionError: raise EOFError
+
+    def say(self, b): self.s.sendall(b)
+    def hung_up(self, wait=10):
+        try:
+            while self.job(wait) is not None: pass
+            return False
+        except EOFError: return True
+
+
+# The short form means that everything is as the worker left it, the grant too.
+def is_fresh(job): return job[20] == 1 or struct.unpack_from("<I", job, 21)[0] == 1
+def about(job, name): return text(name) in job
+
+
+wrong = 0
+def check(what, ok, more=""):
+    global wrong
+    wrong += not ok
+    if not ok: print("WRONG", what, more)
+
+
+with tempfile.TemporaryDirectory() as d:
+    os.mkdir(f"{d}/a"); os.mkdir(f"{d}/b")
+    s, t = Server(f"{d}/a"), Server(f"{d}/b", token="secret")
+    try:
+        # Who gets in.
+        check("no token", Guest(t).status == 401)
+        check("wrong token", Guest(t, Authorization="Bearer nope").status == 401)
+        check("right token", Guest(t, Authorization="Bearer secret").status == 101)
+        check("web page", Guest(s, Origin="http://evil.example").status == 403)
+        check("other name", Guest(s, Host="evil.example").status == 403)
+        check("old version", Guest(s, Upgrade="clot-worker-0").status == 426)
+        check("no upgrade", Guest(s, Upgrade="").status == 426)
+        # Nothing runs while nobody's there.
+        s.begin("w1")
+        time.sleep(0.2)
+        check("waits for a worker", s.how("w1") == ("running", ""))
+        # One that hasn't said hello gets nothing. That may come in pieces, like everything else.
+        g = Guest(s, hello=b"")
+        check("limit", "Clot-Limit-Ms: 1000" in g.head)
+        check("no hello, no work", g.job(0.3) is None)
+        g.say(b"EL"); time.sleep(0.05); g.say(b"LO")
+        j = g.job()
+        check("gets the job", j and about(j, "w1"))
+        for b in reply(ENDED, 0, "one"): g.say(bytes([b]))
+        check("slow answer", s.how("w1", 5) == ("done", "one"))
+        # Still there?
+        g.say(b"\0\0\0\0")
+        check("echo", g.job(2) == b"")
+        # Goodbye gives everything back, without a mark against it, and hangs up.
+        for i in range(5): s.begin(f"bye{i}")
+        first = g.job()
+        g.say(b"\xff\xff\xff\xff")
+        check("hangs up after goodbye", g.hung_up(2))
+        g = Guest(s)
+        for i in range(5):
+            j = g.job()
+            check("all given back", j is not None)
+            g.say(reply(ENDED, 0, "ok"))
+        for i in range(5): check("after goodbye", s.how(f"bye{i}", 5) == ("done", "ok"))
+        # The last answers of one that leaves right after them count. They're as long as what the server
+        # reads at once, so that it sees the end of the connection together with them.
+        for n in range(5):
+            for i in range(4): s.begin(f"last{n}{i}")
+            for i in range(4): g.job()
+            said = "x" * (4096 - len(reply(ENDED, 0)))
+            s.p.send_signal(signal.SIGSTOP)
+            g.say(reply(ENDED, 0, said) * 4)
+            g.s.close()
+            s.p.send_signal(signal.SIGCONT)
+            for i in range(4): check("answers before leaving", s.how(f"last{n}{i}", 1) == ("done", said), s.how(f"last{n}{i}")[0])
+            g = Guest(s)
+        # A step that mustn't be repeated: granted once. Cut off, it isn't granted again.
+        s.begin("never"); s.begin("behind")
+        whose = {j[:8]: n for j in (g.job(), g.job()) for n in ("never", "behind") if about(j, n)}
+        g.say(reply(SAVING, 3, fresh=FRESH, records=BEGUN) + reply(SAVING, 3, fresh=FRESH, records=BEGUN))
+        a, b = g.job(), g.job()
+        check("granted", is_fresh(a) and is_fresh(b))
+        g.s.close()
+        g = Guest(s)
+        jobs = {whose[j[:8]]: j for j in (g.job(), g.job())}
+        check("cut off: not granted again", not is_fresh(jobs[whose[a[:8]]]))
+        check("only waited in line: still granted", is_fresh(jobs[whose[b[:8]]]))
+        g.say(reply(ENDED, 0) * 2)
+        # Too late: the connection is closed, and three in a row set it aside.
+        s.begin("late")
+        for i in range(3):
+            check("late: gets it again", g.job() is not None)
+            began = time.time()
+            check("late: hung up", g.hung_up(5) and 0.8 < time.time() - began < 2, time.time() - began)
+            g = Guest(s)
+        check("late: set aside", s.how("late", 5)[0] == "stuck" and "1000 ms" in s.how("late")[1], s.how("late"))
+        # Nonsense only hurts the one who sends it, and the workflow it was about.
+        for what, b in {"too big": b"\xfe\xff\xff\xff", "wasn't asked": reply(ENDED, 0)}.items():
+            g.say(b)
+            check(f"{what}: hung up", g.hung_up(5))
+            g = Guest(s)
+        s.begin("bad"); g.job(); g.say(frame(b"what?"))
+        check("bad answer", s.how("bad", 5)[0] == "stuck")
+        try: check("not hello", Guest(s, hello=b"GET / HTTP/1.1\r\n\r\n").hung_up(5))
+        except EOFError: pass  # Even before the welcome.
+        # Workers share the work, and a killed server lets them come back.
+        h = Guest(s)
+        for i in range(40): s.begin(f"both{i}")
+        n = [0, 0]
+        for k, x in enumerate((g, h)):
+            while x.job(0.5) is not None:
+                n[k] += 1
+                x.say(reply(ENDED, 0, "ok"))
+        check("both get some", min(n) > 5 and sum(n) == 40, n)
+        s.begin("carried-on"); g.job(); s.p.send_signal(signal.SIGKILL); s.p.wait(); s.start()
+        g = Guest(s); g.job(); g.say(reply(ENDED, 0, "ok"))
+        check("after a restart", s.how("carried-on", 5) == ("done", "ok"))
+        # One that's silent without work is dropped, and one that isn't stays.
+        h = Guest(s)
+        for _ in range(12):
+            g.say(b"\0\0\0\0")
+            time.sleep(2)
+        check("talks, so it stays", not g.hung_up(0.2))
+        check("silent, so it's dropped", h.hung_up(0.2))
+        check("both servers are up", s.p.poll() is None and t.p.poll() is None)
+    finally:
+        s.p.kill(); t.p.kill()
+    if wrong: print(open(f"{d}/a/server").read()[-800:])
+print("guests are handled" if not wrong else f"{wrong} WRONG")
+sys.exit(bool(wrong))

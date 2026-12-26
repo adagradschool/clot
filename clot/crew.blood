@@ -34,8 +34,17 @@ struct Tray {
     kept: u64 = 0
     /// It has said hello.
     here: bool = false
+    /// It connected by itself, maybe from another machine, so someone else moves its bytes.
+    guest: bool = false
+    /// Nobody is there. Another guest can have the tray.
+    empty: bool = false
+    /// It said goodbye or broke the rules, so its connection has to be closed.
+    dismissed: bool = false
+    /// Its connection is closed. What it said before that still counts.
+    gone: bool = false
 }
 
+/// The first trays belong to the children, in the same order. The others are for guests.
 pub linear struct Crew { children: Vec<std.sys.IoChild>, trays: Vec<Tray>, options: CrewOptions, pub replaced: u64, no_shows: u64 }
 
 /// Workers keep ending before they've said hello. That's not any workflow's fault: the command is
@@ -47,12 +56,17 @@ const PLACES: u64 = 65536
 fn place_of(who: u64) -> u64 { who % PLACES }
 fn has_it(t: Tray, who: u64) -> bool { place_of(who) < t.keeps.len() && t.keeps[place_of(who)] == who }
 
+/// Whether it can be given anything. A guest first has to say hello, because it may be anyone.
+fn takes_work(t: Tray) -> bool { !t.empty && !t.dismissed && !t.gone && (t.here || !t.guest) }
+
 /// The worker with the least to do, or the one that knows this workflow, if that isn't much busier.
+/// There has to be one that takes work.
 fn who_takes(crew: Crew, who: u64) -> u64 {
     let least = 0u64
     let knows: Option<u64> = .None
     for k in 0..crew.trays.len() {
-        if crew.trays[k].jobs.len() < crew.trays[least].jobs.len() { least = k }
+        if !takes_work(crew.trays[k]) { continue }
+        if !takes_work(crew.trays[least]) || crew.trays[k].jobs.len() < crew.trays[least].jobs.len() { least = k }
         if has_it(crew.trays[k], who) { knows = .Some(k) }
     }
     if knows is .Some(k) && crew.trays[k].jobs.len() < crew.options.ahead && crew.trays[k].jobs.len() <= crew.trays[least].jobs.len() + crew.options.ahead / 4 { k } else { least }
@@ -92,18 +106,19 @@ pub fn dismiss(move crew: Crew) needs { std.sys.Process } {
 }
 
 /// Like `run_due`, in the crew's processes. It doesn't wait for them: it takes what's finished,
-/// saves it with one flush, and hands out what's next. Returns how many are being worked on.
+/// saves it with one flush, and hands out what's next. Returns how many its own processes are
+/// working on. Guests aren't counted, because their answers come to whoever has the connections.
 pub fn run_due_apart(mut crew: Crew) -> u64 needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, WorkersWontStart, std.sys.IoError } {
     let came = false
     for i in 0..crew.trays.len() { if collect(mut crew, i, 0)? { came = true } }
     if !came {
         // Nothing yet, so rest until one of them has something, but not for long.
-        for i in 0..crew.trays.len() { if crew.trays[i].jobs.len() > 0 { let _ = collect(mut crew, i, 200000)?; break } }
+        for i in 0..crew.children.len_linear() { if crew.trays[i].jobs.len() > 0 { let _ = collect(mut crew, i, 200000)?; break } }
     }
     Store.save()?
     hand_round(mut crew)?
     let busy = 0u64
-    for t in crew.trays { busy += t.jobs.len() }
+    for t in crew.trays { if !t.guest { busy += t.jobs.len() } }
     busy
 }
 
@@ -111,7 +126,7 @@ pub fn run_until_idle_apart(mut crew: Crew) needs { Store, std.sys.Process, std.
 
 fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let room = 0u64
-    for t in crew.trays { room += crew.options.ahead - t.jobs.len() }
+    for t in crew.trays { if takes_work(t) { room += crew.options.ahead - t.jobs.len() } }
     if room > 0 {
         for job in Store.take_ready(room) {
             let i = who_takes(crew, job.who)
@@ -133,7 +148,7 @@ fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fa
             crew.trays[i].out.push_bytes(packed.view_of())
         }
     }
-    for i in 0..crew.trays.len() { deal(mut crew, i) }
+    for i in 0..crew.children.len_linear() { deal(mut crew, i) }
 }
 
 /// Writes what fits in the pipe. A worker that's gone is noticed when its answers end.
@@ -169,11 +184,21 @@ fn size_at(bytes: [u8], at: u64) -> u64 {
     (r.u32_le() ?? 0).to_u64()
 }
 
+const LEFT: str = "its worker crashed, or the connection to it broke"
+const WRONG: str = "its worker sent something that makes no sense"
+fn too_late(o: CrewOptions) -> str { "it ran for more than ${o.limit.ns / 1000000} ms without waiting" }
+
 /// Takes a worker's answers. `true` if there were any.
 fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.sys.Process, std.sys.Clock } fails { WorkersWontStart, std.sys.IoError } {
-    if crew.trays[i].jobs.len() == 0 { return false }
-    deal(mut crew, i)
-    let gone = pull_in(mut crew.children[i], mut crew.trays[i].got, patience_ns)
+    let guest = crew.trays[i].guest
+    if guest && crew.trays[i].dismissed {
+        if crew.trays[i].gone { crew.trays[i] = Tray { guest: true, empty: true } }
+        return false
+    }
+    if guest && crew.trays[i].empty { return false }
+    if !guest && crew.trays[i].jobs.len() == 0 { return false }
+    if !guest { deal(mut crew, i) }
+    let gone = !guest && pull_in(mut crew.children[i], mut crew.trays[i].got, patience_ns)
     let any = false
     let at = 0u64
     let wrong = false
@@ -184,10 +209,12 @@ fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.
             if size != HELLO { wrong = true; break }
             crew.trays[i].here = true
             crew.trays[i].since = std.sys.Clock.now()
-            crew.no_shows = 0
+            if !guest { crew.no_shows = 0 }
             at += 4
             continue
         }
+        if guest && size == STILL_HERE { crew.trays[i].out.push_u32_le(0); at += 4; continue }
+        if guest && size == GOODBYE { say_goodbye(mut crew, i); return true }
         if size > BIGGEST || crew.trays[i].jobs.len() == 0 { wrong = true; break }
         if got.len() - at - 4 < size { break }
         let who = crew.trays[i].jobs.pop_front() ?? 0
@@ -198,12 +225,19 @@ fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.
     }
     crew.trays[i].got.push_bytes(got.view_of()[at..got.len()])
     let late = crew.trays[i].jobs.len() > 0 && std.sys.Clock.now() - crew.trays[i].since > crew.options.limit.ns.to_u64()
+    if guest && (crew.trays[i].gone || late || wrong) {
+        // Its process is someone else's to stop. All we can do is not listen to it any more.
+        let left = crew.trays[i].gone
+        take_back(mut crew, i, if wrong { WRONG } else if left { LEFT } else { too_late(crew.options) })
+        crew.trays[i] = Tray { guest: true, empty: left, dismissed: !left }
+        return true
+    }
     if gone || late || wrong {
         let next = hire(crew.options)?
         let old = std.mem.replace<std.sys.IoChild>(mut crew.children[i], move next)
         std.sys.IoChild.abort(move old)
         crew.replaced += 1
-        let why = if wrong { "its worker sent something that makes no sense" } else if late { "it ran for more than ${crew.options.limit.ns / 1000000} ms without waiting" } else { "it crashed its worker, or used more than ${crew.options.megabytes} MB" }
+        let why = if wrong { WRONG } else if late { too_late(crew.options) } else { "it crashed its worker, or used more than ${crew.options.megabytes} MB" }
         // It works in order, so the first one without an answer is the one that did it.
         let first = crew.trays[i].here
         if !first {
@@ -219,6 +253,55 @@ fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.
         any = true
     }
     any
+}
+
+// ---- Guests
+//
+// Workers that connect to the engine, instead of being started by it. They get the same jobs and
+// give the same answers. Whoever has the connections calls these.
+
+/// Instead of the length of an answer. The engine says it back, so both know the other is there.
+const STILL_HERE: u64 = 0
+/// It won't start on anything it was given and hasn't answered.
+const GOODBYE: u64 = 0xFFFFFFFF
+
+/// Makes room for a guest, and gives the number of its tray.
+pub fn welcome_guest(mut crew: Crew) -> u64 {
+    let tray = Tray { guest: true }
+    for i in 0..crew.trays.len() { if crew.trays[i].empty { crew.trays[i] = move tray; return i } }
+    crew.trays.push(move tray)
+    crew.trays.len() - 1
+}
+
+/// Passes on what a guest said. The next `run_due_apart` looks at it.
+pub fn hear_guest(mut crew: Crew, i: u64, bytes: [u8]) { crew.trays[i].got.push_bytes(bytes) }
+
+/// Moves what the guest should be told to `into`. `false` if its connection has to be closed.
+pub fn tell_guest(mut crew: Crew, i: u64, mut into: std.bytes.Bytes) -> bool {
+    into.push_bytes(crew.trays[i].out.view_of())
+    crew.trays[i].out.clear()
+    !crew.trays[i].dismissed
+}
+
+/// How much a guest still has to do.
+pub fn guest_has(crew: Crew, i: u64) -> u64 { crew.trays[i].jobs.len() }
+
+/// Its connection is gone. The next `run_due_apart` gives what it didn't finish to others.
+pub fn guest_left(mut crew: Crew, i: u64) { crew.trays[i].gone = true }
+
+/// It works in order, so only the first one can have been begun.
+fn take_back(mut crew: Crew, i: u64, why: str) needs { Store } {
+    let jobs = std.mem.replace<std.VecDeque<u64>>(mut crew.trays[i].jobs, std.VecDeque.new())
+    let first = true
+    while jobs.pop_front() is .Some(who) {
+        if first { Store.lost(who, why, crew.options.most_crashes) } else { Store.give_back(who) }
+        first = false
+    }
+}
+
+fn say_goodbye(mut crew: Crew, i: u64) needs { Store } {
+    while crew.trays[i].jobs.pop_front() is .Some(who) { Store.give_back(who) }
+    crew.trays[i] = Tray { guest: true, dismissed: true, gone: crew.trays[i].gone }
 }
 
 /// The worker's side: runs what it's given until the engine goes away. Call this instead of

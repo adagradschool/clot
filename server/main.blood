@@ -3,8 +3,10 @@ namespace server
 const HELP: str = "clot: durable workflows
 
     clot [options] -- COMMAND...
+    clot [options]
 
-COMMAND is the program with your workflows, for example `node orders.ts`. clot starts it.
+COMMAND is the program with your workflows, for example `node orders.ts`. clot starts it. Without
+one, it waits for workers to connect. They can also do that next to those it starts.
 
     --log FILE           where to keep everything (clot.log)
     --listen HOST:PORT   where to serve the API (127.0.0.1:7878)
@@ -53,7 +55,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             _ => g.memory = count(name, value, 1048576)?
         }
     }
-    if g.command.len() == 0 { fail Usage { why: "say what runs the workflows, after --" } }
+    if g.command.len() == 0 { g.workers = 0 }
     g
 }
 
@@ -69,7 +71,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     if g.allow_http { courier.push("--allow-http") }
     if g.allow_private { courier.push("--allow-private") }
     let options = Options {
-        address: g.address, token
+        address: g.address, token, guests: true
         crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }
     }
@@ -80,7 +82,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
     let args: Vec<str> = Vec.new()
     let i = 0u64
     while std.sys.Env.arg(i) is .Some(a) { args.push(a); i += 1 }
-    if args.len() == 0 || args[0] == "--help" { std.sys.Stdio.write_out("$HELP\n")?; return }
+    if args.contains("--help") && !args.contains("--") { std.sys.Stdio.write_out("$HELP\n")?; return }
     if args[0] == "courier" {
         let rules = courier.Rules { allow_http: args.contains("--allow-http"), allow_private: args.contains("--allow-private") }
         provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(rules)? }

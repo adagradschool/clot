@@ -7,8 +7,10 @@ pub struct Options {
     /// What clients have to send as `Authorization: Bearer ...`. Without one, only programs on
     /// this machine that aren't web pages get an answer.
     pub token: str = ""
-    /// Runs the workflows. With no workers, they run in this process.
+    /// Runs the workflows. With no workers and no guests, they run in this process.
     pub crew: clot.CrewOptions
+    /// Lets workers connect, from this machine or others.
+    pub guests: bool = false
     /// Makes the slow calls. With no command, there's none.
     pub courier: clot.CourierOptions
     /// More than this are turned away.
@@ -37,6 +39,8 @@ struct Conn {
     told: bool = false
     /// It ends after this answer.
     last: bool = false
+    /// It's a worker now, with this tray. From then on it doesn't speak HTTP.
+    tray: Option<u64> = .None
 }
 
 @derive(Copy) struct Asker { slot: u64, turn: u64 }
@@ -50,6 +54,11 @@ struct Server {
     waiting: u64 = 0
     /// Who waits for each workflow.
     askers: std.Map<str, Vec<Asker>> = std.Map.new()
+    /// Trays of workers whose connection has closed.
+    left: Vec<u64> = Vec.new()
+    workers: Vec<Asker> = Vec.new()
+    /// Connections that want to be workers.
+    guests: Vec<u64> = Vec.new()
     /// Connections with an answer to send.
     ready: Vec<u64> = Vec.new()
     now: u64 = 0
@@ -60,7 +69,7 @@ const LISTENER: u64 = 18446744073709551000
 fn reason(status: u64) -> str {
     match status {
         200 => "OK", 201 => "Created", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found"
-        405 => "Method Not Allowed", 409 => "Conflict", 411 => "Length Required", 413 => "Content Too Large", 422 => "Unprocessable Content"
+        405 => "Method Not Allowed", 409 => "Conflict", 411 => "Length Required", 426 => "Upgrade Required", 413 => "Content Too Large", 422 => "Unprocessable Content"
         431 => "Request Header Fields Too Large", 501 => "Not Implemented", 505 => "HTTP Version Not Supported", _ => "Error"
     }
 }
@@ -107,6 +116,7 @@ fn forget_wait(mut s: Server, slot: u64) {
 fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
     if !s.conns[slot].open { return }
     forget_wait(mut s, slot)
+    if s.conns[slot].tray is .Some(tray) { s.left.push(tray); s.conns[slot].tray = .None }
     s.conns[slot].open = false
     s.conns[slot].rx = std.bytes.Bytes.new()
     s.conns[slot].tx = std.bytes.Bytes.new()
@@ -115,8 +125,23 @@ fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
     try { std.sys.Net.close(std.os.from_raw(s.conns[slot].fd))? } catch { _ => () }
 }
 
+/// What a worker asks for when it connects. The number changes if old workers can't go on.
+const WORKER: str = "clot-worker-1"
+
+/// Turns a connection into a worker's.
+fn take_in(mut s: Server, slot: u64, a: Ask) {
+    if !s.options.guests { answer(mut s, slot, 404, "application/json", "{\"error\":\"this server doesn't take workers\"}"); return }
+    if a.header("upgrade") != .Some(WORKER) { answer(mut s, slot, 426, "application/json", "{\"error\":\"this server speaks $WORKER\"}"); return }
+    let limit = s.options.crew.limit.ns / 1000000
+    s.conns[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: $WORKER\r\nClot-Limit-Ms: $limit\r\n\r\n")
+    s.conns[slot].last = false
+    s.guests.push(slot)
+    s.ready.push(slot)
+}
+
 /// Handles the next request, if it's all there and the one before it is answered.
 fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
+    if s.conns[slot].tray is .Some(_) || s.guests.contains(slot) { return }
     if !s.conns[slot].open || s.conns[slot].wait is .Some(_) || s.conns[slot].tx.len() > 0 || s.conns[slot].rx.len() == 0 { return }
     match hear(s.conns[slot].rx.view_of(), s.options.biggest_body) {
         .More { go_on } => if go_on && !s.conns[slot].told { s.conns[slot].told = true; s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n"); s.ready.push(slot) }
@@ -129,7 +154,9 @@ fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
             s.conns[slot].told = false
             s.conns[slot].since = s.now
             s.conns[slot].last = !ask.again
-            match turned_away(s.options, ask) ?? Front.plan(ask) {
+            let no = turned_away(s.options, ask)
+            if no is .None && ask.path.len() == 1 && ask.path[0] == "worker" { take_in(mut s, slot, ask); return }
+            match no ?? Front.plan(ask) {
                 .Json { status, body } => answer(mut s, slot, status, "application/json", body)
                 .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
                 .Follow { id, status, wait_ns, plain } => {
@@ -147,7 +174,7 @@ fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
     }
 }
 
-fn receive(mut s: Server, slot: u64) needs { std.sys.Net, Front, clot.Store } {
+fn receive(mut s: Server, mut crew: clot.Crew, slot: u64) needs { std.sys.Net, Front, clot.Store } {
     let fd = std.os.from_raw(s.conns[slot].fd)
     let gone = false
     let more = true
@@ -159,9 +186,14 @@ fn receive(mut s: Server, slot: u64) needs { std.sys.Net, Front, clot.Store } {
             .Err(e) => { gone = !(e.kind is .WouldBlock); more = false }
         }
         // It sends more and more without waiting for answers.
-        if s.conns[slot].rx.len() > most { gone = true; more = false }
+        if s.conns[slot].rx.len() > most && s.conns[slot].tray is .None { gone = true; more = false }
     }
     let _ = std.os.into_raw(move fd)
+    if s.conns[slot].tray is .Some(tray) {
+        s.conns[slot].since = s.now
+        clot.hear_guest(mut crew, tray, s.conns[slot].rx.view_of())
+        s.conns[slot].rx.clear()
+    }
     if gone { close(mut s, slot); return }
     handle(mut s, slot)
 }
@@ -216,11 +248,45 @@ fn deliver(mut s: Server) needs { clot.Store } {
     }
 }
 
+/// A worker without work says something every 5 seconds.
+const SILENCE: u64 = 20000000000
+
+/// Gives trays to new workers, and what the ones that left still had to others.
+fn seat_guests(mut s: Server, mut crew: clot.Crew) needs { clot.Store } {
+    for tray in std.mem.replace<Vec<u64>>(mut s.left, Vec.new()) { clot.guest_left(mut crew, tray) }
+    for slot in std.mem.replace<Vec<u64>>(mut s.guests, Vec.new()) {
+        if !s.conns[slot].open { continue }
+        let tray = clot.welcome_guest(mut crew)
+        s.conns[slot].tray = .Some(tray)
+        // It may have started talking already.
+        clot.hear_guest(mut crew, tray, s.conns[slot].rx.view_of())
+        s.conns[slot].rx.clear()
+        s.workers.push(Asker { slot, turn: s.conns[slot].turn })
+    }
+}
+
+/// Puts what the workers should do next in their connections. Everything that led to it is on disk.
+fn brief(mut s: Server, mut crew: clot.Crew) needs { std.sys.Net } {
+    let left: Vec<Asker> = Vec.new()
+    for w in std.mem.replace<Vec<Asker>>(mut s.workers, Vec.new()) {
+        if !s.conns[w.slot].open || s.conns[w.slot].turn != w.turn { continue }
+        let .Some(tray) = s.conns[w.slot].tray else { continue }
+        let before = s.conns[w.slot].tx.len()
+        if !clot.tell_guest(mut crew, tray, mut s.conns[w.slot].tx) { close(mut s, w.slot); continue }
+        if s.conns[w.slot].tx.len() > before && !s.conns[w.slot].wants_write { s.ready.push(w.slot) }
+        left.push(w)
+    }
+    s.workers = left
+}
+
 /// Answers those who waited long enough, and drops those who take too long.
-fn sweep(mut s: Server) needs { std.sys.Net, clot.Store } {
+fn sweep(mut s: Server, crew: clot.Crew) needs { std.sys.Net, clot.Store } {
     for slot in 0..s.conns.len() {
         if !s.conns[slot].open { continue }
-        if s.conns[slot].wait.clone() is .Some(w) {
+        if s.conns[slot].tray is .Some(tray) {
+            // While it has work, only `limit` counts. It may be too busy to say anything.
+            if clot.guest_has(crew, tray) == 0 && s.now > s.conns[slot].since + SILENCE { close(mut s, slot) }
+        } else if s.conns[slot].wait.clone() is .Some(w) {
             if s.now < w.until { continue }
             forget_wait(mut s, slot)
             tell(mut s, slot, w, clot.Store.status(w.id) ?? clot.Status.Running)
@@ -230,7 +296,7 @@ fn sweep(mut s: Server) needs { std.sys.Net, clot.Store } {
 
 /// How long there's nothing to do unless something arrives.
 fn idle_ns(s: Server) -> u64 needs { clot.Store, std.sys.Clock } {
-    let most: i64 = if s.waiting > 0 { 100000000 } else { 1000000000 }
+    let most: i64 = if s.waiting > 0 || s.workers.len() > 0 { 100000000 } else { 1000000000 }
     let .Some(due) = clot.next_wake() else { return most.to_u64() }
     std.num.max(std.num.min(due - std.sys.Clock.wall().ns, most), 0).to_u64()
 }
@@ -262,13 +328,15 @@ pub fn serve(options: Options) needs { std.sys.Net, std.sys.Poll, std.sys.Clock,
             let slot = e.token.raw
             if slot == LISTENER { welcome(mut s, mut poll, listener); continue }
             if !s.conns[slot].open { continue }
-            if e.readable || e.hangup || e.error { receive(mut s, slot) }
+            if e.readable || e.hangup || e.error { receive(mut s, mut crew, slot) }
             if e.writable { s.ready.push(slot) }
         }
-        ran = if options.crew.workers == 0 { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
+        seat_guests(mut s, mut crew)
+        ran = if options.crew.workers == 0 && !options.guests { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
         if couriers.len() > 0 { calls = clot.exchange(mut couriers[0], 0)? }
+        brief(mut s, mut crew)
         deliver(mut s)
-        if s.now - swept > 100000000 { swept = s.now; sweep(mut s) }
+        if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew) }
         // Everything the answers say is on disk after this.
         clot.Store.save()?
         for slot in std.mem.replace<Vec<u64>>(mut s.ready, Vec.new()) {
