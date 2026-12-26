@@ -53,7 +53,7 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         .Set { who, lane, step, what, answer, state } => {
             put_entry(mut b, 3, who, lane, step, what)
             put_text(mut b, answer)
-            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2 })
+            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3 })
         }
         .Take { who, lane, step, what, name } => {
             put_entry(mut b, 4, who, lane, step, what)
@@ -104,7 +104,7 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
     }
 }
 
-struct Unreadable {}
+pub struct Unreadable {}
 
 fn get_byte(mut r: std.bytes.Reader) -> u8 fails { Unreadable } { if r.u8() is .Some(v) { v } else { fail Unreadable {} } }
 fn get_u64(mut r: std.bytes.Reader) -> u64 fails { Unreadable } { if r.u64_le() is .Some(v) { v } else { fail Unreadable {} } }
@@ -134,7 +134,7 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
-            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, _ => fail Unreadable {} }
+            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, _ => fail Unreadable {} }
             .Set { who, lane, step, what, answer, state }
         }
         4 => {
@@ -264,6 +264,8 @@ struct Log {
     run: Run = Run {}
     report: bool = false
     finished: Vec<(str, Status)> = Vec.new()
+    /// Calls that nobody has taken yet.
+    calls: std.VecDeque<Call> = std.VecDeque.new()
 }
 
 /// Makes a change. It isn't on disk until `save`.

@@ -48,9 +48,10 @@ Worlds that TLC has gone through completely, without finding a mistake:
 | 2 | 2 | 0 | 0 | 388,843 |
 | 3 | 1 | 0 | 0 | 224,936 |
 | 2 | 1 | 1 | 1 | 300,976 |
+| 2 | 2 | 1 | 0 | 5,536,846 |
 
-Not finished: `2 2 1 0` was stopped after 25 minutes and 5.3 million states, with no mistake found and 237,000 states
-to go. `2 2 0 1` was stopped after 25 minutes too.
+Not finished: `2 2 0 1` was stopped after 25 minutes and 6.4 million states, with no mistake found and 553,000 states
+to go.
 
 To check the checkers, mistakes are planted on purpose. TLC finds 7 of the 10 in `flaws.sh`. An eighth, "asks before
 flushing", was in the model by accident once, and TLC found that too. "Commits an older term's entry" and "ignores the

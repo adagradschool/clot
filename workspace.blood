@@ -1,3 +1,7 @@
 Workspace {
-    members: ["clot", "demo", "bench", "replica"]
+    members: ["clot", "courier", "demo", "bench", "replica"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

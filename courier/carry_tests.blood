@@ -1,0 +1,26 @@
+namespace courier
+
+fn try_url(url: str, rules: Rules) -> str needs { std.sys.Clock, http.HostLookup } {
+    let config = settings(rules)
+    let none: std.sync.Shared<Option<tls.TrustStore>> = std.sync.Shared.new<Option<tls.TrustStore>>(.None)
+    defer std.sync.Shared.release(move none)
+    let order = clot.Order { number: 1, key: "k", request: clot.Request { url: url.clone() } }
+    try {
+        http.PreparedOpen.zeroize(prepare(config, Waiting { order, since: std.sys.Clock.now() }, none)?)
+        "goes"
+    } catch { No { reason } => reason }
+}
+
+test "addresses inside the network and plain http are refused unless allowed" {
+    provide { std.sys.Clock.Live, http.LiteralLookup } {
+        for a in ["10.0.0.1", "127.0.0.1", "192.168.1.1", "172.16.0.1", "169.254.169.254", "[::1]", "[fd00::1]", "[::ffff:10.0.0.1]", "0.0.0.0"] {
+            let said = try_url("http://$a/", Rules { allow_http: true })
+            if said == "goes" { let _ = dbg(a.clone()) }
+            assert said != "goes"
+            assert try_url("http://$a/", Rules { allow_http: true, allow_private: true }) == "goes"
+        }
+        assert try_url("http://93.184.215.14/", Rules {}) != "goes"
+        assert try_url("http://93.184.215.14/", Rules { allow_http: true }) == "goes"
+        assert try_url("nonsense", Rules { allow_http: true }) == "not a URL: nonsense"
+    }
+}

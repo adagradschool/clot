@@ -64,12 +64,14 @@ const HELLO: u64 = 0x4F4C4C45
 /// Bigger answers than this are refused, so that one can't fill the engine's memory.
 const BIGGEST: u64 = 67108864
 
-fn hire(o: CrewOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+fn hire(o: CrewOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } { launch(o.command, o.megabytes)? }
+
+fn launch(command: Vec<str>, megabytes: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     // The shell sets the limits and then becomes the worker.
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "ulimit -c 0; ulimit -d ${o.megabytes * 1024}; exec \"$0\" \"$@\"")
-    for a in o.command { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "ulimit -c 0; ulimit -d ${megabytes * 1024}; exec \"$0\" \"$@\"")
+    for a in command { std.sys.arg(mut cmd, a) }
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
 }
 
@@ -136,15 +138,30 @@ fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fa
 
 /// Writes what fits in the pipe. A worker that's gone is noticed when its answers end.
 fn deal(mut crew: Crew, i: u64) {
-    while crew.trays[i].sent < crew.trays[i].out.len() {
-        let out = std.mem.replace<std.bytes.Bytes>(mut crew.trays[i].out, std.bytes.Bytes.new())
-        let n = try { crew.children[i].write_some(out.view_of()[crew.trays[i].sent..out.len()])? } catch { _ => 0 }
-        crew.trays[i].out = move out
+    push_out(mut crew.children[i], mut crew.trays[i].out, mut crew.trays[i].sent)
+}
+
+fn push_out(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, mut sent: u64) {
+    while sent < out.len() {
+        let n = try { child.write_some(out.view_of()[sent..out.len()])? } catch { _ => 0 }
         if n == 0 { return }
-        crew.trays[i].sent += n
+        sent += n
     }
-    crew.trays[i].out.clear()
-    crew.trays[i].sent = 0
+    out.clear()
+    sent = 0
+}
+
+/// Reads whatever is there. `true` if the other end has closed, or died.
+fn pull_in(mut child: std.sys.IoChild, mut got: std.bytes.Bytes, patience_ns: u64) -> bool {
+    let patience = patience_ns
+    while true {
+        // Zero bytes is the end.
+        let n = try { Option<u64>.Some(child.read_stdout_within(mut got, patience)?) } catch { e => if e.kind is .TimedOut { Option<u64>.None } else { Option<u64>.Some(0) } }
+        let .Some(count) = n else { return false }
+        if count == 0 { return true }
+        patience = 0
+    }
+    true
 }
 
 fn size_at(bytes: [u8], at: u64) -> u64 {
@@ -156,15 +173,7 @@ fn size_at(bytes: [u8], at: u64) -> u64 {
 fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.sys.Process, std.sys.Clock } fails { WorkersWontStart, std.sys.IoError } {
     if crew.trays[i].jobs.len() == 0 { return false }
     deal(mut crew, i)
-    let patience = patience_ns
-    let gone = false
-    while !gone {
-        // Zero bytes is the end: the worker has closed its side, or died.
-        let n = try { Option<u64>.Some(crew.children[i].read_stdout_within(mut crew.trays[i].got, patience)?) } catch { e => if e.kind is .TimedOut { Option<u64>.None } else { Option<u64>.Some(0) } }
-        let .Some(count) = n else { break }
-        patience = 0
-        gone = count == 0
-    }
+    let gone = pull_in(mut crew.children[i], mut crew.trays[i].got, patience_ns)
     let any = false
     let at = 0u64
     let wrong = false

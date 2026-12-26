@@ -22,10 +22,12 @@ enum Op {
     Child
     /// Another workflow, which adds one to a number that every program shares.
     Count
+    /// Three calls at once. The first and last charge and may be repeated. The second emails.
+    Calls
 }
 
 fn random_op(programs: u64) -> Op needs { Dice } {
-    match Dice.roll(12) {
+    match Dice.roll(14) {
         0 | 1 => .Charge
         2 => .Email
         3 => .Sleep { hours: 1 + Dice.roll(100).to_i64() }
@@ -33,12 +35,13 @@ fn random_op(programs: u64) -> Op needs { Dice } {
         6 => .Split { hours: Dice.roll(5).to_i64() }
         7 => .Child
         8 | 9 => .Count
+        10 | 11 => .Calls
         _ => .Send { to: Dice.roll(programs) }
     }
 }
 
 /// `trace` records what the program saw, for the checks at the end.
-fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Timers, Signals, Workers, Journal } fails { Stop, Interrupted } {
+fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Signals, Workers, Journal } fails { Stop, Interrupted } {
     let trace = ""
     let n = 0u64
     for op in ops {
@@ -61,10 +64,28 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Timers, Signals,
                 let kid = Workers.start("$n", "total", "count", "")?
                 if Workers.result(kid)? is .Done { result } { "count $result" } else { "lost" }
             }
+            .Calls => {
+                let saw = all<str>(3) { i => try { one_call("$id.$n", trace, i)? } }?
+                let out = "calls "
+                for i in 0..3u64 { match saw[i] { .Some(s) => out = "$out$s/", .None => out = if i == 1 { "${out}unsure/" } else { "${out}broken/" } } }
+                out
+            }
         }
         trace = "$trace$saw;"
     }
     trace
+}
+
+/// The answer has to be to this call, and not to another one.
+fn one_call(label: str, note: str, i: u64) -> str needs { Web, Journal } fails { Stop, Interrupted } {
+    let r = if i == 1 { Web.fetch(Request { url: "mail", body: label.clone() }, .Never)? } else { Web.fetch(Request { url: "charge", body: note.clone() }, .Safe)? }
+    let mine = Journal.key()
+    match r {
+        .Got { status: 200, body } if body == mine => "got"
+        .NotSent { .. } => "not"
+        .Unsure { .. } => "unsure"
+        _ => "nonsense"
+    }
 }
 
 fn branch(label: str, note: str, i: u64, hours: i64) -> bool needs { DurableShop, Timers } fails { Stop, Interrupted } {
@@ -172,13 +193,62 @@ fn send_message() needs { Outside, Dice, Store } fails { LogError } {
     if signal("p${Dice.roll(4)}", "msg", message)? { Outside.accept(message) }
 }
 
-layer Programs: Workflows needs { Outside, DurableShop, Timers, Signals, Workers, Values, Journal } {
+layer Programs: Workflows needs { Outside, DurableShop, Web, Timers, Signals, Workers, Values, Journal } {
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
         if kind == "child" { return child()? }
         if kind == "count" { return count_one()? }
         interpret(input, Outside.program(std.num.parse_u64(input[1..input.len()]) ?? 0))?
     }
 }
+
+/// Calls on their way. They're outside, so they survive the engine: it may be dead by the time one
+/// gets through, and then nobody hears the answer.
+struct Parcel { call: Call, orphan: bool = false }
+shareable service Van { fn add(c: Call); fn unload() -> Vec<Parcel>; fn put_back(p: Parcel) }
+layer Road: Van {
+    let v: std.sync.Shared<std.sync.Mutex<Vec<Parcel>>> = std.sync.Shared.new_mutex<Vec<Parcel>>(Vec.new())
+    fn add(c: Call) { std.sync.Shared.with_mutex(v) { mut s => s.push(Parcel { call: c.clone() }) } }
+    fn unload() -> Vec<Parcel> { std.sync.Shared.with_mutex(v) { mut s => std.mem.replace<Vec<Parcel>>(mut s, Vec.new()) } }
+    fn put_back(p: Parcel) { std.sync.Shared.with_mutex(v) { mut s => s.push(p.clone()) } }
+}
+
+/// The engine that sent these is gone.
+fn orphan_all() needs { Van, Dice } { for p in Van.unload() { if Dice.roll(3) > 0 { Van.put_back(Parcel { call: p.call, orphan: true }) } } }
+
+fn get_through(c: Call) needs { Outside, Calendar } {
+    let .Some(r) = read_request(c.request) else { Outside.complain("a call lost its request"); return }
+    if r.url == "mail" { Outside.email(r.body) } else { Outside.charge(c.key, r.body, Calendar.today()) }
+}
+
+/// What the courier does, in any order. Returns how many calls were on their way.
+fn drive() -> u64 needs { Store, Van, Outside, Dice, Calendar } fails { LogError } {
+    for c in Store.take_calls(1 + Dice.roll(6))? { Van.add(c) }
+    let all = Van.unload()
+    if Dice.roll(15) == 0 {
+        // The courier dies, before or after it started on these.
+        let began = Dice.roll(2) == 0
+        for p in all {
+            if p.orphan { Van.put_back(p); continue }
+            if began && Dice.roll(2) == 0 { get_through(p.call) }
+            Store.call_lost(p.call, began)
+        }
+        return all.len()
+    }
+    for p in all {
+        if Dice.roll(2) == 0 { Van.put_back(p); continue }
+        let luck = Dice.roll(8)
+        if luck > 1 { get_through(p.call) }
+        if p.orphan { continue }
+        Store.call_done(p.call, write_response(match luck {
+            0 => .NotSent { reason: "" }
+            1 | 2 => .Unsure { reason: "" }
+            _ => .Got { status: 200, body: p.call.key.clone() }
+        }))
+    }
+    all.len()
+}
+
+fn all_idle() needs { Runs, Store, Van, Outside, Dice, Calendar } fails { LogError } { while Runs.due()? + drive()? > 0 { } }
 
 fn start_programs(count: u64) needs { Outside, Store } fails { LogError } {
     for i in 0..count {
@@ -201,22 +271,23 @@ fn observe(count: u64) needs { Outside, Store } fails { LogError } {
 }
 
 /// One process, from opening the database until it ends or something breaks it.
-fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Outside, Dice, Now, Calendar } fails { LogError } {
+fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
     let options = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, round: 1 + Dice.roll(4) }
     // Half the time in workers, which sometimes die.
     let apart = Dice.roll(2) == 0
+    orphan_all()
     provide { FileLog("/db/clot.log", options) } {
-        if apart { provide { WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
-        else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Programs, InPlace } { one_life(count, calm)? } }
+        if apart { provide { WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
+        else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } { one_life(count, calm)? } }
     }
 }
 
-fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Outside, Dice, Now, Calendar } fails { LogError } {
+fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
     start_programs(count)?
     if calm {
         // Nothing breaks any more: everything has to finish, going only by `next_wake`.
         for _ in 0..500u64 {
-            idle()?
+            all_idle()?
             match next_wake() {
                 .Some(ns) => Calendar.set(ns)
                 .None => { observe(count)?; return true }
@@ -225,7 +296,8 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Out
         return false
     }
     for _ in 0..(1 + Dice.roll(12)) {
-        match Dice.roll(4) {
+        match Dice.roll(5) {
+            4 => { let _ = drive()? }
             0 => Calendar.pass(Dice.roll(60).to_i64() * HOUR)
             1 => send_message()?
             2 => observe(count)?
@@ -236,12 +308,13 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Out
 }
 
 /// Runs until there's nothing to do, then says how far everything has got.
-fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Outside, Dice, Now } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options { round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Programs } {
+fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+    orphan_all()
+    provide { FileLog("/db/clot.log", Options { round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
         start_programs(count)?
-        run_until_idle()?
+        all_idle()?
         for _ in 0..letters { send_message()? }
-        run_until_idle()?
+        all_idle()?
         observe(count)?
         let f = Outside.facts()
         "${Store.unread().len()} unread, ${f.charged_at.len()} charges, ${f.results.len()} finished"
@@ -250,7 +323,7 @@ fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Outside, Dice, 
 
 fn odds(n: u64, up_to: u64) -> u64 needs { Dice } { if Dice.roll(n) == 0 { 1 + Dice.roll(up_to) } else { 0 } }
 
-fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, Outside, Dice, Now, Calendar } fails { std.sys.IoError } {
+fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/db")?
     for life in 0..(2 + Dice.roll(8)) {
         // The disk counts operations from the start of the test, so later lives reach further.
@@ -341,6 +414,26 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
                     last_charge = .Some(latest)
                     slept = 0
                 }
+                .Calls => {
+                    if !what.starts_with("calls ") { return .Some("$id.$n: calls ended as $what") }
+                    let ends = what.replace("calls ", "").split("/")
+                    let mails = f.emails.get("$id.$n") ?? 0
+                    if mails > 1 || (ends[1] == "got" && mails != 1) || (ends[1] == "not" && mails != 0) { return .Some("$id.$n: $mails emails, but said ${ends[1]}") }
+                    let latest: Option<i64> = .None
+                    for b in 0..3u64 {
+                        if ends[b] != "got" && ends[b] != "not" && ends[b] != "unsure" { return .Some("$id.$n: call $b ended as ${ends[b]}") }
+                        if b == 1 { continue }
+                        let charged = f.charged_at.get_cloned("$id#${lanes + b}.1")
+                        if (ends[b] == "got" && charged is .None) || (ends[b] == "not" && charged is .Some(_)) { return .Some("$id.$n: call $b said ${ends[b]}, which isn't true") }
+                        let .Some(at) = charged else { continue }
+                        charges += 1
+                        if last_charge is .Some(before) && at < before + slept { return .Some("$id.$n: call $b came too early") }
+                        // One that's in doubt may still get through long after the workflow went on.
+                        if ends[b] == "got" { latest = .Some(std.num.max(latest ?? at, at)) }
+                    }
+                    lanes += 3
+                    if latest is .Some(_) { last_charge = latest; slept = 0 }
+                }
                 .Child | .Count => {
                     step += 1
                     charges += 1
@@ -388,7 +481,7 @@ fn random_programs(count: u64) -> Vec<Vec<Op>> needs { Dice } {
 struct Outcome { facts: Facts, problem: Option<str> }
 
 fn play(seed: u64) -> Outcome fails { std.sys.IoError, LogError } {
-    provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime } {
+    provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime, Road } {
         let count = 1 + Dice.roll(4)
         let programs = random_programs(count)
         provide { Recorder(programs) } {
@@ -417,6 +510,8 @@ test "the simulation is rough enough to mean something" {
         let splits = 0u64
         let counts = 0u64
         let charges = 0u64
+        let got = 0u64
+        let not = 0u64
         for seed in 1000..1040u64 {
             let f = play(seed)?.facts
             crashes += f.crashes
@@ -425,12 +520,14 @@ test "the simulation is rough enough to mean something" {
             for (_, r) in f.results.entries() {
                 unsure += r.split("unsure").len() - 1
                 messages += r.split("got ").len() - 1
+                got += r.split("got/").len() - 1
+                not += r.split("not/").len() - 1
                 splits += r.split("split").len() - 1
                 counts += r.split("count ").len() - 1
             }
         }
-        let _ = dbg("40 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts")
-        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10
+        let _ = dbg("40 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent")
+        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10 && got > 10 && not > 2
     }
 }
 

@@ -1,0 +1,182 @@
+/// The engine's end of the courier, the process that makes the calls. If that process crashes or
+/// hangs, the engine starts another. Calls that may be repeated are made again, and the workflows
+/// behind the others are told that nobody knows.
+namespace clot
+
+pub struct CourierOptions {
+    /// Runs this program as a courier. It should call `courier.carry`.
+    pub command: Vec<str>
+    /// How many calls may be on their way at once. The others wait in the engine, so a crash
+    /// can't put them in doubt.
+    pub most: u64 = 1000
+    pub megabytes: u64 = 1024
+}
+
+/// Something is wrong with the command, or the courier can't start.
+@derive(Copy, Eq, Show) pub struct CourierWontStart {}
+
+/// How much longer than its own limit a call may take before the courier counts as stuck.
+const GRACE: i64 = 10000000000
+
+struct Sent { call: Call, until_ns: i64 }
+
+pub linear struct Courier {
+    child: std.sys.IoChild
+    options: CourierOptions
+    /// Calls it has, by number.
+    has: std.Map<u64, Sent>
+    next: u64
+    out: std.bytes.Bytes
+    sent: u64
+    got: std.bytes.Bytes
+    here: bool
+    no_shows: u64
+    looked_ns: i64
+    pub replaced: u64
+}
+
+pub fn call_courier(options: CourierOptions) -> Courier needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = launch(options.command, options.megabytes)?
+    Courier {
+        child: move child, options: options.clone(), has: std.Map.new(), next: 0, out: std.bytes.Bytes.new(), sent: 0
+        got: std.bytes.Bytes.new(), here: false, no_shows: 0, looked_ns: 0, replaced: 0
+    }
+}
+
+/// Stops it at once. Whatever was on its way is treated like after a crash, at the next start.
+pub fn dismiss_courier(move c: Courier) needs { std.sys.Process } {
+    let Courier { child, .. } = move c
+    std.sys.IoChild.abort(move child)
+}
+
+/// Hands over new calls and takes the answers that have come. With nothing else to do, it waits up
+/// to `patience_ns` for one. Call it after `run_due`. Returns how many calls are on their way, or
+/// wait for their turn.
+pub fn exchange(mut c: Courier, patience_ns: u64) -> u64 needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, CourierWontStart, std.sys.IoError } {
+    let now = std.sys.Clock.now().to_i64()
+    let calls = Store.take_calls(c.options.most - c.has.len())?
+    // If it died while it had nothing to do, that's no reason to doubt the next calls.
+    if calls.len() > 0 && c.has.len() == 0 && c.here && pull_in(mut c.child, mut c.got, 0) { replace_courier(mut c)? }
+    for call in calls {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(c.next)
+        put_text(mut b, call.key)
+        put_text(mut b, call.request)
+        c.out.push_u32_le(b.len().to_u32())
+        c.out.push_bytes(b.view_of())
+        let until_ns = if call.limit_ns > FOREVER - now - GRACE { FOREVER } else { now + call.limit_ns + GRACE }
+        let _ = c.has.insert(c.next, Sent { call: call.clone(), until_ns })
+        c.next += 1
+    }
+    if c.has.len() == 0 { return Store.calls_waiting() }
+    push_out(mut c.child, mut c.out, mut c.sent)
+    let gone = pull_in(mut c.child, mut c.got, patience_ns)
+    let wrong = false
+    let at = 0u64
+    let got = std.mem.replace<std.bytes.Bytes>(mut c.got, std.bytes.Bytes.new())
+    while got.len() - at >= 4 {
+        let size = size_at(got.view_of(), at)
+        if !c.here {
+            if size != HELLO { wrong = true; break }
+            c.here = true
+            c.no_shows = 0
+            at += 4
+            continue
+        }
+        if size > BIGGEST { wrong = true; break }
+        if got.len() - at - 4 < size { break }
+        let r = std.bytes.Reader.new(got.view_of()[at + 4..at + 4 + size])
+        let read = try { let n = get_u64(mut r)?; Option<(u64, str)>.Some((n, get_text(mut r)?)) } catch { _ => Option<(u64, str)>.None }
+        let .Some((n, answer)) = read else { wrong = true; break }
+        let .Some(s) = c.has.remove(n) else { wrong = true; break }
+        Store.call_done(s.call, answer)
+        at += 4 + size
+    }
+    c.got.push_bytes(got.view_of()[at..got.len()])
+    // It keeps to the limits itself, so this is only for when it's stuck.
+    let stuck = false
+    if now - c.looked_ns > 1000000000 {
+        c.looked_ns = now
+        c.has.for_each { _, s => if s.until_ns < now { stuck = true } }
+    }
+    if gone || wrong || stuck { replace_courier(mut c)? }
+    c.has.len() + Store.calls_waiting()
+}
+
+fn replace_courier(mut c: Courier) needs { Store, std.sys.Process } fails { CourierWontStart, std.sys.IoError } {
+    let next = launch(c.options.command, c.options.megabytes)?
+    let old = std.mem.replace<std.sys.IoChild>(mut c.child, move next)
+    std.sys.IoChild.abort(move old)
+    if !c.here {
+        c.no_shows += 1
+        if c.no_shows > 3 { fail CourierWontStart {} }
+    }
+    // In the order they went out, so that every run of a simulation is the same.
+    let lost: Vec<(u64, Call)> = Vec.new()
+    for (n, s) in c.has.entries() { lost.push((n, s.call.clone())) }
+    lost.sort_by_key { x => x.0 }
+    // The last one first, because those that never began go back to the front of the line.
+    while (try lost.pop()) is .Ok((_, call)) { Store.call_lost(call, c.here) }
+    c.has = std.Map.new()
+    c.out.clear()
+    c.sent = 0
+    c.got.clear()
+    c.here = false
+    c.replaced += 1
+}
+
+/// Runs everything here until only timers and signals are left to wait for.
+pub fn run_until_idle_with(mut c: Courier) needs { Store, Workflows, std.sys.Process, std.sys.Clock } fails { LogError, CourierWontStart, std.sys.IoError } {
+    let ran = 1u64
+    while true {
+        ran = run_due()?
+        if exchange(mut c, if ran > 0 { 0 } else { 50000000 })? == 0 && ran == 0 && run_due()? == 0 { return }
+    }
+}
+
+/// The same, with the workflows in a crew's processes.
+pub fn run_until_idle_apart_with(mut crew: Crew, mut c: Courier) needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, WorkersWontStart, CourierWontStart, std.sys.IoError } {
+    while true {
+        let busy = run_due_apart(mut crew)?
+        if exchange(mut c, if busy > 0 { 0 } else { 50000000 })? == 0 && busy == 0 && run_due_apart(mut crew)? == 0 { return }
+    }
+}
+
+// ---- For the other end ----
+
+/// The first thing a courier sends.
+pub fn hello() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(HELLO.to_u32())
+    move b
+}
+
+pub struct Order { pub number: u64, pub key: str, pub request: Request }
+
+/// Takes the whole orders out of `have`. Fails if they aren't from an engine.
+pub fn take_orders(mut have: std.bytes.Bytes) -> Vec<Order> fails { Unreadable } {
+    let out: Vec<Order> = Vec.new()
+    let at = 0u64
+    while have.len() - at >= 4 {
+        let size = size_at(have.view_of(), at)
+        if have.len() - at - 4 < size { break }
+        let r = std.bytes.Reader.new(have.view_of()[at + 4..at + 4 + size])
+        let number = get_u64(mut r)?
+        let key = get_text(mut r)?
+        let .Some(request) = read_request(get_text(mut r)?) else { fail Unreadable {} }
+        out.push(Order { number, key, request })
+        at += 4 + size
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(have.view_of()[at..have.len()])
+    have = move rest
+    out
+}
+
+pub fn put_answer(mut out: std.bytes.Bytes, number: u64, r: Response) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(number)
+    put_text(mut b, write_response(r))
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b.view_of())
+}

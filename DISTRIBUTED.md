@@ -123,5 +123,5 @@ starts before the promise is on disk.
 ## Not settled
 
 - **What two zones' distance costs.** Each round adds a trip to another zone. Not measured.
-- **Slow effects.** They run on the engine's thread today, so one could stop a leader from answering
+- **Slow effects.** HTTP calls have a process of their own now. Other effects run on the engine's thread, so one could stop a leader from answering
   and cost it the lead. They have to move off that thread first.

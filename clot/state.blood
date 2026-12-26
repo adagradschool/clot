@@ -4,6 +4,8 @@ namespace clot
 
 @derive(Copy, Eq, Show)
 enum Step {
+    /// A call that waits for its turn. It certainly hasn't been sent.
+    Asked
     /// Started, and no answer yet.
     Begun
     Done
@@ -38,6 +40,8 @@ struct Entry {
     state: Step
     /// Begun by this process and not attempted yet, so it can't have been interrupted.
     fresh: bool = false
+    /// A call that this process has sent, or is about to.
+    out: bool = false
 }
 
 struct Letter { name: str, payload: str }

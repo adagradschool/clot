@@ -8,6 +8,7 @@ enum Ask {
     Send { lane: u64, step: u64, to: str, name: str, payload: str }
     Call { lane: u64, step: u64, id: str, key: str, kind: str, input: str }
     Result { lane: u64, step: u64, id: str }
+    Outside { lane: u64, step: u64, what: str, request: str, limit_ns: i64, retry: Retry }
 }
 
 /// A step that was begun but certainly not attempted.
@@ -132,6 +133,19 @@ fn desk_result(mut d: Desk, id: str) -> Status fails { Stop } {
     how_it_ended(answer(d.log))
 }
 
+fn desk_outside(mut d: Desk, what: str, request: str, limit_ns: i64, retry: Retry) -> str fails { Stop, Interrupted } {
+    if advance(mut d.log, what)? {
+        match state(d.log) {
+            .Done => return answer(d.log)
+            .Lost => fail Interrupted { step: d.log.run.step }
+            // The engine knows whether it's on its way.
+            .Asked | .Begun => ()
+        }
+    }
+    ask(mut d, .Outside { lane: d.log.run.lane, step: d.log.run.step, what: what.clone(), request: request.clone(), limit_ns, retry })?
+    ""
+}
+
 /// The worker's side of a run.
 service Seat {
     fn sit(job: [u8]) -> Option<Job>
@@ -145,6 +159,7 @@ pub layer WorkerDesk: Journal, Seat, Now {
     fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted } { std.sync.Shared.with_mutex(desk) { mut o => begin(mut o.desks[o.now_at].log, what, retry)? } }
     fn finish(what: str, answer: str) fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => finish(mut o.desks[o.now_at].log, what, answer)? } }
     fn record(what: str, answer: str) -> str fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => record(mut o.desks[o.now_at].log, what, answer)? } }
+    fn outside(what: str, request: str, limit_ns: i64, retry: Retry) -> str fails { Stop, Interrupted } { std.sync.Shared.with_mutex(desk) { mut o => desk_outside(mut o.desks[o.now_at], what, request, limit_ns, retry)? } }
     fn suspend(until_ns: i64) fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => halt<()>(mut o.desks[o.now_at].log, .Suspended { until_ns })? } }
     fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => wait(mut o.desks[o.now_at].log, name, timeout_ns, o.desks[o.now_at].now)? } }
     fn send(to: str, name: str, payload: str) -> bool fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => desk_send(mut o.desks[o.now_at], to, name, payload)? } }
@@ -187,6 +202,12 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
             .Send { lane, step, to, name, payload } => { put_entry(mut b, 1, 0, lane, step, to); put_text(mut b, name); put_text(mut b, payload) }
             .Call { lane, step, id, key, kind, input } => { put_entry(mut b, 2, 0, lane, step, id); put_text(mut b, key); put_text(mut b, kind); put_text(mut b, input) }
             .Result { lane, step, id } => put_entry(mut b, 3, 0, lane, step, id)
+            .Outside { lane, step, what, request, limit_ns, retry } => {
+                put_entry(mut b, 4, 0, lane, step, what)
+                put_text(mut b, request)
+                b.push_u64_le(limit_ns.to_u64())
+                b.push_byte(if retry == .Safe { 1 } else { 0 })
+            }
         }
     }
     b.push_bytes(d.log.pending.view_of())
@@ -235,6 +256,11 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) fails { Unreadable } {
             1 => { let name = get_text(mut r)?; asks.push(.Send { lane, step, to: id, name, payload: get_text(mut r)? }) }
             2 => { let key = get_text(mut r)?; let kind = get_text(mut r)?; asks.push(.Call { lane, step, id, key, kind, input: get_text(mut r)? }) }
             3 => asks.push(.Result { lane, step, id })
+            4 => {
+                let request = get_text(mut r)?
+                let limit_ns = get_u64(mut r)?.to_i64()
+                asks.push(.Outside { lane, step, what: id, request, limit_ns, retry: if get_byte(mut r)? == 1 { .Safe } else { .Never } })
+            }
             _ => fail Unreadable {}
         }
     }
@@ -257,15 +283,19 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) fails { Unreadable } {
     if asks.len() > 0 { l.state.all[who].changed = true }
     if asks.len() > 0 && stop is .None { fail Unreadable {} }
     for a in asks {
-        let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } => (lane, step) }
-        // Always the next step of a lane: an answer that's there already isn't asked for.
-        if !has_place(l.state, who, lane, step) || step != l.state.all[who].lanes[lane].history.len() + 1 { fail Unreadable {} }
+        let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Outside { lane, step, .. } => (lane, step) }
+        // Always the next step of a lane: an answer that's there already isn't asked for. Only a call
+        // can have been begun before.
+        if !has_place(l.state, who, lane, step) { fail Unreadable {} }
+        let next = l.state.all[who].lanes[lane].history.len() + 1
+        if step != next && !(a is .Outside { .. } && step + 1 == next) { fail Unreadable {} }
         l.run = Run { who, lane, step: step - 1 }
         try {
             match a {
                 .Send { to, name, payload, .. } => { let _ = send(mut l, to, name, payload)? }
                 .Call { id, key, kind, input, .. } => call(mut l, id, key, kind, input)?
                 .Result { id, .. } => { let _ = result(mut l, id)? }
+                .Outside { what, request, limit_ns, retry, .. } => { let _ = outside(mut l, what, request, limit_ns, retry)? }
             }
         } catch { _ => () }
         // With an answer, it can carry on.

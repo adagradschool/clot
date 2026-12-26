@@ -110,6 +110,13 @@ pub service Store {
     fn lost(who: u64, why: str, most: u64)
     /// A worker had it, but never started on it.
     fn give_back(who: u64)
+    /// At most `most` calls to make. Everything that led to them is on disk.
+    fn take_calls(most: u64) -> Vec<Call> fails { LogError }
+    /// How many calls nobody has taken yet.
+    fn calls_waiting() -> u64
+    fn call_done(c: Call, answer: str)
+    /// Whoever had this call died. If they may have `began`, nobody knows whether it happened.
+    fn call_lost(c: Call, began: bool)
     fn unread() -> Vec<(str, str)>
     /// Those that finished since the last call. Only tell anyone after `save`.
     fn take_finished() -> Vec<(str, Status)>
@@ -136,6 +143,7 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted } { std.sync.Shared.with_mutex(log) { mut l => begin(mut l, what, retry)? } }
     fn finish(what: str, answer: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => finish(mut l, what, answer)? } }
     fn record(what: str, answer: str) -> str fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => record(mut l, what, answer)? } }
+    fn outside(what: str, request: str, limit_ns: i64, retry: Retry) -> str fails { Stop, Interrupted } { std.sync.Shared.with_mutex(log) { mut l => outside(mut l, what, request, limit_ns, retry)? } }
     fn suspend(until_ns: i64) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => halt<()>(mut l, .Suspended { until_ns })? } }
     fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop } {
         let now = Now.ns()
@@ -172,6 +180,12 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     fn hand_in(who: u64, reply: [u8]) { std.sync.Shared.with_mutex(log) { mut l => hand_in(mut l, who, reply) } }
     fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => lost(mut l, who, why, most) } }
     fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who) } } }
+    fn take_calls(most: u64) -> Vec<Call> fails { LogError } {
+        std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { save(fd, mut l)? }; calls } }
+    }
+    fn calls_waiting() -> u64 { std.sync.Shared.with_mutex(log) { mut l => l.calls.len() } }
+    fn call_done(c: Call, answer: str) { std.sync.Shared.with_mutex(log) { mut l => call_done(mut l, c, answer) } }
+    fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => call_lost(mut l, c, began) } }
     fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(l.state) } }
     fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
     fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => lasting(l.state, key, name) } }

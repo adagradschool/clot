@@ -1,0 +1,195 @@
+/// Slow calls to the outside, many at once. A workflow says what it wants and stops, so while it
+/// waits it's only a history, like when it sleeps. The engine lets the call go once everything that
+/// led to it is on disk. A process of its own, the courier, makes all the calls.
+namespace clot
+
+pub struct Request {
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Vec<(str, str)> = Vec.new()
+    pub body: str = ""
+    /// For all of it, from connecting to the last byte.
+    pub timeout: std.time.Duration = std.time.seconds(30)
+    /// A longer answer counts as `Unsure`.
+    pub most_bytes: u64 = 1048576
+}
+
+@derive(Eq, Show)
+pub enum Response {
+    /// It answered. That includes errors like 404 and 500.
+    Got { status: u64, body: str }
+    /// It answered, but not with text.
+    GotOther { status: u64 }
+    /// It certainly didn't happen: there was no connection.
+    NotSent { reason: str }
+    /// It may have happened. The connection broke, or the answer took too long.
+    Unsure { reason: str }
+}
+
+/// HTTP, for a workflow. Every request carries an `Idempotency-Key` that's the same on every try.
+pub service Web {
+    /// With `.Safe`, it's sent again if a crash gets in between. With `.Never` it isn't, and the
+    /// workflow gets `Interrupted`.
+    fn fetch(r: Request, retry: Retry) -> Response fails { Stop, Interrupted }
+}
+pub layer DurableWeb: Web needs { Journal } {
+    fn fetch(r: Request, retry: Retry) -> Response fails { Stop, Interrupted } {
+        read_response(Journal.outside("fetch ${r.method} ${r.url}", write_request(r), r.timeout.ns, retry)?)
+    }
+}
+
+/// A call that's on its way.
+pub struct Call {
+    who: u64
+    lane: u64
+    step: u64
+    pub key: str
+    pub request: str
+    pub limit_ns: i64
+    pub retry: Retry
+    /// An earlier try may have got through.
+    again: bool
+    /// How many couriers died while they had it.
+    deaths: u64 = 0
+}
+
+/// Texts one after another, each with its length in front. Nothing in one can pass for another.
+fn join_texts(texts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for t in texts { out.push_str("${t.len()}:$t") }
+    out.to_str() ?? ""
+}
+
+fn split_texts(all: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    let bytes = std.bytes.of_str(all)
+    let at = 0u64
+    while at < bytes.len() {
+        let n = 0u64
+        let digits = 0u64
+        while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 && digits < 12 { n = n * 10 + (bytes[at] - 48).to_u64(); at += 1; digits += 1 }
+        if digits == 0 || at >= bytes.len() || bytes[at] != 58 || bytes.len() - at - 1 < n { return .None }
+        out.push(std.text.from_utf8(std.slice.to_vec(bytes[at + 1..at + 1 + n])) ?? return .None)
+        at += 1 + n
+    }
+    .Some(out)
+}
+
+fn write_request(r: Request) -> str {
+    let texts: Vec<str> = Vec.new()
+    texts.push(r.method.clone())
+    texts.push(r.url.clone())
+    texts.push("${r.timeout.ns}")
+    texts.push("${r.most_bytes}")
+    texts.push(r.body.clone())
+    for (name, value) in r.headers { texts.push(name.clone()); texts.push(value.clone()) }
+    join_texts(texts)
+}
+
+/// For the courier.
+pub fn read_request(text: str) -> Option<Request> {
+    let t = split_texts(text) ?? return .None
+    if t.len() < 5 || t.len() % 2 == 0 { return .None }
+    let headers: Vec<(str, str)> = Vec.new()
+    let i = 5u64
+    while i < t.len() { headers.push((t[i].clone(), t[i + 1].clone())); i += 2 }
+    .Some(Request {
+        method: t[0].clone(), url: t[1].clone(), headers: move headers, body: t[4].clone()
+        timeout: std.time.Duration { ns: std.num.parse_i64(t[2]) ?? return .None }, most_bytes: std.num.parse_u64(t[3]) ?? return .None
+    })
+}
+
+/// For the courier.
+pub fn write_response(r: Response) -> str {
+    let texts: Vec<str> = Vec.new()
+    match r {
+        .Got { status, body } => { texts.push("got"); texts.push("$status"); texts.push(body.clone()) }
+        .GotOther { status } => { texts.push("other"); texts.push("$status") }
+        .NotSent { reason } => { texts.push("not sent"); texts.push(reason.clone()) }
+        .Unsure { reason } => { texts.push("unsure"); texts.push(reason.clone()) }
+    }
+    join_texts(texts)
+}
+
+fn read_response(text: str) -> Response {
+    let t = split_texts(text) ?? Vec.new()
+    if t.len() == 3 && t[0] == "got" { return .Got { status: std.num.parse_u64(t[1]) ?? 0, body: t[2].clone() } }
+    if t.len() == 2 && t[0] == "other" { return .GotOther { status: std.num.parse_u64(t[1]) ?? 0 } }
+    if t.len() == 2 && t[0] == "not sent" { return .NotSent { reason: t[1].clone() } }
+    if t.len() == 2 && t[0] == "unsure" { return .Unsure { reason: t[1].clone() } }
+    .Unsure { reason: "the courier's answer makes no sense" }
+}
+
+/// Asks for a call, or gives its answer if that's here.
+fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry) -> str fails { Stop, Interrupted } {
+    let who = l.run.who
+    let lane = l.run.lane
+    let again = false
+    if advance(mut l, what)? {
+        match state(l) {
+            .Done => return answer(l)
+            .Lost => fail Interrupted { step: l.run.step }
+            .Asked => ()
+            .Begun => again = true
+        }
+        if l.state.all[who].lanes[lane].history[l.run.step - 1].out { halt<()>(mut l, .Suspended { until_ns: FOREVER })? }
+        // Nobody has it, so it went out before a crash.
+        if again && retry == .Never {
+            set(mut l, what, "", .Lost)
+            fail Interrupted { step: l.run.step }
+        }
+    } else { set(mut l, what, "", if retry == .Never { .Asked } else { .Begun }) }
+    l.state.all[who].lanes[lane].history[l.run.step - 1].out = true
+    l.calls.push_back(Call { who, lane, step: l.run.step, key: step_key(l), request: request.clone(), limit_ns, retry, again })
+    halt<str>(mut l, .Suspended { until_ns: FOREVER })?
+}
+
+/// Calls that may go, once the log is saved. One that can't be repeated is only now noted as begun, so
+/// a crash leaves no more than these in doubt, however many are waiting.
+fn take_calls(mut l: Log, most: u64) -> Vec<Call> {
+    let out: Vec<Call> = Vec.new()
+    while out.len() < most {
+        let .Some(c) = l.calls.pop_front() else { break }
+        if !awaited(l.state, c) { continue }
+        if c.retry == .Never && l.state.all[c.who].lanes[c.lane].history[c.step - 1].state == .Asked {
+            let what = l.state.all[c.who].lanes[c.lane].history[c.step - 1].what.clone()
+            commit(mut l, .Set { who: c.who, lane: c.lane, step: c.step, what, answer: "", state: .Begun })
+            l.state.all[c.who].lanes[c.lane].history[c.step - 1].out = true
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// Whether the workflow still waits for this call.
+fn awaited(s: State, c: Call) -> bool {
+    if c.lane >= s.all[c.who].lanes.len() || c.step > s.all[c.who].lanes[c.lane].history.len() { return false }
+    s.all[c.who].lanes[c.lane].history[c.step - 1].out
+}
+
+fn call_done(mut l: Log, c: Call, answer: str) {
+    // This try didn't get through, but that says nothing about the one before the crash.
+    if c.again && read_response(answer) is .NotSent { reason } { settle_call(mut l, c, write_response(.Unsure { reason }), .Done); return }
+    settle_call(mut l, c, answer, .Done)
+}
+
+fn settle_call(mut l: Log, c: Call, answer: str, state: Step) {
+    if !awaited(l.state, c) { return }
+    let what = l.state.all[c.who].lanes[c.lane].history[c.step - 1].what.clone()
+    commit(mut l, .Set { who: c.who, lane: c.lane, step: c.step, what, answer: answer.clone(), state })
+    l.state.all[c.who].changed = true
+    wake(mut l.state, c.who)
+}
+
+/// The courier died and had this. If it keeps happening, this call may well be the reason.
+fn call_lost(mut l: Log, c: Call, began: bool) {
+    if !began { if awaited(l.state, c) { l.calls.push_front(c.clone()) }; return }
+    if c.retry == .Never { settle_call(mut l, c, "", .Lost); return }
+    if c.deaths >= 2 { settle_call(mut l, c, write_response(.Unsure { reason: "it ended the courier 3 times" }), .Done); return }
+    if awaited(l.state, c) {
+        let again = c.clone()
+        again.deaths += 1
+        again.again = true
+        l.calls.push_back(again)
+    }
+}

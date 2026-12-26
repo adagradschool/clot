@@ -1,0 +1,232 @@
+/// Makes every call at once, on one thread. Two other kinds of thread only help: one waits for new
+/// calls from the engine, and a few look up host names, because that can take a while.
+namespace courier
+
+pub struct Rules {
+    /// Allow `http://`, which anyone on the way can read and change.
+    pub allow_http: bool = false
+    /// Allow addresses inside your own network. A workflow that takes a URL from a stranger could
+    /// otherwise be used to reach them.
+    pub allow_private: bool = false
+}
+
+const LOOKUPS: u64 = 8
+const CHUNK: u64 = 65536
+const WAKE: u64 = 9000000000000000000
+
+/// A call the engine is waiting for, and how much of the answer is here.
+struct Trip { number: u64, most: u64, status: u64 = 0, body: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+struct Ready { number: u64, most: u64, call: http.PreparedOpen }
+
+/// What the helpers have for the main thread.
+struct Tray { ready: Vec<Ready> = Vec.new(), refused: Vec<(u64, clot.Response)> = Vec.new(), over: bool = false }
+
+struct Waiting { order: clot.Order, since: u64 }
+
+fn settings(rules: Rules) -> http.ClientReactorConfig {
+    // Servers close connections that have been idle for a few seconds. Using one that's just being
+    // closed would leave a call in doubt for no reason, so give them up sooner.
+    http.ClientReactorConfig { allow_http: rules.allow_http, allow_private_ips: rules.allow_private, idle_pool_timeout_ms: 2000 }
+}
+
+/// Runs until the engine goes away, and then stops at once. Call this when the program is started
+/// as a courier.
+pub fn carry(rules: Rules) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    let config = settings(rules)
+    let reactor = http.ClientReactorCore.open(config)?
+    defer http.ClientReactorCore.shutdown(move reactor)
+    let waker = reactor.waker(std.sys.Token { raw: WAKE })?
+    defer std.sys.Waker.release(move waker)
+    let roots: std.sync.Shared<Option<tls.TrustStore>> = std.sync.Shared.new<Option<tls.TrustStore>>(try { tls.TrustStore.system()? })
+    defer std.sync.Shared.release(move roots)
+    let tray = std.sync.Mutex.new(Tray {})
+    defer empty(move tray)
+    let line = std.sync.Channel.unbounded<Waiting>()
+    defer std.sync.Channel.release(move line)
+    std.sys.Stdio.write_out(clot.hello().view_of())?
+    scope {
+        let reader = fork { read_orders(line, tray, waker) }
+        let helpers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..LOOKUPS { helpers.push(fork { prepare_all(config, line, roots, tray, waker) }) }
+        let trips: std.Map<u64, Trip> = std.Map.new()
+        let bodies: Vec<Option<http.BodyHandle>> = Vec.new_linear<Option<http.BodyHandle>>()
+        let open = true
+        while open {
+            let out = std.bytes.Bytes.new()
+            let got = tray.with { mut t => std.mem.replace<Tray>(mut t, Tray { over: t.over }) }
+            // Nobody is left to hear the answers.
+            if got.over { std.sys.Process.exit(0); open = false }
+            for (number, why) in got.refused { clot.put_answer(mut out, number, why) }
+            for r in move got.ready {
+                let Ready { number, most, call } = move r
+                let ticket = reactor.submit_open(move call, std.sys.Clock.now())
+                let _ = trips.insert(trip_key(ticket.slot, ticket.gen), Trip { number, most })
+                // Right away, because one that fails at once has no place of its own.
+                take_news(mut reactor, mut trips, mut bodies, mut out)
+            }
+            take_news(mut reactor, mut trips, mut bodies, mut out)
+            if out.len() > 0 { try { std.sys.Stdio.write_out(out.view_of())? } catch { _ => open = false } }
+            if open && !reactor.has_events() { try { let _ = reactor.poll_once(.None)? } catch { _ => open = false } }
+        }
+        // Something broke. The other threads may be waiting for something that never comes.
+        std.sys.Process.exit(1)
+        line.close()
+        Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move b => if move b is .Some(body) { let _ = reactor.submit_close(move body, true, std.sys.Clock.now()) } }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move helpers) { move h => h.join_ok() }
+        reader.join_ok()
+    }
+}
+
+fn empty(move tray: std.sync.Mutex<Tray>) {
+    let Tray { ready, .. } = std.sync.Mutex.into_inner(move tray)
+    Vec.drain_with<Ready>(move ready) { move r => { let Ready { call, .. } = move r; http.PreparedOpen.zeroize(move call) } }
+}
+
+fn trip_key(slot: u32, gen: u32) -> u64 { slot.to_u64() * 4294967296 + gen.to_u64() }
+
+fn read_orders(line: std.sync.Channel<Waiting>, tray: std.sync.Mutex<Tray>, waker: std.sys.Waker) needs { std.sys.Stdio, std.sys.Clock } {
+    let have = std.bytes.Bytes.new()
+    while true {
+        let n = try { std.sys.Stdio.read_in(mut have)? } catch { _ => 0 }
+        if n == 0 { break }
+        let orders = try { clot.take_orders(mut have)? } catch { _ => break }
+        let since = std.sys.Clock.now()
+        for o in move orders { let _ = line.send(Waiting { order: move o, since }) }
+    }
+    tray.with { mut t => t.over = true }
+    waker.wake()
+}
+
+fn prepare_all(config: http.ClientReactorConfig, line: std.sync.Channel<Waiting>, roots: std.sync.Shared<Option<tls.TrustStore>>, tray: std.sync.Mutex<Tray>, waker: std.sys.Waker) needs { std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    while true {
+        let w = try { line.recv()? } catch { _ => return }
+        let number = w.order.number
+        let most = w.order.request.most_bytes
+        let done = try { Option<http.PreparedOpen>.Some(prepare(config, w, roots)?) } catch {
+            No { reason } => { tray.with { mut t => t.refused.push((number, clot.Response.NotSent { reason })) }; Option<http.PreparedOpen>.None }
+        }
+        if move done is .Some(call) { tray.with { mut t => t.ready.push(Ready { number, most, call: move call }) } }
+        waker.wake()
+    }
+}
+
+struct No { reason: str }
+
+fn prepare(config: http.ClientReactorConfig, w: Waiting, roots: std.sync.Shared<Option<tls.TrustStore>>) -> http.PreparedOpen needs { std.sys.Clock, http.HostLookup } fails { No } {
+    let r = w.order.request
+    let method = match r.method {
+        "GET" => http.Method.Get, "POST" => http.Method.Post, "PUT" => http.Method.Put
+        "PATCH" => http.Method.Patch, "DELETE" => http.Method.Delete, "HEAD" => http.Method.Head
+        other => fail No { reason: "no method called $other" }
+    }
+    let req = http.ClientRequest.new(method, r.url)
+    let has_key = false
+    try {
+        for (name, value) in r.headers {
+            if name.lower() == "idempotency-key" { has_key = true }
+            req.headers.append(name, value)?
+        }
+        if !has_key { req.headers.append("Idempotency-Key", w.order.key)? }
+    } catch { _ => fail No { reason: "a header isn't allowed" } }
+    if r.body != "" { req.body = .Text { data: r.body.clone() } }
+    let url = try { http.parse_url(r.url)? } catch { _ => fail No { reason: "not a URL: ${r.url}" } }
+    let addresses = try { http.HostLookup.resolve(url.host)? } catch { _ => fail No { reason: "no address for ${url.host}" } }
+    // The time it waited here counts too.
+    let waited = ((std.sys.Clock.now() - w.since) / 1000000).to_i64()
+    let left = r.timeout.ns / 1000000 - waited
+    if left <= 0 { fail No { reason: "it waited too long" } }
+    req.timeout = http.ClientTimeout { connect_ms: std.num.min(left.to_u64(), 10000), headers_ms: 0, total_ms: left.to_u64(), idle_ms: 0 }
+    let trusted = std.sync.Shared.with(roots) { t => t.clone() }
+    try { config.prepare_request(move req, move trusted, addresses)? } catch { e => fail No { reason: "$e" } }
+}
+
+/// `bodies` holds the answers that are still coming in, by the client's slot.
+fn swap_body(mut bodies: Vec<Option<http.BodyHandle>>, slot: u32, move new: Option<http.BodyHandle>) -> Option<http.BodyHandle> {
+    while bodies.len_linear() <= slot.to_u64() { bodies.push_linear(Option<http.BodyHandle>.None) }
+    std.mem.replace<Option<http.BodyHandle>>(mut bodies[slot.to_u64()], move new)
+}
+
+/// Asks for the next piece, or gives up on the rest.
+fn read_on(mut reactor: http.ClientReactorCore, mut bodies: Vec<Option<http.BodyHandle>>, slot: u32, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if move swap_body(mut bodies, slot, .None) is .Some(body) {
+        let ok = reactor.submit_read(body, CHUNK, now) is .Ok(_)
+        if move swap_body(mut bodies, slot, .Some(move body)) is .Some(old) { let _ = reactor.submit_close(move old, true, now) }
+        return ok
+    }
+    false
+}
+
+fn end_body(mut reactor: http.ClientReactorCore, mut bodies: Vec<Option<http.BodyHandle>>, slot: u32, abort: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if move swap_body(mut bodies, slot, .None) is .Some(body) { let _ = reactor.submit_close(move body, abort, now) }
+}
+
+/// Everything that happened to the calls since the last look.
+fn take_news(mut reactor: http.ClientReactorCore, mut trips: std.Map<u64, Trip>, mut bodies: Vec<Option<http.BodyHandle>>, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    while reactor.has_events() {
+        let news = reactor.take_events()
+        Vec.drain_with<http.ReactorEvent>(move news) { move n =>
+            let now = std.sys.Clock.now()
+            match move n {
+                http.ReactorEvent.Opened { slot, gen, response } => {
+                    let (status, _, body) = http.OpenedResponse.into_parts(move response)
+                    if move swap_body(mut bodies, slot, .Some(move body)) is .Some(old) { let _ = reactor.submit_close(move old, true, now) }
+                    if trips.remove(trip_key(slot, gen)) is .Some(t) {
+                        let trip = t.clone()
+                        trip.status = status.to_u64()
+                        let _ = trips.insert(trip_key(slot, gen), trip)
+                    }
+                    if !read_on(mut reactor, mut bodies, slot, now) { give_up(mut reactor, mut trips, mut bodies, mut out, slot, gen, "the answer broke off", now) }
+                }
+                http.ReactorEvent.OpenFailed { slot, gen, err, .. } => if trips.remove(trip_key(slot, gen)) is .Some(t) { clot.put_answer(mut out, t.number, what_failed(err)) }
+                http.ReactorEvent.ReadDone { slot, gen, chunk } => {
+                    let .Some(t) = trips.remove(trip_key(slot, gen)) else { end_body(mut reactor, mut bodies, slot, true, now); return }
+                    t.body.push_bytes(chunk.data.view_of())
+                    let long = t.body.len() > t.most
+                    let number = t.number
+                    if chunk.done && !long {
+                        end_body(mut reactor, mut bodies, slot, false, now)
+                        clot.put_answer(mut out, number, match (try { std.text.from_utf8(std.slice.to_vec(t.body.view_of()))? }) {
+                            .Ok(body) => clot.Response.Got { status: t.status, body }
+                            .Err(_) => clot.Response.GotOther { status: t.status }
+                        })
+                    } else {
+                        let most = t.most
+                        let _ = trips.insert(trip_key(slot, gen), move t)
+                        if long { give_up(mut reactor, mut trips, mut bodies, mut out, slot, gen, "the answer is longer than $most bytes", now) }
+                        else if !read_on(mut reactor, mut bodies, slot, now) { give_up(mut reactor, mut trips, mut bodies, mut out, slot, gen, "the answer broke off", now) }
+                    }
+                }
+                http.ReactorEvent.ReadFailed { slot, gen, err } => give_up(mut reactor, mut trips, mut bodies, mut out, slot, gen, reason(err), now)
+                http.ReactorEvent.Closed { .. } => ()
+            }
+        }
+    }
+}
+
+fn give_up(mut reactor: http.ClientReactorCore, mut trips: std.Map<u64, Trip>, mut bodies: Vec<Option<http.BodyHandle>>, mut out: std.bytes.Bytes, slot: u32, gen: u32, why: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    end_body(mut reactor, mut bodies, slot, true, now)
+    if trips.remove(trip_key(slot, gen)) is .Some(t) { clot.put_answer(mut out, t.number, .Unsure { reason: why.clone() }) }
+}
+
+/// `NotSent` only if the server can't have seen the request. When in doubt, it's in doubt.
+fn what_failed(e: http.ClientError) -> clot.Response {
+    let why = reason(e)
+    match e {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Connect { .. } | .Dns { .. } => .NotSent { reason: why }
+            .Timeout { phase: .Connect } => .NotSent { reason: why }
+            .Tls { kind: .BadCert, .. } | .Tls { kind: .UnknownCa, .. } | .Tls { kind: .HostnameMismatch, .. } | .Tls { kind: .Expired, .. } | .Tls { kind: .Disabled, .. } => .NotSent { reason: why }
+            _ => .Unsure { reason: why }
+        }
+        _ => .Unsure { reason: why }
+    }
+}
+
+/// Without the URL, which may hold a password and would end up in the log.
+fn reason(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => "$kind"
+        .Response { kind, .. } => "$kind"
+    }
+}

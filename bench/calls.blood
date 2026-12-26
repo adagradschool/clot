@@ -1,0 +1,49 @@
+/// Real calls to a real server, all at once. `calls.py` runs it, and kills things while it works.
+///
+///     clot-bench calls URL COUNT KIND [AT ONCE] [WORKERS]
+namespace bench
+
+layer Calls(url: str): clot.Workflows needs { clot.Web, clot.Journal } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+        let to = "$url/$kind/$input"
+        try {
+            let r = match kind {
+                "never" => clot.Web.fetch(clot.Request { method: "POST", url: to, body: input.clone() }, .Never)?
+                "short" => clot.Web.fetch(clot.Request { url: to, timeout: std.time.seconds(1) }, .Safe)?
+                "small" => clot.Web.fetch(clot.Request { url: to, most_bytes: 1000 }, .Safe)?
+                _ => clot.Web.fetch(clot.Request { method: "POST", url: to, body: input.clone() }, .Safe)?
+            }
+            match r {
+                .Got { status, body } => "got $status ${body.len()} ${if body.len() < 60 { body } else { "" }}"
+                .GotOther { status } => "other $status"
+                .NotSent { reason } => "not-sent $reason"
+                .Unsure { reason } => "unsure $reason"
+            }
+        } catch { clot.Interrupted { .. } => "unsure interrupted", _ => ? }
+    }
+}
+
+/// Carries on from wherever the last one was killed, and says how each of them ended.
+fn calls(url: str, count: u64, kind: str, most: u64, workers: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..count { ids.push("c$i") }
+    let command: Vec<str> = Vec.new()
+    command.push(std.sys.Fs.resolve("/proc/self/exe") ?? "clot-bench")
+    command.push("courier")
+    provide { clot.WallClock, clot.FileLog("calls.log", clot.Options {}), clot.DurableWeb, Calls(url) } {
+        for id in ids { let _ = clot.Store.start(id, "", kind, id) }
+        clot.Store.save()?
+        let c = clot.call_courier(clot.CourierOptions { command, most })?
+        defer clot.dismiss_courier(move c)
+        if workers == 0 { clot.run_until_idle_with(mut c)? } else {
+            let own = crew_of(workers, 5000, 64)
+            own.command.push(url.clone())
+            let crew = clot.assemble(own)?
+            defer clot.dismiss(move crew)
+            clot.run_until_idle_apart_with(mut crew, mut c)?
+        }
+        let out = std.bytes.Bytes.new()
+        for id in ids { out.push_str("$id ${clot.status(id)?}\n") }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}

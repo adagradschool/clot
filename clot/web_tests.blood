@@ -1,0 +1,145 @@
+namespace clot
+
+layer Mailer: Workflows needs { Web, Journal } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+        if kind == "two" { return both(input)? }
+        try { told(Web.fetch(Request { url: input.clone() }, if kind == "once" { .Never } else { .Safe })?) } catch { Interrupted { .. } => "in doubt", _ => ? }
+    }
+}
+
+fn both(url: str) -> str needs { Web, Journal } fails { Stop } {
+    let saw = all<str>(2) { i => try { safely("$url/$i")? } }?
+    let out = ""
+    for s in saw { match s { .Some(t) => out = "$out$t;", .None => out = "$out?;" } }
+    out
+}
+
+fn safely(url: str) -> str needs { Web } fails { Stop, Interrupted } { told(Web.fetch(Request { url: url.clone() }, .Safe)?) }
+
+fn told(r: Response) -> str {
+    match r {
+        .Got { status, body } => "$status $body"
+        .GotOther { status } => "$status"
+        .NotSent { reason } => "not sent: $reason"
+        .Unsure { reason } => "unsure: $reason"
+    }
+}
+
+fn got(body: str) -> str { write_response(.Got { status: 200, body: body.clone() }) }
+
+test "a workflow gets the answer to its own call, in whatever order they come" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        let _ = start("a", "two", "a")?
+        let _ = start("b", "once", "b")?
+        run_until_idle()?
+        let calls = Store.take_calls(10)?
+        assert calls.len() == 3
+        for i in 0..3u64 {
+            let c = calls[2 - i]
+            let .Some(r) = read_request(c.request) else { assert false; return }
+            Store.call_done(c, got(r.url))
+            run_until_idle()?
+        }
+        assert status("a")? == .Some(.Done { result: "200 a/0;200 a/1;" })
+        assert status("b")? == .Some(.Done { result: "200 b" })
+    } }
+}
+
+test "handing over calls first saves the history behind them" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        for job in ["once", "often"] { let _ = start(job, job, "x")? }
+        for job in Store.take_ready(10) {
+            Store.enter(job.who)
+            Store.leave(run_one(job.kind, job.input))
+        }
+        assert Store.take_calls(10)?.len() == 2
+    }
+    // Both are known to have begun: the one that can be repeated is, and the other is in doubt.
+    provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        run_until_idle()?
+        assert status("once")? == .Some(.Done { result: "in doubt" })
+        let again = Store.take_calls(10)?
+        assert again.len() == 1 && again[0].again
+    } }
+}
+
+test "after a crash, only calls that were handed over are in doubt" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+            for i in 0..10u64 { let _ = start("o$i", "once", "x")? }
+            run_until_idle()?
+            assert Store.take_calls(3)?.len() == 3
+            assert Store.calls_waiting() == 7
+        }
+        provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+            run_until_idle()?
+            let calls = Store.take_calls(100)?
+            assert calls.len() == 7
+            // They never went out, so "not sent" is the truth.
+            for c in calls { assert !c.again; Store.call_done(c, write_response(.NotSent { reason: "busy" })) }
+            run_until_idle()?
+            let doubt = 0u64
+            for i in 0..10u64 { if status("o$i")? == .Some(.Done { result: "in doubt" }) { doubt += 1 } else { assert status("o$i")? == .Some(.Done { result: "not sent: busy" }) } }
+            assert doubt == 3
+        }
+    }
+}
+
+test "a call that was sent before a crash is made again, with the same key, and can't claim it wasn't sent" {
+    provide { std.sys.MemFs, TestTime } {
+        let key = ""
+        provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+            let _ = start("o", "often", "x")?
+            run_until_idle()?
+            key = Store.take_calls(1)?[0].key.clone()
+        }
+        provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+            run_until_idle()?
+            let calls = Store.take_calls(1)?
+            assert calls[0].key == key
+            Store.call_done(calls[0], write_response(.NotSent { reason: "refused" }))
+            run_until_idle()?
+            assert status("o")? == .Some(.Done { result: "unsure: refused" })
+        }
+    }
+}
+
+test "a call that keeps ending the courier isn't made for ever" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        let _ = start("o", "often", "x")?
+        run_until_idle()?
+        for _ in 0..3u64 { Store.call_lost(Store.take_calls(1)?[0], true); run_until_idle()? }
+        assert Store.calls_waiting() == 0
+        assert status("o")? == .Some(.Done { result: "unsure: it ended the courier 3 times" })
+    } }
+}
+
+test "a call the courier never began goes first, and isn't in doubt" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        for i in 0..3u64 { let _ = start("o$i", "once", "$i")? }
+        run_until_idle()?
+        let first = Store.take_calls(1)?
+        Store.call_lost(first[0], false)
+        assert Store.take_calls(1)?[0].key == first[0].key
+    } }
+}
+
+test "an answer that comes twice, or makes no sense, does no harm" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        let _ = start("o", "once", "x")?
+        run_until_idle()?
+        let c = Store.take_calls(1)?
+        Store.call_done(c[0], "3:got999999999999999:")
+        Store.call_done(c[0], got("late"))
+        run_until_idle()?
+        assert status("o")? == .Some(.Done { result: "unsure: the courier's answer makes no sense" })
+    } }
+}
+
+test "a request comes out of the log as it went in" {
+    let r = Request { method: "PUT", url: "https://a.b/ü?x=1:2", headers: [("A", "1:"), ("B", "")], body: "5:a\n\"é", timeout: std.time.seconds(7), most_bytes: 9 }
+    let .Some(back) = read_request(write_request(r)) else { assert false; return }
+    assert write_request(back) == write_request(r)
+    assert back.headers.len() == 2 && back.headers[0].1 == "1:" && back.body == r.body && back.most_bytes == 9 && back.timeout.ns == 7000000000
+    assert read_request("nonsense") is .None && read_request("3:GET") is .None
+}

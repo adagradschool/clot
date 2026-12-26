@@ -20,6 +20,8 @@ layer Memory: Kept {
 layer Apart(one_in: u64): Runs needs { Store, Seat, Workflows, Dice, Kept } {
     fn due() -> u64 fails { LogError } {
         let jobs = Store.take_ready(1 + Dice.roll(5))
+        // The real crew does this first. Then a worker may carry on with what it has.
+        if Dice.roll(2) == 0 { Store.save()? }
         let trays: Vec<std.bytes.Bytes> = Vec.new()
         for j in jobs { trays.push(Store.hand_out(j.who, j.who, Kept.has(j.who))); Kept.set(j.who, true) }
         // While they're away, the engine goes on: it may well flush, or hear from someone.

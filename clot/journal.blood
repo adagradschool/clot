@@ -41,6 +41,8 @@ pub service Journal {
     fn finish(what: str, answer: str) fails { Stop }
     /// The recorded answer, or `answer` if this is the first time here.
     fn record(what: str, answer: str) -> str fails { Stop }
+    /// Has the courier make a call, and gives its answer. The run ends until that's here.
+    fn outside(what: str, request: str, limit_ns: i64, retry: Retry) -> str fails { Stop, Interrupted }
     /// Ends the run until then.
     fn suspend(until_ns: i64) fails { Stop }
     /// The next unread signal called `name`, or `.None` once `timeout_ns` has passed.
@@ -127,6 +129,7 @@ fn begin(mut l: Log, what: str, retry: Retry) -> Option<str> fails { Stop, Inter
     match state(l) {
         .Done => .Some(answer(l))
         .Lost => fail Interrupted { step: l.run.step }
+        .Asked => halt<Option<str>>(mut l, .Diverged { step: l.run.step })?
         .Begun => {
             settle(mut l)?
             if retry == .Safe || l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh {

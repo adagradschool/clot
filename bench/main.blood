@@ -213,10 +213,19 @@ layer Everything: clot.Workflows needs { clot.Journal, clot.Workers, clot.Values
     }
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, std.sys.IoError } {
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let path = std.sys.Env.arg(0) ?? "bench.log"
     match path {
-        "worker" => { provide { clot.WorkerDesk, clot.DurableWorkers, clot.DurableValues, Everything } { clot.work()? }; return }
+        "worker" => {
+            if std.sys.Env.arg(1) is .Some(url) { provide { clot.WorkerDesk, clot.DurableWeb, Calls(url) } { clot.work()? }; return }
+            provide { clot.WorkerDesk, clot.DurableWorkers, clot.DurableValues, Everything } { clot.work()? }
+            return
+        }
+        "courier" => {
+            provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(courier.Rules { allow_http: true, allow_private: true })? }
+            return
+        }
+        "calls" => { calls(std.sys.Env.arg(1) ?? "", number(std.sys.Env.arg(2) ?? "1000"), std.sys.Env.arg(3) ?? "slow", number(std.sys.Env.arg(4) ?? "2000"), number(std.sys.Env.arg(5) ?? "0"))?; return }
         "check" => { check()?; return }
         "cost" => { cost()?; return }
         "mail" => { mail(number(std.sys.Env.arg(1) ?? "20000"))?; return }
