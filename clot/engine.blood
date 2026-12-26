@@ -6,7 +6,7 @@ pub service Workflows {
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted }
 }
 
-/// Waiting, for a workflow. None of it holds a thread or any memory.
+/// Waiting, for a workflow. None of it holds a thread.
 pub service Timers { fn sleep(d: std.time.Duration) fails { Stop } }
 pub layer DurableTimers: Timers needs { Journal, Now } {
     fn sleep(d: std.time.Duration) fails { Stop } {
@@ -35,89 +35,200 @@ pub enum Status {
     Running
     Done { result: str }
     Failed { reason: str }
-    /// Its code no longer matches its log. Fix the code, then `retry`.
+    /// Its code no longer matches its history. Fix the code, then `retry`.
     Stuck { reason: str }
 }
 
-/// Creates the tables if they aren't there.
-pub fn install() needs { sql.Db, Flush } fails { sql.Error } {
-    Flush.every_commit()?
-    sql.exec_script("""
-CREATE TABLE IF NOT EXISTS workflows(id TEXT PRIMARY KEY, kind TEXT NOT NULL, input TEXT NOT NULL, status TEXT NOT NULL, result TEXT NOT NULL, wake_ns INTEGER NOT NULL, rev INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS workflows_due ON workflows(status, wake_ns);
-CREATE TABLE IF NOT EXISTS history(workflow TEXT NOT NULL, step INTEGER NOT NULL, what TEXT NOT NULL, answer TEXT NOT NULL, state INTEGER NOT NULL, PRIMARY KEY(workflow, step));
-CREATE TABLE IF NOT EXISTS signals(id INTEGER PRIMARY KEY AUTOINCREMENT, workflow TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS signals_next ON signals(workflow, name, id);
-""")?
+/// A workflow that has something to do.
+pub struct Job { who: u64, kind: str, input: str }
+
+/// The engine's side of the log. Programs use the functions below instead.
+pub service Store {
+    fn start(id: str, kind: str, input: str) -> bool
+    fn signal(id: str, name: str, payload: str) -> bool
+    fn retry(id: str) -> bool
+    fn status(id: str) -> Option<Status>
+    fn next_wake() -> Option<i64>
+    fn take_ready() -> Vec<Job>
+    fn enter(who: u64)
+    fn leave(ended: Status)
+    fn save() fails { LogError }
+    fn unread() -> Vec<(str, str)>
+}
+
+pub struct Options {
+    /// Opening a log bigger than this many bytes rewrites it, if that at least halves it.
+    pub compact_over: u64 = 1048576
+    /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
+    pub round: u64 = 1000
+}
+
+/// Keeps everything in one file at `path`. Only one process can have it open.
+pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.Fs, Now } fails { LogError } {
+    let lock: std.os.Fd = lock_log(path)?
+    defer close_file(move lock)
+    let fd: std.os.Fd = open_log(path, options)?
+    defer close_file(move fd)
+    let log: std.sync.Shared<std.sync.Mutex<Log>> = share(fd)?
+
+    fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted } { std.sync.Shared.with_mutex(log) { mut l => begin(mut l, what, retry)? } }
+    fn finish(what: str, answer: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => finish(mut l, what, answer)? } }
+    fn record(what: str, answer: str) -> str fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => record(mut l, what, answer)? } }
+    fn suspend(until_ns: i64) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => halt<()>(mut l, .Suspended { until_ns })? } }
+    fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop } {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => wait(mut l, name, timeout_ns, now)? }
+    }
+    fn send(to: str, name: str, payload: str) -> bool fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => send(mut l, to, name, payload)? } }
+    fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => "${l.state.all[l.run.who].id}#${l.run.step}" } }
+
+    fn start(id: str, kind: str, input: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, kind, input) } }
+    fn signal(id: str, name: str, payload: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload) } }
+    fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
+    fn status(id: str) -> Option<Status> { std.sync.Shared.with_mutex(log) { mut l => status_of(l.state, id) } }
+    fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
+    fn take_ready() -> Vec<Job> {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => take_ready(mut l.state, now, options.round) }
+    }
+    fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => l.run = Run { who } } }
+    fn leave(ended: Status) { std.sync.Shared.with_mutex(log) { mut l => leave(mut l, ended) } }
+    fn save() fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => save(fd, mut l)? } }
+    fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(l.state) } }
+}
+
+fn share(fd: std.os.Fd) -> std.sync.Shared<std.sync.Mutex<Log>> needs { std.sys.Fs } fails { LogError } {
+    let l = load(fd)?
+    std.sync.Shared.new_mutex<Log>(move l)
+}
+
+fn add(mut l: Log, id: str, kind: str, input: str) -> bool {
+    if l.state.by_id.contains(id) { return false }
+    commit(mut l, .Start { id: id.clone(), kind: kind.clone(), input: input.clone() })
+    true
+}
+
+fn post(mut l: Log, id: str, name: str, payload: str) -> bool {
+    let .Some(to) = running(l.state, id) else { return false }
+    commit(mut l, .Signal { to, name: name.clone(), payload: payload.clone() })
+    true
+}
+
+fn unstick(mut l: Log, id: str) -> bool {
+    let .Some(who) = l.state.by_id.get_cloned(id) else { return false }
+    if !(l.state.all[who].status is .Stuck { .. }) { return false }
+    commit(mut l, .Retry { who })
+    true
+}
+
+fn status_of(s: State, id: str) -> Option<Status> {
+    let .Some(who) = s.by_id.get_cloned(id) else { return .None }
+    .Some(s.all[who].status.clone())
+}
+
+/// Drops alarms that no longer matter, then says when the next one is.
+fn next_alarm(mut s: State) -> Option<i64> {
+    if s.ready.len() > 0 { return .Some(0) }
+    while s.alarms.peek_cloned() is .Some(top) {
+        let a = top.value
+        if is_running(s, a.who) && s.all[a.who].wake_ns == a.at_ns { return .Some(a.at_ns) }
+        let _ = s.alarms.pop()
+    }
+    .None
+}
+
+fn take_ready(mut s: State, now: i64, most: u64) -> Vec<Job> {
+    while s.alarms.peek_cloned() is .Some(top) {
+        let a = top.value
+        if a.at_ns > now { break }
+        let _ = s.alarms.pop()
+        if s.all[a.who].wake_ns == a.at_ns { wake(mut s, a.who) }
+    }
+    let jobs: Vec<Job> = Vec.new()
+    while jobs.len() < most {
+        let .Some(who) = s.ready.pop_front() else { break }
+        s.all[who].queued = false
+        s.all[who].wake_ns = 0
+        // After a restart, finished workflows are queued too. They mustn't use up the round, or
+        // a round full of them would look like there's nothing left to do.
+        if is_running(s, who) { jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone() }) }
+    }
+    jobs
+}
+
+/// Ends a run. What the journal saw counts for more than what the workflow returned.
+fn leave(mut l: Log, ended: Status) {
+    let who = l.run.who
+    match l.run.stop {
+        .Some(.Suspended { until_ns }) => {
+            l.state.all[who].wake_ns = until_ns
+            if until_ns < FOREVER { l.state.alarms.push(std.Reverse { value: Alarm { at_ns: until_ns, who } }) }
+        }
+        .Some(.Saving) => wake(mut l.state, who)
+        .Some(.Diverged { step }) => commit(mut l, .Close { who, status: .Stuck { reason: "the code changed at step $step" } })
+        .None => commit(mut l, .Close { who, status: ended.clone() })
+    }
+}
+
+fn unread(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    for w in s.all { for m in w.inbox { out.push((w.id.clone(), m.payload.clone())) } }
+    out
 }
 
 /// Starts a workflow. `false` if there's one with this `id` already, so it's safe to repeat.
-pub fn start(id: str, kind: str, input: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO workflows(id, kind, input, status, result, wake_ns, rev) VALUES($id, $kind, $input, 'running', '', 0, 0) ON CONFLICT(id) DO NOTHING".exec()? == 1
+pub fn start(id: str, kind: str, input: str) -> bool needs { Store } fails { LogError } {
+    let new = Store.start(id, kind, input)
+    Store.save()?
+    new
+}
+
+/// Starts many with one flush.
+pub fn start_all(ids: [str], kind: str, input: str) needs { Store } fails { LogError } {
+    for id in ids { let _ = Store.start(id, kind, input) }
+    Store.save()?
 }
 
 /// Sends a signal from outside. It waits in line until the workflow asks for it.
-pub fn signal(id: str, name: str, payload: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.tx_write { mut tx => deliver(mut tx, id, name, payload)? }?
+pub fn signal(id: str, name: str, payload: str) -> bool needs { Store } fails { LogError } {
+    let running = Store.signal(id, name, payload)
+    Store.save()?
+    running
 }
 
-@derive(sql.Row) struct State { status: str, result: str }
-
-pub fn status(id: str) -> Option<Status> needs { sql.Db } fails { sql.Error } {
-    let .Some(s) = sql"SELECT status, result FROM workflows WHERE id = $id".query_opt<State>()? else { return .None }
-    let result = s.result.clone()
-    .Some(match s.status {
-        "done" => Status.Done { result }
-        "failed" => Status.Failed { reason: result }
-        "stuck" => Status.Stuck { reason: result }
-        _ => Status.Running
-    })
+pub fn status(id: str) -> Option<Status> needs { Store } fails { LogError } {
+    // Never report something that a crash could still undo.
+    Store.save()?
+    Store.status(id)
 }
 
 /// Runs a stuck workflow again, for example after deploying a fix.
-pub fn retry(id: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE workflows SET status = 'running', result = '', wake_ns = 0 WHERE id = $id AND status = 'stuck'".exec()? == 1
+pub fn retry(id: str) -> bool needs { Store } fails { LogError } {
+    let was_stuck = Store.retry(id)
+    Store.save()?
+    was_stuck
 }
 
 /// When the next workflow is due, or `.None` if only a signal can wake one.
-pub fn next_wake() -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT wake_ns FROM workflows WHERE status = 'running' AND wake_ns < $FOREVER ORDER BY wake_ns LIMIT 1".scalar_opt<i64>()?
-}
+pub fn next_wake() -> Option<i64> needs { Store } { Store.next_wake() }
 
-@derive(sql.Row) struct Due { id: str, kind: str, input: str, rev: i64 }
-
-/// Runs every workflow that has something to do, each until it finishes or waits. Returns how
-/// many it ran. Only one process may do this at a time.
-pub fn run_due() -> u64 needs { sql.Db, Now, Journal, Workflows } fails { sql.Error } {
-    let due = sql"SELECT id, kind, input, rev FROM workflows WHERE status = 'running' AND wake_ns <= ${Now.ns()} ORDER BY wake_ns, id LIMIT 1000".query_as<Due>()?
-    for w in due { run_one(w)? }
-    due.len()
-}
-
-fn run_one(w: Due) needs { sql.Db, Journal, Workflows } fails { sql.Error } {
-    Journal.enter(w.id)?
-    let got = try {
-        Status.Done { result: Workflows.run(w.kind, w.input)? }
-    } catch {
-        Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
-        // Read from the journal below, along with any the workflow swallowed.
-        Stop.Suspended { .. } | Stop.Diverged { .. } | Stop.Storage { .. } => Status.Running
-    }
-    match Journal.leave() {
-        .Some(.Suspended { until_ns }) => {
-            // Not if a signal came in since: then it has something to do already.
-            let _ = sql"UPDATE workflows SET wake_ns = $until_ns WHERE id = ${w.id} AND rev = ${w.rev}".exec()?
+/// One round: runs every workflow that has something to do, each until it has to wait, then
+/// saves what they did with a single flush. Returns how many it ran.
+pub fn run_due() -> u64 needs { Store, Workflows } fails { LogError } {
+    let jobs = Store.take_ready()
+    for job in jobs {
+        Store.enter(job.who)
+        let ended = try {
+            Status.Done { result: Workflows.run(job.kind, job.input)? }
+        } catch {
+            Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
+            Stop.Suspended { .. } | Stop.Saving | Stop.Diverged { .. } => Status.Running
         }
-        .Some(.Diverged { step }) => close(w.id, "stuck", "the code changed at step $step")?
-        .Some(.Storage { error }) => fail error
-        .None => match got {
-            .Done { result } => close(w.id, "done", result)?
-            .Failed { reason } => close(w.id, "failed", reason)?
-            _ => ()
-        }
+        Store.leave(ended)
     }
+    Store.save()?
+    jobs.len()
 }
 
-fn close(id: str, status: str, result: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE workflows SET status = $status, result = $result WHERE id = $id".exec()?
-}
+/// Runs rounds until every workflow is finished or waiting.
+pub fn run_until_idle() needs { Store, Workflows } fails { LogError } { while run_due()? > 0 { } }

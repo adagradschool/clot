@@ -49,18 +49,18 @@ layer LoggedShop: DurableShop needs { Shop, Journal } {
     fn charge() -> str fails { Stop, Interrupted } {
         if Journal.begin("charge", .Safe)? is .Some(a) { return a.clone() }
         let txn = Shop.charge(Journal.key())
-        Journal.finish(txn)?
+        Journal.finish("charge", txn)?
         txn
     }
     fn email(text: str) fails { Stop, Interrupted } {
         if Journal.begin("email $text", .Never)? is .Some(_) { return }
         Shop.email(text)
-        Journal.finish("")?
+        Journal.finish("email $text", "")?
     }
     fn pack() fails { Stop, Interrupted } {
         if Journal.begin("pack", .Safe)? is .Some(_) { return }
         Shop.pack(Journal.key())
-        Journal.finish("")?
+        Journal.finish("pack", "")?
     }
 }
 
@@ -126,9 +126,4 @@ layer TestTime: Now, Calendar {
     let t: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0)
     fn ns() -> i64 { std.sync.Shared.with_mutex(t) { mut n => n } }
     fn set(ns: i64) { std.sync.Shared.with_mutex(t) { mut n => n = ns } }
-}
-
-/// Runs until nothing is due.
-fn settle_all() needs { sql.Db, Now, Journal, Workflows } fails { sql.Error } {
-    for _ in 0..100u64 { if run_due()? == 0 { return } }
 }

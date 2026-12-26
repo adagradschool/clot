@@ -1,0 +1,282 @@
+/// The log on disk: a file of frames, each written and flushed as one. A frame isn't started
+/// until the one before is safely on disk, so a crash can only ever damage the last.
+///
+///     magic u32 | length u32 | number u64 | crc32c u32 | records
+namespace clot
+
+const MAGIC: u32 = 0x544F4C43
+const HEADER: u64 = 20
+
+@derive(Eq, Show)
+pub enum LogError {
+    Io { error: std.sys.IoError }
+    /// Another process has this log open.
+    InUse
+    /// The disk lost or changed something in the middle of the log that had been saved.
+    Damaged { at: u64 }
+    /// An earlier write failed, so nobody knows what's on disk. Open the log again to find out.
+    Broken
+}
+
+fn io<T>(move got: Result<T, std.sys.IoError>) -> T fails { LogError } {
+    match move got { .Ok(v) => move v, .Err(error) => fail LogError.Io { error: error.clone() } }
+}
+
+fn put_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+fn put_entry(mut b: std.bytes.Bytes, tag: u8, who: u64, step: u64, what: str) {
+    b.push_byte(tag)
+    b.push_u64_le(who)
+    b.push_u64_le(step)
+    put_text(mut b, what)
+}
+
+fn encode(mut b: std.bytes.Bytes, r: Record) {
+    match r {
+        .Start { id, kind, input } => {
+            b.push_byte(1)
+            put_text(mut b, id)
+            put_text(mut b, kind)
+            put_text(mut b, input)
+        }
+        .Signal { to, name, payload } => {
+            b.push_byte(2)
+            b.push_u64_le(to)
+            put_text(mut b, name)
+            put_text(mut b, payload)
+        }
+        .Set { who, step, what, answer, state } => {
+            put_entry(mut b, 3, who, step, what)
+            put_text(mut b, answer)
+            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2 })
+        }
+        .Take { who, step, what, name } => {
+            put_entry(mut b, 4, who, step, what)
+            put_text(mut b, name)
+        }
+        .Send { who, step, what, to, name, payload } => {
+            put_entry(mut b, 5, who, step, what)
+            b.push_u64_le(to)
+            put_text(mut b, name)
+            put_text(mut b, payload)
+        }
+        .Close { who, status } => {
+            b.push_byte(6)
+            b.push_u64_le(who)
+            match status {
+                .Done { result } => { b.push_byte(0); put_text(mut b, result) }
+                .Failed { reason } => { b.push_byte(1); put_text(mut b, reason) }
+                .Stuck { reason } => { b.push_byte(2); put_text(mut b, reason) }
+                .Running => { b.push_byte(3); put_text(mut b, "") }
+            }
+        }
+        .Retry { who } => {
+            b.push_byte(7)
+            b.push_u64_le(who)
+        }
+    }
+}
+
+struct Unreadable {}
+
+fn get_byte(mut r: std.bytes.Reader) -> u8 fails { Unreadable } { if r.u8() is .Some(v) { v } else { fail Unreadable {} } }
+fn get_u64(mut r: std.bytes.Reader) -> u64 fails { Unreadable } { if r.u64_le() is .Some(v) { v } else { fail Unreadable {} } }
+fn get_text(mut r: std.bytes.Reader) -> str fails { Unreadable } {
+    let .Some(n) = r.u32_le() else { fail Unreadable {} }
+    let .Some(bytes) = r.take(n.to_u64()) else { fail Unreadable {} }
+    try { std.text.from_utf8(std.slice.to_vec(bytes))? } catch { _ => fail Unreadable {} }
+}
+
+fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
+    match get_byte(mut r)? {
+        1 => {
+            let id = get_text(mut r)?
+            let kind = get_text(mut r)?
+            .Start { id, kind, input: get_text(mut r)? }
+        }
+        2 => {
+            let to = get_u64(mut r)?
+            let name = get_text(mut r)?
+            .Signal { to, name, payload: get_text(mut r)? }
+        }
+        3 => {
+            let who = get_u64(mut r)?
+            let step = get_u64(mut r)?
+            let what = get_text(mut r)?
+            let answer = get_text(mut r)?
+            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, _ => fail Unreadable {} }
+            .Set { who, step, what, answer, state }
+        }
+        4 => {
+            let who = get_u64(mut r)?
+            let step = get_u64(mut r)?
+            let what = get_text(mut r)?
+            .Take { who, step, what, name: get_text(mut r)? }
+        }
+        5 => {
+            let who = get_u64(mut r)?
+            let step = get_u64(mut r)?
+            let what = get_text(mut r)?
+            let to = get_u64(mut r)?
+            let name = get_text(mut r)?
+            .Send { who, step, what, to, name, payload: get_text(mut r)? }
+        }
+        6 => {
+            let who = get_u64(mut r)?
+            let tag = get_byte(mut r)?
+            let text = get_text(mut r)?
+            let status: Status = match tag { 0 => .Done { result: text }, 1 => .Failed { reason: text }, 2 => .Stuck { reason: text }, _ => .Running }
+            .Close { who, status }
+        }
+        7 => .Retry { who: get_u64(mut r)? }
+        _ => fail Unreadable {}
+    }
+}
+
+fn checksum(number: u64, body: [u8]) -> u32 {
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(number)
+    head.push_u64_le(body.len)
+    std.hash.crc32c_from(std.hash.crc32c(head.view_of()), body)
+}
+
+fn frame(mut out: std.bytes.Bytes, number: u64, body: [u8]) {
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(body.len.to_u32())
+    out.push_u64_le(number)
+    out.push_u32_le(checksum(number, body))
+    out.push_bytes(body)
+}
+
+@derive(Copy) struct Frame { number: u64, from: u64, to: u64 }
+
+/// The frame at `at`, if there's a whole and undamaged one.
+fn frame_at(bytes: [u8], at: u64) -> Option<Frame> {
+    let r = std.bytes.Reader.new(bytes)
+    if r.seek(at) is .None { return .None }
+    let .Some(magic) = r.u32_le() else { return .None }
+    if magic != MAGIC { return .None }
+    let .Some(length) = r.u32_le() else { return .None }
+    let .Some(number) = r.u64_le() else { return .None }
+    let .Some(sum) = r.u32_le() else { return .None }
+    let .Some(body) = r.take(length.to_u64()) else { return .None }
+    if checksum(number, body) != sum { return .None }
+    .Some(Frame { number, from: at + HEADER, to: at + HEADER + length.to_u64() })
+}
+
+/// What was in the file.
+struct Loaded { state: State, frames: u64, end: u64, last_from: u64 }
+
+fn read_log(bytes: [u8]) -> Loaded fails { LogError } {
+    let l = Loaded { state: State {}, frames: 0, end: 0, last_from: 0 }
+    while frame_at(bytes, l.end) is .Some(f) {
+        if f.number != l.frames + 1 { fail LogError.Damaged { at: l.end } }
+        let r = std.bytes.Reader.new(bytes[f.from..f.to])
+        while !r.is_empty() {
+            let record = try { decode(mut r)? } catch { _ => fail LogError.Damaged { at: l.end } }
+            if !fits(l.state, record) { fail LogError.Damaged { at: l.end } }
+            apply(mut l.state, record)
+        }
+        l.frames += 1
+        l.last_from = l.end
+        l.end = f.to
+    }
+    // The rest should be one frame that a crash cut short. A good frame further on means that
+    // this one had been saved and then went bad, so it's not ours to throw away.
+    for at in l.end + 1..bytes.len {
+        if frame_at(bytes, at) is .Some(f) && f.number > l.frames { fail LogError.Damaged { at: l.end } }
+    }
+    move l
+}
+
+/// Everything about an open log except its file.
+struct Log {
+    state: State = State {}
+    /// Records not yet written.
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    frames: u64 = 0
+    end: u64 = 0
+    /// Records known to be on disk.
+    saved: u64 = 0
+    broken: bool = false
+    run: Run = Run {}
+}
+
+/// Makes a change. It isn't on disk until `save`.
+fn commit(mut l: Log, r: Record) {
+    encode(mut l.pending, r)
+    apply(mut l.state, r)
+}
+
+/// Writes everything pending as one frame, and waits until it's safely on disk.
+fn save(fd: std.os.Fd, mut l: Log) needs { std.sys.Fs } fails { LogError } {
+    if l.broken { fail LogError.Broken }
+    if l.pending.len() == 0 { return }
+    // Until this works, assume it didn't. After a failed flush, a second one proves nothing.
+    l.broken = true
+    let out = std.bytes.Bytes.new()
+    frame(mut out, l.frames + 1, l.pending.view_of())
+    write_and_flush(fd, l.end, out.view_of())?
+    l.broken = false
+    l.frames += 1
+    l.end += out.len()
+    l.saved = l.state.count
+    l.pending.clear()
+}
+
+fn write_and_flush(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { LogError } {
+    let n = io(try { std.sys.Fs.write_at(fd, at, bytes)? })?
+    if n != bytes.len { fail LogError.Broken }
+    io(try { std.sys.Fs.sync(fd, .Stable)? })?
+}
+
+fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { LogError } {
+    try { std.sys.Fs.open(path, how)? } catch { error => fail LogError.Io { error: error.clone() } }
+}
+
+fn lock_log(path: str) -> std.os.Fd needs { std.sys.Fs } fails { LogError } {
+    let fd = open_file("$path.lock", .ReadWriteCreate)?
+    errdefer close_file(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch { _ => fail LogError.InUse }
+    move fd
+}
+
+/// Makes sure there's a log at `path`, and rewrites it if it's mostly history nobody needs.
+fn open_log(path: str, options: Options) -> std.os.Fd needs { std.sys.Fs } fails { LogError } {
+    if !io(try { std.sys.Fs.exists(path)? })? { io(try { std.sys.Fs.write_durable(path, [], .Stable)? })? }
+    let bytes = io(try { std.sys.Fs.read(path)? })?
+    if bytes.len() > options.compact_over {
+        let small = compacted(read_log(bytes.view_of())?.state)
+        if small.len() * 2 < bytes.len() { io(try { std.sys.Fs.write_durable(path, small.view_of(), .Stable)? })? }
+    }
+    // An earlier process may have created or replaced the file and died before its name was safe.
+    // Without this, a power cut could take away the whole log.
+    let whole = std.path.OsPath.from_str(path)
+    if whole.parent() is .Some(folder) { io(try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(folder))? })? }
+    open_file(path, .ReadWrite)?
+}
+
+fn compacted(s: State) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for r in snapshot(s) { encode(mut body, r) }
+    let out = std.bytes.Bytes.new()
+    frame(mut out, 1, body.view_of())
+    move out
+}
+
+fn load(fd: std.os.Fd) -> Log needs { std.sys.Fs } fails { LogError } {
+    let size = io(try { std.sys.Fs.size(fd)? })?
+    let bytes = io(try { std.sys.Fs.read_exact_at(fd, 0, size)? })?
+    let got = read_log(bytes.view_of())?
+    if got.end < size { io(try { std.sys.Fs.truncate(fd, got.end)? })? }
+    // The last frame may have been written but never flushed, or its flush may have failed.
+    // Writing it again is the only way to be sure of it.
+    write_and_flush(fd, got.last_from, bytes[got.last_from..got.end])?
+    let saved = got.state.count
+    Log { state: move got.state, frames: got.frames, end: got.end, saved }
+}
+
+fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { try { std.sys.Fs.close(move fd)? } catch { _ => () } }

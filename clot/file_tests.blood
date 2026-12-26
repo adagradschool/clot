@@ -1,0 +1,87 @@
+namespace clot
+
+fn fill(count: u64) needs { std.sys.Fs, Now, Shop } fails { LogError } {
+    provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        for i in 0..count { let _ = start("a$i", "order", "tea")? }
+        run_until_idle()?
+    }
+}
+
+fn reopen(options: Options) -> Vec<Option<Status>> needs { std.sys.Fs, Now } fails { LogError } {
+    provide { FileLog("/clot.log", options) } {
+        let out: Vec<Option<Status>> = Vec.new()
+        for i in 0..3u64 { out.push(status("a$i")?) }
+        out
+    }
+}
+
+test "damage to saved history is reported, never quietly dropped" (seed: u64) {
+    provide { std.sys.MemFs, TestTime, FakeWorld } {
+        fill(3)?
+        let good = std.sys.Fs.read("/clot.log")?
+        let last = read_log(good.view_of())?.last_from
+        let rng = std.rand.seeded(seed)
+        for _ in 0..40u64 {
+            let bad = good.clone()
+            let at = rng.below(last)
+            bad[at] = bad[at] ^ (1 + rng.below(255)).to_u8()
+            std.sys.Fs.write("/clot.log", bad)?
+            let got = try { let _ = reopen(Options {})?; "opened" } catch { LogError.Damaged { .. } => "damaged", _ => "other" }
+            assert got == "damaged"
+        }
+    }
+}
+
+test "a frame cut short anywhere is dropped, and only that frame" {
+    provide { std.sys.MemFs, TestTime, FakeWorld } {
+        fill(3)?
+        let good = std.sys.Fs.read("/clot.log")?
+        let whole = read_log(good.view_of())?
+        for size in whole.last_from..good.len() {
+            std.sys.Fs.write("/clot.log", std.slice.to_vec(good[0..size]))?
+            let _ = reopen(Options {})?
+            let left = read_log(std.sys.Fs.read("/clot.log")?.view_of())?
+            assert left.frames == whole.frames - 1 && left.end == whole.last_from
+        }
+    }
+}
+
+test "only one process can have the log open" {
+    provide { std.sim.SimDisk, std.sys.SimFs, TestTime, FakeWorld } {
+        provide { FileLog("/clot.log", Options {}) } {
+            let second = try { let _ = reopen(Options {})?; "opened" } catch { LogError.InUse => "in use", _ => "other" }
+            assert second == "in use"
+        }
+        let _ = reopen(Options {})?
+    }
+}
+
+test "shrinking the log keeps what matters" {
+    provide { std.sys.MemFs, TestTime, FakeWorld } {
+        fill(3)?
+        // Plenty of finished work to throw away.
+        provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            for i in 0..20u64 {
+                let _ = start("old$i", "order", "tea")?
+                run_until_idle()?
+                let _ = signal("old$i", "approval", "no")?
+            }
+            run_until_idle()?
+        }
+        // One finishes, one has a letter waiting, one is still waiting for approval.
+        provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            assert signal("a0", "approval", "no")? && signal("a1", "gossip", "psst")?
+            run_until_idle()?
+        }
+        let before = std.sys.Fs.read("/clot.log")?.len()
+        assert reopen(Options { compact_over: 0 })? == [.Some(Status.Done { result: "cancelled: no" }), .Some(Status.Running), .Some(Status.Running)]
+        assert std.sys.Fs.read("/clot.log")?.len() < before
+        provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            assert Store.unread() == [("a1", "psst")]
+            assert signal("a2", "approval", "yes")?
+            run_until_idle()?
+            assert status("a2")? == .Some(Status.Done { result: "shipped" })
+            assert World.seen().charges == 23
+        }
+    }
+}

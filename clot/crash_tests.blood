@@ -2,25 +2,24 @@
 namespace clot
 
 /// Opens the database as a new process would, and carries on. Safe to repeat.
-fn whole_story() needs { std.sys.Fs, std.sys.Clock, Shop, Now, Calendar } fails { sql.Error } {
-    provide { sql.sqlite.Open("/db/clot.db", .{ busy_ms: 0 }), SqliteFlush, SqlJournal, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+fn whole_story() needs { std.sys.Fs, Shop, Now, Calendar } fails { LogError } {
+    provide { FileLog("/db/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         Calendar.set(0)
-        install()?
         let _ = start("warehouse", "warehouse", "1")?
         let _ = start("a", "order", "tea")?
         let _ = start("b", "order", "ink")?
-        settle_all()?
+        run_until_idle()?
         let _ = signal("a", "approval", "yes")?
-        settle_all()?
+        run_until_idle()?
         Calendar.set(3 * DAY)
-        settle_all()?
+        run_until_idle()?
     }
 }
 
 @derive(Eq) struct Ending { a: Option<Status>, b: Option<Status>, warehouse: Option<Status> }
 
-fn ending() -> Ending needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { sql.sqlite.Open("/db/clot.db", .{ busy_ms: 0 }) } {
+fn ending() -> Ending needs { std.sys.Fs, Now } fails { LogError } {
+    provide { FileLog("/db/clot.log", Options {}) } {
         Ending { a: status("a")?, b: status("b")?, warehouse: status("warehouse")? }
     }
 }
@@ -40,10 +39,10 @@ fn fresh_disk() needs { std.sim.Disk, std.sys.Fs, World } fails { std.sys.IoErro
     std.sys.Fs.make_dir_all("/db")?
 }
 
-fn attempt() needs { std.sys.Fs, std.sys.Clock, Shop, Now, Calendar } { try { whole_story()? } catch { _ => () } }
+fn attempt() needs { std.sys.Fs, Shop, Now, Calendar } { try { whole_story()? } catch { _ => () } }
 
 /// How many times the story changes the disk.
-fn disk_writes() -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, Shop, World, Now, Calendar } fails { std.sys.IoError, sql.Error } {
+fn disk_writes() -> u64 needs { std.sim.Disk, std.sys.Fs, Shop, World, Now, Calendar } fails { std.sys.IoError, LogError } {
     fresh_disk()?
     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
     whole_story()?
@@ -53,7 +52,7 @@ fn disk_writes() -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, Shop, W
 /// The seeds share out the writes, so a normal `blood test`, which runs seeds 0 to 7, cuts the
 /// power before and after every one.
 test "power loss around every disk write" (seed: u64) {
-    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, TestTime, FakeWorld } {
+    provide { std.sim.SimDisk, std.sys.SimFs, TestTime, FakeWorld } {
         let writes = disk_writes()?
         let _ = dbg(writes)
         let at = 1 + seed % 8

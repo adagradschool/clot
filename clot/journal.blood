@@ -1,5 +1,5 @@
-/// The log of one workflow's side effects. A workflow runs again from the top whenever there is
-/// something to do, and everything it already did is answered from here.
+/// The history of one workflow's side effects. A workflow runs again from the top whenever
+/// there's something to do, and everything it already did is answered from here.
 namespace clot
 
 /// Why a run ended early. Let these through with `?` or `_ => ?`: the engine handles them, and
@@ -8,9 +8,11 @@ namespace clot
 pub enum Stop {
     /// Nothing to do until then, or until a signal arrives.
     Suspended { until_ns: i64 }
+    /// What it did so far has to be on disk before it touches the outside world again. It
+    /// carries on after the next flush, which it shares with every other workflow.
+    Saving
     /// The code asked for something else at this step than it did last time.
     Diverged { step: u64 }
-    Storage { error: sql.Error }
 }
 
 /// This effect was started before a crash, and nobody knows whether it happened.
@@ -19,7 +21,7 @@ pub enum Stop {
 /// What to do about an effect that a crash interrupted.
 @derive(Copy, Eq)
 pub enum Retry {
-    /// Tell the workflow with `Interrupted`.
+    /// Tell the workflow with `Interrupted`. Costs one more flush.
     Never
     /// Do it again. Use it when repeating is harmless, for example with `Journal.key`.
     Safe
@@ -32,17 +34,11 @@ pub const FOREVER: i64 = std.i64.MAX
 pub shareable service Now { fn ns() -> i64 }
 pub layer WallClock: Now needs { std.sys.Clock } { fn ns() -> i64 { std.sys.Clock.wall().ns } }
 
-/// Makes a commit survive a power cut. `sql.sqlite.Open` doesn't on its own.
-pub service Flush { fn every_commit() fails { sql.Error } }
-pub layer SqliteFlush: Flush needs { sql.sqlite.Sqlite } {
-    fn every_commit() fails { sql.Error } { sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")? }
-}
-
 pub service Journal {
     /// The recorded answer to the next effect, or `.None` if the caller should do it now and
     /// then call `finish`.
     fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted }
-    fn finish(answer: str) fails { Stop }
+    fn finish(what: str, answer: str) fails { Stop }
     /// The recorded answer, or `answer` if this is the first time here.
     fn record(what: str, answer: str) -> str fails { Stop }
     /// Ends the run until then.
@@ -53,171 +49,113 @@ pub service Journal {
     fn send(to: str, name: str, payload: str) -> bool fails { Stop }
     /// The same on every run, so an outside service can spot a repeat.
     fn key() -> str
-    /// For the engine: starts and ends a run.
-    fn enter(workflow: str) fails { sql.Error }
-    fn leave() -> Option<Stop>
 }
 
-const BEGUN: i64 = 0
-const DONE: i64 = 1
-const LOST: i64 = 2
-
-@derive(sql.Row) struct Entry { what: str, answer: str, state: i64 }
-
-struct Run { workflow: str = "", entries: Vec<Entry> = Vec.new(), step: u64 = 0, stop: Option<Stop> = .None }
+/// The workflow that's running now.
+struct Run { who: u64 = 0, step: u64 = 0, stop: Option<Stop> = .None }
 
 /// Ends this run, and every later effect in it, so a workflow can't carry on past a `Stop`.
-fn halt<T>(mut r: Run, s: Stop) -> T fails { Stop } {
-    r.stop = .Some(s)
+fn halt<T>(mut l: Log, s: Stop) -> T fails { Stop } {
+    l.run.stop = .Some(s)
     fail s
 }
 
-/// Moves to the next step. `true` if the log already has it.
-fn advance(mut r: Run, what: str) -> bool fails { Stop } {
-    if r.stop is .Some(s) { fail s }
-    r.step += 1
-    if r.step > r.entries.len() { return false }
-    if r.entries[r.step - 1].what != what { halt<()>(mut r, .Diverged { step: r.step })? }
+/// Moves to the next step. `true` if it has been here before.
+fn advance(mut l: Log, what: str) -> bool fails { Stop } {
+    if l.run.stop is .Some(s) { fail s }
+    l.run.step += 1
+    let who = l.run.who
+    if l.run.step > l.state.all[who].history.len() { return false }
+    if l.state.all[who].history[l.run.step - 1].what != what { halt<()>(mut l, .Diverged { step: l.run.step })? }
     true
 }
 
-/// Runs `body`, turning a database error into the end of this run.
-fn stored<T>(mut r: Run, move got: Result<T, sql.Error>) -> T fails { Stop } {
-    match move got {
-        .Ok(v) => move v
-        .Err(error) => halt<T>(mut r, .Storage { error })?
-    }
+/// What's recorded for the current step.
+fn answer(l: Log) -> str { l.state.all[l.run.who].history[l.run.step - 1].answer.clone() }
+fn state(l: Log) -> Step { l.state.all[l.run.who].history[l.run.step - 1].state }
+
+fn set(mut l: Log, what: str, answer: str, state: Step) {
+    commit(mut l, .Set { who: l.run.who, step: l.run.step, what: what.clone(), answer: answer.clone(), state })
 }
 
-fn insert(mut tx: sql.Tx, workflow: str, step: u64, what: str, answer: str, state: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = tx.exec(sql"INSERT INTO history(workflow, step, what, answer, state) VALUES($workflow, $step, $what, $answer, $state)")?
+/// Nothing may reach the outside world until everything that led to it is on disk. The log is
+/// in order, so that means everything up to this workflow's last record.
+fn settle(mut l: Log) fails { Stop } {
+    if l.state.all[l.run.who].last > l.saved { halt<()>(mut l, .Saving)? }
 }
 
-fn commit_entry(workflow: str, step: u64, what: str, answer: str, state: i64) needs { sql.Db } fails { sql.Error } {
-    sql.tx_write { mut tx => insert(mut tx, workflow, step, what, answer, state)? }?
-}
-
-/// Adds an entry in its own transaction.
-fn append(mut r: Run, what: str, answer: str, state: i64) needs { sql.Db } fails { Stop } {
-    let got = try commit_entry(r.workflow, r.step, what, answer, state)
-    stored(mut r, move got)?
-    r.entries.push(Entry { what: what.clone(), answer: answer.clone(), state })
-}
-
-/// Changes the entry for the current step.
-fn settle(mut r: Run, answer: str, state: i64) needs { sql.Db } fails { Stop } {
-    let got = try sql"UPDATE history SET answer = $answer, state = $state WHERE workflow = ${r.workflow} AND step = ${r.step}".exec()
-    let _ = stored(mut r, move got)?
-    r.entries[r.step - 1].answer = answer.clone()
-    r.entries[r.step - 1].state = state
-}
-
-fn begin(mut r: Run, what: str, retry: Retry) -> Option<str> needs { sql.Db } fails { Stop, Interrupted } {
-    if !advance(mut r, what)? {
-        append(mut r, what, "", BEGUN)?
+fn begin(mut l: Log, what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted } {
+    let who = l.run.who
+    if !advance(mut l, what)? {
+        if retry == .Never {
+            set(mut l, what, "", .Begun)
+            l.state.all[who].history[l.run.step - 1].fresh = true
+        }
+        settle(mut l)?
         return .None
     }
-    let state = r.entries[r.step - 1].state
-    if state == DONE { return .Some(r.entries[r.step - 1].answer.clone()) }
-    if state == BEGUN && retry == .Safe { return .None }
-    // Written down, so every later run takes the same path as this one.
-    if state == BEGUN { settle(mut r, "", LOST)? }
-    fail Interrupted { step: r.step }
-}
-
-fn record(mut r: Run, what: str, answer: str) -> str needs { sql.Db } fails { Stop } {
-    if advance(mut r, what)? { return r.entries[r.step - 1].answer.clone() }
-    append(mut r, what, answer, DONE)?
-    answer.clone()
-}
-
-@derive(sql.Row) struct Signal { id: i64, payload: str }
-
-/// Reading the signal and writing down that it was read is one transaction, so a crash can
-/// neither lose it nor deliver it twice.
-fn take_signal(workflow: str, step: u64, name: str) -> Option<Signal> needs { sql.Db } fails { sql.Error } {
-    sql.tx_write { mut tx =>
-        let next = tx.query_opt<Signal>(sql"SELECT id, payload FROM signals WHERE workflow = $workflow AND name = $name ORDER BY id LIMIT 1")?
-        if next is .Some(s) {
-            let _ = tx.exec(sql"DELETE FROM signals WHERE id = ${s.id}")?
-            let _ = tx.exec(sql"UPDATE history SET answer = ${"+${s.payload}"}, state = $DONE WHERE workflow = $workflow AND step = $step")?
+    match state(l) {
+        .Done => .Some(answer(l))
+        .Lost => fail Interrupted { step: l.run.step }
+        .Begun => {
+            settle(mut l)?
+            if retry == .Safe || l.state.all[who].history[l.run.step - 1].fresh {
+                l.state.all[who].history[l.run.step - 1].fresh = false
+                return .None
+            }
+            // Written down, so every later run takes the same path as this one.
+            set(mut l, what, "", .Lost)
+            fail Interrupted { step: l.run.step }
         }
-        next
-    }?
+    }
+}
+
+fn finish(mut l: Log, what: str, answer: str) fails { Stop } {
+    if l.run.stop is .Some(s) { fail s }
+    set(mut l, what, answer, .Done)
+}
+
+fn record(mut l: Log, what: str, first: str) -> str fails { Stop } {
+    if !advance(mut l, what)? { set(mut l, what, first, .Done) }
+    answer(l)
 }
 
 /// While it's waiting, the entry's answer is the deadline. Once done, it's `+payload` or `-`.
-fn wait(mut r: Run, name: str, timeout_ns: i64) -> Option<str> needs { sql.Db, Now } fails { Stop } {
+fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails { Stop } {
     let what = "wait $name $timeout_ns"
-    let now = Now.ns()
-    if !advance(mut r, what)? {
+    if !advance(mut l, what)? {
         let due = if timeout_ns >= FOREVER - now { FOREVER } else { now + timeout_ns }
-        append(mut r, what, "$due", BEGUN)?
+        set(mut l, what, "$due", .Begun)
     }
-    let answer = r.entries[r.step - 1].answer.clone()
-    if r.entries[r.step - 1].state == DONE {
-        return if answer.starts_with("+") { .Some(answer[1..answer.len()].clone()) } else { .None }
+    if state(l) != .Done {
+        let who = l.run.who
+        let due = std.num.parse_i64(answer(l)) ?? FOREVER
+        if find_letter(l.state, who, name) is .Some(_) {
+            commit(mut l, .Take { who, step: l.run.step, what, name: name.clone() })
+        } else if now < due {
+            halt<()>(mut l, .Suspended { until_ns: due })?
+        } else {
+            set(mut l, what, "-", .Done)
+        }
     }
-    let got = try take_signal(r.workflow, r.step, name)
-    if stored(mut r, move got)? is .Some(s) {
-        r.entries[r.step - 1].answer = "+${s.payload}"
-        r.entries[r.step - 1].state = DONE
-        return .Some(s.payload.clone())
-    }
-    let due = std.num.parse_i64(answer) ?? FOREVER
-    if now < due { halt<()>(mut r, .Suspended { until_ns: due })? }
-    settle(mut r, "-", DONE)?
-    .None
+    let got = answer(l)
+    if got.starts_with("+") { .Some(got[1..got.len()].clone()) } else { .None }
 }
 
-/// The signal and the record of sending it are one transaction.
-fn commit_send(from: str, step: u64, what: str, to: str, name: str, payload: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql.tx_write { mut tx =>
-        let sent = deliver(mut tx, to, name, payload)?
-        insert(mut tx, from, step, what, if sent { "sent" } else { "gone" }, DONE)?
-        sent
-    }?
-}
-
-fn send(mut r: Run, to: str, name: str, payload: str) -> bool needs { sql.Db } fails { Stop } {
+fn send(mut l: Log, to: str, name: str, payload: str) -> bool fails { Stop } {
     let what = "send $to $name $payload"
-    if advance(mut r, what)? { return r.entries[r.step - 1].answer == "sent" }
-    let got = try commit_send(r.workflow, r.step, what, to, name, payload)
-    let sent = stored(mut r, move got)?
-    r.entries.push(Entry { what, answer: if sent { "sent" } else { "gone" }, state: DONE })
-    sent
-}
-
-/// Queues a signal and marks the workflow as having something to do.
-fn deliver(mut tx: sql.Tx, to: str, name: str, payload: str) -> bool needs { sql.Db } fails { sql.Error } {
-    let running = tx.exec(sql"UPDATE workflows SET wake_ns = 0, rev = rev + 1 WHERE id = $to AND status = 'running'")?
-    if running == 0 { return false }
-    let _ = tx.exec(sql"INSERT INTO signals(workflow, name, payload) VALUES($to, $name, $payload)")?
-    true
-}
-
-fn load(workflow: str) -> Run needs { sql.Db } fails { sql.Error } {
-    let entries = sql"SELECT what, answer, state FROM history WHERE workflow = $workflow ORDER BY step".query_as<Entry>()?
-    Run { workflow: workflow.clone(), entries }
-}
-
-fn new_run() -> std.sync.Shared<std.sync.Mutex<Run>> { std.sync.Shared.new_mutex<Run>(Run {}) }
-
-/// Keeps the log in any `sql.Db`. One layer runs one workflow at a time.
-pub layer SqlJournal: Journal needs { sql.Db, Now, Flush } {
-    let run: std.sync.Shared<std.sync.Mutex<Run>> = new_run()
-    fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted } { std.sync.Shared.with_mutex(run) { mut r => begin(mut r, what, retry)? } }
-    fn finish(answer: str) fails { Stop } { std.sync.Shared.with_mutex(run) { mut r => settle(mut r, answer, DONE)? } }
-    fn record(what: str, answer: str) -> str fails { Stop } { std.sync.Shared.with_mutex(run) { mut r => record(mut r, what, answer)? } }
-    fn suspend(until_ns: i64) fails { Stop } { std.sync.Shared.with_mutex(run) { mut r => halt<()>(mut r, .Suspended { until_ns })? } }
-    fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop } { std.sync.Shared.with_mutex(run) { mut r => wait(mut r, name, timeout_ns)? } }
-    fn send(to: str, name: str, payload: str) -> bool fails { Stop } { std.sync.Shared.with_mutex(run) { mut r => send(mut r, to, name, payload)? } }
-    fn key() -> str { std.sync.Shared.with_mutex(run) { mut r => "${r.workflow}#${r.step}" } }
-    fn enter(workflow: str) fails { sql.Error } {
-        // Every time: the database layer drops the setting when it replaces a broken connection.
-        Flush.every_commit()?
-        let loaded = load(workflow)?
-        std.sync.Shared.with_mutex(run) { mut r => r = move loaded }
+    if !advance(mut l, what)? {
+        if running(l.state, to) is .Some(target) {
+            commit(mut l, .Send { who: l.run.who, step: l.run.step, what, to: target, name: name.clone(), payload: payload.clone() })
+        } else {
+            set(mut l, what, "gone", .Done)
+        }
     }
-    fn leave() -> Option<Stop> { std.sync.Shared.with_mutex(run) { mut r => r.stop } }
+    answer(l) == "sent"
+}
+
+/// The position of `id`, if it's running.
+fn running(s: State, id: str) -> Option<u64> {
+    let .Some(who) = s.by_id.get_cloned(id) else { return .None }
+    if is_running(s, who) { .Some(who) } else { .None }
 }

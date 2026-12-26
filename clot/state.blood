@@ -1,0 +1,151 @@
+/// What the engine knows. All of it is in memory, and all of it comes from applying the log's
+/// records in order, so a restart rebuilds exactly this.
+namespace clot
+
+@derive(Copy, Eq, Show)
+enum Step {
+    /// Started, and no answer yet.
+    Begun
+    Done
+    /// A crash interrupted it, and the workflow has been told.
+    Lost
+}
+
+/// Every way the state can change. `who` and `to` are positions in `State.all`.
+enum Record {
+    Start { id: str, kind: str, input: str }
+    Signal { to: u64, name: str, payload: str }
+    Set { who: u64, step: u64, what: str, answer: str, state: Step }
+    /// Reads the next signal called `name`.
+    Take { who: u64, step: u64, what: str, name: str }
+    /// Sends a signal and notes that it was sent, together.
+    Send { who: u64, step: u64, what: str, to: u64, name: str, payload: str }
+    Close { who: u64, status: Status }
+    Retry { who: u64 }
+}
+
+struct Entry {
+    what: str
+    answer: str
+    state: Step
+    /// Begun by this process and not attempted yet, so it can't have been interrupted.
+    fresh: bool = false
+}
+
+struct Letter { name: str, payload: str }
+
+struct Workflow {
+    id: str
+    kind: str
+    input: str
+    status: Status = .Running
+    history: Vec<Entry> = Vec.new()
+    inbox: Vec<Letter> = Vec.new()
+    wake_ns: i64 = 0
+    queued: bool = false
+    /// The last record this workflow depends on.
+    last: u64 = 0
+}
+
+@derive(Copy, Eq, Ord) struct Alarm { at_ns: i64, who: u64 }
+
+struct State {
+    all: Vec<Workflow> = Vec.new()
+    by_id: std.Map<str, u64> = std.Map.new()
+    ready: std.VecDeque<u64> = std.VecDeque.new()
+    alarms: std.BinaryHeap<std.Reverse<Alarm>> = std.BinaryHeap.new()
+    /// Records applied so far.
+    count: u64 = 0
+}
+
+fn is_running(s: State, who: u64) -> bool { s.all[who].status is .Running }
+
+/// Gives a workflow something to do. If it's in the middle of a run, it runs again after.
+fn wake(mut s: State, who: u64) {
+    if s.all[who].queued || !is_running(s, who) { return }
+    s.all[who].queued = true
+    s.ready.push_back(who)
+}
+
+fn deliver(mut s: State, to: u64, name: str, payload: str) {
+    s.all[to].inbox.push(Letter { name: name.clone(), payload: payload.clone() })
+    wake(mut s, to)
+}
+
+fn write_entry(mut s: State, who: u64, step: u64, what: str, answer: str, state: Step) {
+    let entry = Entry { what: what.clone(), answer: answer.clone(), state }
+    if step <= s.all[who].history.len() { s.all[who].history[step - 1] = move entry } else { s.all[who].history.push(move entry) }
+    s.all[who].last = s.count
+}
+
+/// The position of the next unread signal called `name`.
+fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
+    for i in 0..s.all[who].inbox.len() { if s.all[who].inbox[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The only place the state changes in a way that has to survive.
+fn apply(mut s: State, r: Record) {
+    s.count += 1
+    match r {
+        .Start { id, kind, input } => {
+            let who = s.all.len()
+            let _ = s.by_id.insert(id.clone(), who)
+            s.all.push(Workflow { id: id.clone(), kind: kind.clone(), input: input.clone(), last: s.count })
+            wake(mut s, who)
+        }
+        .Signal { to, name, payload } => deliver(mut s, to, name, payload)
+        .Set { who, step, what, answer, state } => write_entry(mut s, who, step, what, answer, state)
+        .Take { who, step, what, name } => if find_letter(s, who, name) is .Some(i) {
+            write_entry(mut s, who, step, what, "+${s.all[who].inbox[i].payload}", .Done)
+            let _ = try s.all[who].inbox.remove(i)
+        }
+        .Send { who, step, what, to, name, payload } => {
+            write_entry(mut s, who, step, what, "sent", .Done)
+            deliver(mut s, to, name, payload)
+        }
+        .Close { who, status } => {
+            s.all[who].status = status.clone()
+            s.all[who].last = s.count
+            // A finished workflow never runs again. A stuck one might.
+            if !(status is .Stuck { .. }) { s.all[who].history = Vec.new() }
+        }
+        .Retry { who } => {
+            s.all[who].status = .Running
+            wake(mut s, who)
+        }
+    }
+}
+
+/// Whether every position in `r` exists. The log's checksums make this true unless there's a bug.
+fn fits(s: State, r: Record) -> bool {
+    let n = s.all.len()
+    match r {
+        .Start { id, .. } => !s.by_id.contains(id)
+        .Signal { to, .. } => to < n
+        .Set { who, step, .. } => who < n && step >= 1 && step <= s.all[who].history.len() + 1
+        .Take { who, step, name, .. } => who < n && step >= 1 && step <= s.all[who].history.len() + 1 && find_letter(s, who, name) is .Some(_)
+        .Send { who, step, to, .. } => who < n && to < n && step >= 1 && step <= s.all[who].history.len() + 1
+        .Close { who, .. } | .Retry { who } => who < n
+    }
+}
+
+/// The fewest records that rebuild `s`.
+fn snapshot(s: State) -> Vec<Record> {
+    let out: Vec<Record> = Vec.new()
+    for w in s.all { out.push(.Start { id: w.id.clone(), kind: w.kind.clone(), input: w.input.clone() }) }
+    for who in 0..s.all.len() {
+        for i in 0..s.all[who].history.len() {
+            let what = s.all[who].history[i].what.clone()
+            let answer = s.all[who].history[i].answer.clone()
+            out.push(.Set { who, step: i + 1, what, answer, state: s.all[who].history[i].state })
+        }
+        for i in 0..s.all[who].inbox.len() {
+            let name = s.all[who].inbox[i].name.clone()
+            let payload = s.all[who].inbox[i].payload.clone()
+            out.push(.Signal { to: who, name, payload })
+        }
+        if !is_running(s, who) { out.push(.Close { who, status: s.all[who].status.clone() }) }
+    }
+    out
+}

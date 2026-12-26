@@ -1,3 +1,6 @@
 # Build output
 .blood/
 *.o
+*.log
+*.log.lock
+bench

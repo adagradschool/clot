@@ -112,17 +112,17 @@ layer Recorder(programs: Vec<Vec<Op>>): Outside {
 
 /// The outside services. While one is busy, messages may arrive from elsewhere, so signals land
 /// in the middle of a run as well as between runs.
-layer BusyShop: Shop needs { Outside, Now, Dice, sql.Db } {
+layer BusyShop: Shop needs { Outside, Now, Dice, Store } {
     fn charge(key: str) -> str { interrupt(); Outside.charge(key, Now.ns()); interrupt(); "txn" }
     fn email(text: str) { interrupt(); Outside.email(text); interrupt() }
     fn pack(key: str) { }
 }
 
-fn interrupt() needs { Outside, Dice, sql.Db } {
+fn interrupt() needs { Outside, Dice, Store } {
     if Dice.roll(4) == 0 { try { send_message()? } catch { _ => () } }
 }
 
-fn send_message() needs { Outside, Dice, sql.Db } fails { sql.Error } {
+fn send_message() needs { Outside, Dice, Store } fails { LogError } {
     let message = Outside.new_message()
     if signal("p${Dice.roll(4)}", "msg", message)? { Outside.accept(message) }
 }
@@ -133,7 +133,7 @@ layer Programs: Workflows needs { Outside, DurableShop, Timers, Signals } {
     }
 }
 
-fn start_all(count: u64) needs { Outside, sql.Db } fails { sql.Error } {
+fn start_programs(count: u64) needs { Outside, Store } fails { LogError } {
     for i in 0..count {
         let known = Outside.facts().started[i]
         let new = start("p$i", "program", "p$i")?
@@ -142,7 +142,7 @@ fn start_all(count: u64) needs { Outside, sql.Db } fails { sql.Error } {
     }
 }
 
-fn observe(count: u64) needs { Outside, sql.Db } fails { sql.Error } {
+fn observe(count: u64) needs { Outside, Store } fails { LogError } {
     for i in 0..count {
         match status("p$i")? {
             .Some(.Done { result }) => Outside.saw_result("p$i", result)
@@ -154,15 +154,15 @@ fn observe(count: u64) needs { Outside, sql.Db } fails { sql.Error } {
 }
 
 /// One process, from opening the database until it ends or something breaks it.
-fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, std.sys.Clock, Outside, Dice, Now, Calendar } fails { sql.Error } {
-    provide { sql.sqlite.Open("/db/clot.db", .{ busy_ms: 0 }), SqliteFlush, BusyShop, SqlJournal, LoggedShop, DurableTimers, DurableSignals, Programs } {
-        install()?
-        start_all(count)?
+fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Outside, Dice, Now, Calendar } fails { LogError } {
+    let options = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, round: 1 + Dice.roll(4) }
+    provide { FileLog("/db/clot.log", options), BusyShop, LoggedShop, DurableTimers, DurableSignals, Programs } {
+        start_programs(count)?
         if calm {
             // Nothing breaks any more: everything has to finish, going only by `next_wake`.
             for _ in 0..500u64 {
-                settle_all()?
-                match next_wake()? {
+                run_until_idle()?
+                match next_wake() {
                     .Some(ns) => Calendar.set(std.num.max(ns, Now.ns()))
                     .None => { observe(count)?; return true }
                 }
@@ -181,18 +181,32 @@ fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, std.sys.Clock, Ou
     }
 }
 
+/// Runs until there's nothing to do, then says how far everything has got.
+fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Outside, Dice, Now } fails { LogError } {
+    provide { FileLog("/db/clot.log", Options { round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, Programs } {
+        start_programs(count)?
+        run_until_idle()?
+        for _ in 0..letters { send_message()? }
+        run_until_idle()?
+        observe(count)?
+        let f = Outside.facts()
+        "${Store.unread().len()} unread, ${f.charged_at.len()} charges, ${f.results.len()} finished"
+    }
+}
+
 fn odds(n: u64, up_to: u64) -> u64 needs { Dice } { if Dice.roll(n) == 0 { 1 + Dice.roll(up_to) } else { 0 } }
 
-fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, Outside, Dice, Now, Calendar } fails { std.sys.IoError } {
+fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, Outside, Dice, Now, Calendar } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/db")?
     for life in 0..(2 + Dice.roll(8)) {
-        let reach = 400 * (life + 1)
+        // The disk counts operations from the start of the test, so later lives reach further.
+        let reach = 15 * (life + 1)
         std.sim.Disk.faults(std.sim.SimFsFaults {
             eio_at: odds(4, reach), space: 0
             read_eio_at: odds(4, reach), short_write_at: odds(6, reach)
             drop_dirty_on_sync_eio: Dice.roll(2) == 0, subsector_tear: Dice.roll(2) == 0
         })
-        let _ = std.sim.Disk.run(.Cut { at: odds(2, 120), before: Dice.roll(2) == 0 })?
+        let _ = std.sim.Disk.run(.Cut { at: odds(2, 40), before: Dice.roll(2) == 0 })?
         try { let _ = process(count, false)? } catch { _ => Outside.count(false) }
         let cut = if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { hit } else { false }
         if cut || Dice.roll(3) == 0 {
@@ -202,22 +216,28 @@ fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, Outside
     }
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+    // A restart looks at every workflow again. If that gets anything done, someone was left waiting.
+    let stalled: Option<str> = try {
+        let before = progress(count, 3)?
+        let after = progress(count, 0)?
+        if before == after { Option<str>.None } else { Option<str>.Some("restarting changed $before to $after") }
+    } catch { e => Option<str>.Some("can't recover: $e") }
+    if stalled is .Some(s) { Outside.complain(s) }
     let finished = try { process(count, true)? } catch { e => { Outside.complain("can't recover: $e"); true } }
     if !finished { Outside.complain("never finished") }
 }
 
 /// Every message still waiting at the end.
-@derive(sql.Row) struct Unread { workflow: str, payload: str }
-fn unread() -> Vec<Unread> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    provide { sql.sqlite.Open("/db/clot.db", .{ busy_ms: 0 }) } { sql"SELECT workflow, payload FROM signals ORDER BY id".query_as<Unread>()? }
+fn left_over() -> Vec<(str, str)> needs { std.sys.Fs, Now } fails { LogError } {
+    provide { FileLog("/db/clot.log", Options {}) } { Store.unread() }
 }
 
 /// The first promise that was broken, if any.
-fn broken(f: Facts, left: Vec<Unread>) -> Option<str> {
+fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
     if f.problem is .Some(p) { return .Some(p.clone()) }
     // Who read each message, or where it's still waiting.
     let places: std.Map<str, u64> = std.Map.new()
-    for u in left { let _ = places.insert(u.payload.clone(), (places.get(u.payload) ?? 0) + 1) }
+    for (_, m) in left { let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1) }
     let sent: Vec<str> = f.accepted.clone()
     let charges = 0u64
     let i = 0u64
@@ -272,21 +292,21 @@ fn random_programs(count: u64) -> Vec<Vec<Op>> needs { Dice } {
 
 struct Outcome { facts: Facts, problem: Option<str> }
 
-fn play(seed: u64) -> Outcome needs { std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+fn play(seed: u64) -> Outcome fails { std.sys.IoError, LogError } {
     provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime } {
         let count = 1 + Dice.roll(4)
         let programs = random_programs(count)
         provide { Recorder(programs) } {
             simulate(count)?
             let facts = Outside.facts()
-            let problem = broken(facts, unread()?)
+            let problem = broken(facts, left_over()?)
             Outcome { facts, problem }
         }
     }
 }
 
 test "anything can go wrong" (seed: u64) {
-    provide { std.sys.Clock.Live } {
+    {
         let o = play(seed)?
         if o.problem is .Some(p) { let _ = dbg("seed $seed, ${o.facts.crashes} power cuts, ${o.facts.errors} errors: $p") }
         assert o.problem is .None
@@ -294,7 +314,7 @@ test "anything can go wrong" (seed: u64) {
 }
 
 test "the simulation is rough enough to mean something" {
-    provide { std.sys.Clock.Live } {
+    {
         let crashes = 0u64
         let errors = 0u64
         let unsure = 0u64

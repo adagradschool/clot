@@ -2,9 +2,5 @@ Package {
     name: "demo"
     entry: "demo.main"
     caps: [.Fs, .Clock, .Env, .Stdio]
-    deps: [
-        Dep { name: "clot", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-    ]
+    deps: [Dep { name: "clot", caps: [.Fs, .Clock] }]
 }

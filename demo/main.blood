@@ -4,21 +4,22 @@ namespace demo
 layer Steps: clot.Workflows needs { clot.Journal } {
     fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
         for i in 0..10u64 {
-            if clot.Journal.begin("step $i", .Safe)? is .None { clot.Journal.finish("ok")? }
+            if clot.Journal.begin("step $i", .Safe)? is .None { clot.Journal.finish("step $i", "ok")? }
         }
         "done"
     }
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
-    let path = std.sys.Env.arg(1) ?? "bench.db"
-    let count = std.num.parse_u64(std.sys.Env.arg(2) ?? "100") ?? 100
-    provide { sql.sqlite.Open(path, .{}), clot.SqliteFlush, clot.WallClock, clot.SqlJournal, Steps } {
-        clot.install()?
-        for i in 0..count { let _ = clot.start("w$i", "steps", "")? }
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { clot.LogError, std.sys.IoError } {
+    let path = std.sys.Env.arg(0) ?? "bench.log"
+    let count = std.num.parse_u64(std.sys.Env.arg(1) ?? "1000") ?? 1000
+    provide { clot.WallClock, clot.FileLog(path, clot.Options {}), Steps } {
+        let ids: Vec<str> = Vec.new()
+        for i in 0..count { ids.push("w$i") }
+        clot.start_all(ids.view_of(), "steps", "")?
         let t0 = std.sys.Clock.now()
-        while clot.run_due()? > 0 { }
-        let ms = (std.sys.Clock.now() - t0) / 1000000
-        std.sys.Stdio.write_out("$count workflows, 10 steps each: $ms ms\n")?
+        clot.run_until_idle()?
+        let us = (std.sys.Clock.now() - t0) / 1000
+        std.sys.Stdio.write_out("$count workflows, 10 steps each: ${us / 1000} ms, ${count * 1000000 / us} workflows a second\n")?
     }
 }
