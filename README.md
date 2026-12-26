@@ -73,4 +73,4 @@ blood build demo.main --release -o clot-bench && ./clot-bench bench.log 10000
 7. Code versions
 8. Concurrency limits
 9. Listing and inspecting workflows
-10. Partitions, replication and failover
+10. Several machines: replication and failover, then partitions. See [DISTRIBUTED.md](DISTRIBUTED.md)

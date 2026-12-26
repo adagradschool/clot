@@ -62,6 +62,13 @@ fn numbers(json: str, by: str) -> str {
     out.to_str() ?? ""
 }
 
+/// The number called `name` in a piece of JSON.
+fn field(json: str, name: str) -> str {
+    let parts = json.split("\"$name\":")
+    if parts.len() < 2 { return "0" }
+    numbers(parts[1], " ").split(" ")[0].clone()
+}
+
 fn reply(mut c: Conn, status: str, body: str) {
     c.tx.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
 }
@@ -72,7 +79,7 @@ fn handle(mut s: Server, slot: u64, a: Ask) needs { clot.Store } {
     let (key, kind, input) = match p[1] {
         "w" if p.len() == 4 => ("", p[2].clone(), p[3].clone())
         "w" if p.len() == 3 => ("", p[2].clone(), "")
-        "counter" if p.len() == 4 => (p[2].clone(), "add", numbers(a.body, " "))
+        "counter" if p.len() == 4 => (p[2].clone(), "add", "${field(a.body, "idx")} ${field(a.body, "delta")}")
         "Counter" if p.len() == 4 && p[3] == "init" => (p[2].clone(), "init", numbers(a.body, ","))
         "Counter" if p.len() == 4 && p[3] == "get" => {
             reply(mut s.conns[slot], "200 OK", "[${clot.Store.value(p[2], "vals") ?? "0,0,0,0,0,0,0,0,0,0"}]")

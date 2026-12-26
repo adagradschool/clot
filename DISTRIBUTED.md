@@ -1,0 +1,112 @@
+# Clot on several machines: a design
+
+Nothing here is built yet. Clot runs on one machine today.
+
+## What "reliable" has to mean
+
+With 3 machines in 3 zones:
+
+| | Promise | Checked by |
+|---|---|---|
+| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation |
+| 2 | Anything acknowledged survives all machines losing power at once | simulation |
+| 3 | A recorded step never runs again, and its answer never changes | simulation |
+| 4 | Two machines never both get to decide what happened | simulation, and a model of the protocol |
+| 5 | An answer to "how is my workflow doing?" is never older than one already given | simulation, history checker |
+| 6 | One damaged disk loses nothing and is repaired from the others. Damage that can't be repaired stops the machine and says so | simulation |
+| 7 | With any two machines able to talk, work goes on, whatever the third can or can't reach | simulation |
+| 8 | After losing a zone at half load: no failed requests, and new work accepted within 15 s | Restate's F2 test |
+| 9 | Overload ends when the load does | Restate's S3 test |
+
+For 8, Restate's published result is no failures in 3.5 million requests, and up to 13 to 16 s before
+new work was accepted again. That's the bar.
+
+Not promised: surviving two of three machines, or machines that lie.
+
+## From first principles
+
+**Clot already has the right shape.** All state comes from one log, `apply` is deterministic, and
+`settle` lets nothing out before the history behind it is saved. That is the *output commit* rule.
+Going distributed changes one definition: *saved* means "flushed on a majority", not "flushed here".
+A round is one frame, so it's one trip to the other machines, shared by every workflow in it.
+
+**The log can't stop the outside world.** This is the hard part, and it's particular to workflow
+engines. A machine that has been replaced but doesn't know it can't add to the log any more. It can
+still be halfway through charging a card. A consensus protocol doesn't help: the payment service
+isn't part of it. So:
+
+- `Retry.Safe` effects can run on two machines *at the same time*. `Journal.key` makes that harmless.
+- `Retry.Never` gets weaker. On one machine, `Interrupted` means "it may have happened", because the
+  old process is dead. On several, it means "it may have happened, **or may still happen**".
+- A lease narrows this gap and can't close it. The process can pause between checking the lease and
+  sending the request.
+- Only the receiver can close it, by refusing old senders. So effects should get a *fencing number*
+  (the leader's term) next to the key.
+
+**Losing the lead has to be a restart.** Clot applies records before they are saved, so a replaced
+leader has state that never happened. Throwing it away and reading the log again uses the recovery
+path that is already tested the most.
+
+**Time needs a rule.** Clocks differ. A new leader with a slower clock could call a deadline early or
+late by the difference. The log carries the time, and a leader never goes below the last time in it.
+
+**Every machine has the same bug.** Replication doesn't help against a workflow that crashes the
+engine: it would take down each new leader in turn. A workflow that was running when the engine died
+several times has to be set aside.
+
+## What the research says
+
+| Finding | So clot should |
+|---|---|
+| Acknowledging before flushing loses data. One crash plus late messages is enough, not a whole-cluster power cut. NATS lost 131,418 of 930,005 messages in one test ([Jepsen 2025](https://jepsen.io/analyses/nats-2.12.1)) | Flush on every machine that counts towards the majority |
+| Three published ways to recover a machine without its disk, Viewstamped Replication Revisited among them, are unsafe ([Michael et al. 2017](https://www.drkp.net/papers/recovery-disc17.pdf)) | Keep votes and terms on disk. A machine that lost its disk is a new machine |
+| A damaged log can't be repaired by "ask someone else" or by cutting it off. The repair has to know what was committed ([Alagappan et al. 2018](https://www.usenix.org/conference/fast18/presentation/alagappan)) | Change recovery: today it drops a bad last frame, which is only right on one machine |
+| After a failed flush, a second one proves nothing ([Rebello et al. 2020](https://www.usenix.org/conference/atc20/presentation/rebello)) | Already does this. The machine must also stop voting until it has restarted |
+| Partly broken networks stop Raft from settling on a leader, as in Cloudflare's 2020 outage. Failure and slowness detection belong inside the protocol ([HoliPaxos 2025](https://www.vldb.org/pvldb/vol18/p2505-charapko.pdf)) | Test every pattern of broken links between 3 machines, and slow disks |
+| Raft leases are often implemented wrongly, and a leader with a dead disk can keep its lease for ever. Tie the lease to committed entries ([LeaseGuard 2025](https://arxiv.org/abs/2512.15659)) | Start without leases: confirm with a majority before answering. Add this later |
+| Failing over makes requests pile up, which can keep a system down after the cause is gone ([same](https://arxiv.org/abs/2512.15659)) | Limit how much runs at once after a failover |
+| Running ahead of the flush, and holding back only what's visible outside, cuts latency by up to 10 times ([Li et al. 2024, OSDI '26](https://arxiv.org/abs/2412.13314)) | Clot does a simple form of this inside one engine. Extend it between partitions, later |
+| A 1-trip fast path saves the client's trip to the leader ([Jetpack, OSDI '26](https://www.usenix.org/system/files/osdi26-tang.pdf)) | Skip it. Clot's steps start at the leader, so they already take 1 trip |
+| Splitting the log from the choice of who runs it makes changing machines simple ([Delos 2020](https://www.usenix.org/system/files/osdi20-balakrishnan.pdf)). Restate does this | Not at first: it needs a second, consensus-based store. Keep the log behind an interface so it stays possible |
+| Checking the real program's traces against a TLA+ model found six subtle bugs in one consensus system ([CCF 2025](https://www.usenix.org/system/files/nsdi25-howard.pdf)) | Do both: simulate the real code, and check its traces against a model |
+
+## The choice
+
+**Raft's rules, one group per partition, with the frame as the entry.** It's not the newest option.
+It has the most published mistakes to learn from, existing TLA+ models, and frames are already
+numbered and in order, as Raft needs. On top of the basic protocol:
+
+- a machine asks whether it could win before it starts an election, and a leader without a majority steps down
+- a leader that can't flush, or is much slower than the others, hands over
+- a repair rule for damaged frames
+- machines compare a running checksum of their state, to notice if they ever differ
+
+**The protocol does no I/O.** It's a function from a message, a finished flush or a tick to messages
+to send and frames to write. The simulator then owns all of the network, the clocks and the disks.
+Blood's simulated network can cut links in one direction. Its simulated disk seems to be one per
+test, so losing power on one machine alone probably needs a small disk model of our own.
+
+**Partitions come after replication.** Each workflow belongs to one, by a hash of its key or id. A
+message between partitions is kept in the sender's log until the receiver's log has it, and the
+receiver drops repeats by number.
+
+## Order of work
+
+1. A simulated cluster and the checks in the first table, before there's a protocol to pass them
+2. The protocol, in that simulation, with planted bugs to test the tests
+3. A TLA+ model, and checking traces against it
+4. Damaged disks, slow disks and partly broken networks
+5. A real network, then real `kill -9` and cut links on 3 processes
+6. Fencing numbers for effects
+7. Partitions and messages between them
+8. Adding and replacing machines
+9. Restate's F2 and S3 tests
+
+## Not settled
+
+- **A bad last frame when every machine lost power.** Each one may have cut off a frame that nobody
+  acknowledged, or damaged one that was. Telling them apart takes something extra on disk, and it
+  shouldn't cost a second flush.
+- **What two zones' distance costs.** Each round adds a trip to another zone. Not measured.
+- **Slow effects.** They run on the engine's thread today, so one could stop a leader from answering
+  and cost it the lead. They have to move off that thread first.
