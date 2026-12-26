@@ -47,12 +47,36 @@ pub service Journal {
     fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop }
     /// Signals another workflow, exactly once. `false` if it isn't running.
     fn send(to: str, name: str, payload: str) -> bool fails { Stop }
+    /// Starts another workflow, exactly once. `key` is `""` for none.
+    fn call(id: str, key: str, kind: str, input: str) fails { Stop }
+    /// Waits until the workflow `id` ends.
+    fn result(id: str) -> Status fails { Stop }
+    /// Reads a value that belongs to this workflow's key.
+    fn get(name: str) -> Option<str> fails { Stop }
+    fn put(name: str, value: str) fails { Stop }
+    /// Splits this workflow into `count` branches. `all` does this for you.
+    fn split(count: u64) fails { Stop }
+    fn enter_branch(i: u64)
+    fn leave_branch()
+    /// Ends the run if any branch still has something to wait for.
+    fn join() fails { Stop }
+    /// The id of the workflow that's running.
+    fn id() -> str
     /// The same on every run, so an outside service can spot a repeat.
     fn key() -> str
 }
 
-/// The workflow that's running now.
-struct Run { who: u64 = 0, step: u64 = 0, stop: Option<Stop> = .None }
+/// The workflow that's running now, and where it is.
+struct Run {
+    who: u64 = 0
+    lane: u64 = 0
+    step: u64 = 0
+    stop: Option<Stop> = .None
+    splits: Vec<Split> = Vec.new()
+}
+
+/// Where a workflow split, and what its branches have come to so far.
+struct Split { lane: u64, step: u64, first: u64, count: u64, stop: Option<Stop> = .None }
 
 /// Ends this run, and every later effect in it, so a workflow can't carry on past a `Stop`.
 fn halt<T>(mut l: Log, s: Stop) -> T fails { Stop } {
@@ -65,23 +89,24 @@ fn advance(mut l: Log, what: str) -> bool fails { Stop } {
     if l.run.stop is .Some(s) { fail s }
     l.run.step += 1
     let who = l.run.who
-    if l.run.step > l.state.all[who].history.len() { return false }
-    if l.state.all[who].history[l.run.step - 1].what != what { halt<()>(mut l, .Diverged { step: l.run.step })? }
+    let lane = l.run.lane
+    if l.run.step > l.state.all[who].lanes[lane].history.len() { return false }
+    if l.state.all[who].lanes[lane].history[l.run.step - 1].what != what { halt<()>(mut l, .Diverged { step: l.run.step })? }
     true
 }
 
 /// What's recorded for the current step.
-fn answer(l: Log) -> str { l.state.all[l.run.who].history[l.run.step - 1].answer.clone() }
-fn state(l: Log) -> Step { l.state.all[l.run.who].history[l.run.step - 1].state }
+fn answer(l: Log) -> str { l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].answer.clone() }
+fn state(l: Log) -> Step { l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].state }
 
 fn set(mut l: Log, what: str, answer: str, state: Step) {
-    commit(mut l, .Set { who: l.run.who, step: l.run.step, what: what.clone(), answer: answer.clone(), state })
+    commit(mut l, .Set { who: l.run.who, lane: l.run.lane, step: l.run.step, what: what.clone(), answer: answer.clone(), state })
 }
 
 /// Nothing may reach the outside world until everything that led to it is on disk. The log is
-/// in order, so that means everything up to this workflow's last record.
+/// in order, so that means everything up to this lane's last record.
 fn settle(mut l: Log) fails { Stop } {
-    if l.state.all[l.run.who].last > l.saved { halt<()>(mut l, .Saving)? }
+    if l.state.all[l.run.who].lanes[l.run.lane].last > l.saved { halt<()>(mut l, .Saving)? }
 }
 
 fn begin(mut l: Log, what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted } {
@@ -89,7 +114,7 @@ fn begin(mut l: Log, what: str, retry: Retry) -> Option<str> fails { Stop, Inter
     if !advance(mut l, what)? {
         if retry == .Never {
             set(mut l, what, "", .Begun)
-            l.state.all[who].history[l.run.step - 1].fresh = true
+            l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh = true
         }
         settle(mut l)?
         return .None
@@ -99,8 +124,8 @@ fn begin(mut l: Log, what: str, retry: Retry) -> Option<str> fails { Stop, Inter
         .Lost => fail Interrupted { step: l.run.step }
         .Begun => {
             settle(mut l)?
-            if retry == .Safe || l.state.all[who].history[l.run.step - 1].fresh {
-                l.state.all[who].history[l.run.step - 1].fresh = false
+            if retry == .Safe || l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh {
+                l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh = false
                 return .None
             }
             // Written down, so every later run takes the same path as this one.
@@ -131,7 +156,7 @@ fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails {
         let who = l.run.who
         let due = std.num.parse_i64(answer(l)) ?? FOREVER
         if find_letter(l.state, who, name) is .Some(_) {
-            commit(mut l, .Take { who, step: l.run.step, what, name: name.clone() })
+            commit(mut l, .Take { who, lane: l.run.lane, step: l.run.step, what, name: name.clone() })
         } else if now < due {
             halt<()>(mut l, .Suspended { until_ns: due })?
         } else {
@@ -146,7 +171,7 @@ fn send(mut l: Log, to: str, name: str, payload: str) -> bool fails { Stop } {
     let what = "send $to $name $payload"
     if !advance(mut l, what)? {
         if running(l.state, to) is .Some(target) {
-            commit(mut l, .Send { who: l.run.who, step: l.run.step, what, to: target, name: name.clone(), payload: payload.clone() })
+            commit(mut l, .Send { who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: target, name: name.clone(), payload: payload.clone() })
         } else {
             set(mut l, what, "gone", .Done)
         }
@@ -158,4 +183,103 @@ fn send(mut l: Log, to: str, name: str, payload: str) -> bool fails { Stop } {
 fn running(s: State, id: str) -> Option<u64> {
     let .Some(who) = s.by_id.get_cloned(id) else { return .None }
     if is_running(s, who) { .Some(who) } else { .None }
+}
+
+fn call(mut l: Log, id: str, key: str, kind: str, input: str) fails { Stop } {
+    let what = "call $id $kind"
+    if advance(mut l, what)? { return }
+    if l.state.by_id.contains(id) { set(mut l, what, "", .Done) } else {
+        commit(mut l, .Call {
+            who: l.run.who, lane: l.run.lane, step: l.run.step, what
+            id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone()
+        })
+    }
+}
+
+/// The answer starts with how it ended: `+` for done, `-` for failed, `?` for no such workflow.
+fn result(mut l: Log, id: str) -> Status fails { Stop } {
+    let what = "result $id"
+    if !advance(mut l, what)? {
+        if l.state.by_id.get_cloned(id) is .Some(other) {
+            match l.state.all[other].status {
+                .Done { result } => set(mut l, what, "+$result", .Done)
+                .Failed { reason } => set(mut l, what, "-$reason", .Done)
+                .Running | .Stuck { .. } => {
+                    // Not written down: a run after a restart comes back here and watches again.
+                    let who = l.run.who
+                    if !l.state.all[other].watchers.contains(who) { l.state.all[other].watchers.push(who) }
+                    halt<()>(mut l, .Suspended { until_ns: FOREVER })?
+                }
+            }
+        } else { set(mut l, what, "?", .Done) }
+    }
+    let got = answer(l)
+    let text = got[1..got.len()].clone()
+    if got.starts_with("+") { .Done { result: text } } else if got.starts_with("-") { .Failed { reason: text } } else { .Failed { reason: "no such workflow" } }
+}
+
+fn get(mut l: Log, name: str) -> Option<str> fails { Stop } {
+    let what = "get $name"
+    if !advance(mut l, what)? {
+        let now = value_of(l, name)
+        set(mut l, what, if now is .Some(v) { "+$v" } else { "-" }, .Done)
+    }
+    let got = answer(l)
+    if got.starts_with("+") { .Some(got[1..got.len()].clone()) } else { .None }
+}
+
+fn value_of(l: Log, name: str) -> Option<str> {
+    let .Some(k) = l.state.all[l.run.who].key else { return .None }
+    for (n, v) in l.state.keys[k].values { if n == name { return .Some(v.clone()) } }
+    .None
+}
+
+fn put_value(mut l: Log, name: str, value: str) fails { Stop } {
+    let what = "put $name $value"
+    if advance(mut l, what)? { return }
+    commit(mut l, .Put { who: l.run.who, lane: l.run.lane, step: l.run.step, what, name: name.clone(), value: value.clone() })
+}
+
+fn split(mut l: Log, count: u64) fails { Stop } {
+    let what = "$SPLIT$count"
+    if !advance(mut l, what)? { commit(mut l, .Fork { who: l.run.who, lane: l.run.lane, step: l.run.step, what, count }) }
+    let first = std.num.parse_u64(answer(l)) ?? 0
+    l.run.splits.push(Split { lane: l.run.lane, step: l.run.step, first, count })
+}
+
+fn enter_branch(mut l: Log, i: u64) {
+    let top = l.run.splits.len() - 1
+    l.run.lane = l.run.splits[top].first + i
+    l.run.step = 0
+}
+
+fn leave_branch(mut l: Log) {
+    let top = l.run.splits.len() - 1
+    l.run.splits[top].stop = worse(l.run.splits[top].stop, l.run.stop)
+    l.run.stop = .None
+    l.run.lane = l.run.splits[top].lane
+    l.run.step = l.run.splits[top].step
+}
+
+/// Which of two stops the whole workflow should end its run with. If one branch can carry on
+/// after a flush, the workflow runs again then, whatever the others are waiting for.
+fn worse(a: Option<Stop>, b: Option<Stop>) -> Option<Stop> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if x is .Diverged { .. } { return a }
+    if y is .Diverged { .. } { return b }
+    if x is .Saving || y is .Saving { return .Some(.Saving) }
+    if x is .Suspended { until_ns: p } && y is .Suspended { until_ns: q } && q < p { return b }
+    a
+}
+
+fn join(mut l: Log) fails { Stop } {
+    let s = l.run.splits.pop() ?? return
+    if s.stop is .Some(why) { halt<()>(mut l, why)? }
+    // What comes next depends on everything the branches did.
+    let who = l.run.who
+    for lane in s.first..s.first + s.count {
+        let last = l.state.all[who].lanes[lane].last
+        if last > l.state.all[who].lanes[l.run.lane].last { l.state.all[who].lanes[l.run.lane].last = last }
+    }
 }

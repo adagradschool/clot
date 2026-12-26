@@ -27,18 +27,20 @@ fn put_text(mut b: std.bytes.Bytes, s: str) {
     b.push_str(s)
 }
 
-fn put_entry(mut b: std.bytes.Bytes, tag: u8, who: u64, step: u64, what: str) {
+fn put_entry(mut b: std.bytes.Bytes, tag: u8, who: u64, lane: u64, step: u64, what: str) {
     b.push_byte(tag)
     b.push_u64_le(who)
-    b.push_u64_le(step)
+    b.push_u32_le(lane.to_u32())
+    b.push_u32_le(step.to_u32())
     put_text(mut b, what)
 }
 
 fn encode(mut b: std.bytes.Bytes, r: Record) {
     match r {
-        .Start { id, kind, input } => {
+        .Start { id, key, kind, input } => {
             b.push_byte(1)
             put_text(mut b, id)
+            put_text(mut b, key)
             put_text(mut b, kind)
             put_text(mut b, input)
         }
@@ -48,17 +50,17 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             put_text(mut b, name)
             put_text(mut b, payload)
         }
-        .Set { who, step, what, answer, state } => {
-            put_entry(mut b, 3, who, step, what)
+        .Set { who, lane, step, what, answer, state } => {
+            put_entry(mut b, 3, who, lane, step, what)
             put_text(mut b, answer)
             b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2 })
         }
-        .Take { who, step, what, name } => {
-            put_entry(mut b, 4, who, step, what)
+        .Take { who, lane, step, what, name } => {
+            put_entry(mut b, 4, who, lane, step, what)
             put_text(mut b, name)
         }
-        .Send { who, step, what, to, name, payload } => {
-            put_entry(mut b, 5, who, step, what)
+        .Send { who, lane, step, what, to, name, payload } => {
+            put_entry(mut b, 5, who, lane, step, what)
             b.push_u64_le(to)
             put_text(mut b, name)
             put_text(mut b, payload)
@@ -77,6 +79,28 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             b.push_byte(7)
             b.push_u64_le(who)
         }
+        .Fork { who, lane, step, what, count } => {
+            put_entry(mut b, 8, who, lane, step, what)
+            b.push_u32_le(count.to_u32())
+        }
+        .Call { who, lane, step, what, id, key, kind, input } => {
+            put_entry(mut b, 9, who, lane, step, what)
+            put_text(mut b, id)
+            put_text(mut b, key)
+            put_text(mut b, kind)
+            put_text(mut b, input)
+        }
+        .Put { who, lane, step, what, name, value } => {
+            put_entry(mut b, 10, who, lane, step, what)
+            put_text(mut b, name)
+            put_text(mut b, value)
+        }
+        .Keep { key, name, value } => {
+            b.push_byte(11)
+            put_text(mut b, key)
+            put_text(mut b, name)
+            put_text(mut b, value)
+        }
     }
 }
 
@@ -84,6 +108,7 @@ struct Unreadable {}
 
 fn get_byte(mut r: std.bytes.Reader) -> u8 fails { Unreadable } { if r.u8() is .Some(v) { v } else { fail Unreadable {} } }
 fn get_u64(mut r: std.bytes.Reader) -> u64 fails { Unreadable } { if r.u64_le() is .Some(v) { v } else { fail Unreadable {} } }
+fn get_u32(mut r: std.bytes.Reader) -> u64 fails { Unreadable } { if r.u32_le() is .Some(v) { v.to_u64() } else { fail Unreadable {} } }
 fn get_text(mut r: std.bytes.Reader) -> str fails { Unreadable } {
     let .Some(n) = r.u32_le() else { fail Unreadable {} }
     let .Some(bytes) = r.take(n.to_u64()) else { fail Unreadable {} }
@@ -94,8 +119,9 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
     match get_byte(mut r)? {
         1 => {
             let id = get_text(mut r)?
+            let key = get_text(mut r)?
             let kind = get_text(mut r)?
-            .Start { id, kind, input: get_text(mut r)? }
+            .Start { id, key, kind, input: get_text(mut r)? }
         }
         2 => {
             let to = get_u64(mut r)?
@@ -104,25 +130,28 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
         }
         3 => {
             let who = get_u64(mut r)?
-            let step = get_u64(mut r)?
+            let lane = get_u32(mut r)?
+            let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
             let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, _ => fail Unreadable {} }
-            .Set { who, step, what, answer, state }
+            .Set { who, lane, step, what, answer, state }
         }
         4 => {
             let who = get_u64(mut r)?
-            let step = get_u64(mut r)?
+            let lane = get_u32(mut r)?
+            let step = get_u32(mut r)?
             let what = get_text(mut r)?
-            .Take { who, step, what, name: get_text(mut r)? }
+            .Take { who, lane, step, what, name: get_text(mut r)? }
         }
         5 => {
             let who = get_u64(mut r)?
-            let step = get_u64(mut r)?
+            let lane = get_u32(mut r)?
+            let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let to = get_u64(mut r)?
             let name = get_text(mut r)?
-            .Send { who, step, what, to, name, payload: get_text(mut r)? }
+            .Send { who, lane, step, what, to, name, payload: get_text(mut r)? }
         }
         6 => {
             let who = get_u64(mut r)?
@@ -132,6 +161,36 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             .Close { who, status }
         }
         7 => .Retry { who: get_u64(mut r)? }
+        8 => {
+            let who = get_u64(mut r)?
+            let lane = get_u32(mut r)?
+            let step = get_u32(mut r)?
+            let what = get_text(mut r)?
+            .Fork { who, lane, step, what, count: get_u32(mut r)? }
+        }
+        9 => {
+            let who = get_u64(mut r)?
+            let lane = get_u32(mut r)?
+            let step = get_u32(mut r)?
+            let what = get_text(mut r)?
+            let id = get_text(mut r)?
+            let key = get_text(mut r)?
+            let kind = get_text(mut r)?
+            .Call { who, lane, step, what, id, key, kind, input: get_text(mut r)? }
+        }
+        10 => {
+            let who = get_u64(mut r)?
+            let lane = get_u32(mut r)?
+            let step = get_u32(mut r)?
+            let what = get_text(mut r)?
+            let name = get_text(mut r)?
+            .Put { who, lane, step, what, name, value: get_text(mut r)? }
+        }
+        11 => {
+            let key = get_text(mut r)?
+            let name = get_text(mut r)?
+            .Keep { key, name, value: get_text(mut r)? }
+        }
         _ => fail Unreadable {}
     }
 }
@@ -203,6 +262,8 @@ struct Log {
     saved: u64 = 0
     broken: bool = false
     run: Run = Run {}
+    report: bool = false
+    finished: Vec<(str, Status)> = Vec.new()
 }
 
 /// Makes a change. It isn't on disk until `save`.

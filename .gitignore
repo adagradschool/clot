@@ -3,4 +3,5 @@
 *.o
 *.log
 *.log.lock
-bench
+/clot-bench
+.work/

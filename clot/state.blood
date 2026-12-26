@@ -13,13 +13,21 @@ enum Step {
 
 /// Every way the state can change. `who` and `to` are positions in `State.all`.
 enum Record {
-    Start { id: str, kind: str, input: str }
+    Start { id: str, key: str, kind: str, input: str }
     Signal { to: u64, name: str, payload: str }
-    Set { who: u64, step: u64, what: str, answer: str, state: Step }
+    Set { who: u64, lane: u64, step: u64, what: str, answer: str, state: Step }
     /// Reads the next signal called `name`.
-    Take { who: u64, step: u64, what: str, name: str }
+    Take { who: u64, lane: u64, step: u64, what: str, name: str }
     /// Sends a signal and notes that it was sent, together.
-    Send { who: u64, step: u64, what: str, to: u64, name: str, payload: str }
+    Send { who: u64, lane: u64, step: u64, what: str, to: u64, name: str, payload: str }
+    /// Splits a workflow into `count` branches, each with a history of its own.
+    Fork { who: u64, lane: u64, step: u64, what: str, count: u64 }
+    /// Starts another workflow and notes that it was started, together.
+    Call { who: u64, lane: u64, step: u64, what: str, id: str, key: str, kind: str, input: str }
+    /// Changes a value that belongs to the workflow's key.
+    Put { who: u64, lane: u64, step: u64, what: str, name: str, value: str }
+    /// A key's value, when the log is rewritten.
+    Keep { key: str, name: str, value: str }
     Close { who: u64, status: Status }
     Retry { who: u64 }
 }
@@ -34,17 +42,33 @@ struct Entry {
 
 struct Letter { name: str, payload: str }
 
+/// One line of steps. A workflow has one, and one more for every branch it splits into.
+struct Lane {
+    history: Vec<Entry> = Vec.new()
+    /// The last record this lane depends on.
+    last: u64 = 0
+}
+
 struct Workflow {
     id: str
+    /// Position in `State.keys`, if it has a key.
+    key: Option<u64> = .None
     kind: str
     input: str
     status: Status = .Running
-    history: Vec<Entry> = Vec.new()
+    lanes: Vec<Lane> = Vec.new()
+    /// Who to wake when this one ends.
+    watchers: Vec<u64> = Vec.new()
     inbox: Vec<Letter> = Vec.new()
     wake_ns: i64 = 0
     queued: bool = false
-    /// The last record this workflow depends on.
-    last: u64 = 0
+}
+
+/// A key's lasting values, and the unfinished workflows that share it. Only the first may run.
+struct Key {
+    name: str
+    values: Vec<(str, str)> = Vec.new()
+    line: std.VecDeque<u64> = std.VecDeque.new()
 }
 
 @derive(Copy, Eq, Ord) struct Alarm { at_ns: i64, who: u64 }
@@ -52,6 +76,8 @@ struct Workflow {
 struct State {
     all: Vec<Workflow> = Vec.new()
     by_id: std.Map<str, u64> = std.Map.new()
+    keys: Vec<Key> = Vec.new()
+    by_key: std.Map<str, u64> = std.Map.new()
     ready: std.VecDeque<u64> = std.VecDeque.new()
     alarms: std.BinaryHeap<std.Reverse<Alarm>> = std.BinaryHeap.new()
     /// Records applied so far.
@@ -60,9 +86,16 @@ struct State {
 
 fn is_running(s: State, who: u64) -> bool { s.all[who].status is .Running }
 
+fn next_in_line(s: State, k: u64) -> Option<u64> { if s.keys[k].line.get(0) is .Some(w) { .Some(w.to_owned()) } else { .None } }
+
+fn first_in_line(s: State, who: u64) -> bool {
+    let .Some(k) = s.all[who].key else { return true }
+    s.keys[k].line.get(0) is .Some(first) && first == who
+}
+
 /// Gives a workflow something to do. If it's in the middle of a run, it runs again after.
 fn wake(mut s: State, who: u64) {
-    if s.all[who].queued || !is_running(s, who) { return }
+    if s.all[who].queued || !is_running(s, who) || !first_in_line(s, who) { return }
     s.all[who].queued = true
     s.ready.push_back(who)
 }
@@ -72,10 +105,58 @@ fn deliver(mut s: State, to: u64, name: str, payload: str) {
     wake(mut s, to)
 }
 
-fn write_entry(mut s: State, who: u64, step: u64, what: str, answer: str, state: Step) {
+fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: str, state: Step) {
     let entry = Entry { what: what.clone(), answer: answer.clone(), state }
-    if step <= s.all[who].history.len() { s.all[who].history[step - 1] = move entry } else { s.all[who].history.push(move entry) }
-    s.all[who].last = s.count
+    if step <= s.all[who].lanes[lane].history.len() {
+        s.all[who].lanes[lane].history[step - 1] = move entry
+    } else {
+        s.all[who].lanes[lane].history.push(move entry)
+    }
+    s.all[who].lanes[lane].last = s.count
+}
+
+fn key_of(mut s: State, name: str) -> u64 {
+    if s.by_key.get_cloned(name) is .Some(k) { return k }
+    let k = s.keys.len()
+    let _ = s.by_key.insert(name.clone(), k)
+    s.keys.push(Key { name: name.clone() })
+    k
+}
+
+fn put(mut s: State, k: u64, name: str, value: str) {
+    for i in 0..s.keys[k].values.len() {
+        if s.keys[k].values[i].0 == name {
+            s.keys[k].values[i].1 = value.clone()
+            return
+        }
+    }
+    s.keys[k].values.push((name.clone(), value.clone()))
+}
+
+fn begin_workflow(mut s: State, id: str, key: str, kind: str, input: str) {
+    let who = s.all.len()
+    let _ = s.by_id.insert(id.clone(), who)
+    let k: Option<u64> = if key == "" { .None } else { .Some(key_of(mut s, key)) }
+    let lanes: Vec<Lane> = Vec.new()
+    lanes.push(Lane { last: s.count })
+    s.all.push(Workflow { id: id.clone(), key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes })
+    if k is .Some(i) { s.keys[i].line.push_back(who) }
+    wake(mut s, who)
+}
+
+fn end_workflow(mut s: State, who: u64, status: Status) {
+    s.all[who].status = status.clone()
+    // A stuck workflow might run again. A finished one never does, so only its result matters.
+    if status is .Stuck { .. } { return }
+    s.all[who].lanes = Vec.new()
+    s.all[who].kind = ""
+    s.all[who].input = ""
+    let watchers = std.mem.replace<Vec<u64>>(mut s.all[who].watchers, Vec.new())
+    for w in watchers { wake(mut s, w) }
+    if s.all[who].key is .Some(k) && first_in_line(s, who) {
+        let _ = s.keys[k].line.pop_front()
+        if next_in_line(s, k) is .Some(next) { wake(mut s, next) }
+    }
 }
 
 /// The position of the next unread signal called `name`.
@@ -88,28 +169,37 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Start { id, kind, input } => {
-            let who = s.all.len()
-            let _ = s.by_id.insert(id.clone(), who)
-            s.all.push(Workflow { id: id.clone(), kind: kind.clone(), input: input.clone(), last: s.count })
-            wake(mut s, who)
-        }
+        .Start { id, key, kind, input } => begin_workflow(mut s, id, key, kind, input)
         .Signal { to, name, payload } => deliver(mut s, to, name, payload)
-        .Set { who, step, what, answer, state } => write_entry(mut s, who, step, what, answer, state)
-        .Take { who, step, what, name } => if find_letter(s, who, name) is .Some(i) {
-            write_entry(mut s, who, step, what, "+${s.all[who].inbox[i].payload}", .Done)
+        .Set { who, lane, step, what, answer, state } => write_entry(mut s, who, lane, step, what, answer, state)
+        .Take { who, lane, step, what, name } => if find_letter(s, who, name) is .Some(i) {
+            write_entry(mut s, who, lane, step, what, "+${s.all[who].inbox[i].payload}", .Done)
             let _ = try s.all[who].inbox.remove(i)
         }
-        .Send { who, step, what, to, name, payload } => {
-            write_entry(mut s, who, step, what, "sent", .Done)
+        .Send { who, lane, step, what, to, name, payload } => {
+            write_entry(mut s, who, lane, step, what, "sent", .Done)
             deliver(mut s, to, name, payload)
         }
-        .Close { who, status } => {
-            s.all[who].status = status.clone()
-            s.all[who].last = s.count
-            // A finished workflow never runs again. A stuck one might.
-            if !(status is .Stuck { .. }) { s.all[who].history = Vec.new() }
+        .Fork { who, lane, step, what, count } => {
+            // The branches depend on what came before the split, but not on the split itself: if
+            // it's lost, the same history leads to the same split.
+            let last = s.all[who].lanes[lane].last
+            write_entry(mut s, who, lane, step, what, "${s.all[who].lanes.len()}", .Done)
+            for _ in 0..count { s.all[who].lanes.push(Lane { last }) }
         }
+        .Call { who, lane, step, what, id, key, kind, input } => {
+            write_entry(mut s, who, lane, step, what, "", .Done)
+            begin_workflow(mut s, id, key, kind, input)
+        }
+        .Put { who, lane, step, what, name, value } => {
+            write_entry(mut s, who, lane, step, what, "", .Done)
+            if s.all[who].key is .Some(k) { put(mut s, k, name, value) }
+        }
+        .Keep { key, name, value } => {
+            let k = key_of(mut s, key)
+            put(mut s, k, name, value)
+        }
+        .Close { who, status } => end_workflow(mut s, who, status)
         .Retry { who } => {
             s.all[who].status = .Running
             wake(mut s, who)
@@ -119,33 +209,68 @@ fn apply(mut s: State, r: Record) {
 
 /// Whether every position in `r` exists. The log's checksums make this true unless there's a bug.
 fn fits(s: State, r: Record) -> bool {
-    let n = s.all.len()
     match r {
         .Start { id, .. } => !s.by_id.contains(id)
-        .Signal { to, .. } => to < n
-        .Set { who, step, .. } => who < n && step >= 1 && step <= s.all[who].history.len() + 1
-        .Take { who, step, name, .. } => who < n && step >= 1 && step <= s.all[who].history.len() + 1 && find_letter(s, who, name) is .Some(_)
-        .Send { who, step, to, .. } => who < n && to < n && step >= 1 && step <= s.all[who].history.len() + 1
-        .Close { who, .. } | .Retry { who } => who < n
+        .Signal { to, .. } => to < s.all.len()
+        .Set { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } => has_place(s, who, lane, step)
+        .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
+        .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && to < s.all.len()
+        .Call { who, lane, step, id, .. } => has_place(s, who, lane, step) && !s.by_id.contains(id)
+        .Close { who, .. } | .Retry { who } => who < s.all.len()
+        .Keep { .. } => true
     }
+}
+
+fn has_place(s: State, who: u64, lane: u64, step: u64) -> bool {
+    who < s.all.len() && lane < s.all[who].lanes.len() && step >= 1 && step <= s.all[who].lanes[lane].history.len() + 1
 }
 
 /// The fewest records that rebuild `s`.
 fn snapshot(s: State) -> Vec<Record> {
     let out: Vec<Record> = Vec.new()
-    for w in s.all { out.push(.Start { id: w.id.clone(), kind: w.kind.clone(), input: w.input.clone() }) }
+    for w in s.all {
+        let key = if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
+        out.push(.Start { id: w.id.clone(), key, kind: w.kind.clone(), input: w.input.clone() })
+    }
+    for k in s.keys { for (name, value) in k.values { out.push(.Keep { key: k.name.clone(), name: name.clone(), value: value.clone() }) } }
     for who in 0..s.all.len() {
-        for i in 0..s.all[who].history.len() {
-            let what = s.all[who].history[i].what.clone()
-            let answer = s.all[who].history[i].answer.clone()
-            out.push(.Set { who, step: i + 1, what, answer, state: s.all[who].history[i].state })
-        }
-        for i in 0..s.all[who].inbox.len() {
-            let name = s.all[who].inbox[i].name.clone()
-            let payload = s.all[who].inbox[i].payload.clone()
-            out.push(.Signal { to: who, name, payload })
-        }
+        write_lanes(s, who, mut out)
+        for m in s.all[who].inbox { out.push(.Signal { to: who, name: m.name.clone(), payload: m.payload.clone() }) }
         if !is_running(s, who) { out.push(.Close { who, status: s.all[who].status.clone() }) }
     }
     out
+}
+
+/// Splits number their branches in the order they happened, so they have to be written in that
+/// order too, each after the steps before it in its own lane.
+fn write_lanes(s: State, who: u64, mut out: Vec<Record>) {
+    let written = Vec.filled<u64>(s.all[who].lanes.len(), 0)
+    let known = 1u64
+    let moved = true
+    while moved {
+        moved = false
+        for lane in 0..std.num.min(known, s.all[who].lanes.len()) {
+            while written[lane] < s.all[who].lanes[lane].history.len() {
+                let i = written[lane]
+                let what = s.all[who].lanes[lane].history[i].what.clone()
+                let answer = s.all[who].lanes[lane].history[i].answer.clone()
+                if split_size(what) is .Some(count) {
+                    if answer != "$known" { break }
+                    out.push(.Fork { who, lane, step: i + 1, what, count })
+                    known += count
+                } else {
+                    out.push(.Set { who, lane, step: i + 1, what, answer, state: s.all[who].lanes[lane].history[i].state })
+                }
+                written[lane] = i + 1
+                moved = true
+            }
+        }
+    }
+}
+
+/// What a split is called in the history, followed by the number of branches.
+const SPLIT: str = "split "
+fn split_size(what: str) -> Option<u64> {
+    if !what.starts_with(SPLIT) { return .None }
+    try { std.num.parse_u64(what[SPLIT.len()..what.len()])? }
 }

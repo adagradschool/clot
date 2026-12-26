@@ -14,6 +14,9 @@ fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrup
 
 - **Sleeps and waits** can last months. They hold no thread.
 - **Signals** come from outside or from other workflows, and are read once, in order.
+- **Branches** run side by side: `all<str>(3) { i => try { step(i)? } }?`.
+- **Workflows can start others** and wait for their results.
+- **Keyed values** outlive the workflow. Workflows started with the same key take turns, so a counter needs no lock.
 - **Side effects have to be declared.** A workflow that reads the clock or the network directly doesn't compile, because its signature doesn't allow it. (`std.perf.now_ns()` is a known hole.)
 - **An effect cut off by a crash** is either repeated or reported to the workflow. You choose for each one.
 
@@ -41,11 +44,15 @@ blood test 'clot.anything can go wrong' --release --seeds 0:1000
 
 The second is a deterministic simulation. Each seed makes up random workflow programs, then runs them through disk errors, power cuts and restarts, and checks every charge, email, message and sleep. A failing seed fails the same way every time.
 
+`clot/restate_tests.blood` has tests ported from Restate's own suites. [RESTATE_TESTS.md](RESTATE_TESTS.md) lists all of them and what the missing ones wait for.
+
 ## Benchmark
 
 ```sh
-blood build demo.main --release -o bench && ./bench bench.log 10000
+blood build demo.main --release -o clot-bench && ./clot-bench bench.log 10000
 ```
+
+[bench/](bench/README.md) runs Restate's own benchmark against clot and Restate on one machine.
 
 ## Limits
 
@@ -54,3 +61,16 @@ blood build demo.main --release -o bench && ./bench bench.log 10000
 - The log only shrinks when it's opened.
 - Changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
+
+## Next, towards what Restate can do
+
+1. Slow outside calls in parallel
+2. Failing on purpose, and retries with backoff
+3. Cancelling, killing and restarting workflows
+4. Races between branches
+5. Delayed calls
+6. Forgetting finished workflows, and shrinking the log while running
+7. Code versions
+8. Concurrency limits
+9. Listing and inspecting workflows
+10. Partitions, replication and failover

@@ -8,7 +8,7 @@ namespace clot
 
 const HOUR: i64 = 3600000000000
 
-/// One step of a generated program. Each takes exactly one entry in the log.
+/// One step of a generated program.
 @derive(Copy, Eq)
 enum Op {
     Charge
@@ -16,34 +16,77 @@ enum Op {
     Sleep { hours: i64 }
     Wait { hours: i64 }
     Send { to: u64 }
+    /// Three branches at once: each charges, sleeps and charges again, and the second emails.
+    Split { hours: i64 }
+    /// Another workflow, which charges and sleeps.
+    Child
+    /// Another workflow, which adds one to a number that every program shares.
+    Count
 }
 
 fn random_op(programs: u64) -> Op needs { Dice } {
-    match Dice.roll(8) {
+    match Dice.roll(12) {
         0 | 1 => .Charge
         2 => .Email
         3 => .Sleep { hours: 1 + Dice.roll(100).to_i64() }
         4 | 5 => .Wait { hours: Dice.roll(100).to_i64() }
+        6 => .Split { hours: Dice.roll(5).to_i64() }
+        7 => .Child
+        8 | 9 => .Count
         _ => .Send { to: Dice.roll(programs) }
     }
 }
 
 /// `trace` records what the program saw, for the checks at the end.
-fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Timers, Signals } fails { Stop, Interrupted } {
+fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Timers, Signals, Workers, Journal } fails { Stop, Interrupted } {
     let trace = ""
     let n = 0u64
     for op in ops {
         n += 1
         let saw = match op {
-            .Charge => { let _ = DurableShop.charge()?; "charged" }
+            .Charge => { let _ = DurableShop.charge(trace)?; "charged" }
             .Email => try { DurableShop.email("$id.$n")?; "emailed" } catch { Interrupted { .. } => "unsure", _ => ? }
             .Sleep { hours } => { Timers.sleep(std.time.seconds(hours * 3600))?; "slept" }
             .Wait { hours } => if Signals.wait_for("msg", std.time.seconds(hours * 3600))? is .Some(m) { "got $m" } else { "nothing" }
             .Send { to } => if Signals.send("p$to", "msg", "$id.$n")? { "sent" } else { "gone" }
+            .Split { hours } => {
+                let saw = all<bool>(3) { i => try { branch("$id.$n", trace, i, hours)? } }?
+                if saw[0] is .None || saw[2] is .None { "broken" } else if saw[1] is .None { "unsure" } else { "split" }
+            }
+            .Child => {
+                let kid = Workers.start("$n", "", "child", "")?
+                if Workers.result(kid)? is .Done { result } { result } else { "lost" }
+            }
+            .Count => {
+                let kid = Workers.start("$n", "total", "count", "")?
+                if Workers.result(kid)? is .Done { result } { "count $result" } else { "lost" }
+            }
         }
         trace = "$trace$saw;"
     }
     trace
+}
+
+fn branch(label: str, note: str, i: u64, hours: i64) -> bool needs { DurableShop, Timers } fails { Stop, Interrupted } {
+    let _ = DurableShop.charge(note)?
+    Timers.sleep(std.time.seconds(i.to_i64() * hours * 3600))?
+    let _ = DurableShop.charge("")?
+    if i == 1 { DurableShop.email(label)? }
+    true
+}
+
+fn child() -> str needs { DurableShop, Timers } fails { Stop, Interrupted } {
+    let _ = DurableShop.charge("")?
+    Timers.sleep(std.time.seconds(3600))?
+    "grown"
+}
+
+/// Goes outside between reading and writing, so two of these at once would lose a count.
+fn count_one() -> str needs { DurableShop, Values } fails { Stop, Interrupted } {
+    let n = std.num.parse_u64(Values.get("n")? ?? "0") ?? 0
+    let _ = DurableShop.charge("")?
+    Values.set("n", "${n + 1}")?
+    "${n + 1}"
 }
 
 /// All the randomness there is.
@@ -61,6 +104,8 @@ struct Facts {
     /// When each charge first happened, by key.
     charged_at: std.Map<str, i64> = std.Map.new()
     emails: std.Map<str, u64> = std.Map.new()
+    /// What each workflow believed when it charged.
+    notes: Vec<(str, str)> = Vec.new()
     /// Programs and outside messages the engine said it had accepted.
     started: Vec<bool> = Vec.new()
     accepted: Vec<str> = Vec.new()
@@ -73,7 +118,7 @@ struct Facts {
 }
 
 shareable service Outside {
-    fn charge(key: str, at: i64)
+    fn charge(key: str, note: str, at: i64)
     fn email(text: str)
     fn new_message() -> str
     fn accept(message: str)
@@ -92,7 +137,7 @@ fn new_facts(programs: Vec<Vec<Op>>) -> std.sync.Shared<std.sync.Mutex<Facts>> {
 
 layer Recorder(programs: Vec<Vec<Op>>): Outside {
     let f: std.sync.Shared<std.sync.Mutex<Facts>> = new_facts(programs)
-    fn charge(key: str, at: i64) { std.sync.Shared.with_mutex(f) { mut s => if !s.charged_at.contains(key) { let _ = s.charged_at.insert(key.clone(), at) } } }
+    fn charge(key: str, note: str, at: i64) { std.sync.Shared.with_mutex(f) { mut s => s.notes.push((key.clone(), note.clone())); if !s.charged_at.contains(key) { let _ = s.charged_at.insert(key.clone(), at) } } }
     fn email(text: str) { std.sync.Shared.with_mutex(f) { mut s => { let n = s.emails.get(text) ?? 0; let _ = s.emails.insert(text.clone(), n + 1) } } }
     fn new_message() -> str { std.sync.Shared.with_mutex(f) { mut s => { s.attempts += 1; "x.${s.attempts}" } } }
     fn accept(message: str) { std.sync.Shared.with_mutex(f) { mut s => s.accepted.push(message.clone()) } }
@@ -113,7 +158,7 @@ layer Recorder(programs: Vec<Vec<Op>>): Outside {
 /// The outside services. While one is busy, messages may arrive from elsewhere, so signals land
 /// in the middle of a run as well as between runs.
 layer BusyShop: Shop needs { Outside, Now, Dice, Store } {
-    fn charge(key: str) -> str { interrupt(); Outside.charge(key, Now.ns()); interrupt(); "txn" }
+    fn charge(key: str, note: str) -> str { interrupt(); Outside.charge(key, note, Now.ns()); interrupt(); "txn" }
     fn email(text: str) { interrupt(); Outside.email(text); interrupt() }
     fn pack(key: str) { }
 }
@@ -127,8 +172,10 @@ fn send_message() needs { Outside, Dice, Store } fails { LogError } {
     if signal("p${Dice.roll(4)}", "msg", message)? { Outside.accept(message) }
 }
 
-layer Programs: Workflows needs { Outside, DurableShop, Timers, Signals } {
+layer Programs: Workflows needs { Outside, DurableShop, Timers, Signals, Workers, Values, Journal } {
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+        if kind == "child" { return child()? }
+        if kind == "count" { return count_one()? }
         interpret(input, Outside.program(std.num.parse_u64(input[1..input.len()]) ?? 0))?
     }
 }
@@ -156,7 +203,7 @@ fn observe(count: u64) needs { Outside, Store } fails { LogError } {
 /// One process, from opening the database until it ends or something breaks it.
 fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Outside, Dice, Now, Calendar } fails { LogError } {
     let options = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, round: 1 + Dice.roll(4) }
-    provide { FileLog("/db/clot.log", options), BusyShop, LoggedShop, DurableTimers, DurableSignals, Programs } {
+    provide { FileLog("/db/clot.log", options), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Programs } {
         start_programs(count)?
         if calm {
             // Nothing breaks any more: everything has to finish, going only by `next_wake`.
@@ -183,7 +230,7 @@ fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Outside, Dice, No
 
 /// Runs until there's nothing to do, then says how far everything has got.
 fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Outside, Dice, Now } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options { round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, Programs } {
+    provide { FileLog("/db/clot.log", Options { round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Programs } {
         start_programs(count)?
         run_until_idle()?
         for _ in 0..letters { send_message()? }
@@ -240,6 +287,7 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
     for (_, m) in left { let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1) }
     let sent: Vec<str> = f.accepted.clone()
     let charges = 0u64
+    let counts: std.Set<u64> = std.Set.new()
     let i = 0u64
     for ops in f.programs {
         let id = "p$i"
@@ -250,20 +298,54 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
         let n = 0u64
         let last_charge: Option<i64> = .None
         let slept = 0i64
+        // Where this op's entries are in the history: some take two, and a split adds three lanes.
+        let step = 0u64
+        let lanes = 1u64
         for op in ops {
             n += 1
+            step += 1
             let what = saw[n - 1]
             match op {
                 .Charge => {
                     charges += 1
-                    let .Some(at) = f.charged_at.get_cloned("$id#$n") else { return .Some("$id#$n was never charged") }
-                    if last_charge is .Some(before) && at < before + slept { return .Some("$id#$n came too early") }
+                    let .Some(at) = f.charged_at.get_cloned("$id#$step") else { return .Some("$id#$step was never charged") }
+                    if last_charge is .Some(before) && at < before + slept { return .Some("$id#$step came too early") }
                     last_charge = .Some(at)
                     slept = 0
                 }
                 .Email => {
                     let count = f.emails.get("$id.$n") ?? 0
                     if count > 1 || (what == "emailed" && count != 1) { return .Some("$id.$n emailed $count times, but said $what") }
+                }
+                .Split { hours } => {
+                    charges += 6
+                    if what == "broken" { return .Some("$id.$n broke a branch that has no emails") }
+                    let count = f.emails.get("$id.$n") ?? 0
+                    if count > 1 || (what == "split" && count != 1) { return .Some("$id.$n emailed $count times, but said $what") }
+                    let latest = 0i64
+                    for b in 0..3u64 {
+                        let .Some(one) = f.charged_at.get_cloned("$id#${lanes + b}.1") else { return .Some("$id.$n: no first charge in branch $b") }
+                        let .Some(two) = f.charged_at.get_cloned("$id#${lanes + b}.3") else { return .Some("$id.$n: no second charge in branch $b") }
+                        if two < one + b.to_i64() * hours * HOUR { return .Some("$id.$n: branch $b didn't sleep") }
+                        if last_charge is .Some(before) && one < before + slept { return .Some("$id.$n: branch $b came too early") }
+                        latest = std.num.max(latest, two)
+                    }
+                    lanes += 3
+                    last_charge = .Some(latest)
+                    slept = 0
+                }
+                .Child | .Count => {
+                    step += 1
+                    charges += 1
+                    let .Some(at) = f.charged_at.get_cloned("$id/$n#${if op == .Child { 1u64 } else { 2u64 }}") else { return .Some("$id/$n was never charged") }
+                    if last_charge is .Some(before) && at < before + slept { return .Some("$id/$n came too early") }
+                    last_charge = .Some(at)
+                    slept = if op == .Child { HOUR } else { 0 }
+                    if op == .Child && what != "grown" { return .Some("$id/$n ended with $what") }
+                    if op == .Count {
+                        let got = try { std.num.parse_u64(what[6..what.len()])? } catch { _ => return .Some("$id/$n ended with $what") }
+                        if !counts.insert(got) { return .Some("$id/$n: two workflows both counted $got") }
+                    }
                 }
                 .Sleep { hours } => slept += hours * HOUR
                 .Wait { .. } => if what.starts_with("got ") {
@@ -274,6 +356,12 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
             }
         }
     }
+    // Nobody may act on something that a crash could still undo.
+    for (key, note) in f.notes {
+        let result = f.results.get_cloned(key.split("#")[0]) ?? ""
+        if !result.starts_with(note) { return .Some("$key was charged after $note, but it ended as $result") }
+    }
+    for i in 1..counts.len() + 1 { if !counts.contains(i) { return .Some("${counts.len()} workflows counted, but none got $i") } }
     if f.charged_at.len() != charges { return .Some("${f.charged_at.len()} charges instead of $charges") }
     for m in sent { if (places.get(m) ?? 0) != 1 { return .Some("message $m arrived ${places.get(m) ?? 0} times") } }
     for (m, count) in places.entries() { if count != 1 { return .Some("message $m arrived $count times") } }
@@ -319,6 +407,8 @@ test "the simulation is rough enough to mean something" {
         let errors = 0u64
         let unsure = 0u64
         let messages = 0u64
+        let splits = 0u64
+        let counts = 0u64
         let charges = 0u64
         for seed in 1000..1040u64 {
             let f = play(seed)?.facts
@@ -328,9 +418,42 @@ test "the simulation is rough enough to mean something" {
             for (_, r) in f.results.entries() {
                 unsure += r.split("unsure").len() - 1
                 messages += r.split("got ").len() - 1
+                splits += r.split("split").len() - 1
+                counts += r.split("count ").len() - 1
             }
         }
-        let _ = dbg("40 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt")
-        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0
+        let _ = dbg("40 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts")
+        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10
     }
+}
+
+fn seen_after_opening() -> Vec<str> needs { std.sys.Fs, Now } fails { LogError } {
+    provide { FileLog("/db/clot.log", Options {}) } {
+        let out: Vec<str> = Vec.new()
+        for i in 0..4u64 { if status("w$i")? is .Some(_) { out.push("w$i") } }
+        out
+    }
+}
+
+test "what a restart shows survives a power cut, whichever write or flush failed before it" {
+    let mattered = 0u64
+    for at in 1..60u64 {
+        for dropped in [false, true] {
+            provide { std.sim.SimDisk, std.sys.SimFs, TestTime } {
+                std.sys.Fs.make_dir_all("/db")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: dropped })
+                try {
+                    provide { FileLog("/db/clot.log", Options {}) } {
+                        for i in 0..4u64 { let _ = start("w$i", "x", "")? }
+                    }
+                } catch { _ => mattered += 1 }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                let shown = seen_after_opening()?
+                let _ = std.sim.Disk.run(.CutCrash { seed: at })?
+                assert seen_after_opening()? == shown
+            }
+        }
+    }
+    assert mattered > 10
 }

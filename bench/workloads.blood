@@ -1,0 +1,90 @@
+/// The workloads of Restate's durable-execution-benchmark (WORKLOAD.md), written for clot.
+/// Every result is JSON, because the server sends it as it is.
+namespace bench
+
+const PAD: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+/// A durable step: 128 bytes, no I/O. It's on disk before the next step starts.
+fn step(name: str, i: u64) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted } {
+    if clot.Journal.begin(name, .Safe)? is .Some(done) { return done.clone() }
+    let head = "step-$i:"
+    let out = "$head${PAD[0..128 - head.len()]}"
+    clot.Journal.finish(name, out)?
+    out
+}
+
+fn list(items: Vec<Option<str>>) -> str {
+    let out = ""
+    for x in items { if x is .Some(s) { out = if out == "" { "\"$s\"" } else { "$out,\"$s\"" } } }
+    "[$out]"
+}
+
+fn three_steps(i: u64) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted } {
+    let _ = step("1", i)?
+    let _ = step("2", i)?
+    step("3", i)?
+}
+
+fn fanout() -> str needs { clot.Journal } fails { clot.Stop } { list(clot.all<str>(8) { i => try { step("s", i)? } }?) }
+fn fanout_local() -> str needs { clot.Journal } fails { clot.Stop } { list(clot.all<str>(8) { i => try { three_steps(i)? } }?) }
+
+/// W2 and W4 run these on other machines. Here they're workflows of their own, in this process.
+fn call(name: str, kind: str, input: str) -> str needs { clot.Workers } fails { clot.Stop } { clot.Workers.start(name, "", kind, input)? }
+
+fn answer(id: str) -> str needs { clot.Workers } fails { clot.Stop } {
+    if clot.Workers.result(id)? is .Done { result } { result } else { "" }
+}
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+pub layer Workloads: clot.Workflows needs { clot.Journal, clot.Workers, clot.Values } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+        match kind {
+            // W1a, W1b
+            "seq" => {
+                let last = ""
+                for i in 0..number(input) { last = step("s$i", i)? }
+                "\"$last\""
+            }
+            // W2a, W2b
+            "seqRemote" => {
+                let last = ""
+                for i in 0..number(input) { last = answer(call("$i", "step", "$i")?)? }
+                "\"$last\""
+            }
+            "step" => step("s", number(input))?
+            // W3a
+            "fanout" => fanout()?
+            // W3b
+            "fanoutLocal" => fanout_local()?
+            // W4
+            "fanoutRemote" => {
+                let ids: Vec<str> = Vec.new()
+                for i in 0..8u64 { ids.push(call("$i", "branch", "$i")?) }
+                let out: Vec<Option<str>> = Vec.new()
+                for id in ids { out.push(.Some(answer(id)?)) }
+                list(out)
+            }
+            "branch" => three_steps(number(input))?
+            // A1. The input is which counter and how much.
+            "add" => {
+                let words = input.split(" ")
+                let which = number(words[0])
+                let old = clot.Values.get("vals")? ?? "0,0,0,0,0,0,0,0,0,0"
+                let out = ""
+                let mine = 0u64
+                let i = 0u64
+                for v in old.split(",") {
+                    let n = number(v) + if i == which { number(words[1]) } else { 0 }
+                    if i == which { mine = n }
+                    out = if i == 0 { "$n" } else { "$out,$n" }
+                    i += 1
+                }
+                clot.Values.set("vals", out)?
+                "$mine"
+            }
+            "init" => { clot.Values.set("vals", input)?; "null" }
+            _ => "null"
+        }
+    }
+}

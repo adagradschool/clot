@@ -1,0 +1,286 @@
+/// Tests ported from Restate's own suites, github.com/restatedev/e2e (MIT, Copyright (c) 2023
+/// Restate Software, Inc., Restate GmbH). Each names the original. `RESTATE_TESTS.md` lists all
+/// of them, with what the missing ones wait for.
+namespace clot
+
+/// Something outside the workflow that changes between runs, for the non-determinism tests.
+shareable service Moody { fn next() -> u64 }
+layer Counting: Moody {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn next() -> u64 { std.sync.Shared.with_mutex(n) { mut x => { x += 1; x } } }
+}
+
+fn as_number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// The `Counter` object: "old new".
+fn add_to_counter(by: str) -> str needs { Values } fails { Stop } {
+    let old = as_number(Values.get("counter")? ?? "0")
+    let new = old + as_number(by)
+    Values.set("counter", "$new")?
+    "$old $new"
+}
+
+/// The `ListObject`.
+fn append(item: str) -> str needs { Values } fails { Stop } {
+    let old = Values.get("list")? ?? ""
+    Values.set("list", "$old$item,")?
+    ""
+}
+
+/// `Proxy.manyCalls`: `b` starts a call in the background, `w` starts one that's waited for.
+fn many_calls(input: str) -> str needs { Workers } fails { Stop } {
+    let words = input.split(" ")
+    let waiting: Vec<str> = Vec.new()
+    for i in 1..words.len() {
+        let id = Workers.start("$i", words[0], "append", "${i - 1}")?
+        if words[i] == "w" { waiting.push(id) }
+    }
+    for id in waiting { let _ = Workers.result(id)? }
+    ""
+}
+
+fn sleeps(input: str) -> str needs { Timers, Journal } fails { Stop } {
+    let ms = input.split(" ")
+    let done = all<bool>(ms.len()) { i => try { Timers.sleep(std.time.millis(as_number(ms[i]).to_i64()))?; true } }?
+    "${done.len()}"
+}
+
+/// `NonDeterministic`: asks for something else on every run.
+fn wavering(how: str) -> str needs { Moody, Timers, Workers, Values } fails { Stop } {
+    let odd = Moody.next() % 2 == 1
+    match how {
+        "eitherSleepOrCall" => if odd { Timers.sleep(std.time.millis(100))? } else { let _ = Workers.start("a", "", "echo", "")? }
+        "callDifferentMethod" => { let _ = Workers.start("a", "", if odd { "echo" } else { "append" }, "")? }
+        "backgroundInvokeWithDifferentTargets" => { let _ = Workers.start(if odd { "a" } else { "b" }, "", "echo", "")? }
+        _ => Values.set(if odd { "a" } else { "b" }, "")?
+    }
+    // Makes sure there's a second run.
+    Timers.sleep(std.time.millis(100))?
+    let _ = Workers.start("inc", how, "add", "1")?
+    ""
+}
+
+fn signals_in_order(input: str) -> str needs { Signals } fails { Stop } {
+    let first = Signals.wait("other")?
+    let a = Signals.wait("sig")?
+    let b = Signals.wait("sig")?
+    "$first $a $b"
+}
+
+fn three_signals() -> str needs { Signals, Journal } fails { Stop } {
+    let got = all<str>(3) { i => try { Signals.wait("sig$i")? } }?
+    let out = ""
+    for value in got { if value is .Some(v) { out = "$out$v|" } }
+    out
+}
+
+layer Ported: Workflows needs { Moody, Timers, Signals, Workers, Values, Journal } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+        match kind {
+            "add" => add_to_counter(input)?
+            "append" => append(input)?
+            "manyCalls" => many_calls(input)?
+            "sleeps" => sleeps(input)?
+            "echo" => input.upper()
+            "proxyCall" => if Workers.result(Workers.start("c", "", "echo", input)?)? is .Done { result } { result } else { "failed" }
+            "proxyOneWay" => { let _ = Workers.start("c", input, "add", "1")?; "" }
+            "wavering" => wavering(input)?
+            "one signal" => Signals.wait("sig")?
+            "same signal twice" => signals_in_order(input)?
+            "three signals" => three_signals()?
+            "awakeable or timeout" => if Signals.wait_for("awk1", std.time.millis(100))? is .Some(v) { v } else { "sleep" }
+            "block and wait" => {
+                Values.set("my-state", input)?
+                let promise = Signals.wait("durable-promise")?
+                if Values.get("my-state")? == .Some(promise.clone()) { promise } else { "lost its state" }
+            }
+            _ => ""
+        }
+    }
+}
+
+/// Runs everything, jumping ahead to each timer.
+fn finish_all() needs { Store, Workflows, Now, Calendar } fails { LogError } {
+    run_until_idle()?
+    while next_wake() is .Some(ns) {
+        Calendar.set(std.num.max(ns, Now.ns()))
+        run_until_idle()?
+    }
+}
+
+fn result_of(id: str) -> str needs { Store } fails { LogError } {
+    match status(id)? { .Some(.Done { result }) => result.clone(), other => "$other" }
+}
+
+const LOG: str = "/clot.log"
+
+test "CallOrdering.ordering: background and waited calls to one key run in order" {
+    for how in ["b w w", "w b w", "b b w"] {
+        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            let _ = start("m", "manyCalls", "list $how")?
+            finish_all()?
+            assert Store.value("list", "list") == .Some("0,1,2,")
+        }
+    }
+}
+
+test "Sleep.sleep" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start("s", "sleeps", "10")?
+        run_until_idle()?
+        Calendar.set(9999999)
+        run_until_idle()?
+        assert status("s")? == .Some(Status.Running)
+        Calendar.set(10000000)
+        run_until_idle()?
+        assert result_of("s")? == "1"
+    }
+}
+
+test "Sleep.manySleeps: 50 workflows with 20 sleeps each" (seed: u64) {
+    provide { std.sys.MemFs, TestTime, Seeded(seed), Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        for i in 0..50u64 {
+            let ms = "${10 + Dice.roll(41)}"
+            for _ in 1..20u64 { ms = "$ms ${10 + Dice.roll(41)}" }
+            let _ = start("s$i", "sleeps", ms)?
+        }
+        finish_all()?
+        for i in 0..50u64 { assert result_of("s$i")? == "20" }
+        assert Now.ns() <= 50000000
+    }
+}
+
+test "SleepWithFailures: a restart in the middle doesn't shorten or lose a sleep" {
+    provide { std.sys.MemFs, TestTime, Counting } {
+        provide { FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            let _ = start("s", "sleeps", "4000")?
+            run_until_idle()?
+            Calendar.set(1500000000)
+        }
+        provide { FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            run_until_idle()?
+            assert next_wake() == .Some(4000000000)
+            finish_all()?
+            assert result_of("s")? == "1" && Now.ns() == 4000000000
+        }
+    }
+}
+
+test "KillRuntime and StopRuntime: a restart keeps the state" {
+    provide { std.sys.MemFs, TestTime, Counting } {
+        provide { FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            let _ = start_with_key("one", "my-key", "add", "1")?
+            finish_all()?
+            assert result_of("one")? == "0 1"
+        }
+        provide { FileLog(LOG, Options { compact_over: 0 }), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            let _ = start_with_key("two", "my-key", "add", "2")?
+            finish_all()?
+            assert result_of("two")? == "1 3"
+        }
+    }
+}
+
+test "NonDeterminismErrors.method: code that changes its mind is caught" {
+    for how in ["eitherSleepOrCall", "callDifferentMethod", "backgroundInvokeWithDifferentTargets", "setDifferentKey"] {
+        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            let _ = start_with_key("first", how, "add", "1")?
+            finish_all()?
+            let _ = start("n", "wavering", how)?
+            finish_all()?
+            assert status("n")? is .Some(.Stuck { .. })
+            assert Store.value(how, "counter") == .Some("1")
+        }
+    }
+}
+
+test "ServiceToServiceCommunication: regularCall, oneWayCall, and both with an idempotency key" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start("p", "proxyCall", "ping")?
+        let _ = start("q", "proxyOneWay", "c1")?
+        finish_all()?
+        assert result_of("p")? == "PING"
+        assert Store.value("c1", "counter") == .Some("1")
+        // Calling again with the same id finds the first call.
+        assert !start("q", "proxyOneWay", "c1")?
+        finish_all()?
+        assert Store.value("c1", "counter") == .Some("1") && result_of("q/c")? == "0 1"
+    }
+}
+
+test "Signals: one signal, and the same signal twice while waiting for another" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start("a", "one signal", "")?
+        let _ = start("b", "same signal twice", "")?
+        run_until_idle()?
+        let _ = signal("a", "sig", "ok")?
+        let _ = signal("b", "sig", "1")?
+        run_until_idle()?
+        let _ = signal("b", "sig", "2")?
+        run_until_idle()?
+        let _ = signal("b", "other", "now")?
+        run_until_idle()?
+        assert result_of("a")? == "ok" && result_of("b")? == "now 1 2"
+    }
+}
+
+test "Combinators: wait for all of three signals, in any order, and a signal or a timeout" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start("a", "three signals", "")?
+        let _ = start("t", "awakeable or timeout", "")?
+        run_until_idle()?
+        for i in [2u64, 0, 1] {
+            let _ = signal("a", "sig$i", "val$i")?
+            run_until_idle()?
+        }
+        assert result_of("a")? == "val0|val1|val2|"
+        finish_all()?
+        assert result_of("t")? == "sleep"
+    }
+}
+
+test "State.add and State.proxyOneWayAdd" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start_with_key("a", "noReturnValue", "add", "1")?
+        for i in 0..3u64 { let _ = start("p$i", "proxyOneWay", "noReturnValue")? }
+        finish_all()?
+        assert Store.value("noReturnValue", "counter") == .Some("4")
+    }
+}
+
+test "WorkflowAPI: a promise resolved from outside completes the workflow" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        assert start_with_key("w", "w", "block and wait", "Francesco")?
+        run_until_idle()?
+        assert Store.value("w", "my-state") == .Some("Francesco")
+        let _ = signal("w", "durable-promise", "Francesco")?
+        run_until_idle()?
+        assert result_of("w")? == "Francesco"
+        // It can't be started twice.
+        assert !start_with_key("w", "w", "block and wait", "Francesco")?
+    }
+}
+
+test "IngressTest: repeating a service call or a send does it once" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        assert start("call", "proxyOneWay", "c1")? && !start("call", "proxyOneWay", "c1")?
+        assert start_with_key("send", "c2", "add", "2")? && !start_with_key("send", "c2", "add", "2")?
+        finish_all()?
+        assert Store.value("c1", "counter") == .Some("1") && result_of("send")? == "0 2"
+        // Another id is another call.
+        assert start_with_key("again", "c2", "add", "2")?
+        finish_all()?
+        assert result_of("again")? == "2 4"
+    }
+}
+
+test "IngressTest and AwakeableIngressEndpointTest: send, look, resolve from outside, look again" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        assert start("held", "one signal", "")?
+        finish_all()?
+        assert status("held")? == .Some(Status.Running)
+        assert signal("held", "sig", "response")?
+        finish_all()?
+        assert result_of("held")? == "response"
+    }
+}

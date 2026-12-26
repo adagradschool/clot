@@ -9,7 +9,7 @@ const DAY: i64 = 86400000000000
 struct WorldState { seen: Seen = Seen {}, keys: std.Map<str, ()> = std.Map.new() }
 
 service Shop {
-    fn charge(key: str) -> str
+    fn charge(key: str, note: str) -> str
     fn email(text: str)
     fn pack(key: str)
 }
@@ -29,7 +29,7 @@ fn first_time(mut w: WorldState, key: str) -> bool {
 /// Charging and packing notice a repeated key. Email doesn't.
 layer FakeWorld: Shop, World {
     let w: std.sync.Shared<std.sync.Mutex<WorldState>> = new_world()
-    fn charge(key: str) -> str {
+    fn charge(key: str, _note: str) -> str {
         std.sync.Shared.with_mutex(w) { mut s => if first_time(mut s, key) { s.seen.charges += 1 } }
         "txn-$key"
     }
@@ -40,15 +40,16 @@ layer FakeWorld: Shop, World {
 }
 
 service DurableShop {
-    fn charge() -> str fails { Stop, Interrupted }
+    /// `note` is what the workflow believes at this point. The tests check that it stays true.
+    fn charge(note: str) -> str fails { Stop, Interrupted }
     fn email(text: str) fails { Stop, Interrupted }
     fn pack() fails { Stop, Interrupted }
 }
 
 layer LoggedShop: DurableShop needs { Shop, Journal } {
-    fn charge() -> str fails { Stop, Interrupted } {
+    fn charge(note: str) -> str fails { Stop, Interrupted } {
         if Journal.begin("charge", .Safe)? is .Some(a) { return a.clone() }
-        let txn = Shop.charge(Journal.key())
+        let txn = Shop.charge(Journal.key(), note)
         Journal.finish("charge", txn)?
         txn
     }
@@ -66,7 +67,7 @@ layer LoggedShop: DurableShop needs { Shop, Journal } {
 
 /// Charges, waits up to three days for approval, then hands the order to the warehouse.
 fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
-    let _ = DurableShop.charge()?
+    let _ = DurableShop.charge("")?
     let answer = Signals.wait_for("approval", std.time.seconds(3 * 86400))? ?? "timed out"
     if answer != "yes" { return "cancelled: $answer" }
     let _ = Signals.send("warehouse", "order", item)?
@@ -88,7 +89,7 @@ fn warehouse(count: str) -> str needs { DurableShop, Signals } fails { Stop, Int
 /// Charges every 30 days, three times.
 fn subscription() -> str needs { DurableShop, Timers } fails { Stop, Interrupted } {
     for _ in 0..3u64 {
-        let _ = DurableShop.charge()?
+        let _ = DurableShop.charge("")?
         Timers.sleep(std.time.seconds(30 * 86400))?
     }
     "ended"
@@ -97,7 +98,7 @@ fn subscription() -> str needs { DurableShop, Timers } fails { Stop, Interrupted
 /// Wrongly treats every failure as a missing approval.
 fn careless() -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
     let got = try { Signals.wait("approval")? } catch { _ => "carried on" }
-    let _ = try { DurableShop.charge()? } catch { _ => "" }
+    let _ = try { DurableShop.charge("")? } catch { _ => "" }
     got
 }
 

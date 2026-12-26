@@ -1,0 +1,6 @@
+Package {
+    name: "bench"
+    entry: "bench.main"
+    caps: [.Fs, .Clock, .Env, .Stdio, .Net]
+    deps: [Dep { name: "clot", caps: [.Fs, .Clock] }]
+}
