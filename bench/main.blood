@@ -29,6 +29,13 @@ fn follow(a: server.Ask, key: str, kind: str, input: str) -> server.Plan needs {
     .Follow { id, status: 200, wait_ns: clot.FOREVER / 2, plain: true }
 }
 
+/// The TypeScript version keeps each counter apart, like Restate's.
+fn apart(key: str) -> str needs { clot.Store } {
+    let out = clot.Store.value(key, "c0") ?? "0"
+    for i in 1..10u64 { out = "$out,${clot.Store.value(key, "c$i") ?? "0"}" }
+    out
+}
+
 layer LoadgenApi: server.Front needs { clot.Store } {
     fn plan(a: server.Ask) -> server.Plan {
         let p = a.path
@@ -37,7 +44,7 @@ layer LoadgenApi: server.Front needs { clot.Store } {
             "w" if p.len() == 2 => follow(a, "", p[1], "")
             "counter" if p.len() == 3 => follow(a, p[1], "add", "${field(a.body, "idx")} ${field(a.body, "delta")}")
             "Counter" if p.len() == 3 && p[2] == "init" => follow(a, p[1], "init", numbers(a.body, ","))
-            "Counter" if p.len() == 3 && p[2] == "get" => .Json { status: 200, body: "[${clot.Store.value(p[1], "vals") ?? "0,0,0,0,0,0,0,0,0,0"}]" }
+            "Counter" if p.len() == 3 && p[2] == "get" => .Json { status: 200, body: "[${clot.Store.value(p[1], "vals") ?? apart(p[1])}]" }
             _ => server.refuse(404, "there's nothing here")
         }
     }

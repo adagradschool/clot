@@ -4,6 +4,7 @@
     bench/setup.sh
     bench/run.py max clot w1b          # find the highest rate it holds
     bench/run.py at clot w1b 100       # latency at one rate
+    bench/run.py max clot-ts w1b       # the same workflows in TypeScript, on NODE_PROCESSES copies of Node.js
     WORKERS=3 bench/run.py max clot w1b # with every workflow run in one of 3 other processes
 
 The rules for passing are the benchmark's own (WORKLOAD.md 3.3). The steps are much shorter:
@@ -15,6 +16,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, '.work')
 ENV = {k: v for k, v in os.environ.items() if 'proxy' not in k.lower()}
 LOADGEN_CORES = os.environ.get('LOADGEN_CORES')  # taskset lists, to keep the two apart
+NODE_PROCESSES = os.environ.get('NODE_PROCESSES', '2')
+HOLD = int(os.environ.get('HOLD', '30'))
 SYSTEM_CORES = os.environ.get('SYSTEM_CORES')
 
 
@@ -40,15 +43,18 @@ class System:
     """A fresh server with an empty disk."""
 
     def __init__(self, name):
-        self.name, self.dir, self.procs = name, tempfile.mkdtemp(dir=WORK, prefix=name + '-'), []
+        self.name, self.dir, self.procs = name.removesuffix('-ts'), tempfile.mkdtemp(dir=WORK, prefix=name + '-'), []
         if name == 'clot':
             self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000', os.environ.get('WORKERS', '0')])
+        elif name == 'clot-ts':
+            self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000', NODE_PROCESSES, 'node', f'{HERE}/app.ts'])
+        if self.name == 'clot':
             until(lambda: http('http://127.0.0.1:3000/Counter/x/get', b''))
         else:
             binary = glob.glob(f'{WORK}/server/node_modules/@restatedev/restate-server-*/bin/restate-server')[0]
             self.start([binary, '--base-dir', f'{self.dir}/data', '--node-name', 'n1', '--bind-ip', '127.0.0.1'], DO_NOT_TRACK='1')
             self.start(['node', f'{WORK}/upstream/restate/dist/app.js'], RESTATE_SERVICES='W,Branch,Counter',
-                       NODE_PROCESSES=os.environ.get('NODE_PROCESSES', '2'))
+                       NODE_PROCESSES=NODE_PROCESSES, RESTATE_LOGGING='WARN')
             until(lambda: http('http://127.0.0.1:9070/deployments', b'{"uri":"http://127.0.0.1:9080"}'))
 
     def start(self, args, **env):
@@ -128,11 +134,18 @@ def main():
                 r = load(system, workload, float(rate), int(os.environ.get('SECONDS_EACH', '20')), 5, extra)
                 show('at', r)
                 if workload == 'a1':
-                    url = {'clot': 'http://127.0.0.1:3000', 'restate': 'http://127.0.0.1:8080'}[name]
+                    url = {'clot': 'http://127.0.0.1:3000', 'restate': 'http://127.0.0.1:8080'}[system.name]
                     acks.append(f"{r['out']}/a1-acks.csv")
                     v = subprocess.run([f'{WORK}/loadgen', 'verify', '--system', 'restate', '--restate-ingress', url, '--acks', ','.join(acks),
                                         '--out', r['out'], *extra], env=ENV, capture_output=True, text=True)
                     print('verify:', 'every counter is right' if v.returncode == 0 else v.stdout + v.stderr)
+            return
+        if how == 'ramp':
+            # Only a quick estimate, to compare settings.
+            rate, best = float(sys.argv[4]), 0
+            while passes(r := load(system, workload, rate, 8, 3, extra), 1000):
+                rate, best, last = rate * 1.2, rate, r
+            print(f'RAMP {name} {workload}: ' + (f"{best:.0f}/s, {last['system_cores']:.1f} cores" if best else 'none') + f"; at {rate:.0f}/s p99 {r['p99']:.0f} ms, load generator {r['send_lag_p99']:.0f} ms late", flush=True)
             return
         ref = load(system, workload, 10, 10, 3, extra)
         limit = max(1000, 10 * ref['p50'])
@@ -153,7 +166,7 @@ def main():
         for rate in (good, None, None):
             if rate is None:
                 rate = (best + bad) / 2 if best else bad / 1.5
-            r = load(system, workload, rate, 30, 3, extra)
+            r = load(system, workload, rate, HOLD, 3, extra)
             ok = passes(r, limit)
             show('hold', r, ok)
             if ok:

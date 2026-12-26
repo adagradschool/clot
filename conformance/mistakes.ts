@@ -25,6 +25,13 @@ serve({
   "step bug": ctx => ctx.run("a", safe, () => (undefined as unknown as string[]).length),
   "no retry": ctx => ctx.run("a", { retry: "perhaps" as "safe" }, () => 1),
   unsure: ctx => ctx.run("a", { retry: "never" }, () => Promise.reject(new Error("oops"))),
+  branches: ctx =>
+    ctx.all(
+      Array.from({ length: 8 }, () => async own => {
+        await own.run("a", safe, () => 1);
+        await own.wait("never comes");
+      }),
+    ),
   nothing: () => {},
   fast: ctx => ctx.run("a", safe, () => 1),
   // Only here:

@@ -101,7 +101,8 @@ type Change =
   | { tag: 10; what: string; name: string; value: string }
   | { tag: 13; what: string; answer: string; tries: bigint };
 
-const never = new Promise<never>(() => {});
+/** Never settles. A new one each time: whatever waits for a promise lives as long as that promise. */
+const never = () => new Promise<never>(() => {});
 
 /** Thrown inside a step, and never let out of it. */
 class Halted {}
@@ -121,8 +122,6 @@ class Desk {
   count = 0;
   saved = 0;
   now = 0n;
-  pending = new Writer();
-  asks = new Writer();
   asked = 0;
   stop: Stop | undefined;
   /** Counts runs, so that one that was dropped can't change anything later. */
@@ -130,7 +129,7 @@ class Desk {
 
   /** Applies a record, the way the engine will, and sends it along. */
   change(lane: number, step: number, c: Change) {
-    const w = this.pending.entry(c.tag, lane, step, c.what);
+    const w = pending.entry(c.tag, lane, step, c.what);
     if (c.tag === 3) w.text(c.answer).u8(c.state);
     else if (c.tag === 4) w.text(c.name);
     else if (c.tag === 8) w.u32(c.count);
@@ -164,14 +163,24 @@ class Desk {
     l.last = this.count;
   }
 
+  /** With its length in front. */
   reply(status: number, text: string): Uint8Array {
     const stop = this.stop ?? { how: How.Ended, detail: 0n };
-    if (stop.how === How.Ended) [this.asks, this.asked] = [new Writer(), 0];
-    const w = new Writer().u8(stop.how).u64(stop.detail).u8(6).u64(0n).u8(status).text(text);
-    const fresh = this.lanes.flatMap((l, lane) => l.history.flatMap((e, i) => (e.fresh && e.state === Step.Begun ? [[lane, i + 1]] : [])));
-    w.u32(fresh.length);
-    for (const [lane, step] of fresh) w.u32(lane).u32(step);
-    return w.u32(this.asked).bytes(this.asks.done()).bytes(this.pending.done()).done();
+    if (stop.how === How.Ended) this.asked = asks.clear().at;
+    const w = reply.clear().u32(0).u8(stop.how).u64(stop.detail).u8(6).u64(0n).u8(status).text(text);
+    const count = w.u32(0).at;
+    let fresh = 0;
+    for (const [lane, l] of this.lanes.entries()) {
+      for (let i = 0; i < l.history.length; i++) {
+        if (!l.history[i].fresh || l.history[i].state !== Step.Begun) continue;
+        w.u32(lane).u32(i + 1);
+        fresh++;
+      }
+    }
+    w.set32(count - 4, fresh);
+    w.u32(this.asked).append(asks).append(pending);
+    w.set32(0, w.at - 4);
+    return w.done();
   }
 }
 
@@ -187,8 +196,6 @@ export class Context {
   #over = false;
   #run: number;
   #stopped: () => void = () => {};
-  /** Settles when this context has to stop. */
-  #stop: Promise<void>;
 
   /** @internal */
   constructor(desk: Desk, lane = 0) {
@@ -196,7 +203,6 @@ export class Context {
     this.#desk = desk;
     this.#lane = lane;
     this.#run = desk.run;
-    this.#stop = new Promise(done => (this.#stopped = done));
   }
 
   // ---- Steps
@@ -207,30 +213,33 @@ export class Context {
    * again after `NotDone`; anything else could mean that it happened, so that's `Interrupted` too. */
   run<T>(what: string, options: RunOptions, act: (key: string) => T | Promise<T>): Promise<T> {
     const once = isNever(options.retry);
-    const backoff = nanos(options.backoff);
+    const backoff = options.backoff ? nanos(options.backoff) : USUAL;
     what = what.toWellFormed();
-    return this.#enter(async () => {
+    return this.#enter(() => {
       const known = this.#begin(what, once);
-      if (known !== undefined) return JSON.parse(known);
-      let answer: string;
-      try {
-        answer = asJson(await act(this.#key()));
-      } catch (why) {
-        this.#alive();
-        if (why instanceof Misuse) throw why;
-        const reason = (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
-        if (why instanceof Failure) return this.#giveUp(what, reason);
-        if (once && !(why instanceof NotDone)) {
-          this.#set(what, "", Step.Lost);
-          throw new Interrupted(`interrupted at step ${this.#step}`, { cause: why });
-        }
-        return this.#again(what, reason, backoff, why instanceof Error ? why.name : "threw");
-      }
-      this.#alive();
-      this.#set(what, answer, Step.Done);
-      // What a later run gets too.
-      return JSON.parse(answer);
+      return known === undefined ? this.#act(what, once, backoff, act) : JSON.parse(known);
     });
+  }
+
+  async #act<T>(what: string, once: boolean, backoff: Nanos, act: (key: string) => T | Promise<T>): Promise<T> {
+    let answer: string;
+    try {
+      answer = asJson(await act(this.#key()));
+    } catch (why) {
+      this.#alive();
+      if (why instanceof Misuse) throw why;
+      const reason = (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
+      if (why instanceof Failure) return this.#giveUp(what, reason);
+      if (once && !(why instanceof NotDone)) {
+        this.#set(what, "", Step.Lost);
+        throw new Interrupted(`interrupted at step ${this.#step}`, { cause: why });
+      }
+      return this.#again(what, reason, backoff, why instanceof Error ? why.name : "threw");
+    }
+    this.#alive();
+    this.#set(what, answer, Step.Done);
+    // What a later run gets too.
+    return JSON.parse(answer);
   }
 
   sleep(ms: number): Promise<void> {
@@ -384,28 +393,35 @@ export class Context {
   }
 
   /** @internal Runs `act` until it ends, or has to stop. */
-  async attempt<T>(act: (ctx: Context) => T | Promise<T>): Promise<Settled<T> | undefined> {
-    const ended = (async (): Promise<Settled<T>> => {
+  attempt<T>(act: (ctx: Context) => T | Promise<T>): Promise<Settled<T> | undefined> {
+    return new Promise((done, broken) => {
+      this.#stopped = () => done(undefined);
+      const ended = (out: Settled<T>) => {
+        if (this.#over) return;
+        this.#over = true;
+        if (this.#busy) broken(new Misuse("it ended while a step was still going: `await` every step"));
+        else done(out);
+      };
+      const threw = (error: unknown) => {
+        if (error instanceof Failure || error instanceof Interrupted) return ended({ ok: false, error });
+        if (this.#over) return;
+        this.#over = true;
+        broken(error);
+      };
       try {
-        return { ok: true, value: await act(this) };
-      } catch (error) {
-        if (error instanceof Failure || error instanceof Interrupted) return { ok: false, error };
-        throw error;
+        const value = act(this);
+        Promise.resolve(value).then(value => ended({ ok: true, value }), threw);
+      } catch (e) {
+        threw(e);
       }
-    })();
-    const out = await Promise.race([this.#stop, ended]);
-    const stopped = this.#over;
-    this.#over = true;
-    if (stopped) return undefined;
-    if (this.#busy) throw new Misuse("it ended while a step was still going: `await` every step");
-    return out as Settled<T>;
+    });
   }
 
   // ---- Inside
 
   /** Every step goes through here. If it has to stop, it never settles. */
   async #enter<T>(step: () => T | Promise<T>): Promise<Awaited<T>> {
-    if (this.#over || this.#run !== this.#desk.run) return never;
+    if (this.#over || this.#run !== this.#desk.run) return never();
     if (this.#busy) throw new Misuse("one step at a time: `await` each one, and use `ctx.all` for steps side by side");
     this.#busy = true;
     try {
@@ -414,7 +430,7 @@ export class Context {
       if (!(e instanceof Halted)) throw e;
       this.#over = true;
       this.#stopped();
-      return never;
+      return never();
     } finally {
       this.#busy = false;
     }
@@ -458,7 +474,7 @@ export class Context {
 
   #ask(tag: number, what: string, rest: (w: Writer) => void): never {
     this.#desk.asked++;
-    rest(this.#desk.asks.entry(tag, this.#lane, this.#step, what));
+    rest(asks.entry(tag, this.#lane, this.#step, what));
     this.#halt(How.Suspended, FOREVER);
   }
 
@@ -544,6 +560,8 @@ function nanos({ first = 100, factor = 2, longest = 60000, attempts }: Backoff =
   return { first: toNanos(first), factor: BigInt(Math.trunc(factor)), longest: toNanos(longest), attempts: attempts === undefined || attempts === Infinity ? 2n ** 64n - 1n : BigInt(attempts) };
 }
 
+const USUAL = nanos();
+
 function least(a: bigint, b: bigint): bigint {
   return a < b ? a : b;
 }
@@ -612,72 +630,105 @@ function crc32c(data: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+/** Grows as needed, and is used again and again: new buffers cost more than what goes into them. */
 class Writer {
-  #data = new Uint8Array(256);
-  #view = new DataView(this.#data.buffer);
-  #at = 0;
+  at = 0;
+  #data = Buffer.allocUnsafeSlow(4096);
 
-  #room(n: number): number {
-    if (this.#at + n > this.#data.length) {
-      const more = new Uint8Array(Math.max(this.#data.length * 2, this.#at + n));
-      more.set(this.#data);
+  clear() {
+    // One big answer shouldn't keep its memory.
+    if (this.#data.length > 1048576) this.#data = Buffer.allocUnsafeSlow(4096);
+    this.at = 0;
+    return this;
+  }
+  #room(n: number): Buffer {
+    if (this.at + n > this.#data.length) {
+      const more = Buffer.allocUnsafeSlow(Math.max(this.#data.length * 2, this.at + n));
+      this.#data.copy(more, 0, 0, this.at);
       this.#data = more;
-      this.#view = new DataView(more.buffer);
     }
-    this.#at += n;
-    return this.#at - n;
+    return this.#data;
   }
   u8(n: number) {
-    const at = this.#room(1);
-    this.#view.setUint8(at, n);
+    this.#room(1)[this.at++] = n;
     return this;
   }
   u32(n: number) {
-    const at = this.#room(4);
-    this.#view.setUint32(at, n, true);
+    this.#room(4);
+    this.set32(this.at, n);
+    this.at += 4;
     return this;
+  }
+  set32(at: number, n: number) {
+    const d = this.#data;
+    d[at] = n;
+    d[at + 1] = n >>> 8;
+    d[at + 2] = n >>> 16;
+    d[at + 3] = n >>> 24;
   }
   u64(n: bigint) {
-    const at = this.#room(8);
-    this.#view.setBigUint64(at, n, true);
-    return this;
-  }
-  bytes(b: Uint8Array) {
-    const at = this.#room(b.length);
-    this.#data.set(b, at);
+    if (n === 0n) return this.u32(0).u32(0);
+    this.at = this.#room(8).writeBigUInt64LE(n, this.at);
     return this;
   }
   text(s: string) {
-    const b = utf8.encode(s);
-    return this.u32(b.length).bytes(b);
+    const d = this.#room(4 + s.length * 3);
+    const from = this.at + 4;
+    let i = 0;
+    // Most texts are short and plain, and then this is faster than asking the encoder.
+    if (s.length <= 64) for (let c: number; i < s.length && (c = s.charCodeAt(i)) < 128; i++) d[from + i] = c;
+    const size = i === s.length ? i : d.write(s, from, "utf8");
+    this.set32(this.at, size);
+    this.at = from + size;
+    return this;
   }
   entry(tag: number, lane: number, step: number, what: string) {
     return this.u8(tag).u64(0n).u32(lane).u32(step).text(what);
   }
+  append(w: Writer) {
+    w.#data.copy(this.#room(w.at), this.at, 0, w.at);
+    this.at += w.at;
+    return this;
+  }
   done(): Uint8Array {
-    return this.#data.subarray(0, this.#at);
+    return this.#data.subarray(0, this.at);
   }
 }
 
+// There's one job at a time, and a run that's over can't get at these any more.
+/** The records since the last reply. */
+const pending = new Writer();
+const asks = new Writer();
+const reply = new Writer();
+
 class Reader {
-  at = 0;
-  #data: Uint8Array;
-  #view: DataView;
-  constructor(data: Uint8Array) {
-    this.#data = data;
-    this.#view = new DataView(data.buffer, data.byteOffset, data.length);
+  at: number;
+  #data: Buffer;
+  #end: number;
+  constructor(data: Buffer, at: number, end: number) {
+    [this.#data, this.at, this.#end] = [data, at, end];
   }
   get left() {
-    return this.#data.length - this.at;
+    return this.#end - this.at;
   }
-  u8 = () => this.#view.getUint8(this.at++);
-  u32 = () => this.#view.getUint32((this.at += 4) - 4, true);
-  u64 = () => this.#view.getBigUint64((this.at += 8) - 8, true);
-  text = () => {
+  u8() {
+    return this.#data[this.at++];
+  }
+  u32() {
+    return this.#data.readUInt32LE((this.at += 4) - 4);
+  }
+  u64() {
+    return this.#data.readBigUInt64LE((this.at += 8) - 8);
+  }
+  text() {
     const n = this.u32();
-    return text8.decode(this.#data.subarray(this.at, (this.at += n)));
-  };
-  places = () => Array.from({ length: this.u32() }, () => [this.u32(), this.u32()]);
+    return n === 0 ? "" : this.#data.toString("utf8", this.at, (this.at += n));
+  }
+  places() {
+    const out: [number, number][] = [];
+    for (let n = this.u32(); n > 0; n--) out.push([this.u32(), this.u32()]);
+    return out;
+  }
 }
 
 function unpack(r: Reader): Desk {
@@ -709,14 +760,15 @@ function unpack(r: Reader): Desk {
   return d;
 }
 
-async function runJob(job: Uint8Array, desks: Map<number, Desk>, workflows: Record<string, Workflow>): Promise<Uint8Array> {
-  const r = new Reader(job);
+async function runJob(r: Reader, desks: Map<number, Desk>, workflows: Record<string, Workflow>): Promise<Uint8Array> {
   r.u64();
+  pending.clear();
+  asks.clear();
   const [place, now, carryOn] = [r.u32(), r.u64(), r.u8()];
   let d: Desk;
   if (carryOn) {
     d = desks.get(place)!;
-    [d.pending, d.asks, d.asked, d.stop] = [new Writer(), new Writer(), 0, undefined];
+    [d.asked, d.stop] = [0, undefined];
   } else {
     d = unpack(r);
     if (place !== NOWHERE) desks.set(place, d);
@@ -760,19 +812,16 @@ export async function serve(workflows: Record<string, Workflow>): Promise<void> 
   console.log = console.info = console.debug = console.error;
   say(utf8.encode("ELLO"));
   const desks = new Map<number, Desk>();
-  let have: Uint8Array = new Uint8Array(0);
+  let have: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin) {
     have = have.length ? Buffer.concat([have, chunk]) : chunk;
     let at = 0;
     while (have.length - at >= 4) {
-      const size = new DataView(have.buffer, have.byteOffset + at).getUint32(0, true);
-      if (have.length - at - 4 < size) break;
-      const out = await runJob(have.subarray(at + 4, at + 4 + size), desks, workflows);
+      const end = at + 4 + have.readUInt32LE(at);
+      if (have.length < end) break;
       // Before the next one starts, because that might be the last thing this process does.
-      const size4 = new Uint8Array(4);
-      new DataView(size4.buffer).setUint32(0, out.length, true);
-      say(Buffer.concat([size4, out]));
-      at += 4 + size;
+      say(await runJob(new Reader(have, at + 4, end), desks, workflows));
+      at = end;
     }
     have = have.subarray(at);
   }

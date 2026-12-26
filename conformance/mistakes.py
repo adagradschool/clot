@@ -39,6 +39,7 @@ clot.serve({
     "step bug": lambda ctx, _: ctx.run("a", lambda key: {}["missing"], retry="safe"),
     "no retry": lambda ctx, _: ctx.run("a", lambda key: 1, retry="perhaps"),
     "unsure": lambda ctx, _: ctx.run("a", lambda key: 1 / 0, retry="never"),
+    "branches": lambda ctx, _: ctx.all([lambda own: (own.run("a", lambda key: 1, retry="safe"), own.wait("never comes"))] * 8),
     "nothing": lambda ctx, _: None,
     "fast": lambda ctx, _: ctx.run("a", lambda key: 1, retry="safe"),
 })

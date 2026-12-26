@@ -60,5 +60,5 @@ else {
   const c = new Client(process.argv[3]);
   let next = 0;
   const count = Number(process.argv[4]);
-  await Promise.all(Array.from({ length: 16 }, async () => { while (next < count) await one(c, next++); }));
+  for (let i = 0; i < 16; i++) (async () => { while (next < count) await one(c, next++); })();
 }

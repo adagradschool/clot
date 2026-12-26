@@ -72,6 +72,15 @@ for _ in range(N // 200):
         h, s, answer, _ = hear()
         assert (h, s, answer) == (ENDED, DONE, "1")
 rate = N / (time.time() - t)
+# A run that stops is dropped, and nothing may hold on to it.
+def megabytes(): return int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4 // 1024
+batch, sizes = job("branches") * 100, []
+for i in range(300):
+    p.stdin.write(batch)
+    p.stdin.flush()
+    for _ in range(100): hear()
+    if i in (99, 299): sizes.append(megabytes())
+if sizes[1] > sizes[0] + 60: wrong += 1; print(f"WRONG {LANGUAGE} keeps runs that are over: {sizes} MB after 10,000 and 30,000")
 p.stdin.close()
 if p.wait(5) != 0: wrong += 1; print(f"WRONG exit code {p.returncode}")
 print(f"{LANGUAGE}: {'mistakes are handled' if not wrong else f'{wrong} WRONG'}; {rate:.0f} one-step workflows a second in one process")
