@@ -37,8 +37,9 @@ fn put_entry(mut b: std.bytes.Bytes, tag: u8, who: u64, lane: u64, step: u64, wh
 
 fn encode(mut b: std.bytes.Bytes, r: Record) {
     match r {
-        .Start { id, key, kind, input } => {
-            b.push_byte(1)
+        .Start { id, key, kind, input, at_ns } => {
+            b.push_byte(if at_ns == 0 { 1 } else { 14 })
+            if at_ns != 0 { b.push_u64_le(at_ns.to_u64()) }
             put_text(mut b, id)
             put_text(mut b, key)
             put_text(mut b, kind)
@@ -53,7 +54,7 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         .Set { who, lane, step, what, answer, state } => {
             put_entry(mut b, 3, who, lane, step, what)
             put_text(mut b, answer)
-            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5 })
+            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5, .Cancelled => 6 })
         }
         .Again { who, lane, step, what, answer, tries } => {
             put_entry(mut b, 13, who, lane, step, what)
@@ -84,12 +85,21 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             b.push_byte(7)
             b.push_u64_le(who)
         }
+        .Due { who } => {
+            b.push_byte(15)
+            b.push_u64_le(who)
+        }
+        .Cancel { who } => {
+            b.push_byte(16)
+            b.push_u64_le(who)
+        }
         .Fork { who, lane, step, what, count } => {
             put_entry(mut b, 8, who, lane, step, what)
             b.push_u32_le(count.to_u32())
         }
-        .Call { who, lane, step, what, id, key, kind, input } => {
-            put_entry(mut b, 9, who, lane, step, what)
+        .Call { who, lane, step, what, id, key, kind, input, at_ns } => {
+            put_entry(mut b, if at_ns == 0 { 9 } else { 17 }, who, lane, step, what)
+            if at_ns != 0 { b.push_u64_le(at_ns.to_u64()) }
             put_text(mut b, id)
             put_text(mut b, key)
             put_text(mut b, kind)
@@ -123,11 +133,12 @@ fn get_text(mut r: std.bytes.Reader) -> str fails { Unreadable } {
 fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
     let tag = get_byte(mut r)?
     match tag {
-        1 => {
+        1 | 14 => {
+            let at_ns = if tag == 14 { get_u64(mut r)?.to_i64() } else { 0 }
             let id = get_text(mut r)?
             let key = get_text(mut r)?
             let kind = get_text(mut r)?
-            .Start { id, key, kind, input: get_text(mut r)? }
+            .Start { id, key, kind, input: get_text(mut r)?, at_ns }
         }
         2 | 12 => {
             let to = get_u64(mut r)?
@@ -140,7 +151,7 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
-            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, _ => fail Unreadable {} }
+            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, _ => fail Unreadable {} }
             .Set { who, lane, step, what, answer, state }
         }
         4 => {
@@ -167,6 +178,8 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             .Close { who, status }
         }
         7 => .Retry { who: get_u64(mut r)? }
+        15 => .Due { who: get_u64(mut r)? }
+        16 => .Cancel { who: get_u64(mut r)? }
         8 => {
             let who = get_u64(mut r)?
             let lane = get_u32(mut r)?
@@ -174,15 +187,16 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let what = get_text(mut r)?
             .Fork { who, lane, step, what, count: get_u32(mut r)? }
         }
-        9 => {
+        9 | 17 => {
             let who = get_u64(mut r)?
             let lane = get_u32(mut r)?
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
+            let at_ns = if tag == 17 { get_u64(mut r)?.to_i64() } else { 0 }
             let id = get_text(mut r)?
             let key = get_text(mut r)?
             let kind = get_text(mut r)?
-            .Call { who, lane, step, what, id, key, kind, input: get_text(mut r)? }
+            .Call { who, lane, step, what, id, key, kind, input: get_text(mut r)?, at_ns }
         }
         10 => {
             let who = get_u64(mut r)?

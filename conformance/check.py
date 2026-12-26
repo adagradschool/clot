@@ -21,7 +21,7 @@ def word():
 def step(depth, n):
     kinds = ["run"] * 3 + ["fails", "again", "giveup", "sleep", "wait", "wait", "send", "send", "put", "put", "get", "get", "fetch"]
     kinds += ["never"] * 2 if MODE == "same" else ["once"] * 2
-    kind = dice.choice(kinds + (["all", "all", "child"] if depth == 0 else ["all"] if depth == 1 and dice.random() < 0.2 else []))
+    kind = dice.choice(kinds + (["all", "all", "child", "child", "race", "race", "any", "good"] if depth == 0 else ["all"] if depth == 1 and dice.random() < 0.2 else []))
     if kind in ("run", "never", "once"): return f"{kind} {dice.randrange(1000)}"
     if kind in ("fails", "again"): return f"{kind} {dice.randint(1, 4)}"
     if kind == "sleep": return f"sleep {dice.choice([0, 1, 5, 30])}"
@@ -32,7 +32,12 @@ def step(depth, n):
     if kind == "fetch": return f"fetch {dice.choice(['fast', 'error', 'hangup', 'binary'])} {dice.choice(['safe', 'never'])} {dice.randint(1, 3)}"
     if kind == "child":  # With a key of its own, because its parent may be waiting for it.
         inside = ",".join(step(1, n) for _ in range(dice.randint(1, 3))).replace(" ", "_").replace(",", "~")
-        return f"child c{n} {dice.choice(['', 'k9'])} {inside}"
+        first = "child" if dice.random() < 0.6 else f"later {dice.choice([1, 20, 60])}"
+        return f"{first} c{n} {dice.choice(['', 'k9'])} {inside}"
+    if kind in ("race", "any", "good"):
+        # Some of them fail.
+        ends = lambda: ",fail x" if dice.random() < 0.3 else ""
+        return f"{kind} " + "|".join(",".join(step(2, n) for _ in range(dice.randint(1, 3))) + ends() for _ in range(dice.randint(1, 4)))
     if kind == "all" and depth == 0: return "all " + "|".join(",".join(step(2, n) for _ in range(dice.randint(1, 3))) for _ in range(dice.randint(1, 4)))
     return kind
 
@@ -41,7 +46,9 @@ def program():
     out = []
     for n in range(dice.randint(1, 8)):
         out.append(step(0, n))
-        if out[-1].startswith("child") and dice.random() < 0.7: out.append(f"answer c{n}")
+        if out[-1].startswith(("child", "later")):
+            if dice.random() < 0.3: out.append(f"cancel c{n}")
+            if dice.random() < 0.7: out.append(f"answer c{n}")
     if dice.random() < 0.1: out.append("fail on purpose é")
     if dice.random() < 0.03: out.insert(0, "answer nobody")
     return ";".join(out)
@@ -64,10 +71,14 @@ def main():
     try:
         with tempfile.TemporaryDirectory() as d:
             env = {**os.environ, "SLOW_SERVER": f"http://127.0.0.1:{port}"}
-            programs = {f"p{i}": program() for i in range(COUNT)}
+            programs, cancelled = {f"p{i}": program() for i in range(COUNT)}, set()
             with open(f"{d}/programs", "w") as f:
                 for who, what in programs.items(): f.write(f"{who}\t{dice.choice(['', '', 'k1', 'k2'])}\t{what}\n")
                 for who in programs: f.write(f"{dice.choice(['signal', 'reject'])}\t{who}\t{dice.choice('mn')}\t{word()}\n")
+                for who in programs:
+                    if dice.random() < 0.25:
+                        f.write(f"cancel\t{who}\n")
+                        cancelled.add(who)
             command = WORKER
             if MODE == "same": command = [sys.executable, f"{HERE}/shadow.py", f"{d}/report", *WORKER, "--", BIN, "worker"]
             else: env["EFFECTS"] = f"{d}/effects"
@@ -96,7 +107,9 @@ def main():
             for who, how in ends.items():
                 # Those that mustn't be repeated and don't catch it end like this if a kill cut them off.
                 cut_off = how.startswith("failed interrupted") and MODE == "kill" and re.search("again|fetch \\w+ never", programs[who])
-                if not how.startswith(("done", "failed on purpose")) and not cut_off: wrong.append(f"{who} ended as {how}")
+                # Cancelled before its turn, so it never began.
+                called_off = how == "failed cancelled" and who in cancelled
+                if not how.startswith(("done", "failed on purpose")) and not cut_off and not called_off: wrong.append(f"{who} ended as {how}")
             if MODE == "same":
                 jobs = sum(int(open(f).read()) for f in glob.glob(f"{d}/report.*"))
                 note = f"{jobs} jobs, the same bytes"

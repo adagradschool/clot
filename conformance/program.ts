@@ -36,6 +36,22 @@ async function steps(ctx: Context, program: string, by: string): Promise<string>
   return out.join(by);
 }
 
+/** Its last step may be `fail`, or it was cancelled. */
+const mayFail = (program: string) => async (ctx: Context) => {
+  const out = await steps(ctx, program, ",");
+  if (out.includes("cancelled")) throw new Failure(out);
+  return out;
+};
+
+async function or(bad: string, result: Promise<string>): Promise<string> {
+  try {
+    return await result;
+  } catch (e) {
+    if (e instanceof Failure || e instanceof Interrupted) return bad;
+    throw e;
+  }
+}
+
 async function step(ctx: Context, op: string): Promise<string> {
   const w = op.split(" ");
   const after = (n: number) => w.slice(n).join(" ");
@@ -58,8 +74,7 @@ async function step(ctx: Context, op: string): Promise<string> {
     case "giveup":
       return caught(ctx.run(op, { retry: "safe" }, () => refuse(new Failure("never"))));
     case "sleep":
-      await ctx.sleep(Number(w[1]));
-      return "slept";
+      return caught(ctx.sleep(Number(w[1])).then(() => "slept"));
     case "wait":
       return caught(ctx.wait(w[1], Number(w[2])).then(got => (got === undefined ? "nothing" : `got ${got}`)), "rejected");
     case "send":
@@ -70,7 +85,11 @@ async function step(ctx: Context, op: string): Promise<string> {
     case "get":
       return (await ctx.get(w[1])) ?? "none";
     case "child":
-      return ctx.start(w[1], "program", after(3).replaceAll("_", " ").replaceAll("~", ";"), w[2]);
+      return ctx.start(w[1], "program", after(3).replaceAll("_", " ").replaceAll("~", ";"), { key: w[2] });
+    case "later":
+      return ctx.start(w[2], "program", after(4).replaceAll("_", " ").replaceAll("~", ";"), { key: w[3], after: Number(w[1]) });
+    case "cancel":
+      return (await ctx.cancel(`${ctx.id}/${w[1]}`)) ? "cancelled" : "gone";
     case "answer":
       return caught(ctx.answer(`${ctx.id}/${w[1]}`));
     case "fetch": {
@@ -81,6 +100,12 @@ async function step(ctx: Context, op: string): Promise<string> {
       const out = await ctx.allSettled(after(1).split("|").map(b => (own: Context) => steps(own, b, ",")));
       return `[${out.map(o => (o.ok ? o.value : "broke")).join("|")}]`;
     }
+    case "race":
+      return or("broke", ctx.race(after(1).split("|").map(mayFail)));
+    case "any":
+      return or("none", ctx.any(after(1).split("|").map(mayFail)));
+    case "good":
+      return or("bad", ctx.allGood(after(1).split("|").map(mayFail)).then(all => all.join("|")));
     case "fail":
       throw new Failure(after(1));
   }

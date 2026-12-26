@@ -40,6 +40,16 @@ def branch(program):
     return run
 
 
+def may_fail(program):
+    """Its last step may be `fail`, or it was cancelled."""
+    def run(ctx):
+        out = steps(ctx, program, ",")
+        if "cancelled" in out:
+            raise clot.Failure(out)
+        return out
+    return run
+
+
 def step(ctx, op):
     w = op.split(" ")
     match w[0]:
@@ -59,8 +69,7 @@ def step(ctx, op):
         case "giveup":
             return caught(lambda: ctx.run(op, lambda key: refuse(clot.Failure, "never"), retry="safe"))
         case "sleep":
-            ctx.sleep(int(w[1]) / 1000)
-            return "slept"
+            return caught(lambda: ctx.sleep(int(w[1]) / 1000) or "slept")
         case "wait":
             try:
                 got = ctx.wait(w[1], timeout=int(w[2]) / 1000)
@@ -77,6 +86,10 @@ def step(ctx, op):
             return "none" if got is None else got
         case "child":
             return ctx.start(w[1], "program", " ".join(w[3:]).replace("_", " ").replace("~", ";"), key=w[2])
+        case "later":
+            return ctx.start(w[2], "program", " ".join(w[4:]).replace("_", " ").replace("~", ";"), key=w[3], after=int(w[1]) / 1000)
+        case "cancel":
+            return "cancelled" if ctx.cancel(f"{ctx.id}/{w[1]}") else "gone"
         case "answer":
             return caught(lambda: ctx.answer(f"{ctx.id}/{w[1]}"))
         case "fetch":
@@ -85,6 +98,21 @@ def step(ctx, op):
         case "all":
             out = ctx.all_settled([branch(b) for b in " ".join(w[1:]).split("|")])
             return "[" + "|".join("broke" if isinstance(o, Exception) else o for o in out) + "]"
+        case "race":
+            try:
+                return ctx.race([may_fail(b) for b in " ".join(w[1:]).split("|")])
+            except (clot.Failure, clot.Interrupted):
+                return "broke"
+        case "any":
+            try:
+                return ctx.any([may_fail(b) for b in " ".join(w[1:]).split("|")])
+            except clot.Failure:
+                return "none"
+        case "good":
+            try:
+                return "|".join(ctx.all_good([may_fail(b) for b in " ".join(w[1:]).split("|")]))
+            except (clot.Failure, clot.Interrupted):
+                return "bad"
         case "fail":
             raise clot.Failure(" ".join(w[1:]))
     return "what?"

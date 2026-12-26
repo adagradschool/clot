@@ -33,6 +33,9 @@ export class Failure extends Error {
   name = "Failure";
 }
 
+/** The workflow was asked to stop. It's a `Failure`, so whatever undoes things after one works for this too. */
+export class Cancelled extends Failure {}
+
 /** A `never` step was cut off, and nobody knows whether it happened. */
 export class Interrupted extends Error {
   name = "Interrupted";
@@ -90,9 +93,10 @@ export interface Result {
 export type Settled<T> = { ok: true; value: T } | { ok: false; error: Failure | Interrupted };
 export type Workflow = (ctx: Context, input: string) => unknown;
 
+const CANCELLED = "cancelled";
 const FOREVER = 2n ** 63n - 1n;
 const NOWHERE = 0xffffffff;
-const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5 } as const;
+const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6 } as const;
 const How = { Suspended: 0, Saving: 1, Diverged: 2, Ended: 3 } as const;
 
 type Stop = { how: number; detail: bigint };
@@ -124,6 +128,7 @@ class Desk {
   lanes: Lane[] = [{ history: [], last: 0 }];
   inbox: Letter[] = [];
   values = new Map<string, string>();
+  cancelled = false;
   count = 0;
   saved = 0;
   now = 0n;
@@ -176,7 +181,6 @@ class Desk {
   reply(status: number, text: string): Uint8Array {
     const stop = this.stop ?? { how: How.Ended, detail: 0n };
     const { pending, asks, reply } = this.line;
-    if (stop.how === How.Ended) this.asked = asks.clear().at;
     const w = reply.clear().u32(0).u8(stop.how).u64(stop.detail).u8(6).u64(0n).u8(status).text(text);
     const count = w.u32(0).at;
     let fresh = 0;
@@ -198,6 +202,8 @@ class Desk {
 export class Context {
   /** The workflow's id. */
   readonly id: string;
+  /** It has been told that it's cancelled. That follows from its history. */
+  #knows = false;
   #desk: Desk;
   #lane: number;
   #step = 0;
@@ -208,7 +214,8 @@ export class Context {
   #stopped: () => void = () => {};
 
   /** @internal */
-  constructor(desk: Desk, lane = 0) {
+  constructor(desk: Desk, lane = 0, knows = false) {
+    this.#knows = knows;
     this.id = desk.id;
     this.#desk = desk;
     this.#lane = lane;
@@ -256,7 +263,7 @@ export class Context {
     return this.#enter(() => {
       const ns = toNanos(ms);
       const due = BigInt(this.#record(`sleep ${ns}`, () => String(this.#desk.now + ns)));
-      if (this.#desk.now < due) this.#halt(How.Suspended, due);
+      if (this.#desk.now < due) this.#rest(due);
     });
   }
 
@@ -274,7 +281,7 @@ export class Context {
       if (this.#entry().state !== Step.Done) {
         const due = BigInt(this.#entry().answer);
         if (d.inbox.some(m => m.name === name)) d.change(this.#lane, this.#step, { tag: 4, what, name });
-        else if (d.now < due) this.#halt(How.Suspended, due);
+        else if (d.now < due) this.#rest(due);
         else this.#set(what, "-", Step.Done);
       }
       const got = this.#entry().answer;
@@ -293,12 +300,24 @@ export class Context {
     });
   }
 
-  /** Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time. */
-  start(name: string, kind: string, input: unknown = "", key = ""): Promise<string> {
+  /** Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time.
+   * With `after`, it only begins after that many milliseconds. */
+  start(name: string, kind: string, input: unknown = "", { key = "", after = 0 } = {}): Promise<string> {
     return this.#enter(() => {
       const id = `${this.id}/${name}`.toWellFormed();
-      if (!this.#advance(`call ${id} ${kind}`.toWellFormed())) this.#ask(2, id, w => w.text(key).text(kind).text(asText(input)));
+      if (!this.#advance(`call ${id} ${kind}`.toWellFormed())) this.#ask(after > 0 ? 5 : 2, id, w => {
+        w.text(key).text(kind).text(asText(input));
+        if (after > 0) w.u64(this.#desk.now + toNanos(after));
+      });
       return id;
+    });
+  }
+
+  /** Cancels another workflow, as `Client.cancel` does. `false` if it isn't running. */
+  cancel(id: string): Promise<boolean> {
+    return this.#enter(() => {
+      if (!this.#advance(`cancel ${id}`)) this.#ask(6, id, () => {});
+      return this.#entry().answer === "sent";
     });
   }
 
@@ -359,7 +378,16 @@ export class Context {
         const e = this.#entry();
         if (e.state === Step.Done) return toResponse(e.answer);
         this.#stoppedForGood(e);
-        if (e.state === Step.Waiting) this.#untilDue(e);
+        if (e.state === Step.Waiting && this.#desk.now < dueOf(e)) {
+          if (this.#cancelled()) {
+            // It isn't tried again. The workflow learns what's known about this one, and that it's cancelled
+            // when it waits for something else.
+            const maybe = e.answer.split(" ")[1].startsWith("+");
+            this.#set(what, joinTexts([maybe ? "unsure" : "not sent", CANCELLED]), Step.Done);
+            return toResponse(this.#entry().answer);
+          }
+          this.#halt(How.Suspended, dueOf(e));
+        }
       }
       const limit = toNanos(timeout);
       const request = joinTexts([method, url, String(limit), String(mostBytes), body, ...Object.entries(headers).flat()]);
@@ -382,24 +410,103 @@ export class Context {
   /** The same, with the errors among the answers. */
   allSettled<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<Settled<T>[]> {
     return this.#enter(async () => {
-      const d = this.#desk;
-      const what = `split ${branches.length}`;
-      if (!this.#advance(what)) d.change(this.#lane, this.#step, { tag: 8, what, count: branches.length });
-      const first = Number(this.#entry().answer);
+      const first = this.#split(branches.length);
       const out: Settled<T>[] = [];
       let worst: Stop | undefined;
+      let anyKnows = this.#knows;
       for (const [i, branch] of branches.entries()) {
-        const ended = await new Context(d, first + i).attempt(branch);
-        this.#alive();
+        const [ended, stop, knows] = await this.#branch(first + i, branch);
         if (ended) out.push(ended);
-        worst = worse(worst, d.stop);
-        d.stop = undefined;
+        worst = worse(worst, stop);
+        anyKnows ||= knows;
       }
-      if (worst) this.#halt(worst.how, worst.detail);
-      const own = d.lanes[this.#lane];
-      for (const l of d.lanes.slice(first, first + branches.length)) own.last = Math.max(own.last, l.last);
+      this.#join(worst, anyKnows, first, branches.length);
       return out;
     });
+  }
+
+  /** Runs functions side by side until the first one ends, and gives its answer or throws its error. The others
+   * stop where they are, and nothing cleans up after them. A workflow that one of them started or waited for
+   * goes on, unless you cancel it. */
+  race<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<T> {
+    return this.#enter(async () => {
+      const first = await this.#contest(`first of ${branches.length}`, () => true, branches);
+      if (!first) throw new Misuse("a race needs someone in it");
+      if (!first.ok) throw first.error;
+      return first.value;
+    });
+  }
+
+  /** The same, but until the first one ends well. If none of them does, that's `Failure`. */
+  any<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<T> {
+    return this.#enter(async () => {
+      const first = await this.#contest(`first good of ${branches.length}`, o => o.ok, branches);
+      if (!first?.ok) throw new Failure("none of them ended well");
+      return first.value;
+    });
+  }
+
+  /** Runs functions side by side until the first one fails, and throws its error. Then the others stop where they
+   * are, as in `race`. Otherwise gives everyone's answers. */
+  allGood<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<T[]> {
+    return this.#enter(async () => {
+      const out: T[] = [];
+      const bad = await this.#contest(`first bad of ${branches.length}`, o => {
+        if (o.ok) out.push(o.value);
+        return !o.ok;
+      }, branches);
+      if (bad && !bad.ok) throw bad.error;
+      return out;
+    });
+  }
+
+  /** Runs branches until `wins` says so, and gives that one. `undefined` if they all ended without. */
+  async #contest<T>(what: string, wins: (o: Settled<T>) => boolean, branches: ((ctx: Context) => T | Promise<T>)[]): Promise<Settled<T> | undefined> {
+    const first = this.#split(branches.length);
+    // Once it's decided, only the winner runs again, to get at its answer.
+    const known = this.#desk.lanes[this.#lane].history[this.#step];
+    const winner = known?.what === what ? Number(known.answer) : undefined;
+    // If they all ended and none of them won, that isn't written down. Running them again shows it.
+    if (known?.what.startsWith("first ") && winner === undefined) this.#halt(How.Diverged, BigInt(this.#step + 1));
+    let worst: Stop | undefined;
+    let anyKnows = this.#knows;
+    for (const [i, branch] of branches.entries()) {
+      if (winner !== undefined && winner !== i) continue;
+      const [ended, stop, knows] = await this.#branch(first + i, branch);
+      worst = worse(worst, stop);
+      anyKnows ||= knows;
+      if (!ended || !wins(ended)) continue;
+      this.#record(what, () => String(i));
+      this.#join(undefined, knows, first + i, 1);
+      return ended;
+    }
+    this.#join(worst, anyKnows, first, branches.length);
+  }
+
+  /** Gives the number of the first branch's lane. */
+  #split(count: number): number {
+    const what = `split ${count}`;
+    if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 8, what, count });
+    return Number(this.#entry().answer);
+  }
+
+  async #branch<T>(lane: number, branch: (ctx: Context) => T | Promise<T>): Promise<[Settled<T> | undefined, Stop | undefined, boolean]> {
+    const d = this.#desk;
+    const own = new Context(d, lane, this.#knows);
+    const ended = await own.attempt(branch);
+    this.#alive();
+    const stop = d.stop;
+    d.stop = undefined;
+    return [ended, stop, own.#knows];
+  }
+
+  /** What comes next depends on everything that these lanes did. */
+  #join(stop: Stop | undefined, knows: boolean, first: number, count: number) {
+    if (stop) this.#halt(stop.how, stop.detail);
+    this.#knows = knows;
+    const { lanes } = this.#desk;
+    const own = lanes[this.#lane];
+    for (const l of lanes.slice(first, first + count)) own.last = Math.max(own.last, l.last);
   }
 
   /** @internal Runs `act` until it ends, or has to stop. */
@@ -456,6 +563,23 @@ export class Context {
     throw new Halted();
   }
 
+  #cancelled(): boolean {
+    return this.#desk.cancelled && !this.#knows;
+  }
+
+  /** Tells the workflow that it's cancelled, instead of waiting. Only once, so it can wait while it cleans up. */
+  #giveIn(what: string): never {
+    this.#set(what, CANCELLED, Step.Cancelled);
+    this.#knows = true;
+    throw new Cancelled(CANCELLED);
+  }
+
+  /** Has nothing to do before then. */
+  #rest(until: bigint): never {
+    if (this.#cancelled()) this.#giveIn(this.#entry().what);
+    this.#halt(How.Suspended, until);
+  }
+
   #entry(): Entry {
     return this.#desk.lanes[this.#lane].history[this.#step - 1];
   }
@@ -470,6 +594,10 @@ export class Context {
     const e = this.#desk.lanes[this.#lane].history[this.#step - 1];
     if (!e) return false;
     if (e.what !== what) this.#halt(How.Diverged, BigInt(this.#step));
+    if (e.state === Step.Cancelled) {
+      this.#knows = true;
+      throw new Cancelled(CANCELLED);
+    }
     return true;
   }
 
@@ -489,7 +617,7 @@ export class Context {
   }
 
   #result(id: string): Result {
-    if (!this.#advance(`result ${id}`)) this.#ask(3, id, () => {});
+    if (!this.#advance(`result ${id}`)) this.#ask(this.#cancelled() ? 7 : 3, id, () => {});
     const got = this.#entry().answer;
     return { failed: got[0] !== "+", text: got[0] === "+" || got[0] === "-" ? got.slice(1) : "no such workflow" };
   }
@@ -500,8 +628,7 @@ export class Context {
   }
 
   #untilDue(e: Entry) {
-    const due = BigInt(e.answer.split(" ")[0]);
-    if (this.#desk.now < due) this.#halt(How.Suspended, due);
+    if (this.#desk.now < dueOf(e)) this.#rest(dueOf(e));
   }
 
   #stoppedForGood(e: Entry) {
@@ -539,6 +666,7 @@ export class Context {
     const d = this.#desk;
     const tries = 1n + (this.#entry()?.tries ?? 0n);
     if (tries >= b.attempts) this.#giveUp(what, why);
+    if (this.#cancelled()) this.#giveIn(what);
     const wait = waitAfter(b, tries, `${this.id}#${this.#lane}.${this.#step}`);
     const due = wait > FOREVER - d.now ? FOREVER : d.now + wait;
     // Or a mistake in the code would be tried for ever, and nobody would know.
@@ -571,6 +699,11 @@ function nanos({ first = 100, factor = 2, longest = 60000, attempts }: Backoff =
 }
 
 const USUAL = nanos();
+
+/** When a step that failed is due again. */
+function dueOf(e: Entry): bigint {
+  return BigInt(e.answer.split(" ")[0]);
+}
 
 function least(a: bigint, b: bigint): bigint {
   return a < b ? a : b;
@@ -761,6 +894,9 @@ function unpack(r: Reader, line: Line): Desk {
     } else if (tag === 11) {
       r.text();
       d.values.set(r.text(), r.text());
+    } else if (tag === 16) {
+      r.u64();
+      d.cancelled = true;
     } else {
       r.u64();
       const [lane, step, what] = [r.u32(), r.u32(), r.text()];
@@ -1071,9 +1207,11 @@ export class Client {
   }
 
   /** Starts a workflow. `false` if it was there already, so it's safe to repeat. If there's a different one
-   * with this id, that's `Refused`. One with a `key` waits until those before it with that key ended. */
-  async start(id: string, kind: string, input: unknown = "", { key = "" } = {}): Promise<boolean> {
-    return (await this.#call("PUT", ["workflows", id], key ? { kind, key } : { kind }, asText(input))).status === 201;
+   * with this id, that's `Refused`. One with a `key` waits until those before it with that key ended.
+   * With `after`, it only begins after that many milliseconds, rounded up to a second. */
+  async start(id: string, kind: string, input: unknown = "", { key = "", after = 0 } = {}): Promise<boolean> {
+    const query = { kind, ...(key && { key }), ...(after > 0 && { after: `${Math.ceil(after / 1000)}` }) };
+    return (await this.#call("PUT", ["workflows", id], query, asText(input))).status === 201;
   }
 
   /** How it's doing, or `undefined` if there's no such workflow. */
@@ -1106,6 +1244,17 @@ export class Client {
     return (await this.#call("POST", ["workflows", id, "rejections", name], {}, reason, 404, 409)).status === 202;
   }
 
+  /** Asks a workflow to stop. The next time it would have to wait, that throws `Cancelled` instead, so it can undo
+   * what it did. It's told once, so it can still wait while it cleans up. One that hasn't begun never does. */
+  async cancel(id: string): Promise<void> {
+    await this.#call("POST", ["workflows", id, "cancel"], {});
+  }
+
+  /** Ends a workflow at once, stuck or not, without telling it. Nothing gets undone. */
+  async kill(id: string): Promise<void> {
+    await this.#call("POST", ["workflows", id, "kill"], {});
+  }
+
   /** Runs a stuck workflow again. */
   async retry(id: string): Promise<void> {
     await this.#call("POST", ["workflows", id, "retry"], {});
@@ -1121,7 +1270,7 @@ export class Client {
     const asked = new URLSearchParams(query).toString();
     const url = `${this.#url}/${path.map(encodeURIComponent).join("/")}${asked && `?${asked}`}`;
     // A signal can't be repeated, so it doesn't risk a connection that the server may have closed.
-    const once = method === "POST" && path.at(-1) !== "retry";
+    const once = method === "POST" && path.length === 4;
     const end = performance.now() + this.#patience;
     for (let pause = 50; ; pause = Math.min(pause * 2, 1000)) {
       let status: number, text: string;

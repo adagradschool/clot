@@ -5,10 +5,13 @@
 ///     POST /workflows/ID/signals/NAME     send it a signal. The body is what's in it
 ///     POST /workflows/ID/rejections/NAME  tell it that a signal won't come. The body says why
 ///     POST /workflows/ID/retry            run a stuck one again
+///     POST /workflows/ID/cancel           ask it to stop. It can still undo what it did
+///     POST /workflows/ID/kill             end it at once. Nothing gets undone
 ///     GET  /keys/KEY/NAME                 a value of a key
 ///     GET  /health
 ///
-/// The first two take `wait=SECONDS`, to answer once it ended, or after that time.
+/// The first two take `wait=SECONDS`, to answer once it ended, or after that time. With `after=SECONDS`,
+/// the first one only begins after that time.
 namespace server
 
 pub enum Plan {
@@ -32,7 +35,7 @@ pub fn quoted(s: str) -> str {
 
 pub fn refuse(status: u64, why: str) -> Plan { .Json { status, body: "{\"error\":${quoted(why)}}" } }
 
-pub layer Api: Front needs { clot.Store } {
+pub layer Api: Front needs { clot.Store, clot.Now } {
     fn plan(a: Ask) -> Plan {
         let p = a.path
         match p[0] {
@@ -55,7 +58,15 @@ fn wait_of(a: Ask) -> Option<i64> {
     .Some(std.num.min(seconds.to_i64() * 1000000000, LONGEST_WAIT))
 }
 
-fn workflow(a: Ask) -> Plan needs { clot.Store } {
+/// Up to 100 years. `.None` if it makes no sense.
+fn delay_of(a: Ask) -> Option<std.time.Duration> {
+    let Some(text) = a.param("after") else { return .Some(std.time.seconds(0)) }
+    if !is_number(text) || text.len() > 10 { return .None }
+    let seconds = std.num.parse_u64(text) ?? return .None
+    if seconds > 3155760000 { .None } else { .Some(std.time.seconds(seconds.to_i64())) }
+}
+
+fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
     let id = a.path[1]
     let wait_ns = wait_of(a) ?? return refuse(400, "wait has to be a number of seconds")
     match a.path.len() {
@@ -68,7 +79,8 @@ fn workflow(a: Ask) -> Plan needs { clot.Store } {
                 let kind = a.param("kind") ?? ""
                 let key = a.param("key") ?? ""
                 if kind == "" { return refuse(400, "say which kind of workflow, with ?kind=") }
-                let new = clot.Store.start(id, key, kind, a.body)
+                let after = delay_of(a) ?? return refuse(400, "after has to be a number of seconds")
+                let new = clot.Store.start_at(id, key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns })
                 if !new && !clot.Store.is_same(id, key, kind, a.body) { return refuse(409, "there's another workflow with this id") }
                 .Follow { id: id.clone(), status: if new { 201 } else { 200 }, wait_ns, plain: false }
             }
@@ -78,6 +90,13 @@ fn workflow(a: Ask) -> Plan needs { clot.Store } {
             if a.method != "POST" { return refuse(405, "only POST works here") }
             if clot.Store.signal(id, a.path[3], a.body, a.path[2] == "rejections") { return .Json { status: 202, body: "{\"ok\":true}" } }
             if clot.Store.status(id) is .None { refuse(404, "there's no workflow with this id") } else { refuse(409, "it isn't running any more") }
+        }
+        3 if a.path[2] == "cancel" || a.path[2] == "kill" => {
+            if a.method != "POST" { return refuse(405, "only POST works here") }
+            // One that ended already is fine: it may be the second time this arrives.
+            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            let _ = if a.path[2] == "cancel" { clot.Store.cancel_one(id) } else { clot.Store.kill_one(id) }
+            .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
         }
         3 if a.path[2] == "retry" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }

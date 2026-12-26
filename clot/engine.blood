@@ -35,17 +35,27 @@ pub service Workers {
     /// Starts one, exactly once, and gives its id. `key` is `""`, or the name of something only
     /// one workflow at a time may work on.
     fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
+    /// The same, but it only begins after `wait`.
+    fn start_after(wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
+    /// Cancels one. `false` if it isn't running. See `cancel`.
+    fn cancel(id: str) -> bool fails { Stop, Failure }
     /// Waits for one to end.
     fn result(id: str) -> Status fails { Stop, Failure }
     /// The same, but if that one failed, so does this.
     fn answer(id: str) -> str fails { Stop, Failure }
 }
-pub layer DurableWorkers: Workers needs { Journal } {
+pub layer DurableWorkers: Workers needs { Journal, Now } {
     fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
         let id = "${Journal.id()}/$name"
-        Journal.call(id, key, kind, input)?
+        Journal.call(id, key, kind, input, 0)?
         id
     }
+    fn start_after(wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
+        let id = "${Journal.id()}/$name"
+        Journal.call(id, key, kind, input, later(Now.ns(), wait))?
+        id
+    }
+    fn cancel(id: str) -> bool fails { Stop, Failure } { Journal.cancel(id)? }
     fn result(id: str) -> Status fails { Stop, Failure } { Journal.result(id)? }
     fn answer(id: str) -> str fails { Stop, Failure } {
         match Journal.result(id)? {
@@ -55,6 +65,9 @@ pub layer DurableWorkers: Workers needs { Journal } {
         }
     }
 }
+
+/// `wait` after `now`, or 0 if that's now.
+fn later(now: i64, wait: std.time.Duration) -> i64 { if wait.ns <= 0 { 0 } else if wait.ns > FOREVER - now { FOREVER } else { now + wait.ns } }
 
 /// Values that outlive the workflow and belong to its key. Workflows with the same key run one
 /// at a time, so nothing changes them in between.
@@ -79,11 +92,60 @@ pub fn all<T>(count: u64, branch: |u64| -> Option<T>) -> Vec<Option<T>> needs { 
     for i in 0..count {
         Journal.enter_branch(i)
         out.push(branch(i))
-        Journal.leave_branch()
+        let _ = Journal.leave_branch()
     }
     // If any branch has to wait, this is where the run ends.
     Journal.join()?
     out
+}
+
+/// Who came first, and with what: `.None` if it ended with `Interrupted` or `Failure`.
+pub struct First<T> { pub which: u64, pub answer: Option<T> }
+
+/// Runs `branch` for every number below `count`, side by side, until the first one ends, however it
+/// ends. The others stop where they are, and nothing cleans up after them. A workflow that one of
+/// them started or waited for goes on, unless you cancel it.
+pub fn race<T>(count: u64, branch: |u64| -> Option<T>) -> First<T> needs { Journal } fails { Stop, Failure } {
+    contest<T>(count, "${RACE}of $count", false, branch)? ?? First<T> { which: 0, answer: .None }
+}
+
+/// The same, but until the first one ends well. `.None` if none of them does.
+pub fn any<T>(count: u64, branch: |u64| -> Option<T>) -> Option<First<T>> needs { Journal } fails { Stop, Failure } {
+    contest<T>(count, "${RACE}good of $count", true, branch)?
+}
+
+/// The same, but until the first one ends badly. Then it's `.None`, and the others stop where they
+/// are. Otherwise it's everyone's answer.
+pub fn all_good<T>(count: u64, branch: |u64| -> Option<T>) -> Option<Vec<T>> needs { Journal } fails { Stop, Failure } {
+    let what = "${RACE}bad of $count"
+    Journal.split(count)?
+    let known = Journal.winner(what)?
+    let out: Vec<T> = Vec.new()
+    for i in 0..count {
+        if known is .Some(w) && w != i { continue }
+        Journal.enter_branch(i)
+        let answer = branch(i)
+        if !Journal.leave_branch() { continue }
+        if move answer is .Some(a) { out.push(move a) } else { Journal.won(what, i)?; return .None }
+    }
+    Journal.join()?
+    .Some(move out)
+}
+
+fn contest<T>(count: u64, what: str, only_good: bool, branch: |u64| -> Option<T>) -> Option<First<T>> needs { Journal } fails { Stop, Failure } {
+    Journal.split(count)?
+    // Once it's decided, only the winner runs again, to get at its answer.
+    let known = Journal.winner(what)?
+    for i in 0..count {
+        if known is .Some(w) && w != i { continue }
+        Journal.enter_branch(i)
+        let answer = branch(i)
+        if !Journal.leave_branch() || (only_good && answer is .None) { continue }
+        Journal.won(what, i)?
+        return .Some(First<T> { which: i, answer: move answer })
+    }
+    Journal.join()?
+    .None
 }
 
 @derive(Eq, Show)
@@ -101,6 +163,10 @@ pub struct Job { who: u64, kind: str, input: str }
 /// The engine's side of the log. Programs use the functions below instead.
 pub service Store {
     fn start(id: str, key: str, kind: str, input: str) -> bool
+    /// `at_ns` is 0 for now.
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64) -> bool
+    fn cancel_one(id: str) -> bool
+    fn kill_one(id: str) -> bool
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool
     fn retry(id: str) -> bool
     fn status(id: str) -> Option<Status>
@@ -165,24 +231,30 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => outside(mut l, what, request, limit_ns, retry, backoff, now)? }
     }
-    fn suspend(until_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => halt<()>(mut l, .Suspended { until_ns })? } }
+    fn suspend(until_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => suspend(mut l, until_ns)? } }
     fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure } {
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => wait(mut l, name, timeout_ns, now)? }
     }
     fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => send(mut l, to, name, payload)? } }
-    fn call(id: str, key: str, kind: str, input: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input)? } }
+    fn call(id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input, at_ns)? } }
+    fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => cancel_step(mut l, id)? } }
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
     fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => put_value(mut l, name, value)? } }
     fn split(count: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => split(mut l, count)? } }
     fn enter_branch(i: u64) { std.sync.Shared.with_mutex(log) { mut l => enter_branch(mut l, i) } }
-    fn leave_branch() { std.sync.Shared.with_mutex(log) { mut l => leave_branch(mut l) } }
+    fn leave_branch() -> bool { std.sync.Shared.with_mutex(log) { mut l => leave_branch(mut l) } }
+    fn winner(what: str) -> Option<u64> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => winner(mut l, what)? } }
+    fn won(what: str, i: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => won(mut l, what, i)? } }
     fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
     fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
 
-    fn start(id: str, key: str, kind: str, input: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input) } }
+    fn start(id: str, key: str, kind: str, input: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, 0) } }
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64) -> bool { std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, at_ns) } }
+    fn cancel_one(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => cancel_by_id(mut l, id) } }
+    fn kill_one(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => kill_by_id(mut l, id) } }
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
     fn status(id: str) -> Option<Status> { std.sync.Shared.with_mutex(log) { mut l => status_of(l.state, id) } }
@@ -190,7 +262,7 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => take_ready(mut l.state, now, std.num.min(most, options.round)) }
+        std.sync.Shared.with_mutex(log) { mut l => take_ready(mut l, now, std.num.min(most, options.round)) }
     }
     fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => l.run = Run { who } } }
     fn leave(ended: Status) { std.sync.Shared.with_mutex(log) { mut l => leave(mut l, ended) } }
@@ -222,9 +294,9 @@ fn share(fd: std.os.Fd, options: Options) -> std.sync.Shared<std.sync.Mutex<Log>
     std.sync.Shared.new_mutex<Log>(move l)
 }
 
-fn add(mut l: Log, id: str, key: str, kind: str, input: str) -> bool {
+fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) -> bool {
     if l.state.by_id.contains(id) { return false }
-    commit(mut l, .Start { id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone() })
+    commit(mut l, .Start { id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })
     true
 }
 
@@ -233,6 +305,28 @@ fn post(mut l: Log, id: str, name: str, payload: str, bad: bool) -> bool {
     commit(mut l, .Signal { to, name: name.clone(), payload: payload.clone(), bad })
     true
 }
+
+fn cancel_by_id(mut l: Log, id: str) -> bool {
+    let .Some(who) = running(l.state, id) else { return false }
+    cancel_one(mut l, who)
+    true
+}
+
+fn kill_by_id(mut l: Log, id: str) -> bool {
+    let .Some(who) = l.state.by_id.get_cloned(id) else { return false }
+    if has_ended(l.state, who) { return false }
+    // Those it waits for have no one to work for any more. It's rare, so looking at all is fine.
+    let own = "$id/"
+    let doomed: Vec<str> = Vec.new()
+    for w in l.state.all { if w.watchers.contains(who) && w.id.starts_with(own) { doomed.push(w.id.clone()) } }
+    if l.run.who == who { l.run.killed = true }
+    close(mut l, who, .Failed { reason: KILLED })
+    for kid in doomed { let _ = kill_by_id(mut l, kid) }
+    true
+}
+
+/// How a killed workflow fails.
+pub const KILLED: str = "killed"
 
 fn unstick(mut l: Log, id: str) -> bool {
     let .Some(who) = l.state.by_id.get_cloned(id) else { return false }
@@ -264,13 +358,18 @@ fn next_alarm(mut s: State) -> Option<i64> {
     .None
 }
 
-fn take_ready(mut s: State, now: i64, most: u64) -> Vec<Job> {
-    while s.alarms.peek_cloned() is .Some(top) {
+fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> {
+    while l.state.alarms.peek_cloned() is .Some(top) {
         let a = top.value
         if a.at_ns > now { break }
-        let _ = s.alarms.pop()
-        if s.all[a.who].wake_ns == a.at_ns { wake(mut s, a.who) }
+        let _ = l.state.alarms.pop()
+        if l.state.all[a.who].wake_ns != a.at_ns || !is_running(l.state, a.who) { continue }
+        if l.state.all[a.who].due_ns != 0 { commit(mut l, .Due { who: a.who }) } else { wake(mut l.state, a.who) }
     }
+    take_jobs(mut l.state, most)
+}
+
+fn take_jobs(mut s: State, most: u64) -> Vec<Job> {
     let jobs: Vec<Job> = Vec.new()
     while jobs.len() < most {
         let .Some(who) = s.ready.pop_front() else { break }
@@ -286,6 +385,7 @@ fn take_ready(mut s: State, now: i64, most: u64) -> Vec<Job> {
 /// Ends a run. What the journal saw counts for more than what the workflow returned.
 fn leave(mut l: Log, ended: Status) {
     let who = l.run.who
+    if !is_running(l.state, who) { return }
     match l.run.stop {
         .Some(.Suspended { until_ns }) => {
             l.state.all[who].wake_ns = until_ns
@@ -312,6 +412,8 @@ fn hand_in(mut l: Log, who: u64, reply: [u8]) {
     l.state.all[who].away = false
     l.state.all[who].missed = false
     l.state.all[who].crashes = 0
+    // It was killed meanwhile.
+    if !is_running(l.state, who) { return }
     try { take_reply(mut l, who, reply)? } catch { _ => if is_running(l.state, who) {
         l.state.all[who].changed = true
         close(mut l, who, .Stuck { reason: "its worker sent something that makes no sense" })
@@ -320,6 +422,7 @@ fn hand_in(mut l: Log, who: u64, reply: [u8]) {
 }
 
 fn lost(mut l: Log, who: u64, why: str, most: u64) {
+    if !is_running(l.state, who) { l.state.all[who].away = false; return }
     // It may have been in the middle of an effect, so nothing it had begun is surely untried.
     for lane in 0..l.state.all[who].lanes.len() { for i in 0..l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[i].fresh = false } }
     l.state.all[who].crashes += 1
@@ -354,6 +457,34 @@ pub fn start_with_key(id: str, key: str, kind: str, input: str) -> bool needs { 
     let new = Store.start(id, key, kind, input)
     Store.save()?
     new
+}
+
+/// Starts a workflow that only begins after `wait`. `key` is `""` for none. It gets in line for its
+/// key when it's due.
+pub fn start_after(wait: std.time.Duration, id: str, key: str, kind: str, input: str) -> bool needs { Store, Now } fails { LogError } {
+    let new = Store.start_at(id, key, kind, input, later(Now.ns(), wait))
+    Store.save()?
+    new
+}
+
+/// Asks a workflow to stop. The next time it would have to wait, that fails with `CANCELLED`
+/// instead, so it can undo what it did. It's only told once, so while it cleans up it can wait again.
+/// If it was waiting for a workflow that it started, that one is cancelled too. One that's still in
+/// line never begins. `false` if it isn't running.
+///
+/// An outside call that's on its way isn't cut off, so the workflow always learns how it went.
+pub fn cancel(id: str) -> bool needs { Store } fails { LogError } {
+    let running = Store.cancel_one(id)
+    Store.save()?
+    running
+}
+
+/// Ends a workflow at once, stuck or not, without telling it. Nothing gets undone. Workflows that it
+/// started and was waiting for end too. `false` if it had ended already.
+pub fn kill(id: str) -> bool needs { Store } fails { LogError } {
+    let ended = Store.kill_one(id)
+    Store.save()?
+    ended
 }
 
 /// Starts many with one flush.

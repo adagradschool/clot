@@ -1,0 +1,286 @@
+/// Cancelling, killing, racing and starting later, while everything breaks. Every workflow here pays
+/// for things, and if it can't go through with it, pays them back. Whenever it's cancelled, and
+/// whatever crashes, nothing it paid may be left over.
+///
+///     blood test 'clot.whatever is cancelled pays everything back' --seeds 0:1000
+namespace clot
+
+/// What really happened.
+@derive(Default)
+struct Books {
+    /// When it was first paid, and paid back.
+    paid: std.Map<str, i64> = std.Map.new()
+    back: std.Map<str, i64> = std.Map.new()
+    begun: std.Map<str, i64> = std.Map.new()
+    /// What the engine confirmed.
+    due: std.Map<str, i64> = std.Map.new()
+    killed: std.Set<str> = std.Set.new()
+    /// Those cancelled before they were due.
+    called_off: std.Set<str> = std.Set.new()
+    cancels: u64 = 0
+    problem: Option<str> = .None
+}
+
+shareable service Bank {
+    fn begin(id: str, at: i64)
+    fn pay(key: str, at: i64)
+    fn pay_back(key: str, at: i64)
+    fn complain(what: str)
+    fn is_due(id: str, at: i64)
+    fn is_killed(id: str)
+    fn is_cancelled(id: str, at: i64)
+    fn books() -> Books
+}
+layer Teller: Bank {
+    let b: std.sync.Shared<std.sync.Mutex<Books>> = std.sync.Shared.new_mutex<Books>(Books {})
+    fn begin(id: str, at: i64) { std.sync.Shared.with_mutex(b) { mut s => {
+        if at < (s.due.get(id) ?? 0) { s.problem = .Some("$id began too early") }
+        if s.called_off.contains(id) { s.problem = .Some("$id began, but was cancelled before") }
+        if s.killed.contains(id) { s.problem = .Some("$id began after it was killed") }
+        if !s.begun.contains(id) { let _ = s.begun.insert(id.clone(), at) }
+    } } }
+    fn pay(key: str, at: i64) { std.sync.Shared.with_mutex(b) { mut s => {
+        if s.killed.contains(key.split("#")[0]) { s.problem = .Some("$key was paid after it was killed") }
+        if !s.paid.contains(key) { let _ = s.paid.insert(key.clone(), at) }
+    } } }
+    fn pay_back(key: str, at: i64) { std.sync.Shared.with_mutex(b) { mut s => {
+        if s.killed.contains(key.split("#")[0]) { s.problem = .Some("$key was paid back after it was killed") }
+        if !s.paid.contains(key) { s.problem = .Some("$key was paid back, but never paid") }
+        if !s.back.contains(key) { let _ = s.back.insert(key.clone(), at) }
+    } } }
+    fn complain(what: str) { std.sync.Shared.with_mutex(b) { mut s => if s.problem is .None { s.problem = .Some(what.clone()) } } }
+    fn is_due(id: str, at: i64) { std.sync.Shared.with_mutex(b) { mut s => if !s.due.contains(id) { let _ = s.due.insert(id.clone(), at) } } }
+    fn is_killed(id: str) { std.sync.Shared.with_mutex(b) { mut s => { let _ = s.killed.insert(id.clone()) } } }
+    fn is_cancelled(id: str, at: i64) { std.sync.Shared.with_mutex(b) { mut s => { s.cancels += 1; if at < (s.due.get(id) ?? 0) { let _ = s.called_off.insert(id.clone()) } } } }
+    fn books() -> Books { std.sync.Shared.with_mutex(b) { mut s => s.clone() } }
+}
+
+fn hours(n: i64) -> std.time.Duration { std.time.seconds(n * 3600) }
+
+fn pay() -> str needs { Bank, Journal, Now, Dice, Store, Calendar } fails { Stop, Interrupted, Failure } {
+    run("pay", .Safe, Backoff {}) { Bank.pay(Journal.key(), Now.ns()); meddle(); Attempt.Did { answer: Journal.key() } }?
+}
+fn pay_back(bill: str) needs { Bank, Journal, Now, Dice, Store, Calendar } fails { Stop, Interrupted, Failure } {
+    let _ = run("back $bill", .Safe, Backoff {}) { Bank.pay_back(bill, Now.ns()); meddle(); Attempt.Did { answer: "" } }?
+}
+
+/// Someone cancels something in the middle of a run.
+fn meddle() needs { Bank, Dice, Store, Calendar } { if Dice.roll(6) == 0 { try { cancel_someone()? } catch { _ => () } } }
+
+fn someone() -> str needs { Bank, Dice } {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..5u64 { ids.push("s$i") }
+    for (id, _) in Bank.books().begun.entries() { ids.push(id.clone()) }
+    ids.sort()
+    ids[Dice.roll(ids.len())].clone()
+}
+fn cancel_someone() needs { Bank, Dice, Store, Calendar } fails { LogError } {
+    let id = someone()
+    let at = Calendar.today()
+    if cancel(id)? { Bank.is_cancelled(id, at) }
+}
+
+const CHILD: str = "P S12 P"
+
+fn saga(ops: str) -> str needs { Bank, Journal, Now, Dice, Store, Calendar, Timers, Signals, Workers, Values } fails { Stop, Interrupted, Failure } {
+    let me = Journal.id()
+    let _ = run("begin", .Safe, Backoff {}) { Bank.begin(me, Now.ns()); Attempt.Did { answer: "" } }?
+    Values.set("owner", me)?
+    let bills: Vec<str> = Vec.new()
+    let n = 0u64
+    let why: Option<str> = try {
+        for op in ops.split(" ") { n += 1; one_deed(op, n, mut bills)? }
+        Option<str>.None
+    } catch { Failure { reason } => Option<str>.Some(reason), _ => ? }
+    if why is .Some(_) {
+        // Cleaning up takes time. If it got here for another reason, it can still be cancelled now, once.
+        try { Timers.sleep(hours(1))? } catch { Failure { .. } => Timers.sleep(hours(1))?, _ => ? }
+        for b in bills { pay_back(b)? }
+    }
+    if (Values.get("owner")? ?? me) != me { Bank.complain("$me lost its key") }
+    if why is .Some(reason) { fail Failure { reason } }
+    "done"
+}
+
+fn give_up_if(got: Option<str>) -> str fails { Failure } { if got is .Some(v) { v.clone() } else { fail Failure { reason: CANCELLED } } }
+
+fn one_deed(op: str, n: u64, mut bills: Vec<str>) needs { Bank, Journal, Now, Dice, Store, Calendar, Timers, Signals, Workers } fails { Stop, Interrupted, Failure } {
+    match op[0..1] {
+        "P" => bills.push(pay()?)
+        "S" => Timers.sleep(hours(std.num.parse_i64(op[1..op.len()]) ?? 0))?
+        "W" => { let _ = Signals.wait_for("never", hours(std.num.parse_i64(op[1..op.len()]) ?? 0))? }
+        // It takes a few attempts, with long waits in between.
+        "B" => { let _ = run("book", .Safe, Backoff { first: hours(20), longest: hours(20) }) { if Dice.roll(3) == 0 { Attempt.Did { answer: "" } } else { Attempt.Again { reason: "full" } } }? }
+        "C" => { let _ = Workers.answer(Workers.start("$n", "", "saga", CHILD)?)? }
+        "K" => { let _ = Workers.answer(Workers.start("$n", "c", "saga", CHILD)?)? }
+        "D" => { let _ = Workers.answer(Workers.start_after(hours(15), "$n", "", "saga", CHILD)?)? }
+        "A" => {
+            let got = all<str>(2) { i => try { patient(10 + 10 * i.to_i64())? } }?
+            let failed = false
+            for g in got { if g is .Some(bill) { bills.push(bill.clone()) } else { failed = true } }
+            if failed { fail Failure { reason: CANCELLED } }
+        }
+        "G" => {
+            let got = all_good<str>(2) { i => try { Timers.sleep(hours(10 + i.to_i64()))?; "" } }?
+            if got is .None { fail Failure { reason: CANCELLED } }
+        }
+        // A child that mustn't take too long.
+        "R" => {
+            let kid = Workers.start("$n", "", "saga", CHILD)?
+            let limit = if n % 2 == 0 { 6 } else { 30 }
+            let first = race<str>(2) { i => try { if i == 0 { Workers.answer(kid)? } else { Timers.sleep(hours(limit))?; "late" } } }?
+            if first.answer is .Some("late") { let _ = Workers.cancel(kid)? }
+            let _ = give_up_if(first.answer)?
+        }
+        // The first one always fails, so only the second can win.
+        "Y" => {
+            let first = any<str>(2) { i => try { if i == 0 { fail Failure { reason: "no" } }; Timers.sleep(hours(10))?; "yes" } }?
+            if first is .None { fail Failure { reason: CANCELLED } }
+        }
+        _ => ()
+    }
+}
+
+fn patient(h: i64) -> str needs { Bank, Journal, Now, Dice, Store, Calendar, Timers } fails { Stop, Interrupted, Failure } {
+    let bill = pay()?
+    try { Timers.sleep(hours(h))? } catch { Failure { reason } => { Timers.sleep(hours(1))?; pay_back(bill)?; fail Failure { reason } }, _ => ? }
+    bill
+}
+
+layer Sagas: Workflows needs { Bank, Journal, Now, Dice, Store, Calendar, Timers, Signals, Workers, Values } {
+    fn run(_kind: str, input: str) -> str fails { Stop, Interrupted, Failure } { saga(input)? }
+}
+
+struct Wish { ops: str, key: str, after: i64 }
+
+fn random_orders() -> Vec<Wish> needs { Dice } {
+    let out: Vec<Wish> = Vec.new()
+    for _ in 0..5u64 {
+        let ops = "P"
+        for _ in 0..1 + Dice.roll(5) { ops = "$ops ${["P", "S10", "S30", "W20", "B", "C", "K", "D", "A", "G", "R", "Y"][Dice.roll(12)]}" }
+        out.push(Wish { ops, key: if Dice.roll(2) == 0 { "k" } else { "" }, after: if Dice.roll(3) == 0 { 5 + Dice.roll(40).to_i64() } else { 0 } })
+    }
+    out
+}
+
+fn place(orders: Vec<Wish>) needs { Bank, Store, Calendar } fails { LogError } {
+    let i = 0u64
+    for o in orders {
+        let at = Calendar.today()
+        // Nobody knows about the first try if it failed, so a later one may count from later.
+        let fresh = Store.start_at("s$i", o.key, "saga", o.ops, later(at, hours(o.after)))
+        Store.save()?
+        if fresh && o.after > 0 { Bank.is_due("s$i", at + o.after * HOUR) }
+        i += 1
+    }
+}
+
+/// `true` once everything has ended. With `hurry`, everything is cancelled first.
+fn lifetime(orders: Vec<Wish>, calm: bool, hurry: bool) -> bool needs { Runs, Store, Bank, Dice, Now, Calendar } fails { LogError } {
+    place(orders)?
+    if calm {
+        if hurry { for i in 0..5u64 { let _ = cancel("s$i")? } }
+        let from = Calendar.today()
+        for _ in 0..800u64 {
+            idle()?
+            let .Some(ns) = next_wake() else {
+                // A child goes on if its parent was killed before it waited for it. The books don't have every
+                // kill: if the disk failed right after one, whoever asked for it got an error.
+                let kills = 0u64
+                for (id, _) in Bank.books().begun.entries() { if status(id)? == .Some(Status.Failed { reason: KILLED }) { kills += 1 } }
+                if hurry && kills == 0 && Calendar.today() - from > 3 * HOUR { Bank.complain("it took ${(Calendar.today() - from) / HOUR} hours to cancel everything") }
+                look_back()?
+                return true
+            }
+            Calendar.set(ns)
+        }
+        return false
+    }
+    for _ in 0..(1 + Dice.roll(15)) {
+        match Dice.roll(8) {
+            0 | 1 => Calendar.pass(Dice.roll(15).to_i64() * HOUR)
+            2 => if Dice.roll(2) == 0 { cancel_someone()? }
+            3 => if Dice.roll(4) == 0 {
+                let id = someone()
+                if kill(id)? { Bank.is_killed(id) }
+            }
+            4 => if Dice.roll(2) == 0 { idle()? }
+            _ => { let _ = Runs.due()? }
+        }
+    }
+    false
+}
+
+/// Now that everything has ended, was it all paid back?
+fn look_back() needs { Store, Bank } fails { LogError } {
+    let b = Bank.books()
+    for (id, _) in b.begun.entries() {
+        let how = status(id)? ?? Status.Running
+        let mine = "$id#"
+        let left = 0u64
+        let undone = 0u64
+        for (key, _) in b.paid.entries() { if key.starts_with(mine) { if b.back.contains(key) { undone += 1 } else { left += 1 } } }
+        match how {
+            .Done { .. } => if undone > 0 { Bank.complain("$id is done, but paid $undone things back") }
+            .Failed { reason } if reason == CANCELLED => if left > 0 { Bank.complain("$id was cancelled, and $left things weren't paid back") }
+            // Its parent may have been killed.
+            .Failed { reason } if reason == KILLED => ()
+            other => Bank.complain("$id ended as $other")
+        }
+    }
+    for id in b.killed.items() { if status(id)? != .Some(Status.Failed { reason: KILLED }) { Bank.complain("$id was killed, and then it wasn't") } }
+}
+
+fn sagas() -> Books needs { std.sys.Fs, std.sim.Disk, Bank, Dice, Now, Calendar } fails { std.sys.IoError } {
+    {
+        let orders = random_orders()
+        std.sys.Fs.make_dir_all("/db")?
+        let lives = 1 + Dice.roll(8)
+        for life in 0..lives + 1 {
+            let calm = life == lives
+            let reach = 15 * (life + 1)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if calm { 0 } else { odds(4, reach) }, space: 0, short_write_at: if calm { 0 } else { odds(6, reach) } })
+            let _ = std.sim.Disk.run(.Cut { at: if calm { 0 } else { odds(2, 40) }, before: Dice.roll(2) == 0 })?
+            let options = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, round: 1 + Dice.roll(4) }
+            let hurry = Dice.roll(2) == 0
+            let ended = try {
+                provide { FileLog("/db/clot.log", options) } {
+                    if Dice.roll(2) == 0 { provide { WorkerDesk, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Sagas, Memory, Apart(12) } { lifetime(orders, calm, hurry)? } }
+                    else { provide { DurableTimers, DurableSignals, DurableWorkers, DurableValues, Sagas, InPlace } { lifetime(orders, calm, hurry)? } }
+                }
+            } catch { e => { if calm { Bank.complain("can't recover: $e") }; true } }
+            if calm { if !ended { Bank.complain("never finished") }; break }
+            let cut = if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { hit } else { false }
+            if cut || Dice.roll(3) == 0 { let _ = std.sim.Disk.run(.CutCrash { seed: Dice.roll(1000000) })? }
+        }
+        Bank.books()
+    }
+}
+
+test "whatever is cancelled pays everything back" (seed: u64) {
+    provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime, Teller } {
+        let b = sagas()?
+        if b.problem is .Some(p) { let _ = dbg("seed $seed: $p") }
+        assert b.problem is .None
+    }
+}
+
+test "the sagas are cancelled often enough to mean something" {
+    {
+        let paid = 0u64
+        let back = 0u64
+        let cancels = 0u64
+        let killed = 0u64
+        let called_off = 0u64
+        for seed in 2000..2040u64 {
+            let b = provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime, Teller } { sagas()? }
+            paid += b.paid.len()
+            back += b.back.len()
+            cancels += b.cancels
+            killed += b.killed.len()
+            called_off += b.called_off.len()
+        }
+        let _ = dbg("40 seeds: $paid payments, $back paid back, $cancels cancels, $called_off before they were due, $killed killed")
+        assert paid > 200 && back > 50 && paid > back + 50 && cancels > 50 && killed > 5 && called_off > 5
+    }
+}

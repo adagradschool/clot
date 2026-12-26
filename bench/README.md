@@ -3,41 +3,59 @@
 [restatedev/durable-execution-benchmark](https://github.com/restatedev/durable-execution-benchmark)
 (Apache 2.0), with its load generator unchanged, against clot and one Restate 1.8.2 server.
 
+## The same TypeScript for both, 26 December 2026
+
+The fairest comparison this machine allows. The highest rate held for 30 s, in workflows a second:
+
+| Workload | Clot | Restate | |
+|---|---|---|---|
+| W1a: 3 steps in a row | 8,438 | 1,250 | 6.8× |
+| W1b: 10 steps in a row | 7,594 | 675 | 11× |
+| W3a: 8 steps side by side | 7,500 | 788 | 9.5× |
+| W3b: 8 branches of 3 steps | 8,438 | 300 | 28× |
+| W4: 8 child workflows of 3 steps | 3,375 | 150 | 23× |
+| A1: keyed counters, 100,000 keys | 8,438 | 2,362 | 3.6× |
+
+What was the same: the TypeScript steps (`bench/app.ts` runs the same function in both), Node.js v22, 2 Node processes that
+talk to the server over a connection, a flush before anything is acknowledged, and 3 cores for the whole system. The load generator had
+the fourth. The systems took turns, and nothing else ran.
+
+Restate had its best settings of those tried: 3 partitions, 2 Node processes, and no request log (`RESTATE_LOGGING=WARN`).
+They were picked with W1b. 1 and 6 partitions, and the default, were slower there. 1 or 3 processes made no difference.
+
+### Read this before quoting it
+
+- **One small machine.** Restate is made for clusters, where it would have to do less per machine, and clot can't run as one yet.
+- **Not the same guarantees for a workflow's code.** Clot's workers do one workflow at a time and are sent its whole history when it
+  moves to another. Restate calls the app over HTTP/2, which lets it run anywhere, also on serverless platforms.
+- **The load generator was usually clot's limit**: it couldn't keep up in any of the runs where clot failed. Restate's ended because all 3 cores were busy.
+- **30 s is short.** The real benchmark holds each rate for 10 minutes. Clot never forgets a workflow yet, so its memory grows all the time.
+- **W4's children run in the same processes as their parents.** The benchmark wants a separate pool.
+- Something else ran briefly while clot's W4 was being ramped up, though not during the holds. It's worth repeating.
+- Flushes on this machine take about 0.13 ms. A slower disk would hurt clot's latency more.
+
 ```sh
 bench/setup.sh
-bench/run.py max clot w1b 8000      # the highest rate it holds
-bench/run.py at restate w1b 100     # latency at one rate
+export SYSTEM_CORES=0-2 LOADGEN_CORES=3 HOLD=30 NODE_PROCESSES=2
+bench/run.py max clot-far w1b 3000
+bench/run.py max restate w1b 400
 ```
 
-## Results, 26 December 2026
+## Workflows in Blood
 
-The highest rate held for 30 s, in workflows a second, on 4 cores shared with the load generator.
+What clot can do when the workflows are compiled. **This isn't a comparison of like with like:** clot runs Blood, inside the engine or in 3
+worker processes ("isolated"), and Restate calls Node.js. Restate also ran with default settings and its request log on in this one, which held it back.
 
-| Workload | Clot | Clot, isolated | Restate |
+| Workload | Clot | Clot, isolated | Restate, untuned |
 |---|---|---|---|
-| W1a: 3 steps in a row | 18,000 | 20,250 | 1,392 |
-| W1b: 10 steps in a row | 18,000 | 15,000 | 562 |
-| W3a: 8 steps side by side | 20,250 | 20,250 | 1,012 |
-| W3b: 8 branches of 3 steps | 15,000 | 11,250 | 250 |
-| W4: 8 child workflows of 3 steps | 12,000 | 5,000 | 200 |
-| A1: keyed counters, 100,000 keys | 17,000 | 12,000 | 1,012 |
+| W1a | 18,000 | 20,250 | 1,392 |
+| W1b | 18,000 | 15,000 | 562 |
+| W3a | 20,250 | 20,250 | 1,012 |
+| W3b | 15,000 | 11,250 | 250 |
+| W4 | 12,000 | 5,000 | 200 |
+| A1 | 17,000 | 12,000 | 1,012 |
 
-"Isolated" runs the workflows in 3 worker processes (`WORKERS=3`). Where it looks as fast or faster,
-that's the load generator's limit and noise: the same work takes more CPU that way.
-
-For A1, every counter was compared with what was acknowledged: clot at 17,000 a second, isolated at
-12,000, Restate at 500. Clot's numbers are the highest rates checked that way, not its limits.
-
-## Read this before quoting them
-
-- **They aren't the same kind of system.** Clot runs compiled workflows inside the engine, or
-  in its own worker processes over pipes. Restate calls Node.js processes over HTTP, which can be on
-  other machines, and uses most of its CPU here.
-- **Clot has no replication.** Restate is made for clusters, and ran here as a single node with default settings.
-- **The load generator was often clot's limit**, so clot's numbers are mostly lower bounds.
-- **The runs are short.** The real benchmark holds each rate for 10 minutes, with a full-size cluster.
-  These numbers can't be compared with its published ones.
-- **W4's children run in the same process in clot.** The benchmark wants a separate pool.
-- Flushes on this machine take about 0.13 ms. A slower disk would hurt clot's latency more.
+All 4 cores were shared with the load generator, which was often clot's limit. For A1, every counter was compared with what was
+acknowledged: clot at 17,000 a second, isolated at 12,000, Restate at 500.
 
 Not run: W2, soak and overload tests, and the failover tests, which need several machines.

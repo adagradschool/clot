@@ -134,6 +134,15 @@ fn worth_repeating(r: Response, retry: Retry) -> bool {
     }
 }
 
+/// It's been cancelled, so a call that failed isn't tried again. The workflow learns what's known about
+/// this one, and that it's cancelled when it waits for something else.
+fn last_words(mut l: Log, what: str) -> str {
+    let maybe = answer(l).split(" ")[1].starts_with("+")
+    let known = write_response(if maybe { .Unsure { reason: CANCELLED } } else { .NotSent { reason: CANCELLED } })
+    set(mut l, what, known, .Done)
+    known
+}
+
 /// Asks for a call, or gives its answer if that's here.
 fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff, now: i64) -> str fails { Stop, Interrupted, Failure } {
     let who = l.run.who
@@ -147,10 +156,13 @@ fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, bac
             .Lost => fail Interrupted { step: l.run.step }
             .Asked => ()
             .Begun => again = true
-            .Failed => fail Failure { reason: answer(l) }
+            .Failed | .Cancelled => fail Failure { reason: answer(l) }
             .Waiting => {
                 let due = due_again(answer(l))
-                if now < due { halt<()>(mut l, .Suspended { until_ns: due })? }
+                if now < due {
+                    if is_cancelled(l) { return last_words(mut l, what) }
+                    halt<()>(mut l, .Suspended { until_ns: due })?
+                }
                 if answer(l).split(" ")[1].starts_with("+") { maybe = MAYBE }
                 set(mut l, what, maybe, if retry == .Never { .Asked } else { .Begun })
             }

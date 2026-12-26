@@ -46,10 +46,11 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 13 | a step failed, and is tried again | entry, answer: text, attempts so far: `u64` | yes | yes |
 | 8 | a split | entry, number of branches: `u32` | yes | yes |
 | 2, 12 | an unread signal, or a rejection | `u64`, name, payload: texts | yes | |
+| 16 | the workflow is cancelled | `u64` | yes | |
 | 4 | take the first signal with this name | entry, name: text | | yes |
 | 10 | set a value | entry, name, value: texts | | yes |
 
-States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed.
+States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled.
 
 Applying a record, for both sides:
 
@@ -77,8 +78,9 @@ Run the workflow's code from the top. Each step it takes is compared with the sa
 | set a value | `put NAME VALUE` | 10 |
 | split | `split COUNT` | 8 |
 | signal another | `send TO NAME PAYLOAD` | ask 1. Then the answer is `sent` or `gone` |
-| start another | `call ID KIND` | ask 2 |
-| another's result | `result ID` | ask 3. Then it's `+` and the result, `-` and why it failed, or `?` |
+| start another | `call ID KIND` | ask 2, or 5 to have it begin later |
+| cancel another | `cancel ID` | ask 6. Then the answer is `sent` or `gone` |
+| another's result | `result ID` | ask 3, or 7 if it's cancelled and doesn't know. Then it's `+` and the result, `-` and why it failed, or `?` |
 | a call | `fetch METHOD URL` | ask 4 |
 
 **An effect** is what the worker does itself:
@@ -94,6 +96,22 @@ its parent's. After a split, the parent has those of its branches too.
 **Branches** run one after another, each until it ends or has to stop. If any had to stop, so does the
 workflow after the last one: as *diverged* if any is, or else *saving* if any is, or else *suspended* until the first is due.
 
+**Races** are a split with one more step after it, called `first of COUNT` for the first one that ends, `first good of COUNT`
+for the first that ends well, or `first bad of COUNT` for the first that doesn't. Run the branches in order, and as soon as one wins, set that step
+done, with the number of the winner, from 0. The rest never run again. If the step is there already, run
+only the winner, to get its answer. If they all end and none wins, there's no such step. After a race, the parent has the unsaved records of the winner only.
+
+**Cancelling.** A workflow is told once, and only where it would have to wait. If the job has a record 16, and
+a sleep, a wait, or a step that's waiting for its next attempt (or would have to, because it just failed) would stop as *suspended*:
+
+1. Set that step cancelled (6), with the answer `cancelled`.
+2. From now on it *knows*. Make the step fail with `cancelled`.
+
+A step that's cancelled in the history does the same: it fails, and the workflow knows. So whether it knows always
+follows from the history. A branch starts out knowing what its parent did at the split. After the split, the parent knows if any of its
+branches does, and after a race, if the winner does. A *call* is never cut off: if it waits for its next attempt, set it done, with
+`unsure` if its answer has a `+` and `not sent` otherwise, and the reason `cancelled`. The workflow still doesn't know then.
+
 The wait after attempt `n` is `first * factor^(n-1)`, at most `longest`, less
 `crc32c("ID#LANE.STEP n") % (wait / 2 + 1)`.
 
@@ -105,7 +123,7 @@ The wait after attempt `n` is `first * factor^(n-1)`, at most `longest`, less
 | `u8`, `u64` | 6 and 0 |
 | `u8`, text | how it ended. 0: done, and the result. 1: failed, and why. 2: it's broken, and why; it's set aside until someone fixes the code and retries it. 3: it didn't end |
 | places | fresh steps |
-| `u32`, asks | what only the engine can do. If it ended, there can't be any |
+| `u32`, asks | what only the engine can do. The engine ignores those of branches that lost a race, except that an ask 7 still cancels the child. If it ended, there can't be any others |
 | records | everything it did, in order, up to the end |
 
 An ask is a tag, an entry and what follows. In the entry, what the step is called is replaced as shown:
@@ -114,7 +132,10 @@ An ask is a tag, an entry and what follows. In the entry, what the step is calle
 |---|---|---|
 | 1 | who to signal | name, payload: texts |
 | 2 | id | key, kind, input: texts |
+| 5 | id | key, kind, input: texts, when it begins: `u64` |
+| 6 | id | |
 | 3 | id | |
+| 7 | id | The engine doesn't wait: without a result, the step is cancelled |
 | 4 | what the step is called | request: text, time limit `u64`, `u8` 1 if it may be repeated, then `first`, `factor`, `longest`, `attempts`: `u64`s |
 
 After an ask, that lane stops as suspended until `FOREVER`. The answer comes with a later job.

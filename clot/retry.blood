@@ -54,10 +54,12 @@ fn wait_after(b: Backoff, n: u64, key: str) -> i64 {
     ns - (std.hash.crc32c(std.bytes.of_str("$key $n")).to_u64() % (half.to_u64() + 1)).to_i64()
 }
 
+fn tries_of(l: Log, who: u64, lane: u64, step: u64) -> u64 { if step <= l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[step - 1].tries } else { 0 } }
+
 /// Writes down that this step failed and when it's tried again. `false` if it's had all its
 /// attempts. `maybe` says that one of them could have got through all the same.
 fn put_off(mut l: Log, who: u64, lane: u64, step: u64, what: str, why: str, maybe: bool, backoff: Backoff, now: i64) -> bool {
-    let tries = 1 + if step <= l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[step - 1].tries } else { 0 }
+    let tries = 1 + tries_of(l, who, lane, step)
     if tries >= backoff.attempts { return false }
     let wait = wait_after(backoff, tries, "${l.state.all[who].id}#$lane.$step")
     let due = if wait > FOREVER - now { FOREVER } else { now + wait }
@@ -70,10 +72,12 @@ fn due_again(answer: str) -> i64 { std.num.parse_i64(answer.split(" ")[0]) ?? 0 
 
 /// The effect that was just attempted didn't work.
 fn failed(mut l: Log, what: str, why: str, backoff: Backoff, now: i64) fails { Stop, Failure } {
-    if l.run.stop is .Some(s) { fail s }
+    if stopped(l) is .Some(s) { fail s }
     let who = l.run.who
     let lane = l.run.lane
     let step = l.run.step
+    // After the last attempt it wouldn't wait, so it isn't told here.
+    if is_cancelled(l) && 1 + tries_of(l, who, lane, step) < backoff.attempts { give_in<()>(mut l, what)? }
     if put_off(mut l, who, lane, step, what, why, false, backoff, now) {
         halt<()>(mut l, .Suspended { until_ns: due_again(answer(l)) })?
     }

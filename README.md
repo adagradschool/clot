@@ -15,7 +15,8 @@ fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrup
 - **Sleeps and waits** can last months. They hold no thread.
 - **Signals** come from outside or from other workflows, and are read once, in order.
 - **HTTP calls** wait outside the engine, thousands at once: `Web.fetch(Request { url }, .Safe)?`.
-- **Branches** run side by side: `all<str>(3) { i => try { step(i)? } }?`.
+- **Branches** run side by side: `all<str>(3) { i => try { step(i)? } }?`. Or [race](#racing).
+- **Cancelling** lets a workflow undo what it did first.
 - **Workflows can start others** and wait for their results.
 - **Keyed values** outlive the workflow. Workflows started with the same key take turns, so a counter needs no lock.
 - **Side effects have to be declared.** A workflow that reads the clock or the network directly doesn't compile, because its signature doesn't allow it. (`std.perf.now_ns()` is a known hole.)
@@ -72,6 +73,45 @@ let table = clot.run("book", .Safe, Backoff { first: std.time.seconds(1), attemp
 ```blood
 while true { run_until_idle()?; if !rest() { break } }
 ```
+
+## Cancelling
+
+```blood
+let _ = clot.cancel("order-1")?     // or Workers.cancel(id)?, in a workflow
+```
+
+The next time the workflow would have to wait, that fails with `Failure`, and `clot.CANCELLED` as the reason. So whatever undoes
+things after a failure works here too.
+
+- **It's told once.** Cleaning up can take days, with sleeps and calls of its own, and cancelling again doesn't interrupt that. But if
+  it's cleaning up for another reason, the first cancel still does. So if a wait in your cleanup fails with `CANCELLED`, go on cleaning up.
+- **It never leaves a call in the air.** A `Web.fetch` that's on its way is waited for, so the workflow knows whether it has something to undo. It isn't tried again.
+- **A child that it's waiting for is cancelled too.** Others it started go on.
+- **If it never waits again, it just finishes.** One that hasn't had its turn never begins.
+- **Every branch that waits is told**, because each may have something to undo. In a `race`, the first one that's told ends it. The
+  branches after that aren't told, and nor are the children they wait for.
+- **`kill(id)`** ends a workflow at once, with the children it waits for. Nothing gets undone. It's also the way to get rid of one that's stuck.
+
+## Racing
+
+```blood
+let first = race<str>(2) { i => try { if i == 0 { Workers.answer(kid)? } else { Timers.sleep(limit)?; "too late" } } }?
+```
+
+| | Ends with |
+|---|---|
+| `race` | the first one that ends, however it ends |
+| `any` | the first that ends well, or `.None` if none does |
+| `all_good` | everyone's answers, or `.None` as soon as one ends badly |
+| `all` | everyone's answers, good and bad |
+
+The winner is written down, so it stays the same whatever crashes. **The others stop where they are, and don't clean up.** A call that's
+already on its way may still happen, and a child goes on unless you cancel it. If a loser could leave something half done, don't race it.
+
+## Starting later
+
+`start_after(wait, id, key, kind, input)` starts a workflow that begins after `wait`, and `Workers.start_after` does the same in a workflow. It gets in
+line for its key when it's due, so it doesn't hold up the others until then.
 
 ## Isolation
 
@@ -131,12 +171,13 @@ clot.serve({"order": order})
 ```
 
 Such a program is a worker, so give it to a crew: `CrewOptions { command: ["node", "orders.ts"] }`. Both can do
-what Blood workflows can: effects, retries, sleeps, signals, children, values, branches and calls.
+what Blood workflows can: effects, retries, sleeps, signals, children, values, branches, races and calls.
 
 - **Each SDK is one file** without dependencies. [PROTOCOL.md](sdk/PROTOCOL.md) has what it takes to write another.
 - **You always say what a crash should do**, with `retry`. In a `never` step, an error means `Interrupted`, unless you raise `NotDone`.
 - **Nothing checks for hidden side effects** like Blood's compiler does. Use `ctx.now()` and `ctx.random()`, and do the rest in `ctx.run`.
 - **A mistake in the code sets the workflow aside** as `Stuck`. Fix it, then `retry(id)`.
+- **Cancelling throws `Cancelled`**, which is a `Failure`. Races are `ctx.race`, `ctx.any` and `ctx.allGood` (`all_good`).
 - **Input and answers are text.** Anything else you return or send becomes JSON.
 - **Slow work belongs in `ctx.fetch`.** A `ctx.run` step keeps its worker busy, also in a branch, and has to fit in the crew's `limit`.
 - **They're slower than Blood.** One process does about 40,000 one-step workflows a second in Python and 100,000 in Node or Bun, without the engine's part.
@@ -174,10 +215,12 @@ It can be killed at any time. Start it again with the same log, and everything c
 
 | Request | |
 |---|---|
-| `PUT /workflows/ID?kind=KIND&key=KEY` | Start a workflow. The body is its input, as it is. `key` is optional |
+| `PUT /workflows/ID?kind=KIND&key=KEY&after=SECONDS` | Start a workflow. The body is its input, as it is. `key` and `after` are optional |
 | `GET /workflows/ID` | `{"id":…,"status":…}`: `running`, `done` with a `result`, or `failed` or `stuck` with a `reason` |
 | `POST /workflows/ID/signals/NAME` | Send it a signal. The body is what's in it |
 | `POST /workflows/ID/rejections/NAME` | Tell it that a signal won't come. The body says why |
+| `POST /workflows/ID/cancel` | Ask it to stop. It can undo what it did |
+| `POST /workflows/ID/kill` | End it at once |
 | `POST /workflows/ID/retry` | Run a stuck one again |
 | `GET /keys/KEY/NAME` | A value that the workflows of a key keep |
 
@@ -234,6 +277,8 @@ blood test
 blood test 'clot.anything can go wrong' --release --seeds 0:1000
 ```
 
+`'clot.whatever is cancelled pays everything back'` is another one, for cancelling, killing, racing and starting later.
+
 The second is a deterministic simulation. Each seed makes up random workflow programs, then runs them through disk errors, power cuts, restarts and dying workers and couriers, and checks every charge, email, message and sleep. A failing seed fails the same way every time.
 
 `clot/restate_tests.blood` has tests ported from Restate's own suites. [RESTATE_TESTS.md](RESTATE_TESTS.md) lists all of them and what the missing ones wait for.
@@ -270,11 +315,9 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Next, towards what Restate can do
 
-1. Cancelling, killing and restarting workflows
-2. Races between branches
-3. Delayed calls
-4. Forgetting finished workflows, and shrinking the log while running
-5. Code versions
-6. Concurrency limits
-7. Listing and inspecting workflows
-8. Several machines: the [protocol](replica/README.md) is built and tested in simulation. Next are a real network, and connecting it to the engine. See [DISTRIBUTED.md](DISTRIBUTED.md)
+1. Forgetting finished workflows, shrinking the log while running, and starting a finished one over
+2. Code versions
+3. Workers that only have some of the workflows, and serverless ones that the engine calls
+4. Concurrency limits
+5. Listing and inspecting workflows
+6. Several machines: the [protocol](replica/README.md) is built and tested in simulation. Next are a real network, and connecting it to the engine. See [DISTRIBUTED.md](DISTRIBUTED.md)

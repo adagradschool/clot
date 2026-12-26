@@ -15,11 +15,15 @@ enum Step {
     Failed
     /// A crash interrupted it, and the workflow has been told.
     Lost
+    /// The workflow was told here that it's cancelled, instead of waiting.
+    Cancelled
 }
 
 /// Every way the state can change. `who` and `to` are positions in `State.all`.
 enum Record {
-    Start { id: str, key: str, kind: str, input: str }
+    /// With an `at_ns` other than 0, it begins with a `Due` some time later.
+    Start { id: str, key: str, kind: str, input: str, at_ns: i64 }
+    Due { who: u64 }
     /// `bad` means that whatever was waited for won't come, and `payload` says why.
     Signal { to: u64, name: str, payload: str, bad: bool }
     Set { who: u64, lane: u64, step: u64, what: str, answer: str, state: Step }
@@ -32,13 +36,14 @@ enum Record {
     /// Splits a workflow into `count` branches, each with a history of its own.
     Fork { who: u64, lane: u64, step: u64, what: str, count: u64 }
     /// Starts another workflow and notes that it was started, together.
-    Call { who: u64, lane: u64, step: u64, what: str, id: str, key: str, kind: str, input: str }
+    Call { who: u64, lane: u64, step: u64, what: str, id: str, key: str, kind: str, input: str, at_ns: i64 }
     /// Changes a value that belongs to the workflow's key.
     Put { who: u64, lane: u64, step: u64, what: str, name: str, value: str }
     /// A key's value, when the log is rewritten.
     Keep { key: str, name: str, value: str }
     Close { who: u64, status: Status }
     Retry { who: u64 }
+    Cancel { who: u64 }
 }
 
 struct Entry {
@@ -57,6 +62,8 @@ struct Letter { name: str, payload: str, bad: bool }
 
 /// One line of steps. A workflow has one, and one more for every branch it splits into.
 struct Lane {
+    /// Another branch won the race. This one never runs again.
+    lost: bool = false
     history: Vec<Entry> = Vec.new()
     /// The last record this lane depends on.
     last: u64 = 0
@@ -74,6 +81,10 @@ struct Workflow {
     watchers: Vec<u64> = Vec.new()
     inbox: Vec<Letter> = Vec.new()
     wake_ns: i64 = 0
+    /// When it may begin, if that's later. Until then it isn't in its key's line.
+    due_ns: i64 = 0
+    /// Whether it has noticed is in its history.
+    cancelled: bool = false
     queued: bool = false
     /// A worker has it. Whatever would wake it now wakes it when it's back.
     away: bool = false
@@ -106,6 +117,8 @@ struct State {
 
 fn is_running(s: State, who: u64) -> bool { s.all[who].status is .Running }
 
+fn has_ended(s: State, who: u64) -> bool { match s.all[who].status { .Done { .. } | .Failed { .. } => true, .Running | .Stuck { .. } => false } }
+
 fn next_in_line(s: State, k: u64) -> Option<u64> { if s.keys[k].line.get(0) is .Some(w) { .Some(w.to_owned()) } else { .None } }
 
 fn first_in_line(s: State, who: u64) -> bool {
@@ -113,10 +126,13 @@ fn first_in_line(s: State, who: u64) -> bool {
     s.keys[k].line.get(0) is .Some(first) && first == who
 }
 
+/// Whether it's come to its turn. If not, it has surely never run.
+fn has_turn(s: State, who: u64) -> bool { s.all[who].due_ns == 0 && first_in_line(s, who) }
+
 /// Gives a workflow something to do. If it's in the middle of a run, it runs again after.
 fn wake(mut s: State, who: u64) {
     if s.all[who].away { s.all[who].missed = true; return }
-    if s.all[who].queued || !is_running(s, who) || !first_in_line(s, who) { return }
+    if s.all[who].queued || !is_running(s, who) || !has_turn(s, who) { return }
     s.all[who].queued = true
     s.ready.push_back(who)
 }
@@ -126,7 +142,7 @@ fn wake(mut s: State, who: u64) {
 fn wake_after_save(mut s: State, who: u64) {
     let about_to = false
     for lane in s.all[who].lanes { if lane.history.len() > 0 { let e = lane.history[lane.history.len() - 1]; if e.fresh && e.state == .Begun { about_to = true } } }
-    if !about_to || s.all[who].away || s.all[who].queued || !is_running(s, who) || !first_in_line(s, who) { wake(mut s, who); return }
+    if !about_to || s.all[who].away || s.all[who].queued || !is_running(s, who) || !has_turn(s, who) { wake(mut s, who); return }
     s.all[who].queued = true
     s.ready.push_front(who)
 }
@@ -166,13 +182,14 @@ fn put(mut s: State, k: u64, name: str, value: str) {
     s.keys[k].values.push((name.clone(), value.clone()))
 }
 
-fn begin_workflow(mut s: State, id: str, key: str, kind: str, input: str) {
+fn begin_workflow(mut s: State, id: str, key: str, kind: str, input: str, at_ns: i64) {
     let who = s.all.len()
     let _ = s.by_id.insert(id.clone(), who)
     let k: Option<u64> = if key == "" { .None } else { .Some(key_of(mut s, key)) }
     let lanes: Vec<Lane> = Vec.new()
     lanes.push(Lane { last: s.count })
-    s.all.push(Workflow { id: id.clone(), key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes })
+    s.all.push(Workflow { id: id.clone(), key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns })
+    if at_ns != 0 { s.alarms.push(std.Reverse { value: Alarm { at_ns, who } }); return }
     if k is .Some(i) { s.keys[i].line.push_back(who) }
     wake(mut s, who)
 }
@@ -192,6 +209,8 @@ fn end_workflow(mut s: State, who: u64, status: Status) {
     for w in watchers { wake(mut s, w) }
     if s.all[who].key is .Some(k) && first_in_line(s, who) {
         let _ = s.keys[k].line.pop_front()
+        // Those that were cancelled or killed while they waited in line.
+        while next_in_line(s, k) is .Some(next) && has_ended(s, next) { let _ = s.keys[k].line.pop_front() }
         if next_in_line(s, k) is .Some(next) { wake(mut s, next) }
     }
 }
@@ -206,9 +225,18 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Start { id, key, kind, input } => begin_workflow(mut s, id, key, kind, input)
+        .Start { id, key, kind, input, at_ns } => begin_workflow(mut s, id, key, kind, input, at_ns)
+        .Due { who } => {
+            s.all[who].due_ns = 0
+            s.all[who].wake_ns = 0
+            if s.all[who].key is .Some(k) { s.keys[k].line.push_back(who) }
+            wake(mut s, who)
+        }
         .Signal { to, name, payload, bad } => deliver(mut s, to, name, payload, bad)
-        .Set { who, lane, step, what, answer, state } => write_entry(mut s, who, lane, step, what, answer, state)
+        .Set { who, lane, step, what, answer, state } => {
+            write_entry(mut s, who, lane, step, what, answer, state)
+            if what.starts_with(RACE) { drop_losers(mut s, who, lane, step) }
+        }
         .Again { who, lane, step, what, answer, tries } => {
             write_entry(mut s, who, lane, step, what, answer, .Waiting)
             s.all[who].lanes[lane].history[step - 1].tries = tries
@@ -228,9 +256,9 @@ fn apply(mut s: State, r: Record) {
             write_entry(mut s, who, lane, step, what, "${s.all[who].lanes.len()}", .Done)
             for _ in 0..count { s.all[who].lanes.push(Lane { last }) }
         }
-        .Call { who, lane, step, what, id, key, kind, input } => {
+        .Call { who, lane, step, what, id, key, kind, input, at_ns } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
-            begin_workflow(mut s, id, key, kind, input)
+            begin_workflow(mut s, id, key, kind, input, at_ns)
         }
         .Put { who, lane, step, what, name, value } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
@@ -245,6 +273,37 @@ fn apply(mut s: State, r: Record) {
             s.all[who].status = .Running
             wake(mut s, who)
         }
+        .Cancel { who } => {
+            s.all[who].cancelled = true
+            s.all[who].changed = true
+            wake(mut s, who)
+        }
+    }
+}
+
+/// What a decided race is called in the history, right after its split.
+const RACE: str = "first "
+
+/// The branches that lost never run again, so calls of theirs that haven't gone out don't have to.
+fn drop_losers(mut s: State, who: u64, lane: u64, step: u64) {
+    if step < 2 || step > s.all[who].lanes[lane].history.len() { return }
+    let split = s.all[who].lanes[lane].history[step - 2].clone()
+    let count = split_size(split.what) ?? return
+    let first = std.num.parse_u64(split.answer) ?? return
+    let winner = std.num.parse_u64(s.all[who].lanes[lane].history[step - 1].answer) ?? return
+    for i in 0..count { if i != winner { abandon(mut s, who, first + i) } }
+}
+
+fn abandon(mut s: State, who: u64, lane: u64) {
+    if lane >= s.all[who].lanes.len() { return }
+    s.all[who].lanes[lane].lost = true
+    for i in 0..s.all[who].lanes[lane].history.len() {
+        s.all[who].lanes[lane].history[i].out = false
+        if split_size(s.all[who].lanes[lane].history[i].what) is .Some(count) {
+            // Its branches always come after it, so this ends.
+            let first = std.num.parse_u64(s.all[who].lanes[lane].history[i].answer) ?? 0
+            if first > lane { for b in 0..count { abandon(mut s, who, first + b) } }
+        }
     }
 }
 
@@ -257,7 +316,8 @@ fn fits(s: State, r: Record) -> bool {
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && to < s.all.len()
         .Call { who, lane, step, id, .. } => has_place(s, who, lane, step) && !s.by_id.contains(id)
-        .Close { who, .. } | .Retry { who } => who < s.all.len()
+        .Close { who, .. } | .Retry { who } | .Cancel { who } => who < s.all.len()
+        .Due { who } => who < s.all.len() && s.all[who].due_ns != 0
         .Keep { .. } => true
     }
 }
@@ -271,12 +331,16 @@ fn snapshot(s: State) -> Vec<Record> {
     let out: Vec<Record> = Vec.new()
     for w in s.all {
         let key = if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
-        out.push(.Start { id: w.id.clone(), key, kind: w.kind.clone(), input: w.input.clone() })
+        // Those with a key get in line below, because that needn't be the order they were started in.
+        let at_ns = if w.due_ns == 0 && w.key is .Some(_) { 1 } else { w.due_ns }
+        out.push(.Start { id: w.id.clone(), key, kind: w.kind.clone(), input: w.input.clone(), at_ns })
     }
+    for k in s.keys { for i in 0..k.line.len() { if k.line.get(i) is .Some(who) && !has_ended(s, who.to_owned()) { out.push(.Due { who: who.to_owned() }) } } }
     for k in s.keys { for (name, value) in k.values { out.push(.Keep { key: k.name.clone(), name: name.clone(), value: value.clone() }) } }
     for who in 0..s.all.len() {
         write_lanes(s, who, who, mut out)
         for m in s.all[who].inbox { out.push(.Signal { to: who, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
+        if s.all[who].cancelled && !has_ended(s, who) { out.push(.Cancel { who }) }
         if !is_running(s, who) { out.push(.Close { who, status: s.all[who].status.clone() }) }
     }
     out

@@ -1,0 +1,302 @@
+/// Cancelling, killing, racing and starting later, one at a time.
+namespace clot
+
+fn undoing(op: str) -> str needs { DurableShop, Timers, Signals, Workers, Journal } fails { Stop, Interrupted, Failure } {
+    let _ = DurableShop.charge("")?
+    try {
+        match op {
+            "sleep" => { Timers.sleep(hours(100))?; "slept" }
+            "wait" => Signals.wait("go")?
+            "child" => Workers.answer(Workers.start("kid", "desk", "undoing", "wait")?)?
+            "book" => run("book", .Safe, Backoff { first: hours(100), longest: hours(100) }) { Attempt.Again { reason: "full" } }?
+            "side by side" => {
+                let got = all<str>(2) { i => try { if i == 0 { Timers.sleep(hours(100))?; "" } else { Signals.wait("go")? } } }?
+                // They were told, so it knows, and isn't told again.
+                Timers.sleep(hours(1))?
+                "${got[0] is .None} ${got[1] is .None}"
+            }
+            // It's a failure of whoever comes first, so then it's the race's answer.
+            "race" => { let f = race<str>(2) { i => try { Timers.sleep(hours(100 + i.to_i64()))?; "" } }?; Timers.sleep(hours(1))?; "${f.which} ${f.answer is .None}" }
+            _ => "?"
+        }
+    } catch {
+        Failure { reason } => {
+            // It can wait again: it's told only once.
+            Timers.sleep(hours(1))?
+            DurableShop.pack()?
+            fail Failure { reason: "undone: $reason" }
+        }
+        _ => ?
+    }
+}
+
+fn lasts(hours_long: str) -> str needs { Values, Timers, Journal } fails { Stop, Interrupted, Failure } {
+    Values.set("last", Journal.id())?
+    Timers.sleep(hours(std.num.parse_i64(hours_long) ?? 0))?
+    "${Values.get("last")? == .Some(Journal.id())}"
+}
+
+fn contests(how: str) -> str needs { Timers, Signals, Workers, Web, Journal } fails { Stop, Interrupted, Failure } {
+    match how {
+        // The second is quicker. The third has a call to make, but never gets to.
+        "sleeps" => {
+            let f = race<str>(3) { i => try {
+                if i == 2 { Timers.sleep(hours(3))?; let _ = Web.fetch(Request { url: "late" }, .Safe)?; "late" } else { Timers.sleep(hours(2 - i.to_i64()))?; "slept $i" }
+            } }?
+            Timers.sleep(hours(5))?
+            "${f.which} ${f.answer ?? "none"}"
+        }
+        "failure first" => { let f = race<str>(2) { i => try { if i == 0 { Timers.sleep(hours(2))?; "ok" } else { fail Failure { reason: "no" } } } }?; "${f.which} ${f.answer ?? "none"}" }
+        "any" => if any<str>(3, { i => try { if i == 1 { Signals.wait("go")? } else { fail Failure { reason: "no" } } } })? is .Some(f) { "${f.which} ${f.answer ?? "none"}" } else { "none" }
+        "any of nothing good" => if any<str>(2, { i => try { Timers.sleep(hours(i.to_i64()))?; fail Failure { reason: "no" } } })? is .Some(_) { "some" } else { "none" }
+        "all good" => {
+            let got = all_good<str>(2) { i => try { Signals.wait("sig$i")? } }?
+            if got is .Some(all) { "${all[0]} ${all[1]}" } else { "bad" }
+        }
+        // Inside each other.
+        "nested" => {
+            let f = race<str>(2) { i => try {
+                if i == 0 { let g = any<str>(2) { j => try { Timers.sleep(hours(4 - j.to_i64()))?; "in $j" } }? ?? return .None; "${g.which} ${g.answer ?? ""}" } else { Timers.sleep(hours(9))?; "out" }
+            } }?
+            "${f.which} ${f.answer ?? "none"}"
+        }
+        "late child" => {
+            let kid = Workers.start_after(hours(2), "kid", "", "lasts", "0")?
+            let f = race<str>(2) { i => try { if i == 0 { Workers.answer(kid)? } else { Timers.sleep(hours(1))?; "slept" } } }?
+            "${f.which} ${f.answer ?? "none"}"
+        }
+        // There's nothing to wait for after the last attempt, so its own failure is what counts.
+        "last attempt" => { let _ = Signals.wait("go")?; run("book", .Safe, Backoff { attempts: 1 }) { Attempt.Again { reason: "full" } }? }
+        // The first is told that it's cancelled, and carries on. The second wins without knowing.
+        "a loser knows" => {
+            let _ = race<str>(2) { i => try {
+                if i == 1 { Signals.wait("go")? } else { try { Timers.sleep(hours(100))? } catch { Failure { .. } => Timers.sleep(hours(100))?, _ => ? }; "" }
+            } }?
+            Timers.sleep(hours(1))?
+            "never told"
+        }
+        // A call that never comes back, and one that hasn't gone.
+        "calls" => {
+            let f = race<str>(2) { i => try { if i == 0 { let _ = Web.fetch(Request { url: "slow" }, .Never)?; "call" } else { Timers.sleep(hours(1))?; "timeout" } } }?
+            "${f.which} ${f.answer ?? "none"}"
+        }
+        "cancels a child" => {
+            let kid = Workers.start("kid", "", "undoing", "sleep")?
+            Timers.sleep(hours(1))?
+            let first = Workers.cancel(kid)?
+            let how = Workers.result(kid)?
+            "$first ${if how is .Failed { reason } { reason } else { "?" }} ${Workers.cancel(kid)?} ${Workers.cancel("nobody")?}"
+        }
+        _ => "?"
+    }
+}
+
+layer Stoppable: Workflows needs { DurableShop, Timers, Signals, Workers, Values, Web, Journal } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind { "undoing" => undoing(input)?, "lasts" => lasts(input)?, "contests" => contests(input)?, _ => "?" }
+    }
+}
+
+fn failure_of(id: str) -> str needs { Store } fails { LogError } { if status(id)? is .Some(.Failed { reason }) { reason } else { "${status(id)?}" } }
+
+test "a cancelled workflow is told at its next wait, whatever it waits for, and cleans up" {
+    for apart in [false, true] {
+        for op in ["sleep", "wait", "child", "book", "side by side", "race"] {
+            provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1) } {
+                for part in 0..3u64 {
+                    // A new process each time, with a log that was rewritten.
+                    provide { FileLog("/clot.log", Options { compact_over: 0 }) } {
+                        if part == 0 { let _ = start("w", "undoing", op)? }
+                        if part == 1 { assert cancel("w")? && cancel("w")? }
+                        if apart { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { idle_apart()? } }
+                        else { provide { LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { run_until_idle()? } }
+                        if part == 1 {
+                            // It cleans up for an hour. Cancelling again doesn't interrupt that.
+                            assert status("w")? == .Some(Status.Running)
+                            let _ = cancel("w")?
+                            Calendar.pass(HOUR)
+                        }
+                    }
+                }
+                provide { FileLog("/clot.log", Options {}) } {
+                    match op {
+                        "side by side" => assert status("w")? == .Some(Status.Done { result: "true true" })
+                        "race" => assert status("w")? == .Some(Status.Done { result: "0 true" })
+                        _ => { assert failure_of("w")? == "undone: cancelled"; assert World.seen().packed == if op == "child" { 2u64 } else { 1u64 } }
+                    }
+                    if op == "child" { assert failure_of("w/kid")? == "undone: cancelled" }
+                }
+            }
+        }
+    }
+}
+
+test "being told is for those that would wait, and what only a loser was told counts for nothing" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+        let _ = start("w", "contests", "a loser knows")?
+        let _ = start("x", "contests", "last attempt")?
+        run_until_idle()?
+        for id in ["w", "x"] { assert signal(id, "go", "")? && cancel(id)? }
+        run_until_idle()?
+        assert failure_of("w")? == CANCELLED
+        assert failure_of("x")? == "full"
+    }
+}
+
+test "killing ends a workflow and the child it waits for at once, and frees their keys" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+        let _ = start("w", "undoing", "child")?
+        run_until_idle()?
+        let _ = start_with_key("next", "desk", "lasts", "0")?
+        run_until_idle()?
+        assert status("next")? == .Some(Status.Running)
+        assert kill("w")?
+        assert !kill("w")? && !cancel("w")? && !signal("w", "go", "")?
+        run_until_idle()?
+        assert failure_of("w")? == KILLED && failure_of("w/kid")? == KILLED
+        assert status("next")? == .Some(Status.Done { result: "true" })
+        assert World.seen().packed == 0
+    }
+}
+
+/// Its effect ends the workflow it's part of.
+fn kills_itself(when: str) -> str needs { Store, Timers, Journal } fails { Stop, Interrupted, Failure } {
+    if when == "last thing" { let _ = Store.kill_one(Journal.id()); return "done" }
+    let _ = run("kill", .Never, Backoff {}) { Attempt.Did { answer: "${Store.kill_one(Journal.id())}" } }?
+    Timers.sleep(hours(1))?
+    "done"
+}
+layer KillsItself: Workflows needs { Store, Timers, Journal } { fn run(_kind: str, input: str) -> str fails { Stop, Interrupted, Failure } { kills_itself(input)? } }
+
+test "a workflow that's killed in the middle of its run stays that way" {
+    provide { std.sys.MemFs, TestTime } {
+        for _ in 0..2u64 {
+            provide { FileLog("/clot.log", Options {}), DurableTimers, KillsItself } {
+                for id in ["last thing", "not the last"] { let _ = start(id, "", id)? }
+                run_until_idle()?
+                for id in ["last thing", "not the last"] { assert failure_of(id)? == KILLED }
+            }
+        }
+    }
+}
+
+test "a stuck workflow can be killed, and its answer comes too late if a worker has it" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+        // The second does nothing but end.
+        for (id, kind) in [("w", "lasts"), ("v", "?")] {
+            let _ = start(id, kind, "0")?
+            let jobs = Store.take_ready(9)
+            let tray = Store.hand_out(jobs[0].who, NOWHERE, false)
+            let reply = run_job(tray.view_of())
+            assert kill(id)?
+            Store.hand_in(jobs[0].who, reply.view_of())
+            assert failure_of(id)? == KILLED
+        }
+        let _ = start("x", "lasts", "0")?
+        let more = Store.take_ready(9)
+        let _ = Store.hand_out(more[0].who, NOWHERE, false)
+        Store.lost(more[0].who, "crashed", 1)
+        assert status("x")? is .Some(.Stuck { .. })
+        assert !cancel("x")? && kill("x")?
+        assert failure_of("x")? == KILLED
+        // Whoever had it dies after that.
+        Store.lost(more[0].who, "crashed", 1)
+        assert failure_of("x")? == KILLED
+    } }
+}
+
+test "one that starts later gets in line for its key when it's due, also after a restart" {
+    provide { std.sys.MemFs, TestTime, FakeWorld } {
+        provide { FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+            assert start_after(hours(2), "later", "k", "lasts", "1")?
+            assert !start_after(hours(9), "later", "k", "lasts", "1")?
+            assert start_after(hours(3), "never", "k", "lasts", "1")?
+            let _ = start_with_key("now", "k", "lasts", "5")?
+            run_until_idle()?
+            assert next_wake() == .Some(2 * HOUR)
+            Calendar.set(2 * HOUR)
+            run_until_idle()?
+            // Behind `now`, and ahead of this one.
+            let _ = start_with_key("after", "k", "lasts", "1")?
+            run_until_idle()?
+            assert cancel("never")?
+            assert failure_of("never")? == CANCELLED
+        }
+        for t in [5i64, 6, 7] {
+            provide { FileLog("/clot.log", Options { compact_over: 0 }), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+                run_until_idle()?
+                Calendar.set(t * HOUR)
+                run_until_idle()?
+                assert (status("now")? == .Some(Status.Done { result: "true" })) == (t >= 5)
+                assert (status("later")? == .Some(Status.Done { result: "true" })) == (t >= 6)
+                assert (status("after")? == .Some(Status.Done { result: "true" })) == (t >= 7)
+            }
+        }
+    }
+}
+
+test "races" {
+    for apart in [false, true] {
+        for (how, ends) in [
+            ("sleeps", "1 slept 1"), ("failure first", "1 none"), ("any", "1 now"), ("any of nothing good", "none"), ("all good", "a b"), ("nested", "0 1 in 1"), ("calls", "1 timeout"), ("late child", "1 slept"), ("cancels a child", "true undone: cancelled false false"),
+        ] {
+            provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1) } {
+                for hour in 0..14u64 {
+                    provide { FileLog("/clot.log", Options { compact_over: if hour % 2 == 0 { 0 } else { 1048576 } }) } {
+                        if hour == 0 { let _ = start("w", "contests", how)? }
+                        if hour == 2 { let _ = signal("w", "go", "now")? }
+                        if hour == 3 { let _ = signal("w", "sig1", "b")? }
+                        if hour == 4 { let _ = signal("w", "sig0", "a")? }
+                        if apart { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { idle_apart()? } }
+                        else { provide { LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { run_until_idle()? } }
+                        // The loser's call never goes out.
+                        assert how == "calls" || Store.calls_waiting() == 0
+                        if how == "calls" && hour > 0 { assert Store.take_calls(9)?.len() == 0 }
+                        Calendar.pass(HOUR)
+                    }
+                }
+                provide { FileLog("/clot.log", Options {}) } {
+                    if status("w")? != .Some(Status.Done { result: ends.clone() }) { let _ = dbg("$how apart=$apart: ${status("w")?}") }
+                    assert status("w")? == .Some(Status.Done { result: ends.clone() })
+                }
+            }
+        }
+    }
+}
+
+test "a race that's cancelled ends at once, and the workflow isn't told twice" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+        let _ = start("w", "contests", "sleeps")?
+        run_until_idle()?
+        assert cancel("w")?
+        run_until_idle()?
+        // It carried on, and its next sleep isn't cut short.
+        assert status("w")? == .Some(Status.Running)
+        Calendar.pass(5 * HOUR)
+        run_until_idle()?
+        assert status("w")? == .Some(Status.Done { result: "0 none" })
+    }
+}
+
+test "a cancelled workflow still learns how its call went, and it isn't tried again" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", Options {}), DurableWeb, DurableTimers, Caller } {
+        let _ = start("w", "", "")?
+        run_until_idle()?
+        let calls = Store.take_calls(9)?
+        assert cancel("w")?
+        run_until_idle()?
+        assert status("w")? == .Some(Status.Running)
+        Store.call_done(calls[0], write_response(.Got { status: 503, body: "" }))
+        run_until_idle()?
+        assert Store.calls_waiting() == 0
+        assert status("w")? == .Some(Status.Done { result: "unsure cancelled, then told" })
+    }
+}
+
+layer Caller: Workflows needs { Web, Timers } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        let r = Web.fetch(Request { url: "x", backoff: Backoff {} }, .Safe)?
+        let told = try { Timers.sleep(hours(1))?; "slept" } catch { Failure { reason } if reason == CANCELLED => "told", _ => ? }
+        "${if r is .Unsure { reason } { "unsure $reason" } else { "$r" }}, then $told"
+    }
+}

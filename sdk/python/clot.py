@@ -30,11 +30,11 @@ import time as _time
 import traceback as _traceback
 import urllib.parse as _urls
 
-__all__ = ["serve", "connect", "Failure", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
+__all__ = ["serve", "connect", "Failure", "Cancelled", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
 
 FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
-_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED = range(6)
+_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED = range(7)
 _SUSPENDED, _SAVING, _DIVERGED, _ENDED = range(4)
 
 
@@ -44,6 +44,13 @@ class Failure(Exception):
     def __init__(self, reason=""):
         super().__init__(reason)
         self.reason = str(reason)
+
+
+class Cancelled(Failure):
+    """The workflow was asked to stop. It's a `Failure`, so whatever undoes things after one works for this too."""
+
+    def __init__(self, reason="cancelled"):
+        super().__init__(reason)
 
 
 class Interrupted(Exception):
@@ -122,7 +129,7 @@ class _Desk:
         self.lanes, self.inbox, self.values = [_Lane()], [], {}
         self.count = self.saved = self.now = 0
         self.pending, self.asks = bytearray(), bytearray()
-        self.asked, self.stop = 0, None
+        self.asked, self.stop, self.cancelled = 0, None, False
 
     def change(self, tag, lane, step, what, *rest):
         """Applies a record, the way the engine will, and sends it along."""
@@ -173,8 +180,6 @@ class _Desk:
 
     def reply(self, status, text):
         how, detail = self.stop or (_ENDED, 0)
-        if how == _ENDED:
-            self.asks, self.asked = bytearray(), 0
         fresh = [(n, i + 1) for n, l in enumerate(self.lanes) for i, e in enumerate(l.history) if e.fresh and e.state == _BEGUN]
         out = _struct.pack("<BQ", how, detail) + b"\x06" + _struct.pack("<QB", 0, status) + _text(text)
         out += _struct.pack("<I", len(fresh)) + b"".join(_struct.pack("<II", *p) for p in fresh)
@@ -184,7 +189,9 @@ class _Desk:
 class Context:
     """What a workflow uses to do things that last."""
 
-    def __init__(self, desk, lane=0):
+    def __init__(self, desk, lane=0, knows=False):
+        # It has been told that it's cancelled. That follows from its history.
+        self._knows = knows
         self._desk, self._lane, self._step, self._busy = desk, lane, 0, False
         #: The workflow's id.
         self.id = desk.id
@@ -224,7 +231,7 @@ class Context:
         ns = _ns(seconds)
         due = int(self._record(f"sleep {ns}", str(self._desk.now + ns)))
         if self._desk.now < due:
-            self._halt(_SUSPENDED, due)
+            self._rest(due)
 
     def wait(self, name, timeout=None):
         """The next signal called `name`, or `None` after `timeout` seconds. `Failure` if it was rejected."""
@@ -237,7 +244,7 @@ class Context:
             if any(m[0] == name for m in d.inbox):
                 d.change(4, self._lane, self._step, what, name)
             elif d.now < due:
-                self._halt(_SUSPENDED, due)
+                self._rest(due)
             else:
                 self._set(what, "-", _DONE)
         got = self._entry().answer
@@ -253,17 +260,25 @@ class Context:
             self._ask(1, to, _text(name) + _text(payload))
         return self._entry().answer == "sent"
 
-    def start(self, name, kind, input="", key=""):
-        """Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time."""
+    def start(self, name, kind, input="", *, key="", after=0):
+        """Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time.
+        With `after`, it only begins after that many seconds."""
         id = f"{self.id}/{name}"
         if not self._advance(f"call {id} {kind}"):
-            self._ask(2, id, _text(key) + _text(kind) + _text(_as_text(input)))
+            when = _struct.pack("<Q", self._desk.now + _ns(after)) if after > 0 else b""
+            self._ask(5 if when else 2, id, _text(key) + _text(kind) + _text(_as_text(input)) + when)
         return id
+
+    def cancel(self, id):
+        """Cancels another workflow, as `Client.cancel` does. `False` if it isn't running."""
+        if not self._advance(f"cancel {id}"):
+            self._ask(6, id, b"")
+        return self._entry().answer == "sent"
 
     def result(self, id):
         """Waits for a workflow to end."""
         if not self._advance(f"result {id}"):
-            self._ask(3, id, b"")
+            self._ask(7 if self._cancelled() else 3, id, b"")
         got = self._entry().answer
         return Result(not got.startswith("+"), got[1:] if got[:1] in "+-" else "no such workflow")
 
@@ -307,8 +322,14 @@ class Context:
             if e.state == _DONE:
                 return _response(e.answer)
             self._stopped_for_good(e)
-            if e.state == _WAITING:
-                self._until_due(e)
+            if e.state == _WAITING and self._desk.now < _due(e):
+                if not self._cancelled():
+                    self._halt(_SUSPENDED, _due(e))
+                # It isn't tried again. The workflow learns what's known about this one, and that it's cancelled
+                # when it waits for something else.
+                known = b"unsure" if e.answer.split(" ")[1].startswith("+") else b"not sent"
+                self._set(what, b"".join(b"%d:%b" % (len(t), t) for t in (known, b"cancelled")).decode(), _DONE)
+                return _response(self._entry().answer)
         texts = [method, url, str(limit), str(most_bytes), body]
         for name, value in (headers or {}).items():
             texts += [name, value]
@@ -329,26 +350,96 @@ class Context:
 
     def all_settled(self, branches):
         """The same, with the exceptions among the answers."""
-        d, branches = self._desk, list(branches)
-        what = f"split {len(branches)}"
-        if not self._advance(what):
-            d.change(8, self._lane, self._step, what, len(branches))
-        first, worst, out = int(self._entry().answer), None, []
-        self._busy = True
+        branches = list(branches)
+        first, worst, any_knows, out = self._split(len(branches)), None, self._knows, []
         for i, branch in enumerate(branches):
-            try:
-                out.append(branch(Context(d, first + i)))
-            except (Failure, Interrupted) as e:
-                out.append(e)
-            except _Stop:
-                pass
-            worst, d.stop = _worse(worst, d.stop), None
-        self._busy = False
-        if worst:
-            self._halt(*worst)
-        lanes = d.lanes[first:first + len(branches)]
-        d.lanes[self._lane].last = max([d.lanes[self._lane].last] + [l.last for l in lanes])
+            ended, stop, knows = self._branch(first + i, branch)
+            out += ended
+            worst, any_knows = _worse(worst, stop), any_knows or knows
+        self._join(worst, any_knows, first, len(branches))
         return out
+
+    def race(self, branches):
+        """Runs functions side by side until the first one ends, and gives its answer or raises its exception.
+        The others stop where they are, and nothing cleans up after them. A workflow that one of them started or
+        waited for goes on, unless you cancel it."""
+        branches = list(branches)
+        if not branches:
+            raise _Misuse("a race needs someone in it")
+        first = self._contest(f"first of {len(branches)}", lambda o: True, branches)[0]
+        if isinstance(first, Exception):
+            raise first
+        return first
+
+    def any(self, branches):
+        """The same, but until the first one ends well. If none of them does, that's `Failure`."""
+        branches = list(branches)
+        first = self._contest(f"first good of {len(branches)}", lambda o: not isinstance(o, Exception), branches)
+        if not first:
+            raise Failure("none of them ended well")
+        return first[0]
+
+    def all_good(self, branches):
+        """Runs functions side by side until the first one fails, and raises its exception. Then the others stop
+        where they are, as in `race`. Otherwise gives everyone's answers."""
+        branches, out = list(branches), []
+
+        def failed(o):
+            if not isinstance(o, Exception):
+                out.append(o)
+            return isinstance(o, Exception)
+        for bad in self._contest(f"first bad of {len(branches)}", failed, branches):
+            raise bad
+        return out
+
+    def _contest(self, what, wins, branches):
+        """Runs branches until `wins` says so, and gives a list with that one. Empty if they all ended without."""
+        first, worst, any_knows = self._split(len(branches)), None, self._knows
+        # Once it's decided, only the winner runs again, to get at its answer.
+        winner, history = None, self._desk.lanes[self._lane].history
+        if self._step < len(history):
+            # If they all ended and none of them won, that isn't written down. Running them again shows it.
+            if history[self._step].what == what:
+                winner = int(history[self._step].answer)
+            elif history[self._step].what.startswith("first "):
+                self._halt(_DIVERGED, self._step + 1)
+        for i, branch in enumerate(branches):
+            if winner not in (None, i):
+                continue
+            ended, stop, knows = self._branch(first + i, branch)
+            worst, any_knows = _worse(worst, stop), any_knows or knows
+            if not ended or not wins(ended[0]):
+                continue
+            self._record(what, str(i))
+            self._join(None, knows, first + i, 1)
+            return ended
+        self._join(worst, any_knows, first, len(branches))
+        return []
+
+    def _split(self, count):
+        """Gives the number of the first branch's lane."""
+        what = f"split {count}"
+        if not self._advance(what):
+            self._desk.change(8, self._lane, self._step, what, count)
+        return int(self._entry().answer)
+
+    def _branch(self, lane, branch):
+        own, ended, self._busy = Context(self._desk, lane, self._knows), [], True
+        try:
+            ended = [branch(own)]
+        except (Failure, Interrupted) as e:
+            ended = [e]
+        except _Stop:
+            pass
+        self._busy, stop, self._desk.stop = False, self._desk.stop, None
+        return [] if stop else ended, stop, own._knows
+
+    def _join(self, stop, knows, first, count):
+        """What comes next depends on everything that these lanes did."""
+        if stop:
+            self._halt(*stop)
+        self._knows, lanes = knows, self._desk.lanes
+        lanes[self._lane].last = max([lanes[self._lane].last] + [l.last for l in lanes[first:first + count]])
 
     # ---- Inside
 
@@ -362,6 +453,21 @@ class Context:
         self._desk.stop = (how, detail)
         raise _Stop()
 
+    def _cancelled(self):
+        return self._desk.cancelled and not self._knows
+
+    def _give_in(self, what):
+        """Tells the workflow that it's cancelled, instead of waiting. Only once, so it can wait while it cleans up."""
+        self._set(what, "cancelled", _CANCELLED)
+        self._knows = True
+        raise Cancelled()
+
+    def _rest(self, until):
+        """Has nothing to do before then."""
+        if self._cancelled():
+            self._give_in(self._entry().what)
+        self._halt(_SUSPENDED, until)
+
     def _advance(self, what):
         """Moves to the next step. `True` if it has been here before."""
         if self._desk.stop:
@@ -374,6 +480,9 @@ class Context:
             return False
         if history[self._step - 1].what != what:
             self._halt(_DIVERGED, self._step)
+        if history[self._step - 1].state == _CANCELLED:
+            self._knows = True
+            raise Cancelled()
         return True
 
     def _set(self, what, answer, state):
@@ -398,9 +507,8 @@ class Context:
         self._entry().fresh = True
 
     def _until_due(self, e):
-        due = int(e.answer.split(" ")[0])
-        if self._desk.now < due:
-            self._halt(_SUSPENDED, due)
+        if self._desk.now < _due(e):
+            self._rest(_due(e))
 
     def _stopped_for_good(self, e):
         if e.state == _LOST:
@@ -435,6 +543,8 @@ class Context:
         tries = 1 + (history[self._step - 1].tries if self._step <= len(history) else 0)
         if tries >= backoff.attempts:
             self._give_up(what, why)
+        if self._cancelled():
+            self._give_in(what)
         wait = backoff._after(tries, f"{self.id}#{self._lane}.{self._step}")
         due = FOREVER if wait > FOREVER - d.now else d.now + wait
         # Or a mistake in the code would be tried for ever, and nobody would know.
@@ -454,6 +564,11 @@ def _never(retry):
     if retry not in ("safe", "never"):
         raise ValueError('retry has to be "safe" or "never"')
     return retry == "never"
+
+
+def _due(entry):
+    """When a step that failed is due again."""
+    return int(entry.answer.split(" ")[0])
 
 
 def _ns(seconds):
@@ -547,6 +662,9 @@ def _unpack(r):
             r.text()
             name = r.text()
             d.values[name] = r.text()
+        elif tag == 16:
+            r.take("Q")
+            d.cancelled = True
         else:
             _, lane, step = r.take("QII")
             what = r.text()
@@ -817,10 +935,12 @@ class Client:
         self._at, self._patience, self._mine = at, patience, _threading.local()
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-    def start(self, id, kind, input="", *, key=""):
+    def start(self, id, kind, input="", *, key="", after=0):
         """Starts a workflow. `False` if it was there already, so it's safe to repeat. If there's a different
-        one with this id, that's `Refused`. One with a `key` waits until those before it with that key ended."""
-        return self._call("PUT", ["workflows", id], {"kind": kind, **({"key": key} if key else {})}, _as_text(input))[0] == 201
+        one with this id, that's `Refused`. One with a `key` waits until those before it with that key ended.
+        With `after`, it only begins after that many seconds, rounded up."""
+        query = {"kind": kind, **({"key": key} if key else {}), **({"after": str(-int(-after // 1))} if after > 0 else {})}
+        return self._call("PUT", ["workflows", id], query, _as_text(input))[0] == 201
 
     def status(self, id):
         """`{"id": ..., "status": "running"}`, or `done` with a `result`, or `failed` or `stuck` with a `reason`.
@@ -854,6 +974,15 @@ class Client:
         """Tells a workflow that a signal won't come. Its `wait` raises `Failure`."""
         return self._call("POST", ["workflows", id, "rejections", name], {}, reason, 404, 409)[0] == 202
 
+    def cancel(self, id):
+        """Asks a workflow to stop. The next time it would have to wait, that raises `Cancelled` instead, so it can
+        undo what it did. It's told once, so it can still wait while it cleans up. One that hasn't begun never does."""
+        self._call("POST", ["workflows", id, "cancel"], {}, "")
+
+    def kill(self, id):
+        """Ends a workflow at once, stuck or not, without telling it. Nothing gets undone."""
+        self._call("POST", ["workflows", id, "kill"], {}, "")
+
     def retry(self, id):
         """Runs a stuck workflow again."""
         self._call("POST", ["workflows", id, "retry"], {}, "")
@@ -882,7 +1011,7 @@ class Client:
             except (OSError, _http.HTTPException) as e:
                 c.close()
                 self._mine.connection = None
-                if sent and method == "POST" and path[-1] != "retry":
+                if sent and method == "POST" and len(path) == 4:
                     raise Unsure(str(e)) from e
                 if _time.monotonic() >= end:
                     raise

@@ -30,6 +30,9 @@ pub enum Retry {
 /// `until_ns` for a wait that only a signal can end.
 pub const FOREVER: i64 = std.i64.MAX
 
+/// The reason of the `Failure` that a cancelled workflow gets.
+pub const CANCELLED: str = "cancelled"
+
 /// The time as the engine sees it, in nanoseconds since 1970.
 pub shareable service Now { fn ns() -> i64 }
 pub layer WallClock: Now needs { std.sys.Clock } { fn ns() -> i64 { std.sys.Clock.wall().ns } }
@@ -53,8 +56,10 @@ pub service Journal {
     fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure }
     /// Signals another workflow, exactly once. `false` if it isn't running.
     fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure }
-    /// Starts another workflow, exactly once. `key` is `""` for none.
-    fn call(id: str, key: str, kind: str, input: str) fails { Stop, Failure }
+    /// Starts another workflow, exactly once. `key` is `""` for none. `at_ns` is 0 for now.
+    fn call(id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure }
+    /// Cancels another workflow. `false` if it isn't running.
+    fn cancel(id: str) -> bool fails { Stop, Failure }
     /// Waits until the workflow `id` ends.
     fn result(id: str) -> Status fails { Stop, Failure }
     /// Reads a value that belongs to this workflow's key.
@@ -63,7 +68,12 @@ pub service Journal {
     /// Splits this workflow into `count` branches. `all` does this for you.
     fn split(count: u64) fails { Stop, Failure }
     fn enter_branch(i: u64)
-    fn leave_branch()
+    /// Whether it ended. If not, it has to run again later.
+    fn leave_branch() -> bool
+    /// The branch that won the last split, if that's been decided. `race` does this for you.
+    fn winner(what: str) -> Option<u64> fails { Stop, Failure }
+    /// The branch that was left last has won. The others never run again.
+    fn won(what: str, i: u64) fails { Stop, Failure }
     /// Ends the run if any branch still has something to wait for.
     fn join() fails { Stop, Failure }
     /// The id of the workflow that's running.
@@ -79,15 +89,47 @@ struct Run {
     step: u64 = 0
     stop: Option<Stop> = .None
     splits: Vec<Split> = Vec.new()
+    /// It has noticed that it's cancelled. That follows from the history.
+    knows: bool = false
+    /// It was killed in the middle of this run.
+    killed: bool = false
 }
 
 /// Where a workflow split, and what its branches have come to so far.
-struct Split { lane: u64, step: u64, first: u64, count: u64, stop: Option<Stop> = .None }
+struct Split { lane: u64, step: u64, first: u64, count: u64, stop: Option<Stop> = .None
+    /// Who noticed that it's cancelled: it did before the split, the branch that was left last, or any.
+    knew: bool, last_knows: bool, any_knows: bool }
 
 /// Ends this run, and every later effect in it, so a workflow can't carry on past a `Stop`.
 fn halt<T>(mut l: Log, s: Stop) -> T fails { Stop } {
     l.run.stop = .Some(s)
     fail s
+}
+
+/// Why nothing more may happen in this run, if so.
+fn stopped(l: Log) -> Option<Stop> { if l.run.killed { .Some(.Saving) } else { l.run.stop } }
+
+/// Whether it's been cancelled and hasn't noticed yet. It does when it would have to wait.
+fn is_cancelled(l: Log) -> bool { !l.run.knows && l.state.all[l.run.who].cancelled }
+
+/// Tells the workflow, instead of waiting. It's told once, so it can still wait for
+/// whatever it does to clean up. Branches are each told, because each may have something to undo.
+fn give_in<T>(mut l: Log, what: str) -> T fails { Failure } {
+    set(mut l, what, CANCELLED, .Cancelled)
+    l.run.knows = true
+    fail Failure { reason: CANCELLED }
+}
+
+/// Has nothing to do before `until_ns`.
+fn rest_until<T>(mut l: Log, what: str, until_ns: i64) -> T fails { Stop, Failure } {
+    if is_cancelled(l) { give_in<T>(mut l, what)? } else { halt<T>(mut l, .Suspended { until_ns })? }
+}
+
+/// Ends the run until then. The current step already says when that is.
+fn suspend(mut l: Log, until_ns: i64) fails { Stop, Failure } {
+    if stopped(l) is .Some(s) { fail s }
+    let what = l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].what.clone()
+    rest_until<()>(mut l, what, until_ns)?
 }
 
 fn step_key(l: Log) -> str {
@@ -97,12 +139,16 @@ fn step_key(l: Log) -> str {
 
 /// Moves to the next step. `true` if it has been here before.
 fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
-    if l.run.stop is .Some(s) { fail s }
+    if stopped(l) is .Some(s) { fail s }
     l.run.step += 1
     let who = l.run.who
     let lane = l.run.lane
     if l.run.step > l.state.all[who].lanes[lane].history.len() { return false }
     if l.state.all[who].lanes[lane].history[l.run.step - 1].what != what { halt<()>(mut l, .Diverged { step: l.run.step })? }
+    if state(l) == .Cancelled {
+        l.run.knows = true
+        fail Failure { reason: CANCELLED }
+    }
     true
 }
 
@@ -130,10 +176,10 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
     match state(l) {
         .Done => .Some(answer(l))
         .Lost => fail Interrupted { step: l.run.step }
-        .Failed => fail Failure { reason: answer(l) }
+        .Failed | .Cancelled => fail Failure { reason: answer(l) }
         .Waiting => {
             let due = due_again(answer(l))
-            if now < due { halt<()>(mut l, .Suspended { until_ns: due })? }
+            if now < due { rest_until<()>(mut l, what, due)? }
             if retry == .Never { set_fresh(mut l, what) }
             settle(mut l)?
             .None
@@ -159,7 +205,7 @@ fn set_fresh(mut l: Log, what: str) {
 }
 
 fn finish(mut l: Log, what: str, answer: str) fails { Stop, Failure } {
-    if l.run.stop is .Some(s) { fail s }
+    if stopped(l) is .Some(s) { fail s }
     set(mut l, what, answer, .Done)
 }
 
@@ -181,7 +227,7 @@ fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails {
         if find_letter(l.state, who, name) is .Some(_) {
             commit(mut l, .Take { who, lane: l.run.lane, step: l.run.step, what, name: name.clone() })
         } else if now < due {
-            halt<()>(mut l, .Suspended { until_ns: due })?
+            rest_until<()>(mut l, what, due)?
         } else {
             set(mut l, what, "-", .Done)
         }
@@ -209,15 +255,37 @@ fn running(s: State, id: str) -> Option<u64> {
     if is_running(s, who) { .Some(who) } else { .None }
 }
 
-fn call(mut l: Log, id: str, key: str, kind: str, input: str) fails { Stop, Failure } {
+fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { return }
     if l.state.by_id.contains(id) { set(mut l, what, "", .Done) } else {
         commit(mut l, .Call {
             who: l.run.who, lane: l.run.lane, step: l.run.step, what
-            id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone()
+            id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns
         })
     }
+}
+
+fn cancel_step(mut l: Log, id: str) -> bool fails { Stop, Failure } {
+    let what = "cancel $id"
+    if !advance(mut l, what)? {
+        if running(l.state, id) is .Some(target) {
+            set(mut l, what, "sent", .Done)
+            cancel_one(mut l, target)
+        } else { set(mut l, what, "gone", .Done) }
+    }
+    answer(l) == "sent"
+}
+
+/// Its own child has no one to work for any more. Another one's has.
+fn cancel_child(mut l: Log, who: u64, other: u64) {
+    if l.state.all[other].id.starts_with("${l.state.all[who].id}/") && is_running(l.state, other) { cancel_one(mut l, other) }
+}
+
+/// One that has surely never run just ends. Any other is told.
+fn cancel_one(mut l: Log, who: u64) {
+    if has_turn(l.state, who) { if !l.state.all[who].cancelled { commit(mut l, .Cancel { who }) } }
+    else { close(mut l, who, .Failed { reason: CANCELLED }) }
 }
 
 /// The answer starts with how it ended: `+` for done, `-` for failed, `?` for no such workflow.
@@ -231,6 +299,10 @@ fn result(mut l: Log, id: str) -> Status fails { Stop, Failure } {
                 .Running | .Stuck { .. } => {
                     // Not written down: a run after a restart comes back here and watches again.
                     let who = l.run.who
+                    if is_cancelled(l) {
+                        cancel_child(mut l, who, other)
+                        give_in<()>(mut l, what)?
+                    }
                     if !l.state.all[other].watchers.contains(who) { l.state.all[other].watchers.push(who) }
                     halt<()>(mut l, .Suspended { until_ns: FOREVER })?
                 }
@@ -271,21 +343,47 @@ fn split(mut l: Log, count: u64) fails { Stop, Failure } {
     let what = "$SPLIT$count"
     if !advance(mut l, what)? { commit(mut l, .Fork { who: l.run.who, lane: l.run.lane, step: l.run.step, what, count }) }
     let first = std.num.parse_u64(answer(l)) ?? 0
-    l.run.splits.push(Split { lane: l.run.lane, step: l.run.step, first, count })
+    l.run.splits.push(Split { lane: l.run.lane, step: l.run.step, first, count, knew: l.run.knows, last_knows: false, any_knows: l.run.knows })
 }
 
 fn enter_branch(mut l: Log, i: u64) {
     let top = l.run.splits.len() - 1
     l.run.lane = l.run.splits[top].first + i
     l.run.step = 0
+    l.run.knows = l.run.splits[top].knew
 }
 
-fn leave_branch(mut l: Log) {
+fn leave_branch(mut l: Log) -> bool {
     let top = l.run.splits.len() - 1
-    l.run.splits[top].stop = worse(l.run.splits[top].stop, l.run.stop)
+    let ended = stopped(l) is .None
+    l.run.splits[top].stop = worse(l.run.splits[top].stop, stopped(l))
+    l.run.splits[top].last_knows = l.run.knows
+    if l.run.knows { l.run.splits[top].any_knows = true }
+    l.run.knows = l.run.splits[top].knew
     l.run.stop = .None
     l.run.lane = l.run.splits[top].lane
     l.run.step = l.run.splits[top].step
+    ended
+}
+
+fn winner(mut l: Log, what: str) -> Option<u64> fails { Stop, Failure } {
+    if stopped(l) is .Some(s) { fail s }
+    let who = l.run.who
+    let lane = l.run.lane
+    if l.run.step >= l.state.all[who].lanes[lane].history.len() { return .None }
+    let e = l.state.all[who].lanes[lane].history[l.run.step].clone()
+    let count = l.run.splits[l.run.splits.len() - 1].count
+    let which: Option<u64> = try std.num.parse_u64(e.answer)
+    if e.what == what && which is .Some(i) && i < count { return .Some(i) }
+    // They all ended and none of them won, which isn't written down. Running them again shows it.
+    if !e.what.starts_with(RACE) { return .None }
+    halt<Option<u64>>(mut l, .Diverged { step: l.run.step + 1 })?
+}
+
+fn won(mut l: Log, what: str, i: u64) fails { Stop, Failure } {
+    if !advance(mut l, what)? { set(mut l, what, "$i", .Done) }
+    // What comes next depends on what the winner did, but that's in the log before this.
+    if (try l.run.splits.pop()) is .Ok(s) { l.run.knows = s.last_knows }
 }
 
 /// Which of two stops the whole workflow should end its run with. If one branch can carry on
@@ -303,6 +401,7 @@ fn worse(a: Option<Stop>, b: Option<Stop>) -> Option<Stop> {
 fn join(mut l: Log) fails { Stop, Failure } {
     let s = l.run.splits.pop() ?? return
     if s.stop is .Some(why) { halt<()>(mut l, why)? }
+    l.run.knows = s.any_knows
     // What comes next depends on everything the branches did.
     let who = l.run.who
     for lane in s.first..s.first + s.count {

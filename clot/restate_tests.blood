@@ -86,7 +86,7 @@ fn works_after(least: u64) -> str needs { Moody, Journal } fails { Stop, Interru
     run("works", .Safe, Backoff {}) { let n = Moody.next(); if n < least { Attempt.Again { reason: "" } } else { Attempt.Did { answer: "$n" } } }?
 }
 
-layer Ported: Workflows needs { Moody, Timers, Signals, Workers, Values, Journal } {
+layer Ported: Workflows needs { Moody, Timers, Signals, Workers, Values, Journal, Now } {
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
         match kind {
             "add" => add_to_counter(input)?
@@ -112,6 +112,25 @@ layer Ported: Workflows needs { Moody, Timers, Signals, Workers, Values, Journal
             "failing run" => never_works(as_number(input))?
             "failing run, for good" => gives_up(input)?
             "run that works in the end" => works_after(as_number(input))?
+            "combine" => combine(input)?
+            // `CancelTest`: a runner that calls a singleton, which calls something that blocks.
+            "cancel test" => try { Workers.answer(Workers.start("blocker", "singleton", "block", input)?)? } catch { Failure { reason } if reason == CANCELLED => { Values.set("state", "cancelled")?; "" }, _ => ? }
+            "block" => {
+                match input {
+                    "CALL" => { let _ = Workers.answer(Workers.start("inner", "singleton 2", "block", "AWAKEABLE")?)? }
+                    "SLEEP" => Timers.sleep(std.time.seconds(1024 * 86400))?
+                    _ => { let _ = Signals.wait("never")? }
+                }
+                ""
+            }
+            "cancels" => "${Workers.cancel(input)?}"
+            "ten delayed adds" => {
+                for i in 0..10u64 { let _ = Workers.start_after(std.time.seconds(5), "$i", input, "add slowly", "1")? }
+                ""
+            }
+            // If the wait began only in line, ten of these would take 50 s.
+            "fuzz" => fuzz(input)?
+            "add slowly" => add_to_counter(input)?
             _ => ""
         }
     }
@@ -342,5 +361,216 @@ test "Signals.reject, and AwakeableIngressEndpointTest.completeWithFailure" {
         assert reject("s", "sig", "my bad")?
         finish_all()?
         assert status("s")? == .Some(.Failed { reason: "my bad" })
+    }
+}
+
+test "Combinators: first completed, first succeeded or all failed, all succeeded or first failed" {
+    // What arrives, in order: `!` in front if it's rejected.
+    for (kind, arrives, ends) in [
+        ("first signal", "sig1 b", Status.Done { result: "b" }),
+        ("first good signal", "sig0 !no|sig2 c", Status.Done { result: "sig2: c" }),
+        ("first good signal", "sig0 !no|sig1 !no|sig2 !no", Status.Failed { reason: "all failed" }),
+        ("first failed signal", "sig2 c|sig0 a|sig1 b", Status.Done { result: "a,b,c" }),
+        ("first failed signal", "sig2 c|sig1 !no", Status.Failed { reason: "one failed" }),
+        ("awakeable or sleep", "", Status.Done { result: "sleep" }),
+        ("awakeable or sleep", "awk1 now", Status.Done { result: "now" }),
+        ("run or signal", "", Status.Done { result: "1" }),
+        ("failed run, then signal", "sig3 !no|sig1 awk1-result", Status.Done { result: "awk1-result" }),
+        ("run and signal", "sig yes", Status.Done { result: "1,yes" }),
+        ("run, signal and failed run", "sig yes", Status.Done { result: "|1|yes|err:boom" }),
+    ] {
+        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            let _ = start("c", "combine", kind)?
+            run_until_idle()?
+            for one in arrives.split("|") {
+                let part = one.split(" ")
+                if part.len() < 2 { continue }
+                assert status("c")? == .Some(Status.Running)
+                assert if part[1].starts_with("!") { reject("c", part[0], part[1])? } else { signal("c", part[0], part[1])? }
+                run_until_idle()?
+            }
+            finish_all()?
+            assert status("c")? == .Some(ends.clone())
+        }
+    }
+}
+
+test "Cancellation: from outside and from another workflow, and the singleton is unlocked" {
+    for how in ["CALL", "SLEEP", "AWAKEABLE"] {
+        for inside in [false, true] {
+            provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+                let _ = start_with_key("runner", "test", "cancel test", how)?
+                run_until_idle()?
+                if inside { let _ = start("canceller", "cancels", "runner")? } else { assert cancel("runner")? }
+                run_until_idle()?
+                assert status("runner")? == .Some(Status.Done { result: "" }) && Store.value("test", "state") == .Some("cancelled")
+                if inside { assert result_of("canceller")? == "true" }
+                for key in ["singleton", "singleton 2"] { let _ = start_with_key("check $key", key, "echo", "unlocked")? }
+                run_until_idle()?
+                assert result_of("check singleton")? == "UNLOCKED" && result_of("check singleton 2")? == "UNLOCKED"
+                assert next_wake() is .None
+            }
+        }
+    }
+}
+
+test "KillInvocation: the whole call tree ends, and the singleton is unlocked" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start_with_key("runner", "test", "cancel test", "CALL")?
+        run_until_idle()?
+        assert kill("runner")?
+        for id in ["runner", "runner/blocker", "runner/blocker/inner"] { assert status(id)? == .Some(.Failed { reason: KILLED }) }
+        for key in ["singleton", "singleton 2"] { let _ = start_with_key("check $key", key, "echo", "unlocked")? }
+        run_until_idle()?
+        assert result_of("check singleton")? == "UNLOCKED" && result_of("check singleton 2")? == "UNLOCKED"
+    }
+}
+
+test "ServiceToServiceCommunication.oneWayCallWithDelay: ten to one key, all delayed at once" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start("p", "ten delayed adds", "delayed")?
+        run_until_idle()?
+        Calendar.set(4999999999)
+        run_until_idle()?
+        assert Store.value("delayed", "counter") is .None
+        Calendar.set(5000000000)
+        run_until_idle()?
+        assert Store.value("delayed", "counter") == .Some("10")
+    }
+}
+
+// `SignalsFuzz`: steps are separated by `;`, and what a step waits for by `|`.
+
+fn settled_of(i: u64) -> str needs { Moody, Timers, Signals, Journal } fails { Stop, Interrupted, Failure } {
+    try { match i { 0 => works_after(0)?, 1 => Signals.wait("sig")?, _ => gives_up("boom")? } } catch { Failure { reason } => "err:$reason", _ => ? }
+}
+
+fn combine(kind: str) -> str needs { Moody, Timers, Signals, Journal } fails { Stop, Interrupted, Failure } {
+    match kind {
+        "first good signal" => if any<str>(3, { i => try { Signals.wait("sig$i")? } })? is .Some(f) { "sig${f.which}: ${f.answer ?? ""}" } else { fail Failure { reason: "all failed" } }
+        "first failed signal" => if all_good<str>(3, { i => try { Signals.wait("sig$i")? } })? is .Some(got) { "${got[0]},${got[1]},${got[2]}" } else { fail Failure { reason: "one failed" } }
+        "first signal" => race<str>(3) { i => try { Signals.wait("sig$i")? } }?.answer ?? "failed"
+        "awakeable or sleep" => race<str>(2) { i => try { if i == 0 { Signals.wait("awk1")? } else { Timers.sleep(std.time.millis(100))?; "sleep" } } }?.answer ?? "failed"
+        "run or signal" => race<str>(2) { i => try { if i == 0 { works_after(0)? } else { Signals.wait("sig")? } } }?.answer ?? "failed"
+        "failed run, then signal" => {
+            let first = any<str>(4) { i => try { if i % 2 == 0 { gives_up("run$i")? } else { Signals.wait("sig$i")? } } }?
+            if first is .Some(f) { f.answer ?? "" } else { "none" }
+        }
+        "run and signal" => if all_good<str>(2, { i => try { if i == 0 { works_after(0)? } else { Signals.wait("sig")? } } })? is .Some(got) { "${got[0]},${got[1]}" } else { "one failed" }
+        "run, signal and failed run" => {
+            all_settled()?
+        }
+        _ => ""
+    }
+}
+
+fn all_settled() -> str needs { Moody, Timers, Signals, Journal } fails { Stop, Interrupted, Failure } {
+    let got = all<str>(3) { i => try { settled_of(i)? } }?
+    let line = ""
+    for one in got { line = "$line|${one ?? ""}" }
+    line
+}
+
+fn wait_for_one(what: str) -> str needs { Timers, Signals, Journal, Now } fails { Stop, Interrupted, Failure } {
+    let w = what.split(" ")
+    match w[0] {
+        "signal" => Signals.wait(w[1])?
+        "sleep" => { Timers.sleep(std.time.millis(std.num.parse_i64(w[1]) ?? 0))?; "sleep" }
+        "bad" => fail Failure { reason: w[1].clone() }
+        _ => run("run ${w[1]}", .Safe, Backoff {}) { Attempt.Did { answer: w[1].clone() } }?
+    }
+}
+
+fn fuzz(program: str) -> str needs { Timers, Signals, Journal, Now } fails { Stop, Interrupted, Failure } {
+    let out: Vec<str> = Vec.new()
+    for step in program.split(";") {
+        let whole = step.split("=")
+        let on = whole[1].split("|")
+        let n = on.len()
+        let said: str = match whole[0] {
+            "one" => try { wait_for_one(on[0])? } catch { Failure { reason } => "err:$reason", _ => ? }
+            "first" => race<str>(n) { i => try { wait_for_one(on[i])? } }?.answer ?? "err"
+            "any" => if any<str>(n, { i => try { wait_for_one(on[i])? } })? is .Some(f) { f.answer ?? "" } else { "none" }
+            _ => {
+                let line = ""
+                for got in all<str>(n, { i => try { wait_for_one(on[i])? } })? { line = "$line,${got ?? "err"}" }
+                line
+            }
+        }
+        out.push(said)
+    }
+    let line = ""
+    for one in out { line = "$line;$one" }
+    line
+}
+
+/// Something that ends, what it should end with (`!` if it fails), and the signal that takes.
+struct Leaf { what: str, ends: str, signal: str }
+
+fn random_leaf(n: u64, may_fail: bool) -> Leaf needs { Dice } {
+    let bad = may_fail && Dice.roll(4) == 0
+    let ends = if bad { "!v$n" } else { "v$n" }
+    match Dice.roll(4) {
+        0 => Leaf { what: "sleep ${10 + Dice.roll(200)}", ends: "sleep", signal: "" }
+        1 => Leaf { what: if bad { "bad v$n" } else { "run v$n" }, ends, signal: "" }
+        // The same few names again and again: the first wait has to get the first one that's sent.
+        _ => { let name = "s${Dice.roll(3)}"; Leaf { what: "signal $name", ends, signal: name } }
+    }
+}
+
+test "SignalsFuzz: random waits and deliveries give what the model says" (seed: u64) {
+    provide { std.sys.MemFs, TestTime, Seeded(seed), Counting } {
+        let program = ""
+        let expected = ""
+        // For each name what's sent, in order.
+        let queues: Vec<Vec<str>> = [Vec<str>.new(), Vec<str>.new(), Vec<str>.new()].to_vec()
+        let n = 0u64
+        for _ in 0..1 + Dice.roll(8) {
+            let kind = ["one", "first", "any", "all"][Dice.roll(4)]
+            let count = if kind == "one" { 1 } else { 1 + Dice.roll(4) }
+            let winner = Dice.roll(count)
+            let step = ""
+            let ends = ""
+            for i in 0..count {
+                n += 1
+                let leaf = if kind == "one" || kind == "all" || i == winner { random_leaf(n, kind == "one" || kind == "all" || kind == "first") }
+                    else if kind == "any" && Dice.roll(2) == 0 { Leaf { what: "bad v$n", ends: "", signal: "" } }
+                    else { Leaf { what: "signal never$n", ends: "", signal: "" } }
+                step = if i == 0 { leaf.what.clone() } else { "$step|${leaf.what}" }
+                if leaf.signal != "" { queues[std.num.parse_u64(leaf.signal[1..2]) ?? 0].push(leaf.ends.clone()) }
+                let failed = leaf.ends.starts_with("!")
+                if kind == "one" { ends = if failed { "err:${leaf.ends[1..leaf.ends.len()]}" } else { leaf.ends.clone() } }
+                else if kind == "all" { ends = "$ends,${if failed { "err" } else { leaf.ends.clone() }}" }
+                else if i == winner { ends = if failed { "err" } else { leaf.ends.clone() } }
+            }
+            program = if program == "" { "$kind=$step" } else { "$program;$kind=$step" }
+            expected = "$expected;$ends"
+        }
+        let sent: Vec<u64> = [0u64, 0, 0].to_vec()
+        let life = 0u64
+        let over = false
+        while !over {
+            life += 1
+            // The process ends every now and then, and sometimes the log was rewritten.
+            provide { FileLog(LOG, Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 } }), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+                if life == 1 { let _ = start("f", "fuzz", program)? }
+                for _ in 0..1 + Dice.roll(6) {
+                    let q = Dice.roll(3)
+                    match Dice.roll(3) {
+                        0 => run_until_idle()?
+                        1 => { run_until_idle()?; Calendar.pass(Dice.roll(150).to_i64() * 1000000) }
+                        _ => if sent[q] < queues[q].len() {
+                            let what = queues[q][sent[q]].clone()
+                            sent[q] += 1
+                            assert if what.starts_with("!") { reject("f", "s$q", what[1..what.len()])? } else { signal("f", "s$q", what)? }
+                        }
+                    }
+                }
+                over = status("f")? != .Some(Status.Running)
+                if over && status("f")? != .Some(Status.Done { result: expected.clone() }) { let _ = dbg("seed $seed: $program should give $expected, not ${status("f")?}") }
+                assert !over || status("f")? == .Some(Status.Done { result: expected.clone() })
+                assert life < 2000
+            }
+        }
     }
 }

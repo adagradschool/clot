@@ -51,6 +51,13 @@ fn side_by_side(url: str, branches: Vec<str>) -> str needs { clot.Journal, clot.
     "[${list(out, "|")}]"
 }
 
+/// Its last step may be `fail`, or it was cancelled.
+fn may_fail(url: str, program: str) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    let out = steps(url, program, ",")?
+    if out.contains("cancelled") { fail clot.Failure { reason: out } }
+    out
+}
+
 fn step(url: str, op: str) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let w = op.split(" ")
     match w[0] {
@@ -59,12 +66,14 @@ fn step(url: str, op: str) -> str needs { clot.Journal, clot.Timers, clot.Signal
         "fails" => try { fails(op, .Safe, w[1])? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
         "again" => try { fails(op, .Never, w[1])? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
         "giveup" => try { gives_up(op)? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
-        "sleep" => { clot.Timers.sleep(ms(w[1]))?; "slept" }
+        "sleep" => try { clot.Timers.sleep(ms(w[1]))?; "slept" } catch { clot.Failure { reason } => "failed $reason", _ => ? }
         "wait" => try { if clot.Signals.wait_for(w[1], ms(w[2]))? is .Some(got) { "got $got" } else { "nothing" } } catch { clot.Failure { reason } => "rejected $reason", _ => ? }
         "send" => if clot.Signals.send(w[1], w[2], after(op, 3))? { "sent" } else { "gone" }
         "put" => { clot.Values.set(w[1], after(op, 2))?; "put" }
         "get" => clot.Values.get(w[1])? ?? "none"
         "child" => clot.Workers.start(w[1], w[2], "program", after(op, 3).replace("_", " ").replace("~", ";"))?
+        "later" => clot.Workers.start_after(ms(w[1]), w[2], w[3], "program", after(op, 4).replace("_", " ").replace("~", ";"))?
+        "cancel" => if clot.Workers.cancel("${clot.Journal.id()}/${w[1]}")? { "cancelled" } else { "gone" }
         "answer" => try { clot.Workers.answer("${clot.Journal.id()}/${w[1]}")? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
         "fetch" => match clot.Web.fetch(clot.Request { method: "POST", url: "$url/${w[1]}/x", body: "hé", backoff: quick(w[3]) }, if w[2] == "safe" { .Safe } else { .Never })? {
             .Got { status, body } => "$status $body"
@@ -73,6 +82,18 @@ fn step(url: str, op: str) -> str needs { clot.Journal, clot.Timers, clot.Signal
             .Unsure { .. } => "unsure"
         }
         "all" => side_by_side(url, after(op, 1).split("|"))?
+        "race" => {
+            let branches = after(op, 1).split("|")
+            clot.race<str>(branches.len()) { i => try { may_fail(url, branches[i])? } }?.answer ?? "broke"
+        }
+        "any" => {
+            let branches = after(op, 1).split("|")
+            if clot.any<str>(branches.len(), { i => try { may_fail(url, branches[i])? } })? is .Some(first) { first.answer ?? "broke" } else { "none" }
+        }
+        "good" => {
+            let branches = after(op, 1).split("|")
+            if clot.all_good<str>(branches.len(), { i => try { may_fail(url, branches[i])? } })? is .Some(all) { list(all, "|") } else { "bad" }
+        }
         "fail" => fail clot.Failure { reason: after(op, 1) }
         _ => "what?"
     }
@@ -94,6 +115,7 @@ fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.s
             let part = line.split("\t")
             // From outside: `signal` or `reject`, who, name and text.
             if part.len() == 4 { let _ = clot.Store.signal(part[1], part[2], part[3], part[0] == "reject"); continue }
+            if part.len() == 2 && part[0] == "cancel" { let _ = clot.Store.cancel_one(part[1]); continue }
             if part.len() != 3 { continue }
             let _ = clot.Store.start(part[0], part[1], "program", part[2])
             ids.push(part[0].clone())

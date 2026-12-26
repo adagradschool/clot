@@ -102,6 +102,36 @@ def rude():
     except OSError: pass
 
 
+def stopping():
+    c = clot.Client(f"http://127.0.0.1:{PORT}")
+    def ends(id):
+        try: return c.result(id, timeout=5)
+        except clot.Failure as e: return f"failed {e.reason}"
+    c.start("undo", "undo", key="one")
+    c.start("behind", "echo", "next", key="one")
+    c.start("called off", "echo", "never", key="one")
+    c.cancel("called off")
+    check("called off", ends("called off") == "failed cancelled", c.status("called off"))
+    c.cancel("undo"); c.cancel("undo")
+    check("cancelled", ends("undo") == "failed undone: cancelled", c.status("undo"))
+    check("its key is free", ends("behind") == "next")
+    c.start("stubborn", "never"); c.kill("stubborn"); c.kill("stubborn")
+    check("killed", ends("stubborn") == "failed killed")
+    t = time.time()
+    c.start("later", "echo", "at last", after=0.7)
+    check("later", ends("later") == "at last" and 0.99 < time.time() - t < 2, time.time() - t)
+    for target in ("/workflows/x?kind=echo&after=soon", "/workflows/x?kind=echo&after=99999999999"):
+        s = connect(); s.sendall(req("PUT", target)); check("odd after", read(s, 1)[0][0] == 400, target)
+    s = connect(); s.sendall(req("POST", "/workflows/nobody/cancel") + req("GET", "/workflows/undo/kill")); check("odd stops", [x[0] for x in read(s, 2)] == [404, 405])
+
+
+def undo(ctx, _):
+    try: return ctx.wait("never")
+    except clot.Cancelled as e:
+        ctx.sleep(0.05)
+        raise clot.Failure(f"undone: {e.reason}")
+
+
 def walk_away():
     """Waits for something and leaves, so that the next one gets its place."""
     for i in range(300):
@@ -138,7 +168,7 @@ def in_order(trace):
 
 
 if sys.argv[1] == "worker":
-    clot.serve({"echo": lambda ctx, x: x, "nap": lambda ctx, x: (ctx.sleep(0.01), x)[1], "rest": lambda ctx, x: (ctx.sleep(0.4), x)[1], "never": lambda ctx, x: ctx.wait("never"), "bug": lambda ctx, x: {}[1], "die": lambda ctx, x: os._exit(3)})
+    clot.serve({"echo": lambda ctx, x: x, "nap": lambda ctx, x: (ctx.sleep(0.01), x)[1], "undo": undo, "rest": lambda ctx, x: (ctx.sleep(0.4), x)[1], "never": lambda ctx, x: ctx.wait("never"), "bug": lambda ctx, x: {}[1], "die": lambda ctx, x: os._exit(3)})
     sys.exit()
 with tempfile.TemporaryDirectory() as d:
     log = open(f"{d}/out", "w")
@@ -148,7 +178,7 @@ with tempfile.TemporaryDirectory() as d:
         def safely(f, *a):
             try: f(*a)
             except Exception as e: wrong.append("".join(traceback.format_exception(e))[-300:])
-        threads = [threading.Thread(target=safely, args=a) for a in [(rude,), (walk_away,), *((polite, n) for n in range(8))]]
+        threads = [threading.Thread(target=safely, args=a) for a in [(rude,), (walk_away,), (stopping,), *((polite, n) for n in range(8))]]
         for t in threads: t.start()
         for t in threads: t.join()
         check("the server is still there", p.poll() is None)

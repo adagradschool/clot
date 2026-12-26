@@ -18,14 +18,14 @@ Counted per test in the original (`@Test`, not per parameter).
 | NonDeterminismErrors | 1 | 1 | clot leaves the workflow stuck, so a fix can rescue it. Restate's test kills it |
 | WorkflowAPI | 1 | 1 | |
 | Signals | 3 | 3 | |
-| ServiceToServiceCommunication | 5 | 4 | delayed calls |
+| ServiceToServiceCommunication | 5 | 5 | |
 | State | 3 | 2 | listing and clearing values |
-| Combinators | 11 | 3 | races |
-| SignalsFuzz | 1 | 0 | races. `dst_tests.blood` does much of this already |
+| Combinators | 11 | 11 | |
+| SignalsFuzz | 1 | 1 | |
 | UserErrors | 10 | 5 | extra data with a failure (4); starting a whole workflow over (1) |
 | RunRetry | 3 | 3 | |
 | RunFlush | 1 | 0 | doesn't apply: it wants a run to stop until an effect is saved. Clot runs on, and holds back what others can see |
-| Cancellation, KillInvocation | 3 | 0 | cancelling |
+| Cancellation, KillInvocation | 3 | 3 | |
 | Preemption, ServiceToServiceScopeConcurrency | 4 | 0 | concurrency limits |
 | GetStateWithProjection, Custom, ProxyRequestSigning | 4 | 0 | about Restate's SDKs and HTTP protocol, so not planned |
 | Ingress | 2 | 0 | an HTTP API (raw bodies, headers) |
