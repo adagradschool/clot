@@ -96,10 +96,20 @@ pub service Store {
     fn retry(id: str) -> bool
     fn status(id: str) -> Option<Status>
     fn next_wake() -> Option<i64>
-    fn take_ready() -> Vec<Job>
+    /// At most `most`, or a round's worth if that's less.
+    fn take_ready(most: u64) -> Vec<Job>
     fn enter(who: u64)
     fn leave(ended: Status)
     fn save() fails { LogError }
+    /// Everything a worker needs to run `who`. Nothing else runs it until one of the next three.
+    /// `place` is where the worker should keep it. `has_it` says it's there since its last run.
+    fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes
+    /// A worker's answer. One that no honest worker would send sets the workflow aside.
+    fn hand_in(who: u64, reply: [u8])
+    /// The worker died, or had to be stopped, while it ran `who`.
+    fn lost(who: u64, why: str, most: u64)
+    /// A worker had it, but never started on it.
+    fn give_back(who: u64)
     fn unread() -> Vec<(str, str)>
     /// Those that finished since the last call. Only tell anyone after `save`.
     fn take_finished() -> Vec<(str, Status)>
@@ -141,25 +151,27 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     fn leave_branch() { std.sync.Shared.with_mutex(log) { mut l => leave_branch(mut l) } }
     fn join() fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
-    fn key() -> str {
-        std.sync.Shared.with_mutex(log) { mut l =>
-            let id = l.state.all[l.run.who].id.clone()
-            if l.run.lane == 0 { "$id#${l.run.step}" } else { "$id#${l.run.lane}.${l.run.step}" }
-        }
-    }
+    fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
 
     fn start(id: str, key: str, kind: str, input: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input) } }
     fn signal(id: str, name: str, payload: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload) } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
     fn status(id: str) -> Option<Status> { std.sync.Shared.with_mutex(log) { mut l => status_of(l.state, id) } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
-    fn take_ready() -> Vec<Job> {
+    fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => take_ready(mut l.state, now, options.round) }
+        std.sync.Shared.with_mutex(log) { mut l => take_ready(mut l.state, now, std.num.min(most, options.round)) }
     }
     fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => l.run = Run { who } } }
     fn leave(ended: Status) { std.sync.Shared.with_mutex(log) { mut l => leave(mut l, ended) } }
     fn save() fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => save(fd, mut l)? } }
+    fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; pack_job(mut l, who, now, place, has_it) } }
+    }
+    fn hand_in(who: u64, reply: [u8]) { std.sync.Shared.with_mutex(log) { mut l => hand_in(mut l, who, reply) } }
+    fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => lost(mut l, who, why, most) } }
+    fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who) } } }
     fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(l.state) } }
     fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
     fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => lasting(l.state, key, name) } }
@@ -233,13 +245,41 @@ fn leave(mut l: Log, ended: Status) {
             l.state.all[who].wake_ns = until_ns
             if until_ns < FOREVER { l.state.alarms.push(std.Reverse { value: Alarm { at_ns: until_ns, who } }) }
         }
-        .Some(.Saving) => wake(mut l.state, who)
+        .Some(.Saving) => wake_after_save(mut l.state, who)
         .Some(.Diverged { step }) => commit(mut l, .Close { who, status: .Stuck { reason: "the code changed at step $step" } })
         .None => {
             commit(mut l, .Close { who, status: ended.clone() })
             if l.report { l.finished.push((l.state.all[who].id.clone(), ended.clone())) }
         }
     }
+}
+
+fn came_back(mut s: State, who: u64) {
+    s.all[who].away = false
+    if s.all[who].missed { s.all[who].missed = false; wake(mut s, who) }
+}
+
+fn hand_in(mut l: Log, who: u64, reply: [u8]) {
+    let missed = l.state.all[who].missed
+    l.state.all[who].away = false
+    l.state.all[who].missed = false
+    l.state.all[who].crashes = 0
+    try { take_reply(mut l, who, reply)? } catch { _ => if is_running(l.state, who) {
+        l.state.all[who].changed = true
+        commit(mut l, .Close { who, status: .Stuck { reason: "its worker sent something that makes no sense" } })
+    } }
+    if missed { wake(mut l.state, who) }
+}
+
+fn lost(mut l: Log, who: u64, why: str, most: u64) {
+    // It may have been in the middle of an effect, so nothing it had begun is surely untried.
+    for lane in 0..l.state.all[who].lanes.len() { for i in 0..l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[i].fresh = false } }
+    l.state.all[who].crashes += 1
+    l.state.all[who].changed = true
+    came_back(mut l.state, who)
+    if l.state.all[who].crashes < most { wake(mut l.state, who); return }
+    l.state.all[who].crashes = 0
+    commit(mut l, .Close { who, status: .Stuck { reason: why.clone() } })
 }
 
 fn lasting(s: State, key: str, name: str) -> Option<str> {
@@ -297,19 +337,23 @@ pub fn retry(id: str) -> bool needs { Store } fails { LogError } {
 /// When the next workflow is due, or `.None` if only a signal can wake one.
 pub fn next_wake() -> Option<i64> needs { Store } { Store.next_wake() }
 
+/// `.Running` if it had to stop. The journal knows why.
+fn run_one(kind: str, input: str) -> Status needs { Workflows } {
+    try {
+        Status.Done { result: Workflows.run(kind, input)? }
+    } catch {
+        Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
+        Stop.Suspended { .. } | Stop.Saving | Stop.Diverged { .. } => Status.Running
+    }
+}
+
 /// One round: runs every workflow that has something to do, each until it has to wait, then
 /// saves what they did with a single flush. Returns how many it ran.
 pub fn run_due() -> u64 needs { Store, Workflows } fails { LogError } {
-    let jobs = Store.take_ready()
+    let jobs = Store.take_ready(std.u64.MAX)
     for job in jobs {
         Store.enter(job.who)
-        let ended = try {
-            Status.Done { result: Workflows.run(job.kind, job.input)? }
-        } catch {
-            Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
-            Stop.Suspended { .. } | Stop.Saving | Stop.Diverged { .. } => Status.Running
-        }
-        Store.leave(ended)
+        Store.leave(run_one(job.kind, job.input))
     }
     Store.save()?
     jobs.len()

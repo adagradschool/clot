@@ -4,14 +4,13 @@ namespace clot
 /// Opens the database as a new process would, and carries on. Safe to repeat.
 fn whole_story() needs { std.sys.Fs, Shop, Now, Calendar } fails { LogError } {
     provide { FileLog("/db/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
-        Calendar.set(0)
         let _ = start("warehouse", "warehouse", "1")?
         let _ = start("a", "order", "tea")?
         let _ = start("b", "order", "ink")?
         run_until_idle()?
         let _ = signal("a", "approval", "yes")?
         run_until_idle()?
-        Calendar.set(3 * DAY)
+        Calendar.pass(3 * DAY)
         run_until_idle()?
     }
 }

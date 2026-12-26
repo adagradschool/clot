@@ -34,6 +34,35 @@ A workflow runs again from the top whenever there's something to do, and past ef
 | `clot/journal.blood` | Replay, and what a workflow may do |
 | `clot/state.blood` | The state, and the records that change it |
 | `clot/file.blood` | The log on disk, and recovery |
+| `clot/crew.blood`, `clot/desk.blood` | Running workflows in other processes |
+| `replica/` | A protocol for keeping the log on several machines. Not connected yet |
+
+## Isolation
+
+By default workflows run inside the engine: fast, but one that crashes takes everything down with it. A crew runs them in other processes instead:
+
+```blood
+let crew = assemble(CrewOptions { command: this_program_as_a_worker, workers: 4 })?
+defer dismiss(move crew)
+run_until_idle_apart(mut crew)?
+```
+
+A worker runs one workflow at a time and answers before it starts the next. So:
+
+| A workflow | What happens |
+|---|---|
+| crashes, or overflows the stack | It's tried again in a new process. After 3 in a row it's set aside as `Stuck` |
+| runs for ever | The same, after `limit` (10 s) |
+| uses too much memory | The same, at `megabytes` (512) |
+| answers nonsense | It's set aside. The engine checks every record: a worker can only add to the history of the workflow it was given |
+
+The others lose nothing and repeat nothing. If it died in the middle of an effect that mustn't be repeated, the workflow is told so.
+
+**Compared with Restate's Node.js processes:** one Node process runs many workflows at once, so a crash or an endless loop there stops all of them. Here it stops one. But Restate's processes can be on other machines, can make thousands of slow calls at once, and can run other code versions side by side. Workers here can't yet.
+
+**Why not green threads?** They make waiting cheap, and here waiting is already free: a workflow that waits is only a history, with no stack or thread. They wouldn't isolate anything, because they share one memory and one crash ends them all.
+
+**What it isn't:** a sandbox for hostile code. Workers run as the same user, so they can open the same files, the log included. And if the engine is killed, each worker may still finish the one effect it's in.
 
 ## Tests
 
@@ -42,25 +71,28 @@ blood test
 blood test 'clot.anything can go wrong' --release --seeds 0:1000
 ```
 
-The second is a deterministic simulation. Each seed makes up random workflow programs, then runs them through disk errors, power cuts and restarts, and checks every charge, email, message and sleep. A failing seed fails the same way every time.
+The second is a deterministic simulation. Each seed makes up random workflow programs, then runs them through disk errors, power cuts, restarts and dying workers, and checks every charge, email, message and sleep. A failing seed fails the same way every time.
 
 `clot/restate_tests.blood` has tests ported from Restate's own suites. [RESTATE_TESTS.md](RESTATE_TESTS.md) lists all of them and what the missing ones wait for.
 
 ## Benchmark
 
 ```sh
-blood build demo.main --release -o clot-bench && ./clot-bench bench.log 10000
+blood build demo.main --release -o clot-demo && ./clot-demo bench.log 10000
+blood build bench.main --release -o clot-bench && ./clot-bench check
 ```
+
+`clot-bench check` shows what a crash, an endless loop, a memory leak and a stack overflow do to 5,000 other workflows. `bench/crew.py ./clot-bench` kills real workers and the engine at random, and checks that no email is sent twice.
 
 [bench/](bench/README.md) runs Restate's own benchmark against clot and Restate on one machine.
 
 ## Limits
 
-- One process, one thread. A slow effect holds up every workflow.
+- The engine is one thread, on one machine. A slow effect holds up every workflow, or with workers, that worker and what's queued for it.
 - All histories are in memory, and finished workflows are never forgotten.
 - The log only shrinks when it's opened.
 - Changing a workflow's code while one is running leaves it stuck until the code matches again.
-- A crash can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
+- A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
 
 ## Next, towards what Restate can do
 
@@ -73,4 +105,4 @@ blood build demo.main --release -o clot-bench && ./clot-bench bench.log 10000
 7. Code versions
 8. Concurrency limits
 9. Listing and inspecting workflows
-10. Several machines: replication and failover, then partitions. See [DISTRIBUTED.md](DISTRIBUTED.md)
+10. Several machines: the [protocol](replica/README.md) is built and tested in simulation. Next are a real network, and connecting it to the engine. See [DISTRIBUTED.md](DISTRIBUTED.md)

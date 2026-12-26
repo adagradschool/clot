@@ -1,0 +1,145 @@
+/// Workers without processes, so that the simulation controls when they die. `bench/crew.py`
+/// tests the real processes.
+namespace clot
+
+/// One round, in place or with workers.
+service Runs { fn due() -> u64 fails { LogError } }
+layer InPlace: Runs needs { Store, Workflows } { fn due() -> u64 fails { LogError } { run_due()? } }
+
+/// Which workflows the worker still has. A new worker has none.
+service Kept { fn has(who: u64) -> bool; fn set(who: u64, yes: bool); fn clear() }
+layer Memory: Kept {
+    let k: std.sync.Shared<std.sync.Mutex<std.Set<u64>>> = std.sync.Shared.new_mutex<std.Set<u64>>(std.Set.new())
+    fn has(who: u64) -> bool { std.sync.Shared.with_mutex(k) { mut s => s.contains(who) } }
+    fn set(who: u64, _yes: bool) { std.sync.Shared.with_mutex(k) { mut s => { let _ = s.insert(who) } } }
+    fn clear() { std.sync.Shared.with_mutex(k) { mut s => s = std.Set.new() } }
+}
+
+/// Hands out a few workflows at once, like the crew does. A worker may die before, during or after
+/// any of them, and then the ones behind it were never started.
+layer Apart(one_in: u64): Runs needs { Store, Seat, Workflows, Dice, Kept } {
+    fn due() -> u64 fails { LogError } {
+        let jobs = Store.take_ready(1 + Dice.roll(5))
+        let trays: Vec<std.bytes.Bytes> = Vec.new()
+        for j in jobs { trays.push(Store.hand_out(j.who, j.who, Kept.has(j.who))); Kept.set(j.who, true) }
+        // While they're away, the engine goes on: it may well flush, or hear from someone.
+        if Dice.roll(2) == 0 { Store.save()? }
+        let dead = false
+        for i in 0..jobs.len() {
+            let who = jobs[i].who
+            if dead { Store.give_back(who); continue }
+            let fate = if Dice.roll(one_in) == 0 { 1 + Dice.roll(3) } else { 0 }
+            if fate > 0 { Kept.clear() }
+            if fate == 1 { Store.lost(who, "died before", 1000); dead = true; continue }
+            let reply = run_job(trays[i].view_of())
+            // It did the work, effects and all, but nobody heard.
+            if fate > 1 { Store.lost(who, "died after", 1000); dead = true; continue }
+            Store.hand_in(who, reply.view_of())
+        }
+        // Without a flush, the next round has to know what isn't saved yet.
+        if jobs.len() == 0 || Dice.roll(2) == 0 { Store.save()? }
+        jobs.len()
+    }
+}
+
+fn idle() needs { Runs } fails { LogError } { while Runs.due()? > 0 { } }
+
+fn idle_apart() needs { Store, Seat, Workflows, Dice } fails { LogError } { provide { Memory, Apart(1000000) } { idle()? } }
+
+test "a worker can't change anyone else's history" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}) } {
+        let l = Log {}
+        for id in ["mine", "yours"] { let _ = add(mut l, id, "", "order", "tea") }
+        let set = Record.Set { who: 0, lane: 0, step: 1, what: "charge", answer: "1", state: .Done }
+        // `0` is what a worker calls its own. The engine turns that into the real number.
+        assert admit(l.state, 1, set) is .Some(.Set { who: 1, .. })
+        assert admit(l.state, 1, .Set { who: 1, lane: 0, step: 1, what: "charge", answer: "1", state: .Done }) is .None
+        assert admit(l.state, 0, .Set { who: 0, lane: 1, step: 1, what: "charge", answer: "1", state: .Done }) is .None
+        assert admit(l.state, 0, .Set { who: 0, lane: 0, step: 2, what: "charge", answer: "1", state: .Done }) is .None
+        assert admit(l.state, 0, .Close { who: 0, status: .Done { result: "" } }) is .None
+        assert admit(l.state, 0, .Start { id: "new", key: "", kind: "", input: "" }) is .None
+        assert admit(l.state, 0, .Signal { to: 1, name: "approval", payload: "yes" }) is .None
+        assert admit(l.state, 0, .Fork { who: 0, lane: 0, step: 1, what: "${SPLIT}3", count: 3 }) is .Some(_)
+        assert admit(l.state, 0, .Fork { who: 0, lane: 0, step: 1, what: "${SPLIT}3", count: 4 }) is .None
+        assert admit(l.state, 0, .Fork { who: 0, lane: 0, step: 1, what: "${SPLIT}9000000000", count: 9000000000 }) is .None
+        // What's done stays done.
+        commit(mut l, set)
+        assert admit(l.state, 0, set) is .None
+    }
+}
+
+test "nonsense from a worker sets only that workflow aside" (seed: u64) {
+    provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(seed), FileLog("/clot.log", Options {}) } {
+        provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            for id in ["a", "b"] { let _ = start(id, "order", "tea")? }
+            let jobs = Store.take_ready(1)
+            let reply = run_job(Store.hand_out(jobs[0].who, NOWHERE, false).view_of())
+            // Cut short, or with some bytes changed.
+            let bad = std.bytes.Bytes.new()
+            bad.push_bytes(reply.view_of()[0..Dice.roll(reply.len())])
+            Store.hand_in(jobs[0].who, bad.view_of())
+            for _ in 0..200u64 {
+                let garbled = std.bytes.Bytes.new()
+                for x in reply.view_of() { garbled.push_byte(if Dice.roll(20) == 0 { Dice.roll(256).to_u8() } else { x }) }
+                // Whatever this does, it mustn't take the engine down.
+                if status("a")? == .Some(.Running) { Store.hand_in(jobs[0].who, garbled.view_of()) } else { let _ = retry("a")? }
+            }
+            idle_apart()?
+            assert status("b")? == .Some(.Running)
+            let _ = signal("b", "approval", "yes")?
+            idle_apart()?
+            assert status("b")? is .Some(.Done { .. })
+        }
+    }
+}
+
+test "a workflow that keeps killing its worker is set aside, and can be tried again" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}) } {
+        let _ = start("bad", "order", "tea")?
+        for i in 0..3u64 {
+            assert status("bad")? == .Some(.Running)
+            let jobs = Store.take_ready(1)
+            assert jobs.len() == 1
+            let _ = Store.hand_out(jobs[0].who, NOWHERE, false)
+            Store.lost(jobs[0].who, "it crashed its worker", 3)
+        }
+        assert status("bad")? == .Some(.Stuck { reason: "it crashed its worker" })
+        assert Store.take_ready(1).len() == 0
+        assert retry("bad")?
+        assert Store.take_ready(1).len() == 1
+    }
+}
+
+test "a signal that comes while a worker has the workflow isn't missed" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1), FileLog("/clot.log", Options {}) } {
+        provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            let _ = start("a", "order", "tea")?
+            idle_apart()?
+            let _ = signal("a", "other", "")?
+            let jobs = Store.take_ready(1)
+            let job = Store.hand_out(jobs[0].who, NOWHERE, false)
+            let _ = signal("a", "approval", "no")?
+            // Nobody else may run it in the meantime.
+            assert Store.take_ready(1).len() == 0
+            Store.hand_in(jobs[0].who, run_job(job.view_of()).view_of())
+            idle_apart()?
+            assert status("a")? == .Some(.Done { result: "cancelled: no" })
+        }
+    }
+}
+
+test "an effect that was put off isn't taken for one that was interrupted" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}) } {
+        provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            let _ = start("a", "order", "tea")?
+            let _ = signal("a", "approval", "yes")?
+            for _ in 0..10u64 {
+                // A different worker every time, so only the engine remembers.
+                for j in Store.take_ready(1) { Store.hand_in(j.who, run_job(Store.hand_out(j.who, NOWHERE, false).view_of()).view_of()) }
+                Store.save()?
+            }
+            assert status("a")? == .Some(.Done { result: "shipped" })
+            assert World.seen().emails == 1
+        }
+    }
+}

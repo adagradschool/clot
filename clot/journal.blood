@@ -84,6 +84,11 @@ fn halt<T>(mut l: Log, s: Stop) -> T fails { Stop } {
     fail s
 }
 
+fn step_key(l: Log) -> str {
+    let id = l.state.all[l.run.who].id.clone()
+    if l.run.lane == 0 { "$id#${l.run.step}" } else { "$id#${l.run.lane}.${l.run.step}" }
+}
+
 /// Moves to the next step. `true` if it has been here before.
 fn advance(mut l: Log, what: str) -> bool fails { Stop } {
     if l.run.stop is .Some(s) { fail s }
@@ -213,7 +218,10 @@ fn result(mut l: Log, id: str) -> Status fails { Stop } {
             }
         } else { set(mut l, what, "?", .Done) }
     }
-    let got = answer(l)
+    how_it_ended(answer(l))
+}
+
+fn how_it_ended(got: str) -> Status {
     let text = got[1..got.len()].clone()
     if got.starts_with("+") { .Done { result: text } } else if got.starts_with("-") { .Failed { reason: text } } else { .Failed { reason: "no such workflow" } }
 }

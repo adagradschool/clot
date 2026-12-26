@@ -4,6 +4,7 @@
     bench/setup.sh
     bench/run.py max clot w1b          # find the highest rate it holds
     bench/run.py at clot w1b 100       # latency at one rate
+    WORKERS=3 bench/run.py max clot w1b # with every workflow run in one of 3 other processes
 
 The rules for passing are the benchmark's own (WORKLOAD.md 3.3). The steps are much shorter:
 10 s for each ramp step, 30 s to confirm, and no 10-minute holds.
@@ -41,7 +42,7 @@ class System:
     def __init__(self, name):
         self.name, self.dir, self.procs = name, tempfile.mkdtemp(dir=WORK, prefix=name + '-'), []
         if name == 'clot':
-            self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000'])
+            self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000', os.environ.get('WORKERS', '0')])
             until(lambda: http('http://127.0.0.1:3000/Counter/x/get', b''))
         else:
             binary = glob.glob(f'{WORK}/server/node_modules/@restatedev/restate-server-*/bin/restate-server')[0]
@@ -57,13 +58,13 @@ class System:
     def cpu(self):
         """Seconds of CPU used so far, children included."""
         total = 0
-        groups = {p.pid for p in self.procs}
+        sessions = {p.pid for p in self.procs}
         for stat in glob.glob('/proc/[0-9]*/stat'):
             try:
                 f = open(stat).read().rsplit(')', 1)[1].split()
             except OSError:
                 continue
-            if int(f[2]) in groups:
+            if int(f[3]) in sessions:
                 total += int(f[11]) + int(f[12])
         return total / os.sysconf('SC_CLK_TCK')
 

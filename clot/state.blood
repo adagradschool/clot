@@ -62,6 +62,13 @@ struct Workflow {
     inbox: Vec<Letter> = Vec.new()
     wake_ns: i64 = 0
     queued: bool = false
+    /// A worker has it. Whatever would wake it now wakes it when it's back.
+    away: bool = false
+    missed: bool = false
+    /// How many times in a row it took a worker down.
+    crashes: u64 = 0
+    /// Something changed it since a worker last saw it.
+    changed: bool = false
 }
 
 /// A key's lasting values, and the unfinished workflows that share it. Only the first may run.
@@ -95,12 +102,24 @@ fn first_in_line(s: State, who: u64) -> bool {
 
 /// Gives a workflow something to do. If it's in the middle of a run, it runs again after.
 fn wake(mut s: State, who: u64) {
+    if s.all[who].away { s.all[who].missed = true; return }
     if s.all[who].queued || !is_running(s, who) || !first_in_line(s, who) { return }
     s.all[who].queued = true
     s.ready.push_back(who)
 }
 
+/// Like `wake`, but ahead of the rest if it's about to do an effect that can't be repeated. Until
+/// it's done, a crash would leave it in doubt, so as few as possible should be at that point.
+fn wake_after_save(mut s: State, who: u64) {
+    let about_to = false
+    for lane in s.all[who].lanes { if lane.history.len() > 0 { let e = lane.history[lane.history.len() - 1]; if e.fresh && e.state == .Begun { about_to = true } } }
+    if !about_to || s.all[who].away || s.all[who].queued || !is_running(s, who) || !first_in_line(s, who) { wake(mut s, who); return }
+    s.all[who].queued = true
+    s.ready.push_front(who)
+}
+
 fn deliver(mut s: State, to: u64, name: str, payload: str) {
+    s.all[to].changed = true
     s.all[to].inbox.push(Letter { name: name.clone(), payload: payload.clone() })
     wake(mut s, to)
 }
@@ -234,7 +253,7 @@ fn snapshot(s: State) -> Vec<Record> {
     }
     for k in s.keys { for (name, value) in k.values { out.push(.Keep { key: k.name.clone(), name: name.clone(), value: value.clone() }) } }
     for who in 0..s.all.len() {
-        write_lanes(s, who, mut out)
+        write_lanes(s, who, who, mut out)
         for m in s.all[who].inbox { out.push(.Signal { to: who, name: m.name.clone(), payload: m.payload.clone() }) }
         if !is_running(s, who) { out.push(.Close { who, status: s.all[who].status.clone() }) }
     }
@@ -243,7 +262,8 @@ fn snapshot(s: State) -> Vec<Record> {
 
 /// Splits number their branches in the order they happened, so they have to be written in that
 /// order too, each after the steps before it in its own lane.
-fn write_lanes(s: State, who: u64, mut out: Vec<Record>) {
+/// `to` is the number it gets in `out`.
+fn write_lanes(s: State, who: u64, to: u64, mut out: Vec<Record>) {
     let written = Vec.filled<u64>(s.all[who].lanes.len(), 0)
     let known = 1u64
     let moved = true
@@ -256,10 +276,10 @@ fn write_lanes(s: State, who: u64, mut out: Vec<Record>) {
                 let answer = s.all[who].lanes[lane].history[i].answer.clone()
                 if split_size(what) is .Some(count) {
                     if answer != "$known" { break }
-                    out.push(.Fork { who, lane, step: i + 1, what, count })
+                    out.push(.Fork { who: to, lane, step: i + 1, what, count })
                     known += count
                 } else {
-                    out.push(.Set { who, lane, step: i + 1, what, answer, state: s.all[who].lanes[lane].history[i].state })
+                    out.push(.Set { who: to, lane, step: i + 1, what, answer, state: s.all[who].lanes[lane].history[i].state })
                 }
                 written[lane] = i + 1
                 moved = true

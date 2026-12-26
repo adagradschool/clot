@@ -203,29 +203,36 @@ fn observe(count: u64) needs { Outside, Store } fails { LogError } {
 /// One process, from opening the database until it ends or something breaks it.
 fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Outside, Dice, Now, Calendar } fails { LogError } {
     let options = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, round: 1 + Dice.roll(4) }
-    provide { FileLog("/db/clot.log", options), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Programs } {
-        start_programs(count)?
-        if calm {
-            // Nothing breaks any more: everything has to finish, going only by `next_wake`.
-            for _ in 0..500u64 {
-                run_until_idle()?
-                match next_wake() {
-                    .Some(ns) => Calendar.set(std.num.max(ns, Now.ns()))
-                    .None => { observe(count)?; return true }
-                }
-            }
-            return false
-        }
-        for _ in 0..(1 + Dice.roll(12)) {
-            match Dice.roll(4) {
-                0 => Calendar.set(Now.ns() + Dice.roll(60).to_i64() * HOUR)
-                1 => send_message()?
-                2 => observe(count)?
-                _ => { let _ = run_due()? }
-            }
-        }
-        false
+    // Half the time in workers, which sometimes die.
+    let apart = Dice.roll(2) == 0
+    provide { FileLog("/db/clot.log", options) } {
+        if apart { provide { WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
+        else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Programs, InPlace } { one_life(count, calm)? } }
     }
+}
+
+fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Outside, Dice, Now, Calendar } fails { LogError } {
+    start_programs(count)?
+    if calm {
+        // Nothing breaks any more: everything has to finish, going only by `next_wake`.
+        for _ in 0..500u64 {
+            idle()?
+            match next_wake() {
+                .Some(ns) => Calendar.set(ns)
+                .None => { observe(count)?; return true }
+            }
+        }
+        return false
+    }
+    for _ in 0..(1 + Dice.roll(12)) {
+        match Dice.roll(4) {
+            0 => Calendar.pass(Dice.roll(60).to_i64() * HOUR)
+            1 => send_message()?
+            2 => observe(count)?
+            _ => { let _ = Runs.due()? }
+        }
+    }
+    false
 }
 
 /// Runs until there's nothing to do, then says how far everything has got.

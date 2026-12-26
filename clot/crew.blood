@@ -1,0 +1,244 @@
+/// Runs workflows in other processes. A worker runs one workflow at a time and sends each answer
+/// at once. So if one crashes, runs for ever or eats all the memory, that takes down one
+/// worker, for a moment, and nobody else's work is lost or repeated.
+///
+/// A workflow that waits isn't in any process: it's only a history. So there's nothing for green
+/// threads to do here, and a worker that dies has nothing to save.
+namespace clot
+
+pub struct CrewOptions {
+    /// Runs this program as a worker. It should call `clot.work`.
+    pub command: Vec<str>
+    pub workers: u64 = 4
+    /// The longest a workflow may run without waiting, effects included.
+    pub limit: std.time.Duration = std.time.seconds(10)
+    /// The most memory a worker may use.
+    pub megabytes: u64 = 512
+    /// A workflow that takes down this many workers in a row is set aside as `Stuck`.
+    pub most_crashes: u64 = 3
+    /// How many workflows a worker can have waiting. If one runs for ever, the ones behind it wait
+    /// until `limit`.
+    pub ahead: u64 = 256
+}
+
+/// What one worker has been given and hasn't answered yet, first one first.
+struct Tray {
+    jobs: std.VecDeque<u64> = std.VecDeque.new()
+    /// When it started on the first of them.
+    since: u64 = 0
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    got: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Which workflow it keeps in each place, and roughly how many bytes that takes.
+    keeps: Vec<u64> = Vec.new()
+    kept: u64 = 0
+    /// It has said hello.
+    here: bool = false
+}
+
+pub linear struct Crew { children: Vec<std.sys.IoChild>, trays: Vec<Tray>, options: CrewOptions, pub replaced: u64, no_shows: u64 }
+
+/// Workers keep ending before they've said hello. That's not any workflow's fault: the command is
+/// wrong, or the program can't start.
+@derive(Copy, Eq, Show) pub struct WorkersWontStart {}
+
+/// How many workflows a worker can keep.
+const PLACES: u64 = 65536
+fn place_of(who: u64) -> u64 { who % PLACES }
+fn has_it(t: Tray, who: u64) -> bool { place_of(who) < t.keeps.len() && t.keeps[place_of(who)] == who }
+
+/// The worker with the least to do, or the one that knows this workflow, if that isn't much busier.
+fn who_takes(crew: Crew, who: u64) -> u64 {
+    let least = 0u64
+    let knows: Option<u64> = .None
+    for k in 0..crew.trays.len() {
+        if crew.trays[k].jobs.len() < crew.trays[least].jobs.len() { least = k }
+        if has_it(crew.trays[k], who) { knows = .Some(k) }
+    }
+    if knows is .Some(k) && crew.trays[k].jobs.len() < crew.options.ahead && crew.trays[k].jobs.len() <= crew.trays[least].jobs.len() + crew.options.ahead / 4 { k } else { least }
+}
+
+/// The first thing a worker sends.
+const HELLO: u64 = 0x4F4C4C45
+
+/// Bigger answers than this are refused, so that one can't fill the engine's memory.
+const BIGGEST: u64 = 67108864
+
+fn hire(o: CrewOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    // The shell sets the limits and then becomes the worker.
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "ulimit -c 0; ulimit -d ${o.megabytes * 1024}; exec \"$0\" \"$@\"")
+    for a in o.command { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+pub fn assemble(options: CrewOptions) -> Crew needs { std.sys.Process } fails { std.sys.IoError } {
+    let crew = Crew { children: Vec.new_linear<std.sys.IoChild>(), trays: Vec.new(), options: options.clone(), replaced: 0, no_shows: 0 }
+    errdefer dismiss(move crew)
+    for _ in 0..options.workers {
+        crew.children.push(hire(options)?)
+        crew.trays.push(Tray {})
+    }
+    move crew
+}
+
+/// Stops every worker at once. Whatever they were doing is done again after the next start.
+pub fn dismiss(move crew: Crew) needs { std.sys.Process } {
+    let Crew { children, .. } = move crew
+    for c in move children { std.sys.IoChild.abort(move c) }
+}
+
+/// Like `run_due`, in the crew's processes. It doesn't wait for them: it takes what's finished,
+/// saves it with one flush, and hands out what's next. Returns how many are being worked on.
+pub fn run_due_apart(mut crew: Crew) -> u64 needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, WorkersWontStart, std.sys.IoError } {
+    let came = false
+    for i in 0..crew.trays.len() { if collect(mut crew, i, 0)? { came = true } }
+    if !came {
+        // Nothing yet, so rest until one of them has something, but not for long.
+        for i in 0..crew.trays.len() { if crew.trays[i].jobs.len() > 0 { let _ = collect(mut crew, i, 200000)?; break } }
+    }
+    Store.save()?
+    hand_round(mut crew)?
+    let busy = 0u64
+    for t in crew.trays { busy += t.jobs.len() }
+    busy
+}
+
+pub fn run_until_idle_apart(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, WorkersWontStart, std.sys.IoError } { while run_due_apart(mut crew)? > 0 { } }
+
+fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let room = 0u64
+    for t in crew.trays { room += crew.options.ahead - t.jobs.len() }
+    if room > 0 {
+        for job in Store.take_ready(room) {
+            let i = who_takes(crew, job.who)
+            // Once it keeps too much, it only gets them to run and not to keep.
+            let had = has_it(crew.trays[i], job.who)
+            let keep = had || crew.trays[i].kept < crew.options.megabytes * 100000
+            let place = place_of(job.who)
+            let packed = Store.hand_out(job.who, if keep { place } else { NOWHERE }, had)
+            if keep && !had {
+                while crew.trays[i].keeps.len() <= place { crew.trays[i].keeps.push(NOWHERE) }
+                crew.trays[i].keeps[place] = job.who
+                crew.trays[i].kept += packed.len() + 1000
+            }
+            // A worker that has an old copy mustn't use it later.
+            for k in 0..crew.trays.len() { if k != i && has_it(crew.trays[k], job.who) { crew.trays[k].keeps[place] = NOWHERE } }
+            if crew.trays[i].jobs.len() == 0 { crew.trays[i].since = std.sys.Clock.now() }
+            crew.trays[i].jobs.push_back(job.who)
+            crew.trays[i].out.push_u32_le(packed.len().to_u32())
+            crew.trays[i].out.push_bytes(packed.view_of())
+        }
+    }
+    for i in 0..crew.trays.len() { deal(mut crew, i) }
+}
+
+/// Writes what fits in the pipe. A worker that's gone is noticed when its answers end.
+fn deal(mut crew: Crew, i: u64) {
+    while crew.trays[i].sent < crew.trays[i].out.len() {
+        let out = std.mem.replace<std.bytes.Bytes>(mut crew.trays[i].out, std.bytes.Bytes.new())
+        let n = try { crew.children[i].write_some(out.view_of()[crew.trays[i].sent..out.len()])? } catch { _ => 0 }
+        crew.trays[i].out = move out
+        if n == 0 { return }
+        crew.trays[i].sent += n
+    }
+    crew.trays[i].out.clear()
+    crew.trays[i].sent = 0
+}
+
+fn size_at(bytes: [u8], at: u64) -> u64 {
+    let r = std.bytes.Reader.new(bytes[at..at + 4])
+    (r.u32_le() ?? 0).to_u64()
+}
+
+/// Takes a worker's answers. `true` if there were any.
+fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.sys.Process, std.sys.Clock } fails { WorkersWontStart, std.sys.IoError } {
+    if crew.trays[i].jobs.len() == 0 { return false }
+    deal(mut crew, i)
+    let patience = patience_ns
+    let gone = false
+    while !gone {
+        // Zero bytes is the end: the worker has closed its side, or died.
+        let n = try { Option<u64>.Some(crew.children[i].read_stdout_within(mut crew.trays[i].got, patience)?) } catch { e => if e.kind is .TimedOut { Option<u64>.None } else { Option<u64>.Some(0) } }
+        let .Some(count) = n else { break }
+        patience = 0
+        gone = count == 0
+    }
+    let any = false
+    let at = 0u64
+    let wrong = false
+    let got = std.mem.replace<std.bytes.Bytes>(mut crew.trays[i].got, std.bytes.Bytes.new())
+    while got.len() - at >= 4 {
+        let size = size_at(got.view_of(), at)
+        if !crew.trays[i].here {
+            if size != HELLO { wrong = true; break }
+            crew.trays[i].here = true
+            crew.trays[i].since = std.sys.Clock.now()
+            crew.no_shows = 0
+            at += 4
+            continue
+        }
+        if size > BIGGEST || crew.trays[i].jobs.len() == 0 { wrong = true; break }
+        if got.len() - at - 4 < size { break }
+        let who = crew.trays[i].jobs.pop_front() ?? 0
+        Store.hand_in(who, got.view_of()[at + 4..at + 4 + size])
+        at += 4 + size
+        crew.trays[i].since = std.sys.Clock.now()
+        any = true
+    }
+    crew.trays[i].got.push_bytes(got.view_of()[at..got.len()])
+    let late = crew.trays[i].jobs.len() > 0 && std.sys.Clock.now() - crew.trays[i].since > crew.options.limit.ns.to_u64()
+    if gone || late || wrong {
+        let next = hire(crew.options)?
+        let old = std.mem.replace<std.sys.IoChild>(mut crew.children[i], move next)
+        std.sys.IoChild.abort(move old)
+        crew.replaced += 1
+        let why = if wrong { "its worker sent something that makes no sense" } else if late { "it ran for more than ${crew.options.limit.ns / 1000000} ms without waiting" } else { "it crashed its worker, or used more than ${crew.options.megabytes} MB" }
+        // It works in order, so the first one without an answer is the one that did it.
+        let first = crew.trays[i].here
+        if !first {
+            crew.no_shows += 1
+            if crew.no_shows > crew.options.workers * 3 { fail WorkersWontStart {} }
+        }
+        let jobs = std.mem.replace<std.VecDeque<u64>>(mut crew.trays[i].jobs, std.VecDeque.new())
+        while jobs.pop_front() is .Some(who) {
+            if first { Store.lost(who, why, crew.options.most_crashes) } else { Store.give_back(who) }
+            first = false
+        }
+        crew.trays[i] = Tray {}
+        any = true
+    }
+    any
+}
+
+/// The worker's side: runs what it's given until the engine goes away. Call this instead of
+/// opening a log, when the program is started as a worker.
+pub fn work() needs { std.sys.Stdio, Seat, Workflows } fails { std.sys.IoError } {
+    let hello = std.bytes.Bytes.new()
+    hello.push_u32_le(HELLO.to_u32())
+    std.sys.Stdio.write_out(hello.view_of())?
+    let have = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut have)? > 0 {
+        let at = 0u64
+        while have.len() - at >= 4 {
+            let size = size_at(have.view_of(), at)
+            if have.len() - at - 4 < size { break }
+            let reply = run_job(have.view_of()[at + 4..at + 4 + size])
+            let out = std.bytes.Bytes.new()
+            out.push_u32_le(reply.len().to_u32())
+            out.push_bytes(reply.view_of())
+            // Before the next one starts, because that one might be the last thing this process does.
+            std.sys.Stdio.write_out(out.view_of())?
+            at += 4 + size
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(have.view_of()[at..have.len()])
+        have = move rest
+    }
+}
+
+fn run_job(job: [u8]) -> std.bytes.Bytes needs { Seat, Workflows } {
+    let .Some(j) = Seat.sit(job) else { return std.bytes.Bytes.new() }
+    Seat.rise(run_one(j.kind, j.input))
+}

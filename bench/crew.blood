@@ -1,0 +1,115 @@
+/// What happens to everyone else when a workflow misbehaves, with real processes?
+///
+///     clot-bench check      and      clot-bench cost
+///
+/// `crew.py` also runs `clot-bench mail`, and kills the engine and the workers while they work.
+namespace bench
+
+/// Everything that can go wrong in code that the engine doesn't control.
+layer Trouble: clot.Workflows needs { clot.Journal } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+        let n = number(input)
+        // One durable step first, so there's something that could be lost or repeated.
+        let first = step("s", n)?
+        match kind {
+            "crash" => { let v = Vec.filled<u64>(3, 0); "${v[n + 3]}" }
+            "loop" => { let x = n + 1; while x > 0 { x = x % 1000 + 1 }; "" }
+            "eat" => { let all: Vec<Vec<u64>> = Vec.new(); while true { all.push(Vec.filled<u64>(1000000, n)) }; "" }
+            "deep" => "${deep(n + 1)}"
+            _ => first
+        }
+    }
+}
+
+fn deep(n: u64) -> u64 { if n == 0 { 0 } else { let more = Vec.filled<u64>(4, n); deep(n + 1) + more[n % 4] } }
+
+/// Sends one email, which nothing may ever repeat. A line on stderr stands for an email.
+layer Mail: clot.Workflows needs { clot.Journal, std.sys.Stdio } {
+    fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+        let _ = step("s", 1)?
+        let sent = try {
+            if clot.Journal.begin("email", .Never)? is .None {
+                try { std.sys.Stdio.write_err_bytes("$input\n")? } catch { _ => () }
+                clot.Journal.finish("email", "sent")?
+            }
+            "sent"
+        } catch { clot.Interrupted { .. } => "unsure", _ => ? }
+        let _ = step("s", 2)?
+        sent
+    }
+}
+
+/// Carries on from wherever the last one was killed, and says how each of them ended.
+fn mail(count: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, std.sys.IoError } {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..count { ids.push("m$i") }
+    provide { clot.WallClock, clot.FileLog("mail.log", clot.Options {}) } {
+        for id in ids { let _ = clot.Store.start(id, "", "mail", id) }
+        clot.Store.save()?
+        let crew = clot.assemble(crew_of(3, 5000, 64))?
+        defer clot.dismiss(move crew)
+        clot.run_until_idle_apart(mut crew)?
+        let out = std.bytes.Bytes.new()
+        for id in ids { out.push_str("$id ${clot.status(id)?}\n") }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}
+
+fn crew_of(workers: u64, limit_ms: i64, ahead: u64) -> clot.CrewOptions needs { std.sys.Fs } {
+    let command: Vec<str> = Vec.new()
+    command.push(std.sys.Fs.resolve("/proc/self/exe") ?? "clot-bench")
+    command.push("worker")
+    clot.CrewOptions { command, workers, limit: std.time.Duration { ns: limit_ms * 1000000 }, megabytes: 200, ahead }
+}
+
+fn ms_since(t: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - t) / 1000000 }
+
+fn check() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, std.sys.IoError } {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..5000u64 { ids.push("good$i") }
+    provide { clot.WallClock, clot.FileLog("check.log", clot.Options {}) } {
+        clot.start_all(ids, "fine", "1")?
+        for kind in ["crash", "loop", "eat", "deep"] { let _ = clot.start(kind, kind, "1")? }
+        let crew = clot.assemble(crew_of(3, 300, 64))?
+        defer clot.dismiss(move crew)
+        let t = std.sys.Clock.now()
+        let all_good = 0u64
+        while clot.run_due_apart(mut crew)? > 0 {
+            if all_good == 0 {
+                let left = false
+                for id in ids { if clot.Store.status(id) == .Some(.Running) { left = true; break } }
+                if !left { all_good = ms_since(t) }
+            }
+        }
+        let wrong = 0u64
+        for id in ids { if !(clot.status(id)? is .Some(.Done { .. })) { wrong += 1 } }
+        std.sys.Stdio.write_out("${ids.len() - wrong} of ${ids.len()} good ones done after $all_good ms, everything after ${ms_since(t)} ms, ${crew.replaced} workers replaced\n")?
+        for kind in ["crash", "loop", "eat", "deep"] { std.sys.Stdio.write_out("$kind: ${clot.status(kind)?}\n")? }
+    }
+}
+
+/// The same work in this process and in others.
+fn cost() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, std.sys.IoError } {
+    let ids: Vec<str> = Vec.new()
+    for i in 0..50000u64 { ids.push("w$i") }
+    provide { clot.WallClock } {
+        for steps in ["3", "10"] {
+            provide { clot.FileLog("cost-0-$steps.log", clot.Options {}) } {
+                clot.start_all(ids, "seq", steps)?
+                let t = std.sys.Clock.now()
+                provide { clot.DurableWorkers, clot.DurableValues, Workloads } { clot.run_until_idle()? }
+                std.sys.Stdio.write_out("$steps steps, no isolation: ${ids.len() * 1000 / ms_since(t)} workflows/s\n")?
+            }
+            for (workers, ahead) in [(1u64, 64u64), (1, 256), (1, 1024), (3, 64), (3, 256), (3, 1024)] {
+                provide { clot.FileLog("cost-$workers-$ahead-$steps.log", clot.Options {}) } {
+                    clot.start_all(ids, "seq", steps)?
+                    let crew = clot.assemble(crew_of(workers, 10000, ahead))?
+                    defer clot.dismiss(move crew)
+                    let t = std.sys.Clock.now()
+                    clot.run_until_idle_apart(mut crew)?
+                    std.sys.Stdio.write_out("$steps steps, $workers workers, $ahead ahead: ${ids.len() * 1000 / ms_since(t)} workflows/s, ${crew.replaced} replaced\n")?
+                }
+            }
+        }
+    }
+}

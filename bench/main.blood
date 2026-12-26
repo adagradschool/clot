@@ -175,7 +175,10 @@ fn deliver(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys
     }
 }
 
-fn serve(port: u16) needs { std.sys.Net, std.sys.Poll, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError } {
+/// With `workers`, workflows run in that many other processes. With none, they run in this one.
+fn serve(port: u16, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
+    let crew = clot.assemble(crew_of(workers, 10000, 256))?
+    defer clot.dismiss(move crew)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 })?
     defer { try { std.sys.Net.close(move listener)? } catch { _ => () } }
     std.sys.Net.set_nonblocking(listener, true)?
@@ -194,16 +197,34 @@ fn serve(port: u16) needs { std.sys.Net, std.sys.Poll, clot.Store, clot.Workflow
             if e.readable { receive(mut s, slot) }
             transmit(mut s, mut poll, slot)
         }
-        ran = clot.run_due()?
+        ran = if workers == 0 { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
         deliver(mut s, mut poll)
     }
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll } fails { clot.LogError, std.sys.IoError } {
+/// What a worker process runs.
+layer Everything: clot.Workflows needs { clot.Journal, clot.Workers, clot.Values, std.sys.Stdio } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+        match kind {
+            "fine" | "crash" | "loop" | "eat" | "deep" => provide { Trouble } { clot.Workflows.run(kind, input)? }
+            "mail" => provide { Mail } { clot.Workflows.run(kind, input)? }
+            _ => provide { Workloads } { clot.Workflows.run(kind, input)? }
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, std.sys.IoError } {
     let path = std.sys.Env.arg(0) ?? "bench.log"
+    match path {
+        "worker" => { provide { clot.WorkerDesk, clot.DurableWorkers, clot.DurableValues, Everything } { clot.work()? }; return }
+        "check" => { check()?; return }
+        "cost" => { cost()?; return }
+        "mail" => { mail(number(std.sys.Env.arg(1) ?? "20000"))?; return }
+        _ => ()
+    }
     let port = std.num.parse_u16(std.sys.Env.arg(1) ?? "3000") ?? 3000
     provide {
         clot.WallClock, clot.FileLog(path, clot.Options { report: true })
         clot.DurableWorkers, clot.DurableValues, Workloads
-    } { serve(port)? }
+    } { serve(port, number(std.sys.Env.arg(2) ?? "0"))? }
 }

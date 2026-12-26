@@ -106,3 +106,30 @@ test "branches wake at the earliest time any of them needs" {
         }
     }
 }
+
+test "a backlog doesn't leave more than a round in doubt" {
+    let worst = 0u64
+    // Wherever the process ends.
+    for rounds in 1..60u64 {
+        provide { std.sys.MemFs, TestTime, FakeWorld } {
+            let options = Options { round: 10 }
+            provide { FileLog("/clot.log", options), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+                for i in 0..100u64 { let _ = start("o$i", "order", "tea")?; let _ = signal("o$i", "approval", "yes")? }
+                for _ in 0..rounds { let _ = run_due()? }
+            }
+            provide { FileLog("/clot.log", options), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+                run_until_idle()?
+                let unsure = 0u64
+                for i in 0..100u64 {
+                    match status("o$i")? {
+                        .Some(.Done { result }) => if result == "shipped, email unknown" { unsure += 1 }
+                        _ => assert false
+                    }
+                }
+                worst = std.num.max(worst, unsure)
+            }
+        }
+    }
+    let _ = dbg(worst)
+    assert worst > 0 && worst <= 10
+}

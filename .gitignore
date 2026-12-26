@@ -5,3 +5,4 @@
 *.log.lock
 /clot-bench
 .work/
+/clot-demo
