@@ -1,0 +1,592 @@
+/// A whole cluster in one thread. The simulator owns every message, clock and disk, and one seed
+/// decides everything, so a failure can be replayed.
+namespace replica
+
+/// What a machine's disk holds: what's surely there, what a program reads back, and the writes
+/// in between that no flush has covered.
+struct SimDisk { sure: Disk = Disk {}, seen: Disk = Disk {}, open: Vec<Pending> = Vec.new() }
+struct Pending { number: u64, write: Write }
+
+fn do_write(mut d: Disk, w: Write, torn: bool) {
+    match w {
+        .Put { index, slot } => {
+            while d.slots.len() < index { d.slots.push(.None) }
+            // Tearing puts some old and some new bytes together. If they're the same, that's harmless.
+            if d.slots[index - 1] == .Some(slot.clone()) { return }
+            d.slots[index - 1] = if torn { Option<Slot>.None } else { Option<Slot>.Some(slot.clone()) }
+        }
+        .Cut { len } => while d.slots.len() > len { let _ = try d.slots.pop() }
+        // These two are small and written in two places in turn, so they never tear.
+        .Vote { term, vote } => { d.term = term; d.vote = vote }
+        .Mark { at } => d.mark = at
+    }
+}
+
+struct Flight { at: u64, message: Message }
+struct Flush { covers: u64, at: u64, fails: bool }
+struct Machine {
+    up: bool = false
+    node: Node = Node { me: 0, count: 1 }
+    disk: SimDisk = SimDisk {}
+    flush: Option<Flush> = .None
+    /// When it starts again, and until when it's frozen.
+    back_at: u64 = 0
+    frozen_until: u64 = 0
+    gone: bool = false
+    /// Its clock runs this many percent fast or slow.
+    speed: u64 = 100
+    checked: u64 = 0
+}
+
+@derive(Copy, Eq, Show) enum Trouble { Usual, OneGone, BadDisk }
+
+struct Waiting { machine: u64, term: u64, index: u64, data: str }
+struct Asked { id: u64, floor: u64 }
+
+struct Counts {
+    commits: u64 = 0, acked: u64 = 0, reads: u64 = 0, elections: u64 = 0, crashes: u64 = 0, power_cuts: u64 = 0, blackouts: u64 = 0
+    failed_flushes: u64 = 0, damaged: u64 = 0, found_damage: u64 = 0, repaired: u64 = 0, links_cut: u64 = 0, freezes: u64 = 0, truncated: u64 = 0, torn: u64 = 0
+}
+
+struct World {
+    rng: std.rand.Rng
+    now: u64 = 0
+    machines: Vec<Machine> = Vec.new()
+    /// `blocked[from * 8 + to]`: that direction is cut.
+    blocked: Vec<bool> = Vec.new()
+    flights: Vec<Flight> = Vec.new()
+    calm: bool = false
+    /// Something goes wrong once in this many milliseconds.
+    calmness: u64 = 40
+    /// Every entry any node ever said was committed.
+    truth: Vec<Entry> = Vec.new()
+    leaders: std.Map<u64, u64> = std.Map.new()
+    top_term: u64 = 0
+    waiting: Vec<Waiting> = Vec.new()
+    asked: Vec<Asked> = Vec.new()
+    next_id: u64 = 1
+    /// The furthest anyone outside has been told about.
+    floor: u64 = 0
+    problem: Option<str> = .None
+    counts: Counts = Counts {}
+}
+
+fn complain(mut w: World, what: str) { if w.problem is .None { w.problem = .Some("at ${w.now} ms: $what") } }
+fn chance(mut w: World, one_in: u64) -> bool { w.rng.below(one_in) == 0 }
+
+fn new_world(seed: u64, count: u64) -> World {
+    let w = World { rng: std.rand.seeded(seed) }
+    for _ in 0..64u64 { w.blocked.push(false) }
+    for _ in 0..count + 1 { w.machines.push(Machine {}) }
+    for i in 1..count + 1 { w.machines[i].speed = 90 + w.rng.below(21); start(mut w, i) }
+    w
+}
+
+fn local_time(w: World, i: u64) -> u64 { w.now * w.machines[i].speed / 100 }
+
+fn start(mut w: World, i: u64) {
+    // The next flush also covers what the last program left unflushed.
+    for k in 0..w.machines[i].disk.open.len() { w.machines[i].disk.open[k].number = 0 }
+    let n = open(i, w.machines.len() - 1, w.machines[i].disk.seen, local_time(w, i), w.rng.below(1 << 60))
+    if is_damaged(n) { w.counts.found_damage += 1 }
+    w.machines[i].node = move n
+    w.machines[i].up = true
+    w.machines[i].checked = 0
+    settle(mut w, i)
+}
+
+/// The program dies. What it wrote is still in the machine's memory, unless the power goes too.
+fn stop(mut w: World, i: u64, power: bool, back_in: u64) {
+    w.machines[i].up = false
+    w.machines[i].flush = .None
+    w.machines[i].back_at = w.now + back_in
+    w.counts.crashes += 1
+    if !power { return }
+    w.counts.power_cuts += 1
+    // Any of the unflushed writes may have reached the disk, in any order, whole or in part.
+    let open = std.mem.replace<Vec<Pending>>(mut w.machines[i].disk.open, Vec.new())
+    let all_or_none = w.rng.below(4)
+    for p in open {
+        let luck = if all_or_none < 2 { all_or_none } else { w.rng.below(3) }
+        if luck == 2 && p.write is .Put { .. } { w.counts.torn += 1 }
+        if luck == 1 { do_write(mut w.machines[i].disk.sure, p.write, false) }
+        if luck == 2 && p.write is .Put { .. } { do_write(mut w.machines[i].disk.sure, p.write, true) }
+    }
+    w.machines[i].disk.seen = w.machines[i].disk.sure.clone()
+}
+
+fn finish_flush(mut w: World, i: u64, f: Flush) {
+    w.machines[i].flush = .None
+    let open = std.mem.replace<Vec<Pending>>(mut w.machines[i].disk.open, Vec.new())
+    for p in open {
+        if p.number > f.covers { w.machines[i].disk.open.push(p.clone()) } else if !f.fails || w.rng.below(2) == 0 {
+            do_write(mut w.machines[i].disk.sure, p.write, false)
+        }
+    }
+    if f.fails {
+        // The system now thinks those writes are clean: they can be read, but aren't on the disk,
+        // and another flush wouldn't put them there.
+        w.counts.failed_flushes += 1
+        stop(mut w, i, false, 1 + w.rng.below(100))
+    } else if w.machines[i].up { flushed(mut w.machines[i].node) }
+}
+
+fn pass_on(mut w: World, m: Message) {
+    if w.blocked[m.from * 8 + m.to] { return }
+    let copies = if w.calm { 1u64 } else if chance(mut w, 20) { 0 } else if chance(mut w, 30) { 2 } else { 1 }
+    for _ in 0..copies {
+        let delay = 1 + w.rng.below(8) + if !w.calm && chance(mut w, 40) { w.rng.below(800) } else { 0 }
+        w.flights.push(Flight { at: w.now + delay, message: m.clone() })
+    }
+}
+
+/// Carries out what the node wants done, then checks what it claims.
+fn settle(mut w: World, i: u64) {
+    let sends: Vec<Message> = Vec.new()
+    let answers: Vec<Read> = Vec.new()
+    let begin = false
+    let broken: Option<str> = .None
+    if w.machines[i].up {
+        let first = w.machines[i].node.written - w.machines[i].node.writes.len() + 1
+        let writes = std.mem.replace<Vec<Write>>(mut w.machines[i].node.writes, Vec.new())
+        let k = first
+        for x in writes {
+            if x is .Cut { .. } { w.counts.truncated += 1 }
+            do_write(mut w.machines[i].disk.seen, x, false)
+            w.machines[i].disk.open.push(Pending { number: k, write: x.clone() })
+            k += 1
+        }
+        begin = begin_flush(mut w.machines[i].node)
+        sends = std.mem.replace<Vec<Message>>(mut w.machines[i].node.send, Vec.new())
+        answers = std.mem.replace<Vec<Read>>(mut w.machines[i].node.answered, Vec.new())
+        broken = w.machines[i].node.broken.clone()
+    }
+    if begin {
+        let took = 1 + w.rng.below(4) + if !w.calm && chance(mut w, 50) { w.rng.below(400) } else { 0 }
+        let fails = !w.calm && chance(mut w, 300)
+        let covers = if w.machines[i].up { w.machines[i].node.flushing } else { 0 }
+        w.machines[i].flush = .Some(Flush { covers, at: w.now + took, fails })
+    }
+    for m in sends { pass_on(mut w, m) }
+    if broken is .Some(b) { complain(mut w, "machine $i: $b") }
+    check_claims(mut w, i)
+    for r in answers {
+        for a in w.asked {
+            if a.id == r.id {
+                if r.index < a.floor { complain(mut w, "machine $i answered a read with ${r.index}, after ${a.floor} had been seen") }
+                w.floor = std.num.max(w.floor, r.index)
+                w.counts.reads += 1
+            }
+        }
+    }
+}
+
+fn check_claims(mut w: World, i: u64) {
+    let said: Vec<Entry> = Vec.new()
+    let from = w.machines[i].checked
+    let new_leader: Option<(u64, u64)> = .None
+    let missing: Option<u64> = .None
+    let lost_own = false
+    if w.machines[i].up {
+        if w.machines[i].node.commit > w.machines[i].node.log.len() { lost_own = true } else { for k in from..w.machines[i].node.commit { said.push(w.machines[i].node.log[k].clone()) } }
+        if w.machines[i].node.role == .Leader && !w.leaders.contains(w.machines[i].node.term) || w.machines[i].node.role == .Leader && w.leaders.get_cloned(w.machines[i].node.term) != .Some(i) {
+            new_leader = .Some((w.machines[i].node.term, i))
+            // A leader of the newest term has to have everything that was ever committed.
+            if w.machines[i].node.term > w.top_term {
+                for k in 0..w.truth.len() { if missing is .None && (k >= w.machines[i].node.log.len() || w.machines[i].node.log[k] != w.truth[k]) { missing = .Some(k + 1) } }
+            }
+        }
+    }
+    if lost_own { complain(mut w, "machine $i says more is committed than it has"); return }
+    if new_leader is .Some(t) {
+        let (term, who) = t
+        if w.leaders.get_cloned(term) is .Some(other) { complain(mut w, "machines $other and $who both lead term $term") }
+        let _ = w.leaders.insert(term, who)
+        w.top_term = std.num.max(w.top_term, term)
+        w.counts.elections += 1
+        if missing is .Some(k) { complain(mut w, "machine $who leads term $term without entry $k, which was committed") }
+    }
+    let k = from
+    for e in said {
+        k += 1
+        if k <= w.truth.len() {
+            if w.truth[k - 1] != e { complain(mut w, "machine $i committed $e at $k, but it was ${w.truth[k - 1]}"); return }
+        } else { w.truth.push(e.clone()); w.counts.commits += 1 }
+    }
+    if k > from { w.machines[i].checked = k }
+}
+
+/// Clients: they add entries, and ask how far the log goes.
+fn clients(mut w: World) {
+    let i = 1 + w.rng.below(w.machines.len() - 1)
+    if w.machines[i].frozen_until > w.now { return }
+    let id = w.next_id
+    let floor = w.floor
+    let sent: Option<Waiting> = .None
+    let reading = false
+    let act = w.rng.below(16)
+    if w.machines[i].up {
+        if act < 3 {
+            if propose(mut w.machines[i].node, "v$id") is .Some(index) { sent = .Some(Waiting { machine: i, term: w.machines[i].node.term, index, data: "v$id" }) }
+        } else if act == 3 { reading = ask_read(mut w.machines[i].node, id) }
+    }
+    if sent is .Some(s) { w.next_id += 1; w.waiting.push(s.clone()) }
+    if reading { w.next_id += 1; w.asked.push(Asked { id, floor }) }
+    if sent is .Some(_) || reading { settle(mut w, i) }
+    acknowledge(mut w)
+}
+
+/// A client hears back once the leader it asked sees its entry committed.
+fn acknowledge(mut w: World) {
+    let left: Vec<Waiting> = Vec.new()
+    let told = w.floor
+    for x in w.waiting {
+        if w.machines[x.machine].up {
+            if w.machines[x.machine].node.role == .Leader && w.machines[x.machine].node.term == x.term {
+                if w.machines[x.machine].node.commit < x.index { left.push(x.clone()) } else {
+                    w.counts.acked += 1
+                    told = std.num.max(told, x.index)
+                }
+            }
+        }
+    }
+    w.floor = told
+    w.waiting = left
+}
+
+fn step(mut w: World) {
+    w.now += 1
+    let due: Vec<Message> = Vec.new()
+    let later: Vec<Flight> = Vec.new()
+    for f in w.flights {
+        if f.at > w.now || w.machines[f.message.to].frozen_until > w.now { later.push(Flight { at: f.at, message: f.message.clone() }) } else { due.push(f.message.clone()) }
+    }
+    w.flights = later
+    for m in due {
+        if w.blocked[m.from * 8 + m.to] { continue }
+        if w.machines[m.to].up { receive(mut w.machines[m.to].node, m) } else { continue }
+        settle(mut w, m.to)
+        if w.problem is .Some(_) { return }
+    }
+    for i in 1..w.machines.len() {
+        if w.machines[i].gone || w.machines[i].frozen_until > w.now { continue }
+        if !w.machines[i].up {
+            if w.now >= w.machines[i].back_at { start(mut w, i) }
+            continue
+        }
+        let ready: Option<Flush> = .None
+        if w.machines[i].flush is .Some(f) { if w.now >= f.at { ready = .Some(Flush { covers: f.covers, at: f.at, fails: f.fails }) } }
+        if ready is .Some(f) { finish_flush(mut w, i, f) }
+        let t = local_time(w, i)
+        if w.machines[i].up { tick(mut w.machines[i].node, t) }
+        settle(mut w, i)
+        if w.problem is .Some(_) { return }
+    }
+}
+
+fn anyone(mut w: World) -> u64 { 1 + w.rng.below(w.machines.len() - 1) }
+
+fn trouble(mut w: World, kind: Trouble, victim: u64) {
+    if !chance(mut w, w.calmness) { return }
+    // Trouble rarely comes alone: often it's the same machine again.
+    let i = if chance(mut w, 3) { victim } else { anyone(mut w) }
+    let up = w.machines[i].up
+    match w.rng.below(10) {
+        0 | 1 => if up { let power = chance(mut w, 2); let back = 1 + w.rng.below(400); stop(mut w, i, power, back) }
+        2 => if chance(mut w, 4) {
+            w.counts.blackouts += 1
+            for k in 1..w.machines.len() { if !w.machines[k].gone { let back = 1 + w.rng.below(300); stop(mut w, k, true, back) } }
+        }
+        3 | 4 => {
+            let j = anyone(mut w)
+            w.counts.links_cut += 1
+            w.blocked[i * 8 + j] = true
+            if chance(mut w, 2) { w.blocked[j * 8 + i] = true }
+        }
+        5 | 6 => for k in 0..64u64 { if chance(mut w, 2) { w.blocked[k] = false } }
+        7 => if up { w.counts.freezes += 1; w.machines[i].frozen_until = w.now + w.rng.below(600) }
+        8 => if kind == .OneGone && w.now > 500 && !w.machines[victim].gone {
+            stop(mut w, victim, true, 0)
+            w.machines[victim].gone = true
+        }
+        _ => if kind == .BadDisk {
+            // Something that was safely on disk can't be read any more. The running program
+            // doesn't notice. The next one will.
+            let mark = w.machines[victim].disk.sure.mark
+            let covered = mark.index > 0 && if w.machines[victim].disk.sure.slots.get_cloned(mark.index - 1) is .Some(.Some(s)) { s.term == mark.term } else { false }
+            // Damage to something newer than the last note looks just like a write that a power cut
+            // broke off. Nothing can tell those apart, so that's not simulated.
+            if covered {
+                for _ in 0..1 + w.rng.below(3) {
+                    let at = w.rng.below(mark.index)
+                    if at < w.machines[victim].disk.sure.slots.len() && at < w.machines[victim].disk.seen.slots.len() {
+                        w.counts.damaged += 1
+                        w.machines[victim].disk.sure.slots[at] = .None
+                        w.machines[victim].disk.seen.slots[at] = .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn heal(mut w: World) {
+    w.calm = true
+    for k in 0..64u64 { w.blocked[k] = false }
+    for i in 1..w.machines.len() { w.machines[i].frozen_until = 0; w.machines[i].back_at = 0 }
+}
+
+/// After the trouble ends, everything that's left has to agree and get on with it.
+fn recover(mut w: World) {
+    heal(mut w)
+    let goal: Option<u64> = .None
+    let until = w.now + 6000
+    while w.now < until && w.problem is .None {
+        step(mut w)
+        if goal is .None && w.now % 50 == 0 {
+            for i in 1..w.machines.len() {
+                let at: Option<u64> = .None
+                if w.machines[i].up { if term_at(w.machines[i].node, w.machines[i].node.commit) == w.machines[i].node.term { at = propose(mut w.machines[i].node, "the end") } }
+                if at is .Some(x) { goal = .Some(x); settle(mut w, i) }
+            }
+        }
+        if goal is .Some(g) {
+            let all = true
+            for i in 1..w.machines.len() { if !w.machines[i].gone { if w.machines[i].up { if w.machines[i].node.commit < g || is_damaged(w.machines[i].node) { all = false } } else { all = false } } }
+            if all { return }
+        }
+    }
+    let how = ""
+    for i in 1..w.machines.len() { how = "$how\n  machine $i: ${describe(w.machines[i])}" }
+    complain(mut w, "it never recovered, ${w.truth.len()} were committed$how")
+}
+
+fn describe(m: Machine) -> str {
+    if m.gone { return "gone" }
+    let n = m.node
+    "${n.role} in term ${n.term}, voted ${n.vote}, last ${last(n)}, vouched for ${n.promised}, committed ${n.commit}, flushed ${n.durable}, mark ${m.disk.sure.mark}, ${n.safe}/${n.written} writes"
+}
+
+fn play(seed: u64) -> World {
+    let w = new_world(seed, if seed % 5 == 4 { 5 } else { 3 })
+    let kind = match w.rng.below(4) { 0 => Trouble.OneGone, 1 | 2 => Trouble.BadDisk, _ => Trouble.Usual }
+    let victim = anyone(mut w)
+    w.calmness = match w.rng.below(3) { 0 => 12, 1 => 40, _ => 100 }
+    let until = 1000 + w.rng.below(3000)
+    while w.now < until && w.problem is .None {
+        trouble(mut w, kind, victim)
+        step(mut w)
+        clients(mut w)
+    }
+    if w.problem is .None { recover(mut w) }
+    w
+}
+
+test "nothing acknowledged is lost, whatever goes wrong" (seed: u64) {
+    let w = play(seed)
+    if w.problem is .Some(p) { let _ = dbg("seed $seed, $p") }
+    assert w.problem == .None
+}
+
+test "the simulated cluster is rough enough to mean something" {
+    let c = Counts {}
+    for seed in 5000..5060u64 {
+        let x = play(seed).counts
+        c.commits += x.commits; c.acked += x.acked; c.reads += x.reads; c.elections += x.elections; c.crashes += x.crashes
+        c.power_cuts += x.power_cuts; c.blackouts += x.blackouts; c.failed_flushes += x.failed_flushes; c.damaged += x.damaged
+        c.found_damage += x.found_damage; c.links_cut += x.links_cut; c.freezes += x.freezes; c.torn += x.torn
+    }
+    let _ = dbg("60 seeds: ${c.commits} commits, ${c.acked} acknowledged, ${c.reads} reads, ${c.elections} leaders, ${c.crashes} crashes, ${c.power_cuts} power cuts, ${c.blackouts} blackouts, ${c.torn} torn writes, ${c.failed_flushes} failed flushes, ${c.damaged} damaged slots, ${c.found_damage} starts with damage, ${c.links_cut} links cut, ${c.freezes} freezes")
+    assert c.acked > 1000 && c.reads > 300 && c.elections > 150 && c.blackouts > 20 && c.torn > 20 && c.failed_flushes > 10 && c.found_damage > 20
+}
+
+/// Every way to cut the 6 directions between 3 machines, with each of them leading at the time.
+test "work goes on while any two machines can talk to each other" {
+    let tried = 0u64
+    for cuts in 0..64u64 {
+        for leader in 1..4u64 {
+            let w = new_world(cuts * 3 + leader, 3)
+            w.calm = true
+            let t = 0u64
+            while t < 20000 && !leads(w, leader) {
+                t += 1
+                // Nudges it along: whoever else leads is restarted.
+                if t % 700 == 0 { for i in 1..4u64 { if i != leader && leads(w, i) { stop(mut w, i, false, 400) } } }
+                step(mut w)
+            }
+            assert leads(w, leader)
+            for _ in 0..600u64 { step(mut w) }
+            let bit = 0u64
+            let pair = false
+            for a in 1..4u64 { for b in 1..4u64 { if a != b { w.blocked[a * 8 + b] = (cuts >> bit) % 2 == 1; bit += 1 } } }
+            for a in 1..4u64 { for b in a + 1..4u64 { if !w.blocked[a * 8 + b] && !w.blocked[b * 8 + a] { pair = true } } }
+            if !pair { continue }
+            tried += 1
+            for _ in 0..3000u64 { step(mut w) }
+            let had = w.truth.len()
+            for k in 0..600u64 { step(mut w); if k % 10 == 0 { offer(mut w) } }
+            if w.truth.len() <= had { let _ = dbg("cuts $cuts, leader $leader: nothing got done") }
+            assert w.problem is .None && w.truth.len() > had
+        }
+    }
+    let _ = dbg("$tried cases")
+}
+
+fn leads(w: World, i: u64) -> bool { if w.machines[i].up { w.machines[i].node.role == .Leader } else { false } }
+
+fn offer(mut w: World) {
+    for i in 1..w.machines.len() {
+        let sent = false
+        if w.machines[i].up { sent = propose(mut w.machines[i].node, "x") is .Some(_) }
+        if sent { settle(mut w, i) }
+    }
+}
+
+/// Three nodes with no simulator, so a test can choose exactly what each one hears.
+fn three() -> Vec<Node> {
+    let v: Vec<Node> = Vec.new()
+    for i in 0..4u64 { v.push(open(i, 3, Disk {}, 0, i)); save(mut v[i]); v[i].send.clear() }
+    v
+}
+fn save(mut n: Node) { n.writes.clear(); while begin_flush(mut n) { flushed(mut n); n.writes.clear() } }
+
+/// Passes on everything between two nodes until they have nothing more to say. The rest is lost.
+fn talk(mut v: Vec<Node>, a: u64, b: u64) {
+    for _ in 0..50u64 {
+        let mail: Vec<Message> = Vec.new()
+        for i in 1..4u64 { save(mut v[i]); for m in v[i].send { if (m.from == a && m.to == b) || (m.from == b && m.to == a) { mail.push(m.clone()) } }; v[i].send.clear() }
+        if mail.len() == 0 { return }
+        for m in mail { receive(mut v[m.to], m) }
+    }
+}
+
+/// `a` wins an election with `b`'s vote, and `b` hears nothing after that.
+fn elect(mut v: Vec<Node>, a: u64, b: u64) {
+    for i in 1..4u64 { v[i].now += 10000 }
+    ask_vote(mut v[a])
+    save(mut v[a])
+    for m in std.mem.replace<Vec<Message>>(mut v[a].send, Vec.new()) { if m.to == b { receive(mut v[b], m) } }
+    save(mut v[b])
+    for m in std.mem.replace<Vec<Message>>(mut v[b].send, Vec.new()) { if m.to == a { receive(mut v[a], m) } }
+    save(mut v[a])
+    v[a].send.clear()
+}
+
+test "a leader that was replaced doesn't answer reads" {
+    let v = three()
+    elect(mut v, 1, 2)
+    beat(mut v[1])
+    talk(mut v, 1, 2)
+    assert v[1].commit == 1
+    elect(mut v, 3, 2)
+    assert v[3].role == .Follower || v[3].role == .Candidate
+    elect(mut v, 2, 3)
+    let _ = propose(mut v[2], "new")
+    talk(mut v, 2, 3)
+    assert v[2].commit == 3 && v[1].role == .Leader
+    assert ask_read(mut v[1], 7)
+    // An answer from before the read, held up on the way, says nothing about who leads now.
+    receive(mut v[1], Message { from: 2, to: 1, term: 1, body: .Answer { ok: true, upto: 1, round: 1 } })
+    assert v[1].answered.len() == 0
+    talk(mut v, 1, 2)
+    assert v[1].answered.len() == 0 && v[1].role == .Follower
+}
+
+/// Figure 8 in the Raft paper.
+test "an older term's entry isn't committed just because most have it" {
+    let v = three()
+    elect(mut v, 1, 2)
+    v[3].term = 1
+    elect(mut v, 3, 2)
+    assert v[1].role == .Leader && v[3].role == .Leader
+    // 1 comes back in a newer term and copies its old entry to 2, but not its new one.
+    v[1].term = 3
+    v[1].role = .Follower
+    elect(mut v, 1, 2)
+    assert v[1].role == .Leader && last(v[1]) == Spot { term: 4, index: 2 }
+    let old = Message { from: 2, to: 1, term: 4, body: .Answer { ok: true, upto: 1, round: 1 } }
+    receive(mut v[1], old)
+    assert v[1].commit == 0
+    receive(mut v[1], Message { from: 2, to: 1, term: 4, body: .Answer { ok: true, upto: 2, round: 1 } })
+    assert v[1].commit == 2
+}
+
+test "a follower doesn't commit entries the leader hasn't checked" {
+    let v = three()
+    elect(mut v, 1, 2)
+    for _ in 0..3u64 { let _ = propose(mut v[1], "lost") }
+    v[1].send.clear()
+    save(mut v[1])
+    // The leader of a later term has only said that nothing comes before the first entry.
+    receive(mut v[1], Message { from: 2, to: 1, term: 5, body: .Append { prev: Spot {}, entries: Vec.new(), commit: 3, round: 1 } })
+    assert v[1].commit == 0
+}
+
+/// Writing a slot again with other contents would let a power cut destroy what was already safe.
+test "a restart writes back exactly what it found" {
+    let slots: Vec<Option<Slot>> = Vec.new()
+    for i in 0..5u64 { slots.push(.Some(Slot { term: 1, prev_term: if i == 0 { 0 } else { 1 }, flushed: i / 2, data: "v$i" })) }
+    let n = open(1, 3, Disk { slots: slots.clone(), term: 1, vote: 2, mark: Spot { term: 1, index: 1 } }, 0, 1)
+    let again = 0u64
+    for w in n.writes {
+        if w is .Put { index, slot } { again += 1; assert Option<Slot>.Some(slot.clone()) == slots[index - 1] }
+    }
+    assert again == 3
+}
+
+fn slot(term: u64, prev_term: u64, flushed: u64) -> Option<Slot> { .Some(Slot { term, prev_term, flushed, data: "x" }) }
+
+test "a slot that doesn't follow the one before it isn't used" {
+    // The second slot was replaced in term 2, and so was the first, but a power cut lost that.
+    let slots: Vec<Option<Slot>> = Vec.new()
+    slots.push(slot(1, 0, 0))
+    slots.push(slot(2, 2, 0))
+    let n = open(1, 3, Disk { slots, term: 2, vote: 0, mark: Spot {} }, 0, 1)
+    assert last(n) == Spot { term: 1, index: 1 } && !is_damaged(n)
+}
+
+test "damage and a write that was cut off are told apart" {
+    let slots: Vec<Option<Slot>> = Vec.new()
+    slots.push(slot(1, 0, 0))
+    slots.push(.None)
+    slots.push(slot(1, 1, 1))
+    // The third was written before the second was surely there, so a power cut explains this.
+    assert !is_damaged(open(1, 3, Disk { slots: slots.clone(), term: 1, vote: 0, mark: Spot { term: 1, index: 1 } }, 0, 1))
+    // Here the second was flushed first. Then it can only have been damaged.
+    slots[2] = slot(1, 1, 2)
+    let n = open(1, 3, Disk { slots: slots.clone(), term: 1, vote: 0, mark: Spot {} }, 0, 1)
+    assert is_damaged(n) && n.promised == Spot { term: 1, index: 3 }
+    // The third slot is the only sign of that, so it has to stay until the promise is noted down.
+    for w in n.writes { assert !(w is .Cut { .. }) }
+    // The note covers the second. The third may have been flushed, and vouched for, just after it.
+    slots[2] = slot(1, 1, 1)
+    assert open(1, 3, Disk { slots: slots.clone(), term: 1, vote: 0, mark: Spot { term: 1, index: 2 } }, 0, 1).promised == Spot { term: 1, index: 3 }
+    slots[2] = .None
+    assert is_damaged(open(1, 3, Disk { slots, term: 1, vote: 0, mark: Spot { term: 1, index: 3 } }, 0, 1))
+}
+
+/// Found by the simulator. The note about what's flushed went backwards during a repair, and wiped
+/// the only sign of what had been there.
+test "a repair that's cut short doesn't make it forget what it vouched for" {
+    let slots: Vec<Option<Slot>> = Vec.new()
+    slots.push(slot(1, 0, 0))
+    slots.push(.None)
+    slots.push(slot(1, 1, 2))
+    let disk = Disk { slots, term: 1, vote: 0, mark: Spot {} }
+    let n = open(1, 3, disk.clone(), 0, 1)
+    let more: Vec<Entry> = Vec.new()
+    for _ in 0..4u64 { more.push(Entry { term: 1, data: "x" }) }
+    let repair = Message { from: 2, to: 1, term: 1, body: .Append { prev: Spot { term: 1, index: 1 }, entries: more, commit: 0, round: 1 } }
+    // What it promised has to be on disk before anything is overwritten.
+    receive(mut n, repair)
+    assert n.log.len() == 1
+    for w in n.writes { do_write(mut disk, w, false) }
+    save(mut n)
+    receive(mut n, repair)
+    assert n.log.len() == 5
+    tick(mut n, 200)
+    // The power goes, and only the notes survive.
+    for w in n.writes { if !(w is .Put { .. }) && !(w is .Cut { .. }) { do_write(mut disk, w, false) } }
+    disk.slots[2] = .None
+    assert open(1, 3, disk, 0, 1).promised == Spot { term: 1, index: 3 }
+}

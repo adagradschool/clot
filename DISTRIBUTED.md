@@ -1,6 +1,7 @@
 # Clot on several machines: a design
 
-Nothing here is built yet. Clot runs on one machine today.
+The protocol is built and tested in simulation, in [replica/](replica/README.md). It isn't connected to
+the engine, and there's no real network yet. Clot still runs on one machine.
 
 ## What "reliable" has to mean
 
@@ -92,21 +93,35 @@ receiver drops repeats by number.
 
 ## Order of work
 
-1. A simulated cluster and the checks in the first table, before there's a protocol to pass them
-2. The protocol, in that simulation, with planted bugs to test the tests
-3. A TLA+ model, and checking traces against it
-4. Damaged disks, slow disks and partly broken networks
+1. ~~A simulated cluster and the checks in the first table~~ Done for promises 1, 2 and 4 to 7. Promise 3
+   needs the engine on top.
+2. ~~The protocol, in that simulation, with planted bugs to test the tests~~ Done
+3. ~~A TLA+ model~~ Done. Checking the real code's traces against it isn't.
+4. ~~Damaged disks, slow disks and partly broken networks~~ Done, but a slow leader doesn't hand over yet
 5. A real network, then real `kill -9` and cut links on 3 processes
 6. Fencing numbers for effects
 7. Partitions and messages between them
 8. Adding and replacing machines
 9. Restate's F2 and S3 tests
 
+## Telling damage from a write that was cut off
+
+After a power cut, a bad last entry may be one that nobody acknowledged, or a damaged one that was. Dropping
+the second kind loses data. So each entry says how much of the log was surely flushed when it was written,
+and about every 50 ms a machine notes how far it has flushed. Nothing waits for that note, so it costs no
+extra time. A bad entry below either of those was damaged. The machine then still votes by everything it may have
+vouched for, but it can't lead until another machine has repaired it.
+
+Each entry also names the term of the one before it. A power cut can keep a later write and lose an earlier
+one, and this shows it.
+
+**The simulator found a hole in the first version.** During a repair the log looked whole before it was
+flushed, so the routine note overwrote the only sign of the damage. After a crash the machine had forgotten
+what it vouched for, and committed entries were lost. Now the note never goes backwards, and no repair
+starts before the promise is on disk.
+
 ## Not settled
 
-- **A bad last frame when every machine lost power.** Each one may have cut off a frame that nobody
-  acknowledged, or damaged one that was. Telling them apart takes something extra on disk, and it
-  shouldn't cost a second flush.
 - **What two zones' distance costs.** Each round adds a trip to another zone. Not measured.
 - **Slow effects.** They run on the engine's thread today, so one could stop a leader from answering
   and cost it the lead. They have to move off that thread first.

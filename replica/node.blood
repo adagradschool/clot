@@ -1,0 +1,473 @@
+/// One machine's part in keeping a log on several. These are Raft's rules, with a check before
+/// each election, leaders that step down when they lose the majority, and damaged-disk repair.
+///
+/// It does no I/O. `tick`, `receive`, `flushed`, `propose` and `ask_read` change the node, which
+/// leaves what it wants done in `send`, `writes` and `answered`. That lets a test control every
+/// message, clock and disk.
+namespace replica
+
+/// Times are in milliseconds.
+pub const BEAT: u64 = 20
+pub const PATIENCE: u64 = 150
+/// How often a node notes down what it has flushed.
+const NOTE_EVERY: u64 = 50
+const MOST_ENTRIES: u64 = 64
+
+/// A place in the log. A later term counts for more than a longer log.
+@derive(Copy, Eq, Show) pub struct Spot { pub term: u64 = 0, pub index: u64 = 0 }
+
+pub fn before(a: Spot, b: Spot) -> bool { a.term < b.term || (a.term == b.term && a.index < b.index) }
+
+@derive(Eq, Show) pub struct Entry { pub term: u64, pub data: str }
+
+/// An entry as it is on disk.
+@derive(Eq, Show)
+pub struct Slot {
+    pub term: u64
+    /// The term of the entry before it. A power cut can keep a later write and lose an earlier
+    /// one, and this shows it.
+    pub prev_term: u64
+    /// How much of the log was surely on disk when this was written. If anything before that is
+    /// unreadable later, it was damaged, and not just cut off by a crash.
+    pub flushed: u64
+    pub data: str
+}
+
+@derive(Show)
+pub enum Write {
+    Put { index: u64, slot: Slot }
+    /// Removes everything after `len`.
+    Cut { len: u64 }
+    Vote { term: u64, vote: u64 }
+    /// Everything up to here has been flushed.
+    Mark { at: Spot }
+}
+
+/// What a node finds when it starts. `.None` is a slot that can't be read.
+pub struct Disk {
+    pub slots: Vec<Option<Slot>> = Vec.new()
+    pub term: u64 = 0
+    pub vote: u64 = 0
+    pub mark: Spot = Spot {}
+}
+
+@derive(Show)
+pub enum Body {
+    /// "Would you vote for me?" Changes nothing at the receiver, so a node that was cut off can't
+    /// disturb the others when it's back.
+    AskFirst { last: Spot }
+    WouldVote { yes: bool }
+    AskVote { last: Spot }
+    GiveVote { yes: bool }
+    Append { prev: Spot, entries: Vec<Entry>, commit: u64, round: u64 }
+    /// `upto` is how far the log matches the leader's, or where to try next if it doesn't.
+    Answer { ok: bool, upto: u64, round: u64 }
+}
+
+@derive(Show) pub struct Message { pub from: u64, pub to: u64, pub term: u64, pub body: Body }
+
+@derive(Copy, Eq, Show) pub enum Role { Follower, Asking, Candidate, Leader }
+
+/// Everything up to `index` was committed when read `id` was asked, or soon after.
+@derive(Copy, Eq, Show) pub struct Read { pub id: u64, pub index: u64, pub round: u64 }
+
+struct Held { after: u64, message: Message }
+
+/// Nodes are numbered from 1. 0 means nobody.
+pub struct Node {
+    pub me: u64
+    pub count: u64
+    pub role: Role = .Follower
+    pub term: u64 = 0
+    pub vote: u64 = 0
+    pub leader: u64 = 0
+    pub log: Vec<Entry> = Vec.new()
+    pub commit: u64 = 0
+    /// The furthest place this node may have vouched for. After damage that's past the end of its
+    /// log. It still votes by it, but it can't lead until the log is repaired.
+    pub promised: Spot = Spot {}
+
+    pub now: u64 = 0
+    heard: u64 = 0
+    deadline: u64 = 0
+    dice: u64 = 0
+
+    votes: Vec<bool> = Vec.new()
+    next: Vec<u64> = Vec.new()
+    matched: Vec<u64> = Vec.new()
+    heard_from: Vec<u64> = Vec.new()
+    round_of: Vec<u64> = Vec.new()
+    round: u64 = 0
+    last_beat: u64 = 0
+    reads: Vec<Read> = Vec.new()
+
+    /// How many writes there have been, how many are flushed, and how many the running flush covers.
+    pub written: u64 = 0
+    pub safe: u64 = 0
+    pub flushing: u64 = 0
+    /// How much of the log is flushed, and will be once the running flush is done.
+    pub durable: u64 = 0
+    flushing_to: u64 = 0
+    mark: Spot = Spot {}
+    noted_at: u64 = 0
+    /// Nothing may be added to the log before this many writes are flushed.
+    repair_after: u64 = 0
+    held: Vec<Held> = Vec.new()
+
+    pub writes: Vec<Write> = Vec.new()
+    pub send: Vec<Message> = Vec.new()
+    pub answered: Vec<Read> = Vec.new()
+    /// Set if the node finds that something impossible has happened. It must stop.
+    pub broken: Option<str> = .None
+}
+
+pub fn last(n: Node) -> Spot {
+    let len = n.log.len()
+    Spot { term: term_at(n, len), index: len }
+}
+
+fn term_at(n: Node, index: u64) -> u64 { if index == 0 { 0 } else { n.log[index - 1].term } }
+
+/// What this node votes by.
+fn vouched(n: Node) -> Spot { if before(last(n), n.promised) { n.promised } else { last(n) } }
+
+/// Whether something it vouched for is missing from its log.
+pub fn is_damaged(n: Node) -> bool { before(last(n), n.promised) }
+
+fn majority(n: Node) -> u64 { n.count / 2 + 1 }
+
+fn roll(mut n: Node, below: u64) -> u64 {
+    n.dice = n.dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (n.dice >> 33) % below
+}
+
+fn wait_again(mut n: Node) { n.deadline = n.now + PATIENCE + roll(mut n, PATIENCE) }
+
+fn zeros(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    for _ in 0..n + 1 { v.push(0) }
+    v
+}
+
+fn write(mut n: Node, w: Write) {
+    n.writes.push(w.clone())
+    n.written += 1
+}
+
+/// Sends once everything written so far is on disk, because the message may depend on it.
+fn post(mut n: Node, to: u64, term: u64, body: Body) {
+    let message = Message { from: n.me, to, term, body: body.clone() }
+    if n.safe >= n.written { n.send.push(move message) } else { n.held.push(Held { after: n.written, message: move message }) }
+}
+
+/// Starts from what's on disk, after a crash or for the first time.
+pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
+    let n = Node { me, count, now, dice: seed, term: disk.term, vote: disk.vote, mark: disk.mark }
+    let known = 0u64
+    let prev_term = 0u64
+    for s in disk.slots {
+        let .Some(slot) = s else { break }
+        if slot.prev_term != prev_term { break }
+        prev_term = slot.term
+        known = std.num.max(known, slot.flushed)
+        n.log.push(Entry { term: slot.term, data: slot.data.clone() })
+    }
+    let len = n.log.len()
+    if disk.mark.index > 0 && disk.mark.index <= len && term_at(n, disk.mark.index) == disk.mark.term { known = std.num.max(known, disk.mark.index) }
+
+    // A gap that had been flushed before means damage, and then everything after it may have been
+    // vouched for. If not, a power cut broke off a write, and nobody relied on it.
+    let furthest = Spot {}
+    let damaged = disk.mark.index > len
+    for i in len..disk.slots.len() {
+        if disk.slots[i] is .Some(slot) {
+            if slot.flushed > len { damaged = true }
+            let at = Spot { term: slot.term, index: i + 1 }
+            if before(furthest, at) { furthest = at }
+        }
+    }
+    n.promised = if damaged && before(disk.mark, furthest) { furthest } else { disk.mark }
+
+    if term_at(n, len) > n.term {
+        n.term = term_at(n, len)
+        n.vote = 0
+    }
+    // What's here may never have been flushed, or its flush may have failed. Only writing it again
+    // makes sure. It has to be exactly the same: if it was safe already, a power cut in the middle
+    // of a different write would destroy it.
+    n.durable = known
+    n.flushing_to = known
+    write(mut n, .Vote { term: n.term, vote: n.vote })
+    for i in known..len { if disk.slots[i] is .Some(slot) { write(mut n, .Put { index: i + 1, slot: slot.clone() }) } }
+    // What's past a gap is the only sign of damage, so it stays until it's repaired.
+    if !is_damaged(n) { write(mut n, .Cut { len }) } else {
+        // A repair overwrites those, so what they say has to be safe somewhere else first.
+        n.mark = n.promised
+        write(mut n, .Mark { at: n.promised })
+        n.repair_after = n.written
+    }
+    n.heard = now
+    n.noted_at = now
+    wait_again(mut n)
+    n
+}
+
+fn put(mut n: Node, index: u64) {
+    let e = n.log[index - 1].clone()
+    write(mut n, .Put { index, slot: Slot { term: e.term, prev_term: term_at(n, index - 1), flushed: n.durable, data: e.data } })
+}
+
+/// Call this when the writes in `writes` have been handed to the disk. `true` if a flush should
+/// start now.
+pub fn begin_flush(mut n: Node) -> bool {
+    if n.flushing > 0 || n.safe >= n.written { return false }
+    n.flushing = n.written
+    n.flushing_to = n.log.len()
+    true
+}
+
+/// The flush is done. If it failed, don't call this: throw the node away and `open` it again.
+pub fn flushed(mut n: Node) {
+    n.safe = n.flushing
+    n.flushing = 0
+    n.durable = n.flushing_to
+    let later: Vec<Held> = Vec.new()
+    for h in n.held {
+        if h.after <= n.safe { n.send.push(h.message.clone()) } else { later.push(Held { after: h.after, message: h.message.clone() }) }
+    }
+    n.held = later
+    if n.role == .Leader { count_up(mut n) }
+}
+
+pub fn tick(mut n: Node, now: u64) {
+    n.now = now
+    if n.role == .Leader {
+        let near = 1u64
+        for p in 1..n.count + 1 { if p != n.me && now - n.heard_from[p] < PATIENCE { near += 1 } }
+        if near < majority(n) { follow(mut n, 0) } else if now - n.last_beat >= BEAT { beat(mut n) }
+    } else if now >= n.deadline { ask_first(mut n) }
+    // A note about the last flush. It tells a later start whether a bad last slot was damaged or
+    // just never finished, and nothing has to wait for it.
+    if now - n.noted_at >= NOTE_EVERY {
+        n.noted_at = now
+        let at = Spot { term: term_at(n, n.durable), index: n.durable }
+        // Never backwards. During a repair the log looks whole before it's flushed, and the old
+        // note may be the only sign of what this node had vouched for.
+        if before(n.mark, at) && !before(at, n.promised) {
+            n.mark = at
+            write(mut n, .Mark { at })
+        }
+    }
+}
+
+fn follow(mut n: Node, leader: u64) {
+    if n.role == .Leader { n.reads.clear() }
+    n.role = .Follower
+    n.leader = leader
+    wait_again(mut n)
+}
+
+fn enter_term(mut n: Node, term: u64) {
+    n.term = term
+    n.vote = 0
+    write(mut n, .Vote { term, vote: 0 })
+    follow(mut n, 0)
+}
+
+fn no_votes(mut n: Node) {
+    n.votes.clear()
+    for i in 0..n.count + 1 { n.votes.push(i == n.me) }
+}
+
+fn has_majority(n: Node) -> bool {
+    let yes = 0u64
+    for v in n.votes { if v { yes += 1 } }
+    yes >= majority(n)
+}
+
+fn ask_first(mut n: Node) {
+    wait_again(mut n)
+    if is_damaged(n) { return }
+    n.role = .Asking
+    n.leader = 0
+    no_votes(mut n)
+    let at = last(n)
+    for p in 1..n.count + 1 { if p != n.me { post(mut n, p, n.term + 1, .AskFirst { last: at }) } }
+    if has_majority(n) { ask_vote(mut n) }
+}
+
+fn ask_vote(mut n: Node) {
+    n.role = .Candidate
+    n.term += 1
+    n.vote = n.me
+    write(mut n, .Vote { term: n.term, vote: n.me })
+    no_votes(mut n)
+    wait_again(mut n)
+    let at = last(n)
+    for p in 1..n.count + 1 { if p != n.me { post(mut n, p, n.term, .AskVote { last: at }) } }
+    if has_majority(n) { lead(mut n) }
+}
+
+fn lead(mut n: Node) {
+    n.role = .Leader
+    n.leader = n.me
+    n.reads.clear()
+    n.next = zeros(n.count)
+    n.matched = zeros(n.count)
+    n.heard_from = zeros(n.count)
+    n.round_of = zeros(n.count)
+    for p in 1..n.count + 1 {
+        n.next[p] = n.log.len() + 1
+        n.heard_from[p] = n.now
+    }
+    // Entries from earlier terms only count as committed once one from this term is.
+    add(mut n, "")
+}
+
+fn add(mut n: Node, data: str) {
+    n.log.push(Entry { term: n.term, data: data.clone() })
+    put(mut n, n.log.len())
+    beat(mut n)
+}
+
+fn beat(mut n: Node) {
+    n.last_beat = n.now
+    n.round += 1
+    for p in 1..n.count + 1 { if p != n.me { append_to(mut n, p) } }
+}
+
+fn append_to(mut n: Node, p: u64) {
+    let from = n.next[p]
+    let entries: Vec<Entry> = Vec.new()
+    for i in from..std.num.min(n.log.len(), from + MOST_ENTRIES - 1) + 1 { entries.push(n.log[i - 1].clone()) }
+    let body = Body.Append { prev: Spot { term: term_at(n, from - 1), index: from - 1 }, entries, commit: n.commit, round: n.round }
+    // Not held back: the others can flush it at the same time. This node's own copy only counts
+    // once it's flushed here.
+    n.send.push(Message { from: n.me, to: p, term: n.term, body })
+}
+
+/// Adds to the log. Gives its position, or `.None` if this node isn't the leader. It's only sure
+/// once `commit` has reached it and the entry there is still from this term.
+pub fn propose(mut n: Node, data: str) -> Option<u64> {
+    if n.role != .Leader { return .None }
+    add(mut n, data)
+    .Some(n.log.len())
+}
+
+/// Asks how far the log is surely committed. The answer comes in `answered` once a majority has
+/// confirmed that this node still leads.
+pub fn ask_read(mut n: Node, id: u64) -> bool {
+    // A new leader doesn't know what's committed until it has committed something itself.
+    if n.role != .Leader || term_at(n, n.commit) != n.term { return false }
+    n.reads.push(Read { id, index: n.commit, round: n.round + 1 })
+    beat(mut n)
+    if n.count == 1 { confirm_reads(mut n) }
+    true
+}
+
+fn confirm_reads(mut n: Node) {
+    let waiting: Vec<Read> = Vec.new()
+    for r in n.reads {
+        let near = 1u64
+        for p in 1..n.count + 1 { if p != n.me && n.round_of[p] >= r.round { near += 1 } }
+        if near >= majority(n) { n.answered.push(r) } else { waiting.push(r) }
+    }
+    n.reads = waiting
+}
+
+fn count_up(mut n: Node) {
+    n.matched[n.me] = n.durable
+    for p in 1..n.count + 1 {
+        let to = n.matched[p]
+        if to <= n.commit || term_at(n, to) != n.term { continue }
+        let have = 0u64
+        for q in 1..n.count + 1 { if n.matched[q] >= to { have += 1 } }
+        if have >= majority(n) { n.commit = to }
+    }
+}
+
+pub fn receive(mut n: Node, m: Message) {
+    match m.body {
+        .AskFirst { last: at } => {
+            let free = n.role != .Leader && (n.leader == 0 || n.now - n.heard >= PATIENCE)
+            let yes = m.term > n.term && free && !before(at, vouched(n))
+            post(mut n, m.from, if yes { m.term } else { n.term }, .WouldVote { yes })
+            return
+        }
+        .WouldVote { yes } if yes => {
+            if n.role == .Asking && m.term == n.term + 1 {
+                n.votes[m.from] = true
+                if has_majority(n) { ask_vote(mut n) }
+            }
+            return
+        }
+        _ => ()
+    }
+    if m.term > n.term { enter_term(mut n, m.term) }
+    let old = m.term < n.term
+    match m.body {
+        .AskVote { last: at } => {
+            let yes = !old && (n.vote == 0 || n.vote == m.from) && !before(at, vouched(n))
+            if yes && n.vote == 0 {
+                n.vote = m.from
+                write(mut n, .Vote { term: n.term, vote: n.vote })
+                wait_again(mut n)
+            }
+            post(mut n, m.from, n.term, .GiveVote { yes })
+        }
+        .GiveVote { yes } => if yes && !old && n.role == .Candidate {
+            n.votes[m.from] = true
+            if has_majority(n) { lead(mut n) }
+        }
+        .Append { prev, entries, commit, round } => {
+            // The newer term in the answer tells an old leader that it has been replaced.
+            if old { post(mut n, m.from, n.term, .Answer { ok: false, upto: 0, round }); return }
+            n.heard = n.now
+            follow(mut n, m.from)
+            take(mut n, m.from, prev, entries, commit, round)
+        }
+        .Answer { ok, upto, round } => if !old && n.role == .Leader {
+            n.heard_from[m.from] = n.now
+            n.round_of[m.from] = std.num.max(n.round_of[m.from], round)
+            if ok {
+                n.matched[m.from] = std.num.max(n.matched[m.from], upto)
+                n.next[m.from] = n.matched[m.from] + 1
+                count_up(mut n)
+            } else {
+                n.next[m.from] = std.num.min(upto, n.log.len()) + 1
+                append_to(mut n, m.from)
+            }
+            confirm_reads(mut n)
+        }
+        _ => ()
+    }
+}
+
+/// A follower's side of `Append`.
+fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, round: u64) {
+    if n.safe < n.repair_after { return }
+    if prev.index > n.log.len() || term_at(n, prev.index) != prev.term {
+        post(mut n, leader, n.term, .Answer { ok: false, upto: std.num.min(n.log.len(), prev.index - 1), round })
+        return
+    }
+    let at = prev.index
+    for e in entries {
+        at += 1
+        if at <= n.log.len() {
+            if term_at(n, at) == e.term { continue }
+            if at <= n.commit { n.broken = .Some("told to replace entry $at, which is committed"); return }
+            cut(mut n, at - 1)
+        }
+        n.log.push(e.clone())
+        put(mut n, at)
+    }
+    n.commit = std.num.max(n.commit, std.num.min(commit, at))
+    post(mut n, leader, n.term, .Answer { ok: true, upto: at, round })
+}
+
+fn cut(mut n: Node, len: u64) {
+    while n.log.len() > len { let _ = try n.log.pop() }
+    n.durable = std.num.min(n.durable, len)
+    n.flushing_to = std.num.min(n.flushing_to, len)
+    write(mut n, .Cut { len })
+}
