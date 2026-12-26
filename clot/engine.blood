@@ -1,0 +1,123 @@
+/// Starting, waking and signalling workflows.
+namespace clot
+
+/// The workflows a program can run. `kind` says which one.
+pub service Workflows {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted }
+}
+
+/// Waiting, for a workflow. None of it holds a thread or any memory.
+pub service Timers { fn sleep(d: std.time.Duration) fails { Stop } }
+pub layer DurableTimers: Timers needs { Journal, Now } {
+    fn sleep(d: std.time.Duration) fails { Stop } {
+        let now = Now.ns()
+        let due = std.num.parse_i64(Journal.record("sleep ${d.ns}", "${now + d.ns}")?) ?? now
+        if now < due { Journal.suspend(due)? }
+    }
+}
+
+/// Signals, for a workflow: from people, web hooks or other workflows.
+pub service Signals {
+    fn wait(name: str) -> str fails { Stop }
+    /// `.None` if nothing came in time.
+    fn wait_for(name: str, timeout: std.time.Duration) -> Option<str> fails { Stop }
+    /// Exactly once. `false` if `to` isn't running.
+    fn send(to: str, name: str, payload: str) -> bool fails { Stop }
+}
+pub layer DurableSignals: Signals needs { Journal } {
+    fn wait(name: str) -> str fails { Stop } { Journal.wait(name, FOREVER)? ?? "" }
+    fn wait_for(name: str, timeout: std.time.Duration) -> Option<str> fails { Stop } { Journal.wait(name, timeout.ns)? }
+    fn send(to: str, name: str, payload: str) -> bool fails { Stop } { Journal.send(to, name, payload)? }
+}
+
+@derive(Eq, Show)
+pub enum Status {
+    Running
+    Done { result: str }
+    Failed { reason: str }
+    /// Its code no longer matches its log. Fix the code, then `retry`.
+    Stuck { reason: str }
+}
+
+/// Creates the tables if they aren't there.
+pub fn install() needs { sql.Db, Flush } fails { sql.Error } {
+    Flush.every_commit()?
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS workflows(id TEXT PRIMARY KEY, kind TEXT NOT NULL, input TEXT NOT NULL, status TEXT NOT NULL, result TEXT NOT NULL, wake_ns INTEGER NOT NULL, rev INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS workflows_due ON workflows(status, wake_ns);
+CREATE TABLE IF NOT EXISTS history(workflow TEXT NOT NULL, step INTEGER NOT NULL, what TEXT NOT NULL, answer TEXT NOT NULL, state INTEGER NOT NULL, PRIMARY KEY(workflow, step));
+CREATE TABLE IF NOT EXISTS signals(id INTEGER PRIMARY KEY AUTOINCREMENT, workflow TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS signals_next ON signals(workflow, name, id);
+""")?
+}
+
+/// Starts a workflow. `false` if there's one with this `id` already, so it's safe to repeat.
+pub fn start(id: str, kind: str, input: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO workflows(id, kind, input, status, result, wake_ns, rev) VALUES($id, $kind, $input, 'running', '', 0, 0) ON CONFLICT(id) DO NOTHING".exec()? == 1
+}
+
+/// Sends a signal from outside. It waits in line until the workflow asks for it.
+pub fn signal(id: str, name: str, payload: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => deliver(mut tx, id, name, payload)? }?
+}
+
+@derive(sql.Row) struct State { status: str, result: str }
+
+pub fn status(id: str) -> Option<Status> needs { sql.Db } fails { sql.Error } {
+    let .Some(s) = sql"SELECT status, result FROM workflows WHERE id = $id".query_opt<State>()? else { return .None }
+    let result = s.result.clone()
+    .Some(match s.status {
+        "done" => Status.Done { result }
+        "failed" => Status.Failed { reason: result }
+        "stuck" => Status.Stuck { reason: result }
+        _ => Status.Running
+    })
+}
+
+/// Runs a stuck workflow again, for example after deploying a fix.
+pub fn retry(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE workflows SET status = 'running', result = '', wake_ns = 0 WHERE id = $id AND status = 'stuck'".exec()? == 1
+}
+
+/// When the next workflow is due, or `.None` if only a signal can wake one.
+pub fn next_wake() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT wake_ns FROM workflows WHERE status = 'running' AND wake_ns < $FOREVER ORDER BY wake_ns LIMIT 1".scalar_opt<i64>()?
+}
+
+@derive(sql.Row) struct Due { id: str, kind: str, input: str, rev: i64 }
+
+/// Runs every workflow that has something to do, each until it finishes or waits. Returns how
+/// many it ran. Only one process may do this at a time.
+pub fn run_due() -> u64 needs { sql.Db, Now, Journal, Workflows } fails { sql.Error } {
+    let due = sql"SELECT id, kind, input, rev FROM workflows WHERE status = 'running' AND wake_ns <= ${Now.ns()} ORDER BY wake_ns, id LIMIT 1000".query_as<Due>()?
+    for w in due { run_one(w)? }
+    due.len()
+}
+
+fn run_one(w: Due) needs { sql.Db, Journal, Workflows } fails { sql.Error } {
+    Journal.enter(w.id)?
+    let got = try {
+        Status.Done { result: Workflows.run(w.kind, w.input)? }
+    } catch {
+        Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
+        // Read from the journal below, along with any the workflow swallowed.
+        Stop.Suspended { .. } | Stop.Diverged { .. } | Stop.Storage { .. } => Status.Running
+    }
+    match Journal.leave() {
+        .Some(.Suspended { until_ns }) => {
+            // Not if a signal came in since: then it has something to do already.
+            let _ = sql"UPDATE workflows SET wake_ns = $until_ns WHERE id = ${w.id} AND rev = ${w.rev}".exec()?
+        }
+        .Some(.Diverged { step }) => close(w.id, "stuck", "the code changed at step $step")?
+        .Some(.Storage { error }) => fail error
+        .None => match got {
+            .Done { result } => close(w.id, "done", result)?
+            .Failed { reason } => close(w.id, "failed", reason)?
+            _ => ()
+        }
+    }
+}
+
+fn close(id: str, status: str, result: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE workflows SET status = $status, result = $result WHERE id = $id".exec()?
+}

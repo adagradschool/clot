@@ -1,0 +1,90 @@
+namespace clot
+
+test "an approval arrives and the order reaches the warehouse" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteFlush, TestTime, FakeWorld, SqlJournal, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        install()?
+        assert start("warehouse", "warehouse", "2")?
+        assert start("a", "order", "tea")? && start("b", "order", "ink")?
+        assert !start("a", "order", "something else")?
+        settle_all()?
+        assert status("a")? == .Some(Status.Running) && World.seen().charges == 2
+        assert next_wake()? == .Some(3 * DAY)
+
+        assert signal("b", "approval", "yes")? && signal("a", "approval", "yes")?
+        assert !signal("nobody", "approval", "yes")?
+        settle_all()?
+        assert status("a")? == .Some(Status.Done { result: "shipped" })
+        assert status("warehouse")? == .Some(Status.Done { result: "tea;ink;" })
+        assert World.seen() == Seen { charges: 2, emails: 2, packed: 2 }
+        assert next_wake()? is .None
+    }
+}
+
+test "no approval in three days cancels the order, and not a moment sooner" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteFlush, TestTime, FakeWorld, SqlJournal, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        install()?
+        let _ = start("a", "order", "tea")?
+        settle_all()?
+        Calendar.set(3 * DAY - 1)
+        assert run_due()? == 0
+        Calendar.set(3 * DAY)
+        settle_all()?
+        assert status("a")? == .Some(Status.Done { result: "cancelled: timed out" })
+        assert !signal("a", "approval", "yes")?
+    }
+}
+
+test "a signal sent before anyone waits for it is kept, and signals stay in order" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteFlush, TestTime, FakeWorld, SqlJournal, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        install()?
+        let _ = start("warehouse", "warehouse", "3")?
+        for item in ["one", "two", "three"] { let _ = signal("warehouse", "order", item)? }
+        settle_all()?
+        assert status("warehouse")? == .Some(Status.Done { result: "one;two;three;" })
+    }
+}
+
+test "a workflow that swallows Stop still stops" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteFlush, TestTime, FakeWorld, SqlJournal, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        install()?
+        let _ = start("c", "careless", "")?
+        settle_all()?
+        assert status("c")? == .Some(Status.Running) && World.seen().charges == 0
+        let _ = signal("c", "approval", "yes")?
+        settle_all()?
+        assert status("c")? == .Some(Status.Done { result: "yes" }) && World.seen().charges == 1
+    }
+}
+
+test "changed code gets stuck instead of guessing, and carries on once it's put back" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteFlush, TestTime, FakeWorld, SqlJournal, LoggedShop, DurableTimers, DurableSignals } {
+        install()?
+        let _ = start("s", "subscription", "")?
+        provide { ShopWorkflows } { settle_all()? }
+        Calendar.set(30 * DAY)
+        provide { EditedWorkflows } { settle_all()? }
+        assert status("s")? == .Some(Status.Stuck { reason: "the code changed at step 1" })
+        assert World.seen().emails == 0
+        assert retry("s")?
+        provide { ShopWorkflows } {
+            for month in 1..4i64 {
+                Calendar.set(month * 30 * DAY)
+                settle_all()?
+            }
+        }
+        assert status("s")? == .Some(Status.Done { result: "ended" }) && World.seen().charges == 3
+    }
+}
+
+test "2,000 sleeping workflows on one thread" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, SqliteFlush, TestTime, FakeWorld, SqlJournal, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        install()?
+        for i in 0..2000u64 { let _ = start("s$i", "subscription", "")? }
+        for month in 0..4i64 {
+            Calendar.set(month * 30 * DAY)
+            settle_all()?
+        }
+        assert sql"SELECT count(*) FROM workflows WHERE status = 'done'".scalar<i64>()? == 2000
+        assert World.seen() == Seen { charges: 6000 }
+    }
+}

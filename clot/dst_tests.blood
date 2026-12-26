@@ -1,0 +1,316 @@
+/// Deterministic simulation. One seed picks everything: random workflow programs, when time
+/// passes, who sends what and when, disk errors, and power cuts. The same seed always gives the
+/// same run, so any failure can be replayed:
+///
+///     blood test 'clot.anything can go wrong' --seeds 0:1000
+///     blood test 'clot.anything can go wrong' --seed 17
+namespace clot
+
+const HOUR: i64 = 3600000000000
+
+/// One step of a generated program. Each takes exactly one entry in the log.
+@derive(Copy, Eq)
+enum Op {
+    Charge
+    Email
+    Sleep { hours: i64 }
+    Wait { hours: i64 }
+    Send { to: u64 }
+}
+
+fn random_op(programs: u64) -> Op needs { Dice } {
+    match Dice.roll(8) {
+        0 | 1 => .Charge
+        2 => .Email
+        3 => .Sleep { hours: 1 + Dice.roll(100).to_i64() }
+        4 | 5 => .Wait { hours: Dice.roll(100).to_i64() }
+        _ => .Send { to: Dice.roll(programs) }
+    }
+}
+
+/// `trace` records what the program saw, for the checks at the end.
+fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Timers, Signals } fails { Stop, Interrupted } {
+    let trace = ""
+    let n = 0u64
+    for op in ops {
+        n += 1
+        let saw = match op {
+            .Charge => { let _ = DurableShop.charge()?; "charged" }
+            .Email => try { DurableShop.email("$id.$n")?; "emailed" } catch { Interrupted { .. } => "unsure", _ => ? }
+            .Sleep { hours } => { Timers.sleep(std.time.seconds(hours * 3600))?; "slept" }
+            .Wait { hours } => if Signals.wait_for("msg", std.time.seconds(hours * 3600))? is .Some(m) { "got $m" } else { "nothing" }
+            .Send { to } => if Signals.send("p$to", "msg", "$id.$n")? { "sent" } else { "gone" }
+        }
+        trace = "$trace$saw;"
+    }
+    trace
+}
+
+/// All the randomness there is.
+shareable service Dice { fn roll(n: u64) -> u64 }
+fn new_rng(seed: u64) -> std.sync.Shared<std.sync.Mutex<std.rand.Rng>> { std.sync.Shared.new_mutex<std.rand.Rng>(std.rand.seeded(seed)) }
+layer Seeded(seed: u64): Dice {
+    let rng: std.sync.Shared<std.sync.Mutex<std.rand.Rng>> = new_rng(seed)
+    fn roll(n: u64) -> u64 { std.sync.Shared.with_mutex(rng) { mut r => r.below(n) } }
+}
+
+/// What really happened, seen from outside. It survives every crash.
+@derive(Default)
+struct Facts {
+    programs: Vec<Vec<Op>> = Vec.new()
+    /// When each charge first happened, by key.
+    charged_at: std.Map<str, i64> = std.Map.new()
+    emails: std.Map<str, u64> = std.Map.new()
+    /// Programs and outside messages the engine said it had accepted.
+    started: Vec<bool> = Vec.new()
+    accepted: Vec<str> = Vec.new()
+    attempts: u64 = 0
+    /// Results as first seen. They must never change.
+    results: std.Map<str, str> = std.Map.new()
+    crashes: u64 = 0
+    errors: u64 = 0
+    problem: Option<str> = .None
+}
+
+shareable service Outside {
+    fn charge(key: str, at: i64)
+    fn email(text: str)
+    fn new_message() -> str
+    fn accept(message: str)
+    fn accept_start(i: u64)
+    fn saw_result(id: str, result: str)
+    fn count(crash: bool)
+    fn complain(what: str)
+    fn program(i: u64) -> Vec<Op>
+    fn facts() -> Facts
+}
+
+fn new_facts(programs: Vec<Vec<Op>>) -> std.sync.Shared<std.sync.Mutex<Facts>> {
+    let started = Vec.filled<bool>(programs.len(), false)
+    std.sync.Shared.new_mutex<Facts>(Facts { programs: programs.clone(), started: move started })
+}
+
+layer Recorder(programs: Vec<Vec<Op>>): Outside {
+    let f: std.sync.Shared<std.sync.Mutex<Facts>> = new_facts(programs)
+    fn charge(key: str, at: i64) { std.sync.Shared.with_mutex(f) { mut s => if !s.charged_at.contains(key) { let _ = s.charged_at.insert(key.clone(), at) } } }
+    fn email(text: str) { std.sync.Shared.with_mutex(f) { mut s => { let n = s.emails.get(text) ?? 0; let _ = s.emails.insert(text.clone(), n + 1) } } }
+    fn new_message() -> str { std.sync.Shared.with_mutex(f) { mut s => { s.attempts += 1; "x.${s.attempts}" } } }
+    fn accept(message: str) { std.sync.Shared.with_mutex(f) { mut s => s.accepted.push(message.clone()) } }
+    fn accept_start(i: u64) { std.sync.Shared.with_mutex(f) { mut s => s.started[i] = true } }
+    fn saw_result(id: str, result: str) {
+        std.sync.Shared.with_mutex(f) { mut s =>
+            if s.results.get_view(id) is .Some(old) {
+                if old != result { s.problem = .Some("$id finished twice: $old then $result") }
+            } else { let _ = s.results.insert(id.clone(), result.clone()) }
+        }
+    }
+    fn count(crash: bool) { std.sync.Shared.with_mutex(f) { mut s => if crash { s.crashes += 1 } else { s.errors += 1 } } }
+    fn complain(what: str) { std.sync.Shared.with_mutex(f) { mut s => if s.problem is .None { s.problem = .Some(what.clone()) } } }
+    fn program(i: u64) -> Vec<Op> { std.sync.Shared.with_mutex(f) { mut s => s.programs[i].clone() } }
+    fn facts() -> Facts { std.sync.Shared.with_mutex(f) { mut s => s.clone() } }
+}
+
+/// The outside services. While one is busy, messages may arrive from elsewhere, so signals land
+/// in the middle of a run as well as between runs.
+layer BusyShop: Shop needs { Outside, Now, Dice, sql.Db } {
+    fn charge(key: str) -> str { interrupt(); Outside.charge(key, Now.ns()); interrupt(); "txn" }
+    fn email(text: str) { interrupt(); Outside.email(text); interrupt() }
+    fn pack(key: str) { }
+}
+
+fn interrupt() needs { Outside, Dice, sql.Db } {
+    if Dice.roll(4) == 0 { try { send_message()? } catch { _ => () } }
+}
+
+fn send_message() needs { Outside, Dice, sql.Db } fails { sql.Error } {
+    let message = Outside.new_message()
+    if signal("p${Dice.roll(4)}", "msg", message)? { Outside.accept(message) }
+}
+
+layer Programs: Workflows needs { Outside, DurableShop, Timers, Signals } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+        interpret(input, Outside.program(std.num.parse_u64(input[1..input.len()]) ?? 0))?
+    }
+}
+
+fn start_all(count: u64) needs { Outside, sql.Db } fails { sql.Error } {
+    for i in 0..count {
+        let known = Outside.facts().started[i]
+        let new = start("p$i", "program", "p$i")?
+        if known && new { Outside.complain("p$i was accepted, then lost") }
+        Outside.accept_start(i)
+    }
+}
+
+fn observe(count: u64) needs { Outside, sql.Db } fails { sql.Error } {
+    for i in 0..count {
+        match status("p$i")? {
+            .Some(.Done { result }) => Outside.saw_result("p$i", result)
+            .Some(.Failed { reason }) => Outside.complain("p$i failed: $reason")
+            .Some(.Stuck { reason }) => Outside.complain("p$i is stuck: $reason")
+            _ => ()
+        }
+    }
+}
+
+/// One process, from opening the database until it ends or something breaks it.
+fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, std.sys.Clock, Outside, Dice, Now, Calendar } fails { sql.Error } {
+    provide { sql.sqlite.Open("/db/clot.db", .{ busy_ms: 0 }), SqliteFlush, BusyShop, SqlJournal, LoggedShop, DurableTimers, DurableSignals, Programs } {
+        install()?
+        start_all(count)?
+        if calm {
+            // Nothing breaks any more: everything has to finish, going only by `next_wake`.
+            for _ in 0..500u64 {
+                settle_all()?
+                match next_wake()? {
+                    .Some(ns) => Calendar.set(std.num.max(ns, Now.ns()))
+                    .None => { observe(count)?; return true }
+                }
+            }
+            return false
+        }
+        for _ in 0..(1 + Dice.roll(12)) {
+            match Dice.roll(4) {
+                0 => Calendar.set(Now.ns() + Dice.roll(60).to_i64() * HOUR)
+                1 => send_message()?
+                2 => observe(count)?
+                _ => { let _ = run_due()? }
+            }
+        }
+        false
+    }
+}
+
+fn odds(n: u64, up_to: u64) -> u64 needs { Dice } { if Dice.roll(n) == 0 { 1 + Dice.roll(up_to) } else { 0 } }
+
+fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, Outside, Dice, Now, Calendar } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/db")?
+    for life in 0..(2 + Dice.roll(8)) {
+        let reach = 400 * (life + 1)
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: odds(4, reach), space: 0
+            read_eio_at: odds(4, reach), short_write_at: odds(6, reach)
+            drop_dirty_on_sync_eio: Dice.roll(2) == 0, subsector_tear: Dice.roll(2) == 0
+        })
+        let _ = std.sim.Disk.run(.Cut { at: odds(2, 120), before: Dice.roll(2) == 0 })?
+        try { let _ = process(count, false)? } catch { _ => Outside.count(false) }
+        let cut = if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { hit } else { false }
+        if cut || Dice.roll(3) == 0 {
+            Outside.count(true)
+            let _ = std.sim.Disk.run(.CutCrash { seed: Dice.roll(1000000) })?
+        }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+    let finished = try { process(count, true)? } catch { e => { Outside.complain("can't recover: $e"); true } }
+    if !finished { Outside.complain("never finished") }
+}
+
+/// Every message still waiting at the end.
+@derive(sql.Row) struct Unread { workflow: str, payload: str }
+fn unread() -> Vec<Unread> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open("/db/clot.db", .{ busy_ms: 0 }) } { sql"SELECT workflow, payload FROM signals ORDER BY id".query_as<Unread>()? }
+}
+
+/// The first promise that was broken, if any.
+fn broken(f: Facts, left: Vec<Unread>) -> Option<str> {
+    if f.problem is .Some(p) { return .Some(p.clone()) }
+    // Who read each message, or where it's still waiting.
+    let places: std.Map<str, u64> = std.Map.new()
+    for u in left { let _ = places.insert(u.payload.clone(), (places.get(u.payload) ?? 0) + 1) }
+    let sent: Vec<str> = f.accepted.clone()
+    let charges = 0u64
+    let i = 0u64
+    for ops in f.programs {
+        let id = "p$i"
+        i += 1
+        let .Some(result) = f.results.get_cloned(id) else { return .Some("$id has no result") }
+        let saw = result.split(";")
+        if saw.len() != ops.len() + 1 { return .Some("$id skipped or repeated a step: $result") }
+        let n = 0u64
+        let last_charge: Option<i64> = .None
+        let slept = 0i64
+        for op in ops {
+            n += 1
+            let what = saw[n - 1]
+            match op {
+                .Charge => {
+                    charges += 1
+                    let .Some(at) = f.charged_at.get_cloned("$id#$n") else { return .Some("$id#$n was never charged") }
+                    if last_charge is .Some(before) && at < before + slept { return .Some("$id#$n came too early") }
+                    last_charge = .Some(at)
+                    slept = 0
+                }
+                .Email => {
+                    let count = f.emails.get("$id.$n") ?? 0
+                    if count > 1 || (what == "emailed" && count != 1) { return .Some("$id.$n emailed $count times, but said $what") }
+                }
+                .Sleep { hours } => slept += hours * HOUR
+                .Wait { .. } => if what.starts_with("got ") {
+                    let m = what[4..what.len()]
+                    let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1)
+                }
+                .Send { .. } => if what == "sent" { sent.push("$id.$n") }
+            }
+        }
+    }
+    if f.charged_at.len() != charges { return .Some("${f.charged_at.len()} charges instead of $charges") }
+    for m in sent { if (places.get(m) ?? 0) != 1 { return .Some("message $m arrived ${places.get(m) ?? 0} times") } }
+    for (m, count) in places.entries() { if count != 1 { return .Some("message $m arrived $count times") } }
+    .None
+}
+
+fn random_programs(count: u64) -> Vec<Vec<Op>> needs { Dice } {
+    let all: Vec<Vec<Op>> = Vec.new()
+    for _ in 0..count {
+        let ops: Vec<Op> = Vec.new()
+        for _ in 0..(1 + Dice.roll(8)) { ops.push(random_op(count)) }
+        all.push(move ops)
+    }
+    all
+}
+
+struct Outcome { facts: Facts, problem: Option<str> }
+
+fn play(seed: u64) -> Outcome needs { std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime } {
+        let count = 1 + Dice.roll(4)
+        let programs = random_programs(count)
+        provide { Recorder(programs) } {
+            simulate(count)?
+            let facts = Outside.facts()
+            let problem = broken(facts, unread()?)
+            Outcome { facts, problem }
+        }
+    }
+}
+
+test "anything can go wrong" (seed: u64) {
+    provide { std.sys.Clock.Live } {
+        let o = play(seed)?
+        if o.problem is .Some(p) { let _ = dbg("seed $seed, ${o.facts.crashes} power cuts, ${o.facts.errors} errors: $p") }
+        assert o.problem is .None
+    }
+}
+
+test "the simulation is rough enough to mean something" {
+    provide { std.sys.Clock.Live } {
+        let crashes = 0u64
+        let errors = 0u64
+        let unsure = 0u64
+        let messages = 0u64
+        let charges = 0u64
+        for seed in 1000..1040u64 {
+            let f = play(seed)?.facts
+            crashes += f.crashes
+            errors += f.errors
+            charges += f.charged_at.len()
+            for (_, r) in f.results.entries() {
+                unsure += r.split("unsure").len() - 1
+                messages += r.split("got ").len() - 1
+            }
+        }
+        let _ = dbg("40 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt")
+        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0
+    }
+}

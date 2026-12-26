@@ -1,0 +1,134 @@
+/// A shop, for the tests: orders that wait for approval, and a warehouse they send messages to.
+namespace clot
+
+const DAY: i64 = 86400000000000
+
+/// The outside world. It isn't on our disk, so a power cut doesn't undo it.
+@derive(Copy, Eq, Show) struct Seen { charges: u64 = 0, repeats: u64 = 0, emails: u64 = 0, packed: u64 = 0 }
+
+struct WorldState { seen: Seen = Seen {}, keys: std.Map<str, ()> = std.Map.new() }
+
+service Shop {
+    fn charge(key: str) -> str
+    fn email(text: str)
+    fn pack(key: str)
+}
+shareable service World { fn seen() -> Seen; fn reset() }
+
+fn new_world() -> std.sync.Shared<std.sync.Mutex<WorldState>> { std.sync.Shared.new_mutex<WorldState>(WorldState {}) }
+
+fn first_time(mut w: WorldState, key: str) -> bool {
+    if w.keys.contains(key) {
+        w.seen.repeats += 1
+        return false
+    }
+    let _ = w.keys.insert(key.clone(), ())
+    true
+}
+
+/// Charging and packing notice a repeated key. Email doesn't.
+layer FakeWorld: Shop, World {
+    let w: std.sync.Shared<std.sync.Mutex<WorldState>> = new_world()
+    fn charge(key: str) -> str {
+        std.sync.Shared.with_mutex(w) { mut s => if first_time(mut s, key) { s.seen.charges += 1 } }
+        "txn-$key"
+    }
+    fn pack(key: str) { std.sync.Shared.with_mutex(w) { mut s => if first_time(mut s, key) { s.seen.packed += 1 } } }
+    fn email(text: str) { std.sync.Shared.with_mutex(w) { mut s => s.seen.emails += 1 } }
+    fn seen() -> Seen { std.sync.Shared.with_mutex(w) { mut s => s.seen } }
+    fn reset() { std.sync.Shared.with_mutex(w) { mut s => s = WorldState {} } }
+}
+
+service DurableShop {
+    fn charge() -> str fails { Stop, Interrupted }
+    fn email(text: str) fails { Stop, Interrupted }
+    fn pack() fails { Stop, Interrupted }
+}
+
+layer LoggedShop: DurableShop needs { Shop, Journal } {
+    fn charge() -> str fails { Stop, Interrupted } {
+        if Journal.begin("charge", .Safe)? is .Some(a) { return a.clone() }
+        let txn = Shop.charge(Journal.key())
+        Journal.finish(txn)?
+        txn
+    }
+    fn email(text: str) fails { Stop, Interrupted } {
+        if Journal.begin("email $text", .Never)? is .Some(_) { return }
+        Shop.email(text)
+        Journal.finish("")?
+    }
+    fn pack() fails { Stop, Interrupted } {
+        if Journal.begin("pack", .Safe)? is .Some(_) { return }
+        Shop.pack(Journal.key())
+        Journal.finish("")?
+    }
+}
+
+/// Charges, waits up to three days for approval, then hands the order to the warehouse.
+fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
+    let _ = DurableShop.charge()?
+    let answer = Signals.wait_for("approval", std.time.seconds(3 * 86400))? ?? "timed out"
+    if answer != "yes" { return "cancelled: $answer" }
+    let _ = Signals.send("warehouse", "order", item)?
+    // An email can't be checked or repeated, so a crash in the middle leaves it unknown.
+    try { DurableShop.email("$item is on its way")?; "shipped" } catch { Interrupted { .. } => "shipped, email unknown", _ => ? }
+}
+
+/// A durable actor: it keeps its state in ordinary local variables, between messages and crashes.
+fn warehouse(count: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
+    let packed = ""
+    for _ in 0..(std.num.parse_u64(count) ?? 0) {
+        let item = Signals.wait("order")?
+        DurableShop.pack()?
+        packed = "$packed$item;"
+    }
+    packed
+}
+
+/// Charges every 30 days, three times.
+fn subscription() -> str needs { DurableShop, Timers } fails { Stop, Interrupted } {
+    for _ in 0..3u64 {
+        let _ = DurableShop.charge()?
+        Timers.sleep(std.time.seconds(30 * 86400))?
+    }
+    "ended"
+}
+
+/// Wrongly treats every failure as a missing approval.
+fn careless() -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
+    let got = try { Signals.wait("approval")? } catch { _ => "carried on" }
+    let _ = try { DurableShop.charge()? } catch { _ => "" }
+    got
+}
+
+layer ShopWorkflows: Workflows needs { DurableShop, Signals, Timers } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+        match kind {
+            "order" => order(input)?
+            "warehouse" => warehouse(input)?
+            "subscription" => subscription()?
+            "careless" => careless()?
+            _ => "no such workflow"
+        }
+    }
+}
+
+/// The same program after a deploy that changed what `subscription` does first.
+layer EditedWorkflows: Workflows needs { DurableShop } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+        DurableShop.email("new first step")?
+        ""
+    }
+}
+
+shareable service Calendar { fn set(ns: i64) }
+layer TestTime: Now, Calendar {
+    let t: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0)
+    fn ns() -> i64 { std.sync.Shared.with_mutex(t) { mut n => n } }
+    fn set(ns: i64) { std.sync.Shared.with_mutex(t) { mut n => n = ns } }
+}
+
+/// Runs until nothing is due.
+fn settle_all() needs { sql.Db, Now, Journal, Workflows } fails { sql.Error } {
+    for _ in 0..100u64 { if run_due()? == 0 { return } }
+}
