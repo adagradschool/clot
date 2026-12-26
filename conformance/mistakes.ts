@@ -1,0 +1,36 @@
+/** Workflows with mistakes in them, for `sdk_check.py`. */
+import { serve } from "../sdk/typescript/clot.ts";
+
+const safe = { retry: "safe" } as const;
+
+serve({
+  async swallow(ctx) {
+    try {
+      await ctx.wait("never comes");
+    } catch {}
+    await ctx.run("more", safe, () => 1);
+    return "carried on";
+  },
+  async "swallow all"(ctx) {
+    try {
+      await ctx.wait("never comes");
+    } finally {
+      return "carried on";
+    }
+  },
+  nested: ctx => ctx.run("a", safe, () => ctx.run("b", safe, () => 1)),
+  outer: ctx => ctx.all([() => ctx.now()]),
+  json: ctx => ctx.run("a", safe, () => ({ b: [1, null], é: "☃", gone: undefined })),
+  bug: () => (undefined as unknown as string[]).length,
+  "step bug": ctx => ctx.run("a", safe, () => (undefined as unknown as string[]).length),
+  "no retry": ctx => ctx.run("a", { retry: "perhaps" as "safe" }, () => 1),
+  unsure: ctx => ctx.run("a", { retry: "never" }, () => Promise.reject(new Error("oops"))),
+  nothing: () => {},
+  fast: ctx => ctx.run("a", safe, () => 1),
+  // Only here:
+  "no await": async ctx => {
+    ctx.run("a", safe, () => new Promise(done => setTimeout(done, 5, 1)));
+    return "done";
+  },
+  "two at once": ctx => Promise.all([ctx.run("a", safe, async () => 1), ctx.run("b", safe, async () => 2)]),
+});

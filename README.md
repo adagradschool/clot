@@ -100,6 +100,48 @@ The others lose nothing and repeat nothing. If it died in the middle of an effec
 
 **What it isn't:** a sandbox for hostile code. Workers run as the same user, so they can open the same files, the log included. And if the engine is killed, each worker may still finish the one effect it's in.
 
+## Workflows in TypeScript and Python
+
+```ts
+import { serve, Failure } from "./sdk/typescript/clot.ts";   // Node 22.18+ or Bun, no build step
+
+serve({
+  async order(ctx, item) {
+    const charge = await ctx.run("charge", { retry: "safe" }, key => pay(item, key));
+    if ((await ctx.wait("approval", 3_600_000)) !== "yes") {
+      await ctx.run("refund", { retry: "safe" }, key => refund(charge, key));
+      throw new Failure("not approved");
+    }
+    return "shipped";
+  },
+});
+```
+
+```python
+import clot                                                  # sdk/python/clot.py
+
+def order(ctx, item):
+    charge = ctx.run("charge", lambda key: pay(item, key), retry="safe")
+    if ctx.wait("approval", timeout=3600) != "yes":
+        ctx.run("refund", lambda key: refund(charge, key), retry="safe")
+        raise clot.Failure("not approved")
+    return "shipped"
+
+clot.serve({"order": order})
+```
+
+Such a program is a worker, so give it to a crew: `CrewOptions { command: ["node", "orders.ts"] }`. Both can do
+what Blood workflows can: effects, retries, sleeps, signals, children, values, branches and calls.
+
+- **Each SDK is one file** without dependencies. [PROTOCOL.md](sdk/PROTOCOL.md) has what it takes to write another.
+- **You always say what a crash should do**, with `retry`. In a `never` step, an error means `Interrupted`, unless you raise `NotDone`.
+- **Nothing checks for hidden side effects** like Blood's compiler does. Use `ctx.now()` and `ctx.random()`, and do the rest in `ctx.run`.
+- **A mistake in the code sets the workflow aside** as `Stuck`. Fix it, then `retry(id)`.
+- **Input and answers are text.** Anything else you return or send becomes JSON.
+- **Slow work belongs in `ctx.fetch`.** A `ctx.run` step keeps its worker busy, also in a branch, and has to fit in the crew's `limit`.
+- **They're slower than Blood.** One process does about 25,000 one-step workflows a second in Python, 35,000 in Node and 45,000 in Bun, without the engine's part.
+- **The engine still has to be started from Blood**, and so do the first workflows. An HTTP API for that is next.
+
 ## Slow calls
 
 ```blood
@@ -142,6 +184,15 @@ The second is a deterministic simulation. Each seed makes up random workflow pro
 
 `clot/restate_tests.blood` has tests ported from Restate's own suites. [RESTATE_TESTS.md](RESTATE_TESTS.md) lists all of them and what the missing ones wait for.
 
+The SDKs run random programs side by side with Blood, and have to send the same bytes:
+
+```sh
+blood build conformance.main --release -o clot-conformance
+python3 conformance/check.py clot-conformance same python       # or typescript, or bun
+python3 conformance/check.py clot-conformance kill typescript   # the same, with `kill -9`
+python3 conformance/sdk_check.py python                         # mistakes in workflows, and speed
+```
+
 ## Benchmark
 
 ```sh
@@ -164,7 +215,7 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 ## Next, towards what Restate can do
 
 1. Cancelling, killing and restarting workflows
-2. SDKs: workflows in TypeScript and Python, as workers, and an HTTP API to start and signal them
+2. An HTTP API to start, signal and ask about workflows, with clients in TypeScript and Python
 3. Races between branches
 4. Delayed calls
 5. Forgetting finished workflows, and shrinking the log while running

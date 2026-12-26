@@ -1,0 +1,778 @@
+/** Write clot workflows in TypeScript. No packages and no build step: Node 22.18 or later,
+ * and Bun, run it as it is.
+ *
+ *     import { serve, Failure } from "./clot.ts";
+ *
+ *     serve({
+ *       async order(ctx, item) {
+ *         const charge = await ctx.run("charge", { retry: "safe" }, key => pay(item, key));
+ *         if (await ctx.wait("approval", 3_600_000) !== "yes") {
+ *           await ctx.run("refund", { retry: "safe" }, key => refund(charge, key));
+ *           throw new Failure("not approved");
+ *         }
+ *         return "shipped";
+ *       },
+ *     });
+ *
+ * A workflow runs again from the top whenever there's something to do, and every step it already did is
+ * answered from its history. So all it does to the outside, and all it learns from there, has to go
+ * through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says.
+ *
+ * When a run has to wait, the step it's at never settles, and the run is dropped there. So nothing can
+ * catch that by mistake, and `finally` doesn't run either.
+ */
+import { writeSync } from "node:fs";
+
+/** It can't be done, and trying again won't help. A workflow that throws this ends as failed. */
+export class Failure extends Error {
+  name = "Failure";
+}
+
+/** A `never` step was cut off, and nobody knows whether it happened. */
+export class Interrupted extends Error {
+  name = "Interrupted";
+}
+
+/** Throw this in a `never` step if it surely didn't happen. Then it can be tried again. */
+export class NotDone extends Error {
+  name = "NotDone";
+}
+
+/** Waits between attempts, in milliseconds: `first`, then `factor` times as long each time, up to
+ * `longest`. `attempts` counts the first one too. */
+export interface Backoff {
+  first?: number;
+  factor?: number;
+  longest?: number;
+  attempts?: number;
+}
+
+/** What to do if a crash gets in between. `safe` does it again: use that if repeating is harmless, or if
+ * whoever does it can spot the repeat by its key. With `never` you get `Interrupted`. */
+export type Retry = "safe" | "never";
+
+export interface RunOptions {
+  retry: Retry;
+  /** Without one, it's tried for ever. */
+  backoff?: Backoff;
+}
+
+export interface FetchOptions {
+  retry: Retry;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  /** For all of it, in milliseconds. */
+  timeout?: number;
+  /** A longer answer counts as `unsure`. */
+  mostBytes?: number;
+  /** Without one, there's one attempt. */
+  backoff?: Backoff;
+}
+
+/** `other`: it answered, but not with text. `not sent`: it certainly didn't happen. `unsure`: it may have. */
+export type Response =
+  | { kind: "got"; status: number; body: string }
+  | { kind: "other"; status: number }
+  | { kind: "not sent" | "unsure"; reason: string };
+
+/** How another workflow ended: its answer, or if `failed`, the reason. */
+export interface Result {
+  failed: boolean;
+  text: string;
+}
+
+export type Settled<T> = { ok: true; value: T } | { ok: false; error: Failure | Interrupted };
+export type Workflow = (ctx: Context, input: string) => unknown;
+
+const FOREVER = 2n ** 63n - 1n;
+const NOWHERE = 0xffffffff;
+const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5 } as const;
+const How = { Suspended: 0, Saving: 1, Diverged: 2, Ended: 3 } as const;
+
+type Stop = { how: number; detail: bigint };
+type Entry = { what: string; answer: string; state: number; fresh: boolean; tries: bigint };
+type Lane = { history: Entry[]; last: number };
+type Letter = { name: string; payload: string; bad: boolean };
+type Change =
+  | { tag: 3; what: string; answer: string; state: number }
+  | { tag: 4; what: string; name: string }
+  | { tag: 8; what: string; count: number }
+  | { tag: 10; what: string; name: string; value: string }
+  | { tag: 13; what: string; answer: string; tries: bigint };
+
+const never = new Promise<never>(() => {});
+
+/** Thrown inside a step, and never let out of it. */
+class Halted {}
+
+/** A mistake that trying again won't fix. */
+class Misuse extends Error {}
+
+/** One workflow: what the engine said about it, and what happened since. */
+class Desk {
+  id = "";
+  key = "";
+  kind = "";
+  input = "";
+  lanes: Lane[] = [{ history: [], last: 0 }];
+  inbox: Letter[] = [];
+  values = new Map<string, string>();
+  count = 0;
+  saved = 0;
+  now = 0n;
+  pending = new Writer();
+  asks = new Writer();
+  asked = 0;
+  stop: Stop | undefined;
+  /** Counts runs, so that one that was dropped can't change anything later. */
+  run = 0;
+
+  /** Applies a record, the way the engine will, and sends it along. */
+  change(lane: number, step: number, c: Change) {
+    const w = this.pending.entry(c.tag, lane, step, c.what);
+    if (c.tag === 3) w.text(c.answer).u8(c.state);
+    else if (c.tag === 4) w.text(c.name);
+    else if (c.tag === 8) w.u32(c.count);
+    else if (c.tag === 10) w.text(c.name).text(c.value);
+    else w.text(c.answer).u64(c.tries);
+    this.apply(lane, step, c);
+  }
+
+  apply(lane: number, step: number, c: Change) {
+    this.count++;
+    if (c.tag === 3) this.write(lane, step, c.what, c.answer, c.state);
+    else if (c.tag === 4) {
+      const [m] = this.inbox.splice(this.inbox.findIndex(m => m.name === c.name), 1);
+      this.write(lane, step, c.what, (m.bad ? "!" : "+") + m.payload, Step.Done);
+    } else if (c.tag === 8) {
+      const last = this.lanes[lane].last;
+      this.write(lane, step, c.what, String(this.lanes.length), Step.Done);
+      for (let i = 0; i < c.count; i++) this.lanes.push({ history: [], last });
+    } else if (c.tag === 10) {
+      this.write(lane, step, c.what, "", Step.Done);
+      if (this.key) this.values.set(c.name, c.value);
+    } else {
+      this.write(lane, step, c.what, c.answer, Step.Waiting);
+      this.lanes[lane].history[step - 1].tries = c.tries;
+    }
+  }
+
+  write(lane: number, step: number, what: string, answer: string, state: number) {
+    const l = this.lanes[lane];
+    l.history[step - 1] = { what, answer, state, fresh: false, tries: l.history[step - 1]?.tries ?? 0n };
+    l.last = this.count;
+  }
+
+  reply(status: number, text: string): Uint8Array {
+    const stop = this.stop ?? { how: How.Ended, detail: 0n };
+    if (stop.how === How.Ended) [this.asks, this.asked] = [new Writer(), 0];
+    const w = new Writer().u8(stop.how).u64(stop.detail).u8(6).u64(0n).u8(status).text(text);
+    const fresh = this.lanes.flatMap((l, lane) => l.history.flatMap((e, i) => (e.fresh && e.state === Step.Begun ? [[lane, i + 1]] : [])));
+    w.u32(fresh.length);
+    for (const [lane, step] of fresh) w.u32(lane).u32(step);
+    return w.u32(this.asked).bytes(this.asks.done()).bytes(this.pending.done()).done();
+  }
+}
+
+/** What a workflow uses to do things that last. */
+export class Context {
+  /** The workflow's id. */
+  readonly id: string;
+  #desk: Desk;
+  #lane: number;
+  #step = 0;
+  #busy = false;
+  /** It ended or had to stop, so whatever still uses it gets nowhere. */
+  #over = false;
+  #run: number;
+  #stopped: () => void = () => {};
+  /** Settles when this context has to stop. */
+  #stop: Promise<void>;
+
+  /** @internal */
+  constructor(desk: Desk, lane = 0) {
+    this.id = desk.id;
+    this.#desk = desk;
+    this.#lane = lane;
+    this.#run = desk.run;
+    this.#stop = new Promise(done => (this.#stopped = done));
+  }
+
+  // ---- Steps
+
+  /** Does `what` once and remembers what it returned, which has to fit in JSON.
+   *
+   * If it throws, it's tried again after a while. `Failure` ends that at once. A `never` step is only tried
+   * again after `NotDone`; anything else could mean that it happened, so that's `Interrupted` too. */
+  run<T>(what: string, options: RunOptions, act: (key: string) => T | Promise<T>): Promise<T> {
+    const once = isNever(options.retry);
+    const backoff = nanos(options.backoff);
+    what = what.toWellFormed();
+    return this.#enter(async () => {
+      const known = this.#begin(what, once);
+      if (known !== undefined) return JSON.parse(known);
+      let answer: string;
+      try {
+        answer = asJson(await act(this.#key()));
+      } catch (why) {
+        this.#alive();
+        if (why instanceof Misuse) throw why;
+        const reason = (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
+        if (why instanceof Failure) return this.#giveUp(what, reason);
+        if (once && !(why instanceof NotDone)) {
+          this.#set(what, "", Step.Lost);
+          throw new Interrupted(`interrupted at step ${this.#step}`, { cause: why });
+        }
+        return this.#again(what, reason, backoff, why instanceof Error ? why.name : "threw");
+      }
+      this.#alive();
+      this.#set(what, answer, Step.Done);
+      // What a later run gets too.
+      return JSON.parse(answer);
+    });
+  }
+
+  sleep(ms: number): Promise<void> {
+    return this.#enter(() => {
+      const ns = toNanos(ms);
+      const due = BigInt(this.#record(`sleep ${ns}`, () => String(this.#desk.now + ns)));
+      if (this.#desk.now < due) this.#halt(How.Suspended, due);
+    });
+  }
+
+  /** The next signal called `name`. `Failure` if it was rejected. */
+  wait(name: string): Promise<string>;
+  /** The same, or `undefined` after `timeout` milliseconds. */
+  wait(name: string, timeout: number): Promise<string | undefined>;
+  wait(name: string, timeout?: number): Promise<string | undefined> {
+    name = name.toWellFormed();
+    return this.#enter(() => {
+      const d = this.#desk;
+      const ns = timeout === undefined ? FOREVER : toNanos(timeout);
+      const what = `wait ${name} ${ns}`;
+      if (!this.#advance(what)) this.#set(what, String(ns >= FOREVER - d.now ? FOREVER : d.now + ns), Step.Begun);
+      if (this.#entry().state !== Step.Done) {
+        const due = BigInt(this.#entry().answer);
+        if (d.inbox.some(m => m.name === name)) d.change(this.#lane, this.#step, { tag: 4, what, name });
+        else if (d.now < due) this.#halt(How.Suspended, due);
+        else this.#set(what, "-", Step.Done);
+      }
+      const got = this.#entry().answer;
+      if (got[0] === "!") throw new Failure(got.slice(1));
+      return got[0] === "+" ? got.slice(1) : undefined;
+    });
+  }
+
+  /** Signals another workflow, exactly once. `false` if it isn't running. */
+  send(to: string, name: string, payload: unknown = ""): Promise<boolean> {
+    return this.#enter(() => {
+      const text = asText(payload);
+      const what = `send ${to} ${name} ${text}`.toWellFormed();
+      if (!this.#advance(what)) this.#ask(1, to, w => w.text(name).text(text));
+      return this.#entry().answer === "sent";
+    });
+  }
+
+  /** Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time. */
+  start(name: string, kind: string, input: unknown = "", key = ""): Promise<string> {
+    return this.#enter(() => {
+      const id = `${this.id}/${name}`.toWellFormed();
+      if (!this.#advance(`call ${id} ${kind}`.toWellFormed())) this.#ask(2, id, w => w.text(key).text(kind).text(asText(input)));
+      return id;
+    });
+  }
+
+  /** Waits for a workflow to end. */
+  result(id: string): Promise<Result> {
+    return this.#enter(() => this.#result(id));
+  }
+
+  /** The same, but if that one failed, so does this. */
+  answer(id: string): Promise<string> {
+    return this.#enter(() => {
+      const r = this.#result(id);
+      if (r.failed) throw new Failure(r.text);
+      return r.text;
+    });
+  }
+
+  /** A value that belongs to this workflow's key. */
+  get(name: string): Promise<string | undefined> {
+    name = name.toWellFormed();
+    return this.#enter(() => {
+      const got = this.#record(`get ${name}`, () => {
+        const v = this.#desk.values.get(name);
+        return v === undefined ? "-" : `+${v}`;
+      });
+      return got[0] === "+" ? got.slice(1) : undefined;
+    });
+  }
+
+  set(name: string, value: unknown): Promise<void> {
+    name = name.toWellFormed();
+    return this.#enter(() => {
+      const text = asText(value);
+      const what = `put ${name} ${text}`;
+      if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 10, what, name, value: text });
+    });
+  }
+
+  /** Milliseconds since 1970, the same on every run. */
+  now(): Promise<number> {
+    return this.#enter(() => Number(this.#record("now", () => String(this.#desk.now / 1000000n))));
+  }
+
+  /** At least 0 and less than 1, the same on every run. */
+  random(): Promise<number> {
+    return this.#enter(() => Number(this.#record("random", () => String(Math.random()))));
+  }
+
+  /** An HTTP call that the engine makes, so this process is free meanwhile. It carries an
+   * `Idempotency-Key` that's the same on every try. */
+  fetch(url: string, options: FetchOptions): Promise<Response> {
+    const { method = "GET", headers = {}, body = "", timeout = 30000, mostBytes = 1048576 } = options;
+    const once = isNever(options.retry);
+    const b = nanos(options.backoff ?? { attempts: 1 });
+    return this.#enter(() => {
+      const what = `fetch ${method} ${url}`.toWellFormed();
+      if (this.#advance(what)) {
+        const e = this.#entry();
+        if (e.state === Step.Done) return toResponse(e.answer);
+        this.#stoppedForGood(e);
+        if (e.state === Step.Waiting) this.#untilDue(e);
+      }
+      const limit = toNanos(timeout);
+      const request = joinTexts([method, url, String(limit), String(mostBytes), body, ...Object.entries(headers).flat()]);
+      this.#ask(4, what, w => w.text(request).u64(limit).u8(once ? 0 : 1).u64(b.first).u64(b.factor).u64(b.longest).u64(b.attempts));
+    });
+  }
+
+  // ---- Side by side
+
+  /** Runs functions side by side, each with a context of its own. While one waits for the engine, the
+   * others carry on; `run` steps happen one after another. Gives their answers, or throws the first one's
+   * `Failure` or `Interrupted` once all of them ended. */
+  async all<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<T[]> {
+    return (await this.allSettled(branches)).map(o => {
+      if (!o.ok) throw o.error;
+      return o.value;
+    });
+  }
+
+  /** The same, with the errors among the answers. */
+  allSettled<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<Settled<T>[]> {
+    return this.#enter(async () => {
+      const d = this.#desk;
+      const what = `split ${branches.length}`;
+      if (!this.#advance(what)) d.change(this.#lane, this.#step, { tag: 8, what, count: branches.length });
+      const first = Number(this.#entry().answer);
+      const out: Settled<T>[] = [];
+      let worst: Stop | undefined;
+      for (const [i, branch] of branches.entries()) {
+        const ended = await new Context(d, first + i).attempt(branch);
+        this.#alive();
+        if (ended) out.push(ended);
+        worst = worse(worst, d.stop);
+        d.stop = undefined;
+      }
+      if (worst) this.#halt(worst.how, worst.detail);
+      const own = d.lanes[this.#lane];
+      for (const l of d.lanes.slice(first, first + branches.length)) own.last = Math.max(own.last, l.last);
+      return out;
+    });
+  }
+
+  /** @internal Runs `act` until it ends, or has to stop. */
+  async attempt<T>(act: (ctx: Context) => T | Promise<T>): Promise<Settled<T> | undefined> {
+    const ended = (async (): Promise<Settled<T>> => {
+      try {
+        return { ok: true, value: await act(this) };
+      } catch (error) {
+        if (error instanceof Failure || error instanceof Interrupted) return { ok: false, error };
+        throw error;
+      }
+    })();
+    const out = await Promise.race([this.#stop, ended]);
+    const stopped = this.#over;
+    this.#over = true;
+    if (stopped) return undefined;
+    if (this.#busy) throw new Misuse("it ended while a step was still going: `await` every step");
+    return out as Settled<T>;
+  }
+
+  // ---- Inside
+
+  /** Every step goes through here. If it has to stop, it never settles. */
+  async #enter<T>(step: () => T | Promise<T>): Promise<Awaited<T>> {
+    if (this.#over || this.#run !== this.#desk.run) return never;
+    if (this.#busy) throw new Misuse("one step at a time: `await` each one, and use `ctx.all` for steps side by side");
+    this.#busy = true;
+    try {
+      return await step();
+    } catch (e) {
+      if (!(e instanceof Halted)) throw e;
+      this.#over = true;
+      this.#stopped();
+      return never;
+    } finally {
+      this.#busy = false;
+    }
+  }
+
+  /** After waiting for someone else's code: the run may be over. */
+  #alive() {
+    if (this.#over || this.#run !== this.#desk.run) throw new Halted();
+  }
+
+  #halt(how: number, detail = 0n): never {
+    this.#desk.stop = { how, detail };
+    throw new Halted();
+  }
+
+  #entry(): Entry {
+    return this.#desk.lanes[this.#lane].history[this.#step - 1];
+  }
+
+  #key(): string {
+    return this.#lane === 0 ? `${this.id}#${this.#step}` : `${this.id}#${this.#lane}.${this.#step}`;
+  }
+
+  /** Moves to the next step. `true` if it has been here before. */
+  #advance(what: string): boolean {
+    this.#step++;
+    const e = this.#desk.lanes[this.#lane].history[this.#step - 1];
+    if (!e) return false;
+    if (e.what !== what) this.#halt(How.Diverged, BigInt(this.#step));
+    return true;
+  }
+
+  #set(what: string, answer: string, state: number) {
+    this.#desk.change(this.#lane, this.#step, { tag: 3, what, answer, state });
+  }
+
+  #record(what: string, first: () => string): string {
+    if (!this.#advance(what)) this.#set(what, first(), Step.Done);
+    return this.#entry().answer;
+  }
+
+  #ask(tag: number, what: string, rest: (w: Writer) => void): never {
+    this.#desk.asked++;
+    rest(this.#desk.asks.entry(tag, this.#lane, this.#step, what));
+    this.#halt(How.Suspended, FOREVER);
+  }
+
+  #result(id: string): Result {
+    if (!this.#advance(`result ${id}`)) this.#ask(3, id, () => {});
+    const got = this.#entry().answer;
+    return { failed: got[0] !== "+", text: got[0] === "+" || got[0] === "-" ? got.slice(1) : "no such workflow" };
+  }
+
+  /** Nothing may reach the outside before everything that led to it is on disk. */
+  #settle() {
+    if (this.#desk.lanes[this.#lane].last > this.#desk.saved) this.#halt(How.Saving);
+  }
+
+  #untilDue(e: Entry) {
+    const due = BigInt(e.answer.split(" ")[0]);
+    if (this.#desk.now < due) this.#halt(How.Suspended, due);
+  }
+
+  #stoppedForGood(e: Entry) {
+    if (e.state === Step.Lost) throw new Interrupted(`interrupted at step ${this.#step}`);
+    if (e.state === Step.Failed) throw new Failure(e.answer);
+  }
+
+  /** The recorded answer, or `undefined` to do it now. */
+  #begin(what: string, once: boolean): string | undefined {
+    if (this.#advance(what)) {
+      const e = this.#entry();
+      if (e.state === Step.Done) return e.answer;
+      this.#stoppedForGood(e);
+      if (e.state === Step.Asked) this.#halt(How.Diverged, BigInt(this.#step));
+      if (e.state === Step.Begun) {
+        this.#settle();
+        if (!once || e.fresh) {
+          e.fresh = false;
+          return undefined;
+        }
+        this.#set(what, "", Step.Lost);
+        throw new Interrupted(`interrupted at step ${this.#step}`);
+      }
+      this.#untilDue(e);
+    }
+    if (once) {
+      this.#set(what, "", Step.Begun);
+      this.#entry().fresh = true;
+    }
+    this.#settle();
+    return undefined;
+  }
+
+  #again(what: string, why: string, b: Nanos, kind: string): never {
+    const d = this.#desk;
+    const tries = 1n + (this.#entry()?.tries ?? 0n);
+    if (tries >= b.attempts) this.#giveUp(what, why);
+    const wait = waitAfter(b, tries, `${this.id}#${this.#lane}.${this.#step}`);
+    const due = wait > FOREVER - d.now ? FOREVER : d.now + wait;
+    // Or a mistake in the code would be tried for ever, and nobody would know.
+    console.error(`clot: ${this.#key()} ${what}, attempt ${tries}: ${kind}: ${why}. Again in ${(Number(wait) / 1e9).toFixed(1)} s`);
+    d.change(this.#lane, this.#step, { tag: 13, what, answer: `${due} -${why}`, tries });
+    this.#halt(How.Suspended, due);
+  }
+
+  #giveUp(what: string, why: string): never {
+    this.#set(what, why, Step.Failed);
+    throw new Failure(why);
+  }
+}
+
+// ---- Values
+
+type Nanos = { first: bigint; factor: bigint; longest: bigint; attempts: bigint };
+
+function isNever(retry: Retry): boolean {
+  if (retry !== "safe" && retry !== "never") throw new Misuse('retry has to be "safe" or "never"');
+  return retry === "never";
+}
+
+function toNanos(ms: number): bigint {
+  return BigInt(Math.round(ms * 1000)) * 1000n;
+}
+
+function nanos({ first = 100, factor = 2, longest = 60000, attempts }: Backoff = {}): Nanos {
+  return { first: toNanos(first), factor: BigInt(Math.trunc(factor)), longest: toNanos(longest), attempts: attempts === undefined || attempts === Infinity ? 2n ** 64n - 1n : BigInt(attempts) };
+}
+
+function least(a: bigint, b: bigint): bigint {
+  return a < b ? a : b;
+}
+
+function waitAfter(b: Nanos, n: bigint, key: string): bigint {
+  const longest = b.longest < 0n ? 0n : b.longest;
+  const factor = least(b.factor, 1000000n);
+  let ns = least(b.first < 0n ? 0n : b.first, longest);
+  for (let i = 1n; i < n; i++) {
+    if (ns === 0n || factor <= 1n || ns >= longest) break;
+    ns = ns > longest / factor ? longest : ns * factor;
+  }
+  return ns - (BigInt(crc32c(utf8.encode(`${key} ${n}`))) % (ns / 2n + 1n));
+}
+
+/** Which of two stops the whole run ends with. */
+function worse(a: Stop | undefined, b: Stop | undefined): Stop | undefined {
+  if (!a || !b) return a ?? b;
+  for (const how of [How.Diverged, How.Saving]) {
+    if (a.how === how) return a;
+    if (b.how === how) return b;
+  }
+  return b.detail < a.detail ? b : a;
+}
+
+/** Text goes as it is, and anything else as JSON. */
+function asText(value: unknown): string {
+  return typeof value === "string" ? value.toWellFormed() : asJson(value);
+}
+
+function asJson(value: unknown): string {
+  return JSON.stringify(value) ?? "null";
+}
+
+// ---- Bytes
+
+const utf8 = new TextEncoder();
+const text8 = new TextDecoder("utf-8", { ignoreBOM: true });
+
+function joinTexts(texts: string[]): string {
+  return texts.map(t => t.toWellFormed()).map(t => `${utf8.encode(t).length}:${t}`).join("");
+}
+
+function toResponse(joined: string): Response {
+  const data = utf8.encode(joined);
+  const t: string[] = [];
+  for (let at = 0; at < data.length; ) {
+    const from = data.indexOf(58, at) + 1;
+    const to = from + Number(text8.decode(data.subarray(at, from - 1)));
+    t.push(text8.decode(data.subarray(from, to)));
+    at = to;
+  }
+  if (t[0] === "got") return { kind: "got", status: Number(t[1]), body: t[2] };
+  if (t[0] === "other") return { kind: "other", status: Number(t[1]) };
+  return { kind: t[0] as "not sent" | "unsure", reason: t[1] };
+}
+
+const table = Uint32Array.from({ length: 256 }, (_, n) => {
+  for (let i = 0; i < 8; i++) n = (n >>> 1) ^ (n & 1 ? 0x82f63b78 : 0);
+  return n >>> 0;
+});
+
+function crc32c(data: Uint8Array): number {
+  let c = 0xffffffff;
+  for (const b of data) c = table[(c ^ b) & 255] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+class Writer {
+  #data = new Uint8Array(256);
+  #view = new DataView(this.#data.buffer);
+  #at = 0;
+
+  #room(n: number): number {
+    if (this.#at + n > this.#data.length) {
+      const more = new Uint8Array(Math.max(this.#data.length * 2, this.#at + n));
+      more.set(this.#data);
+      this.#data = more;
+      this.#view = new DataView(more.buffer);
+    }
+    this.#at += n;
+    return this.#at - n;
+  }
+  u8(n: number) {
+    const at = this.#room(1);
+    this.#view.setUint8(at, n);
+    return this;
+  }
+  u32(n: number) {
+    const at = this.#room(4);
+    this.#view.setUint32(at, n, true);
+    return this;
+  }
+  u64(n: bigint) {
+    const at = this.#room(8);
+    this.#view.setBigUint64(at, n, true);
+    return this;
+  }
+  bytes(b: Uint8Array) {
+    const at = this.#room(b.length);
+    this.#data.set(b, at);
+    return this;
+  }
+  text(s: string) {
+    const b = utf8.encode(s);
+    return this.u32(b.length).bytes(b);
+  }
+  entry(tag: number, lane: number, step: number, what: string) {
+    return this.u8(tag).u64(0n).u32(lane).u32(step).text(what);
+  }
+  done(): Uint8Array {
+    return this.#data.subarray(0, this.#at);
+  }
+}
+
+class Reader {
+  at = 0;
+  #data: Uint8Array;
+  #view: DataView;
+  constructor(data: Uint8Array) {
+    this.#data = data;
+    this.#view = new DataView(data.buffer, data.byteOffset, data.length);
+  }
+  get left() {
+    return this.#data.length - this.at;
+  }
+  u8 = () => this.#view.getUint8(this.at++);
+  u32 = () => this.#view.getUint32((this.at += 4) - 4, true);
+  u64 = () => this.#view.getBigUint64((this.at += 8) - 8, true);
+  text = () => {
+    const n = this.u32();
+    return text8.decode(this.#data.subarray(this.at, (this.at += n)));
+  };
+  places = () => Array.from({ length: this.u32() }, () => [this.u32(), this.u32()]);
+}
+
+function unpack(r: Reader): Desk {
+  const d = new Desk();
+  const fresh = r.places();
+  const unsaved = r.places();
+  if (r.u8() !== 1) throw new Error("a job starts with its workflow");
+  [d.id, d.key, d.kind, d.input] = [r.text(), r.text(), r.text(), r.text()];
+  while (r.left > 0) {
+    const tag = r.u8();
+    if (tag === 2 || tag === 12) {
+      r.u64();
+      d.inbox.push({ name: r.text(), payload: r.text(), bad: tag === 12 });
+    } else if (tag === 11) {
+      r.text();
+      d.values.set(r.text(), r.text());
+    } else {
+      r.u64();
+      const [lane, step, what] = [r.u32(), r.u32(), r.text()];
+      if (tag === 3) d.apply(lane, step, { tag, what, answer: r.text(), state: r.u8() });
+      else if (tag === 8) d.apply(lane, step, { tag, what, count: r.u32() });
+      else if (tag === 13) d.apply(lane, step, { tag, what, answer: r.text(), tries: r.u64() });
+      else throw new Error(`record ${tag} is new to this version`);
+    }
+  }
+  for (const l of d.lanes) l.last = 0;
+  for (const [lane] of unsaved) d.lanes[lane].last = d.count + 1;
+  for (const [lane, step] of fresh) d.lanes[lane].history[step - 1].fresh = true;
+  return d;
+}
+
+async function runJob(job: Uint8Array, desks: Map<number, Desk>, workflows: Record<string, Workflow>): Promise<Uint8Array> {
+  const r = new Reader(job);
+  r.u64();
+  const [place, now, carryOn] = [r.u32(), r.u64(), r.u8()];
+  let d: Desk;
+  if (carryOn) {
+    d = desks.get(place)!;
+    [d.pending, d.asks, d.asked, d.stop] = [new Writer(), new Writer(), 0, undefined];
+  } else {
+    d = unpack(r);
+    if (place !== NOWHERE) desks.set(place, d);
+  }
+  [d.now, d.saved] = [now, d.count];
+  d.run++;
+  let [status, text] = [3, ""];
+  try {
+    if (!Object.hasOwn(workflows, d.kind)) throw new Error(`no workflow called ${JSON.stringify(d.kind)}`);
+    const ended = await new Context(d).attempt(ctx => workflows[d.kind](ctx, d.input));
+    if (ended) [status, text] = ended.ok ? [0, ended.value === undefined ? "" : asText(ended.value)] : [1, ended.error.message.toWellFormed()];
+  } catch (e) {
+    // A mistake in the code. Set aside, so that it can be fixed and tried again.
+    console.error(e);
+    [status, text, d.stop] = [2, (e instanceof Misuse ? e.message : String(e)).toWellFormed(), undefined];
+  }
+  // Whatever is still going on belongs to a run that's over.
+  d.run++;
+  return d.reply(status, text);
+}
+
+function say(data: Uint8Array) {
+  while (data.length > 0) {
+    try {
+      data = data.subarray(writeSync(1, data));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EAGAIN") throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  }
+}
+
+/** Runs workflows for the engine until it goes away. */
+export async function serve(workflows: Record<string, Workflow>): Promise<void> {
+  // Anything else that prints would garble what the engine hears, so that goes to stderr.
+  process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
+  // Bun's console doesn't go through there.
+  console.log = console.info = console.debug = console.error;
+  say(utf8.encode("ELLO"));
+  const desks = new Map<number, Desk>();
+  let have: Uint8Array = new Uint8Array(0);
+  for await (const chunk of process.stdin) {
+    have = have.length ? Buffer.concat([have, chunk]) : chunk;
+    let at = 0;
+    while (have.length - at >= 4) {
+      const size = new DataView(have.buffer, have.byteOffset + at).getUint32(0, true);
+      if (have.length - at - 4 < size) break;
+      const out = await runJob(have.subarray(at + 4, at + 4 + size), desks, workflows);
+      // Before the next one starts, because that might be the last thing this process does.
+      const size4 = new Uint8Array(4);
+      new DataView(size4.buffer).setUint32(0, out.length, true);
+      say(Buffer.concat([size4, out]));
+      at += 4 + size;
+    }
+    have = have.subarray(at);
+  }
+  // A step that never settles can't keep it, but a timer or a socket could.
+  process.exit(0);
+}

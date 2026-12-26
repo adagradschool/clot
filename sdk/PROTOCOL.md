@@ -1,0 +1,129 @@
+# The worker protocol
+
+How the engine talks to a worker: a program, in any language, that runs workflows. `clot/desk.blood` is
+the original. `python/clot.py` and `typescript/clot.ts` do the same in other languages.
+
+The engine starts the program and talks to it over stdin and stdout. So nothing else may be printed to
+stdout. When stdin ends, the worker should exit. It can be killed at any time, and has nothing to save.
+
+## Frames
+
+The worker first sends the four bytes `ELLO`. If this protocol ever changes in a way that old workers
+can't handle, those bytes will too.
+
+After that, both sides send frames: the length as a `u32`, then that many bytes. The engine sends jobs and
+the worker sends one reply for each, in the same order. **It has to send a reply before it starts on the
+next job**, because that one might crash it.
+
+All numbers are little-endian. *Text* is its length in bytes as a `u32`, then UTF-8. Times are in
+nanoseconds since 1970, and `FOREVER` is 2^63 - 1. *Places* are a `u32` count, then a lane and a step
+as `u32`s for each.
+
+## A job
+
+| | |
+|---|---|
+| `u64` | a number for the workflow |
+| `u32` | where to keep it, or `0xFFFFFFFF` to not keep it |
+| `u64` | the time now. Use this, and not your own clock |
+| `u8` | 1: carry on with what you kept there. Everything you did is saved, and there's nothing more in this job. 0: here's all of it |
+| places | steps that are begun but surely not attempted: *fresh* |
+| places | lanes that did something that isn't saved yet. The step is 0 |
+| records | the workflow, up to the end |
+
+## Records
+
+Each starts with a tag. *Entry* is a `u64` that's 0 here, lane `u32`, step `u32`, and a text that says what the step
+is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each branch gets one of its own.
+
+| Tag | Record | What follows | In a job | In a reply |
+|---|---|---|---|---|
+| 1 | the workflow. Always first | id, key, kind, input: texts | yes | |
+| 11 | a value of its key | key, name, value: texts | yes | |
+| 3 | set a step | entry, answer: text, state: `u8` | yes | yes |
+| 13 | a step failed, and is tried again | entry, answer: text, attempts so far: `u64` | yes | yes |
+| 8 | a split | entry, number of branches: `u32` | yes | yes |
+| 2, 12 | an unread signal, or a rejection | `u64`, name, payload: texts | yes | |
+| 4 | take the first signal with this name | entry, name: text | | yes |
+| 10 | set a value | entry, name, value: texts | | yes |
+
+States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed.
+
+Applying a record, for both sides:
+
+- **3** makes the step what it says. Its attempts stay.
+- **13** makes the state *waiting* and sets the attempts. The answer is when it's due, a space, `-`, and why.
+  (In a job it can be `+`: an earlier attempt of a call may have got through.)
+- **8** makes the step done. The answer is the number of the first new lane, which is how many there were.
+- **4** takes the signal out and makes the step done. The answer is `+` or, if it was rejected, `!`, and the payload.
+- **10** makes the step done with an empty answer. Without a key, the value goes nowhere.
+
+## A run
+
+Run the workflow's code from the top. Each step it takes is compared with the same step in the history:
+
+- **It isn't there yet:** do it, and add records.
+- **It's there, and it's called the same:** use its answer.
+- **It's there, and it's called something else:** the code has changed. Stop as *diverged*.
+
+| Step | Called | Without an answer |
+|---|---|---|
+| an effect | anything | see below |
+| sleep | `sleep NS` | set done, with when it's due. Then, also on later runs, stop as *suspended* until then |
+| wait for a signal | `wait NAME NS` | set begun, with when it's due. If there's one, take it (4). If it's not due yet, stop until then. Otherwise set done, with `-` |
+| read a value | `get NAME` | set done, with `+` and the value, or `-` |
+| set a value | `put NAME VALUE` | 10 |
+| split | `split COUNT` | 8 |
+| signal another | `send TO NAME PAYLOAD` | ask 1. Then the answer is `sent` or `gone` |
+| start another | `call ID KIND` | ask 2 |
+| another's result | `result ID` | ask 3. Then it's `+` and the result, `-` and why it failed, or `?` |
+| a call | `fetch METHOD URL` | ask 4 |
+
+**An effect** is what the worker does itself:
+
+1. If it mustn't be repeated, set it begun, and note that it's fresh.
+2. If this lane has records that aren't saved, stop as *saving*. The engine sends the job again once they are.
+3. If it was begun, is not fresh and mustn't be repeated: set it lost, and tell the workflow.
+4. Do it. It's no longer fresh. Then set it done, or failed, or note that it's tried again (13) and stop until then.
+
+A lane has unsaved records if it added any since the job came, or if the job said so. A branch starts with
+its parent's. After a split, the parent has those of its branches too.
+
+**Branches** run one after another, each until it ends or has to stop. If any had to stop, so does the
+workflow after the last one: as *diverged* if any is, or else *saving* if any is, or else *suspended* until the first is due.
+
+The wait after attempt `n` is `first * factor^(n-1)`, at most `longest`, less
+`crc32c("ID#LANE.STEP n") % (wait / 2 + 1)`.
+
+## A reply
+
+| | |
+|---|---|
+| `u8`, `u64` | how it stopped. 0: suspended, until when. 1: saving. 2: diverged, at which step. 3: it ended |
+| `u8`, `u64` | 6 and 0 |
+| `u8`, text | how it ended. 0: done, and the result. 1: failed, and why. 2: it's broken, and why; it's set aside until someone fixes the code and retries it. 3: it didn't end |
+| places | fresh steps |
+| `u32`, asks | what only the engine can do. If it ended, there can't be any |
+| records | everything it did, in order, up to the end |
+
+An ask is a tag, an entry and what follows. In the entry, what the step is called is replaced as shown:
+
+| Tag | Entry says | What follows |
+|---|---|---|
+| 1 | who to signal | name, payload: texts |
+| 2 | id | key, kind, input: texts |
+| 3 | id | |
+| 4 | what the step is called | request: text, time limit `u64`, `u8` 1 if it may be repeated, then `first`, `factor`, `longest`, `attempts`: `u64`s |
+
+After an ask, that lane stops as suspended until `FOREVER`. The answer comes with a later job.
+
+A call's request is these texts, each as its length in bytes, `:`, and the text: method, URL, time limit,
+the most bytes to accept, body, then a name and a value for each header. Its answer looks the same: `got`, status, body, or `other`,
+status, or `not sent`, why, or `unsure`, why.
+
+The engine checks everything. A reply that makes no sense only sets that workflow aside.
+
+## Is yours right?
+
+`conformance/check.py` makes up programs and runs them in your worker and in Blood at the same time. The
+replies have to be the same, byte for byte.

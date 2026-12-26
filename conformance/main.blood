@@ -1,0 +1,128 @@
+/// Runs the same small programs with a worker in any language, so that SDKs can be compared with clot
+/// itself. `check.py` makes up the programs.
+///
+///     clot-conformance run PROGRAMS WORKERS COMMAND...
+///     clot-conformance worker
+namespace conformance
+
+/// Runs one program: steps between `;`. In a branch or a child they're between `,`.
+/// `program.py` and `program.ts` do the same, step by step.
+layer Programs(url: str): clot.Workflows needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } {
+    fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { steps(url, input, ";")? }
+}
+
+fn steps(url: str, program: str, by: str) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    let out: Vec<str> = Vec.new()
+    for op in program.split(by) { out.push(step(url, op)?) }
+    list(out, by)
+}
+
+fn list(parts: Vec<str>, by: str) -> str {
+    let out = ""
+    for i in 0..parts.len() { out = if i == 0 { parts[i].clone() } else { "$out$by${parts[i]}" } }
+    out
+}
+
+fn after(op: str, words: u64) -> str {
+    let w = op.split(" ")
+    let out: Vec<str> = Vec.new()
+    for i in words..w.len() { out.push(w[i].clone()) }
+    list(out, " ")
+}
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+fn ms(s: str) -> std.time.Duration { std.time.millis(number(s).to_i64()) }
+fn quick(attempts: str) -> clot.Backoff { clot.Backoff { first: std.time.millis(1), factor: 3, longest: std.time.millis(20), attempts: number(attempts) } }
+
+fn did(what: str, retry: clot.Retry, n: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.run(what, retry, clot.Backoff {}) { clot.Attempt.Did { answer: n.clone() } }?
+}
+fn fails(what: str, retry: clot.Retry, attempts: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.run(what, retry, quick(attempts)) { clot.Attempt.Again { reason: "no ☃" } }?
+}
+fn gives_up(what: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.run(what, .Safe, clot.Backoff {}) { clot.Attempt.GiveUp { reason: "never" } }?
+}
+
+fn side_by_side(url: str, branches: Vec<str>) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    let out: Vec<str> = Vec.new()
+    let ended = clot.all<str>(branches.len()) { i => try { steps(url, branches[i], ",")? } }?
+    for o in ended { out.push(if o is .Some(text) { text.clone() } else { "broke" }) }
+    "[${list(out, "|")}]"
+}
+
+fn step(url: str, op: str) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    let w = op.split(" ")
+    match w[0] {
+        "run" => did(op, .Safe, w[1])?
+        "never" => did(op, .Never, w[1])?
+        "fails" => try { fails(op, .Safe, w[1])? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
+        "again" => try { fails(op, .Never, w[1])? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
+        "giveup" => try { gives_up(op)? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
+        "sleep" => { clot.Timers.sleep(ms(w[1]))?; "slept" }
+        "wait" => try { if clot.Signals.wait_for(w[1], ms(w[2]))? is .Some(got) { "got $got" } else { "nothing" } } catch { clot.Failure { reason } => "rejected $reason", _ => ? }
+        "send" => if clot.Signals.send(w[1], w[2], after(op, 3))? { "sent" } else { "gone" }
+        "put" => { clot.Values.set(w[1], after(op, 2))?; "put" }
+        "get" => clot.Values.get(w[1])? ?? "none"
+        "child" => clot.Workers.start(w[1], w[2], "program", after(op, 3).replace("_", " ").replace("~", ";"))?
+        "answer" => try { clot.Workers.answer("${clot.Journal.id()}/${w[1]}")? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
+        "fetch" => match clot.Web.fetch(clot.Request { method: "POST", url: "$url/${w[1]}/x", body: "hé", backoff: quick(w[3]) }, if w[2] == "safe" { .Safe } else { .Never })? {
+            .Got { status, body } => "$status $body"
+            .GotOther { status } => "other $status"
+            .NotSent { .. } => "not sent"
+            .Unsure { .. } => "unsure"
+        }
+        "all" => side_by_side(url, after(op, 1).split("|"))?
+        "fail" => fail clot.Failure { reason: after(op, 1) }
+        _ => "what?"
+    }
+}
+
+fn courier_command() -> Vec<str> needs { std.sys.Fs } {
+    let command: Vec<str> = Vec.new()
+    command.push(std.sys.Fs.resolve("/proc/self/exe") ?? "clot-conformance")
+    command.push("courier")
+    command
+}
+
+/// Runs a file of programs, one on each line: id, key and program, with tabs in between. If it's started
+/// again it carries on. The log is `conformance.log`, here.
+fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    let ids: Vec<str> = Vec.new()
+    provide { clot.WallClock, clot.FileLog("conformance.log", clot.Options { compact_over: 100000 }) } {
+        for line in (std.sys.Fs.read_text(file) ?? "").split("\n") {
+            let part = line.split("\t")
+            // From outside: `signal` or `reject`, who, name and text.
+            if part.len() == 4 { let _ = clot.Store.signal(part[1], part[2], part[3], part[0] == "reject"); continue }
+            if part.len() != 3 { continue }
+            let _ = clot.Store.start(part[0], part[1], "program", part[2])
+            ids.push(part[0].clone())
+        }
+        clot.Store.save()?
+        let c = clot.call_courier(clot.CourierOptions { command: courier_command() })?
+        defer clot.dismiss_courier(move c)
+        let crew = clot.assemble(clot.CrewOptions { command: command.clone(), workers, megabytes: 4000, ahead: 16 })?
+        defer clot.dismiss(move crew)
+        while true { clot.run_until_idle_apart_with(mut crew, mut c)?; if !clot.rest() { break } }
+        let out = std.bytes.Bytes.new()
+        for id in ids {
+            let how = match clot.status(id)? { .Some(.Done { result }) => "done $result", .Some(.Failed { reason }) => "failed $reason", .Some(.Stuck { reason }) => "stuck $reason", _ => "running" }
+            out.push_str("$id\t$how\n")
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    match std.sys.Env.arg(0) ?? "" {
+        "worker" => provide { clot.WorkerDesk, clot.DurableTimers, clot.DurableSignals, clot.DurableWorkers, clot.DurableValues, clot.DurableWeb, Programs(std.sys.Env.var("SLOW_SERVER") ?? "") } { clot.work()? }
+        "courier" => provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(courier.Rules { allow_http: true, allow_private: true })? }
+        "run" => {
+            let command: Vec<str> = Vec.new()
+            let i = 3u64
+            while std.sys.Env.arg(i) is .Some(word) { command.push(word); i += 1 }
+            run_all(std.sys.Env.arg(1) ?? "", number(std.sys.Env.arg(2) ?? "1"), command)?
+        }
+        _ => ()
+    }
+}

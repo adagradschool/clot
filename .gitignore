@@ -6,3 +6,5 @@
 /clot-bench
 .work/
 /clot-demo
+clot-conformance
+__pycache__/

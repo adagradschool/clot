@@ -1,0 +1,620 @@
+"""Write clot workflows in Python. No packages needed.
+
+    import clot
+
+    def order(ctx, item):
+        charge = ctx.run("charge", lambda key: pay(item, key), retry="safe")
+        if ctx.wait("approval", timeout=3600) != "yes":
+            ctx.run("refund", lambda key: refund(charge, key), retry="safe")
+            raise clot.Failure("not approved")
+        return "shipped"
+
+    clot.serve({"order": order})
+
+A workflow runs again from the top whenever there's something to do, and every step it already did is
+answered from its history. So all it does to the outside, and all it learns from there, has to go
+through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says.
+"""
+import json as _json
+import os as _os
+import random as _random
+import struct as _struct
+import sys as _sys
+import traceback as _traceback
+
+__all__ = ["serve", "Failure", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context"]
+
+FOREVER = 2**63 - 1
+_NOWHERE = 0xFFFFFFFF
+_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED = range(6)
+_SUSPENDED, _SAVING, _DIVERGED, _ENDED = range(4)
+
+
+class Failure(Exception):
+    """It can't be done, and trying again won't help. A workflow that raises this ends as failed."""
+
+    def __init__(self, reason=""):
+        super().__init__(reason)
+        self.reason = str(reason)
+
+
+class Interrupted(Exception):
+    """A `never` step was cut off, and nobody knows whether it happened."""
+
+    def __init__(self, step):
+        super().__init__(f"interrupted at step {step}")
+
+
+class NotDone(Exception):
+    """Raise this in a `never` step if it surely didn't happen. Then it can be tried again."""
+
+
+class _Stop(BaseException):
+    """Ends a run that has to wait. Not an `Exception`, so `except Exception` lets it through."""
+
+
+class _Misuse(BaseException):
+    """A mistake that trying again won't fix, so `run` mustn't catch it."""
+
+
+class Backoff:
+    """How long to wait between attempts, in seconds: `first`, then `factor` times as long each time, up
+    to `longest`. `attempts` counts the first one too; `None` is no limit."""
+
+    def __init__(self, first=0.1, factor=2, longest=60, attempts=None):
+        self.first, self.factor, self.longest = _ns(first), int(factor), _ns(longest)
+        self.attempts = 2**64 - 1 if attempts is None else int(attempts)
+
+    def _after(self, n, key):
+        longest = max(self.longest, 0)
+        ns, factor = min(max(self.first, 0), longest), min(self.factor, 1000000)
+        for _ in range(1, n):
+            if ns == 0 or factor <= 1 or ns >= longest:
+                break
+            ns = longest if ns > longest // factor else ns * factor
+        return ns - _crc32c(f"{key} {n}".encode()) % (ns // 2 + 1)
+
+
+class Response:
+    """How a call went. `kind` is `got`, `other` (it answered, but not with text), `not sent` (it certainly
+    didn't happen) or `unsure` (it may have)."""
+
+    def __init__(self, kind, status=0, body="", reason=""):
+        self.kind, self.status, self.body, self.reason = kind, status, body, reason
+
+    def __repr__(self):
+        return f"Response({self.kind!r}, status={self.status}, body={self.body!r}, reason={self.reason!r})"
+
+
+class Result:
+    """How another workflow ended: its answer in `text`, or if `failed`, the reason."""
+
+    def __init__(self, failed, text):
+        self.failed, self.text = failed, text
+
+
+class _Entry:
+    __slots__ = ("what", "answer", "state", "fresh", "tries")
+
+    def __init__(self, what, answer, state, tries=0):
+        self.what, self.answer, self.state, self.fresh, self.tries = what, answer, state, False, tries
+
+
+class _Lane:
+    __slots__ = ("history", "last")
+
+    def __init__(self, last=0):
+        self.history, self.last = [], last
+
+
+class _Desk:
+    """One workflow: what the engine said about it, and what happened since."""
+
+    def __init__(self):
+        self.lanes, self.inbox, self.values = [_Lane()], [], {}
+        self.count = self.saved = self.now = 0
+        self.pending, self.asks = bytearray(), bytearray()
+        self.asked, self.stop = 0, None
+
+    def change(self, tag, lane, step, what, *rest):
+        """Applies a record, the way the engine will, and sends it along."""
+        self.pending += _entry(tag, lane, step, what)
+        if tag == 3:
+            self.pending += _text(rest[0]) + bytes([rest[1]])
+        elif tag == 4:
+            self.pending += _text(rest[0])
+        elif tag == 8:
+            self.pending += _struct.pack("<I", rest[0])
+        elif tag == 10:
+            self.pending += _text(rest[0]) + _text(rest[1])
+        elif tag == 13:
+            self.pending += _text(rest[0]) + _struct.pack("<Q", rest[1])
+        self.apply(tag, lane, step, what, *rest)
+
+    def apply(self, tag, lane, step, what, *rest):
+        self.count += 1
+        if tag == 3:
+            self.write(lane, step, what, rest[0], rest[1])
+        elif tag == 4:
+            at = next(i for i, m in enumerate(self.inbox) if m[0] == rest[0])
+            _, payload, bad = self.inbox.pop(at)
+            self.write(lane, step, what, ("!" if bad else "+") + payload, _DONE)
+        elif tag == 8:
+            last = self.lanes[lane].last
+            self.write(lane, step, what, str(len(self.lanes)), _DONE)
+            self.lanes += [_Lane(last) for _ in range(rest[0])]
+        elif tag == 10:
+            self.write(lane, step, what, "", _DONE)
+            if self.key:
+                self.values[rest[0]] = rest[1]
+        elif tag == 13:
+            self.write(lane, step, what, rest[0], _WAITING)
+            self.lanes[lane].history[step - 1].tries = rest[1]
+
+    def write(self, lane, step, what, answer, state):
+        history = self.lanes[lane].history
+        if step <= len(history):
+            history[step - 1] = _Entry(what, answer, state, history[step - 1].tries)
+        else:
+            history.append(_Entry(what, answer, state))
+        self.lanes[lane].last = self.count
+
+    def ask(self, tag, lane, step, what, rest):
+        self.asked += 1
+        self.asks += _entry(tag, lane, step, what) + rest
+
+    def reply(self, status, text):
+        how, detail = self.stop or (_ENDED, 0)
+        if how == _ENDED:
+            self.asks, self.asked = bytearray(), 0
+        fresh = [(n, i + 1) for n, l in enumerate(self.lanes) for i, e in enumerate(l.history) if e.fresh and e.state == _BEGUN]
+        out = _struct.pack("<BQ", how, detail) + b"\x06" + _struct.pack("<QB", 0, status) + _text(text)
+        out += _struct.pack("<I", len(fresh)) + b"".join(_struct.pack("<II", *p) for p in fresh)
+        return out + _struct.pack("<I", self.asked) + self.asks + self.pending
+
+
+class Context:
+    """What a workflow uses to do things that last."""
+
+    def __init__(self, desk, lane=0):
+        self._desk, self._lane, self._step, self._busy = desk, lane, 0, False
+        #: The workflow's id.
+        self.id = desk.id
+
+    # ---- Steps
+
+    def run(self, what, do, *, retry, backoff=None):
+        """Does `do(key)` once and remembers what it returned, which has to fit in JSON.
+
+        If a crash gets in between, `retry="safe"` does it again: use that if repeating is harmless, or if
+        whoever does it can spot the repeat by `key`. With `retry="never"` you get `Interrupted`.
+
+        If `do` raises, it's tried again after a while. `Failure` ends that at once. A `never` step is only
+        tried again after `NotDone`; anything else could mean that it happened, so that's `Interrupted` too."""
+        never, backoff = _never(retry), backoff or Backoff()
+        e = self._begin(what, never)
+        if e is not None:
+            return _json.loads(e)
+        key = self._key()
+        self._busy = True
+        try:
+            answer = _json.dumps(do(key), ensure_ascii=False, separators=(",", ":"))
+        except Failure as why:
+            self._give_up(what, why.reason)
+        except Exception as why:
+            if never and not isinstance(why, NotDone):
+                self._set(what, "", _LOST)
+                raise Interrupted(self._step) from why
+            self._again(what, str(why) or type(why).__name__, backoff, type(why).__name__)
+        finally:
+            self._busy = False
+        self._set(what, answer, _DONE)
+        # What a later run gets too.
+        return _json.loads(answer)
+
+    def sleep(self, seconds):
+        ns = _ns(seconds)
+        due = int(self._record(f"sleep {ns}", str(self._desk.now + ns)))
+        if self._desk.now < due:
+            self._halt(_SUSPENDED, due)
+
+    def wait(self, name, timeout=None):
+        """The next signal called `name`, or `None` after `timeout` seconds. `Failure` if it was rejected."""
+        d, ns = self._desk, FOREVER if timeout is None else _ns(timeout)
+        what = f"wait {name} {ns}"
+        if not self._advance(what):
+            self._set(what, str(FOREVER if ns >= FOREVER - d.now else d.now + ns), _BEGUN)
+        if self._entry().state != _DONE:
+            due = int(self._entry().answer)
+            if any(m[0] == name for m in d.inbox):
+                d.change(4, self._lane, self._step, what, name)
+            elif d.now < due:
+                self._halt(_SUSPENDED, due)
+            else:
+                self._set(what, "-", _DONE)
+        got = self._entry().answer
+        if got.startswith("!"):
+            raise Failure(got[1:])
+        return got[1:] if got.startswith("+") else None
+
+    def send(self, to, name, payload=""):
+        """Signals another workflow, exactly once. `False` if it isn't running."""
+        payload = _as_text(payload)
+        what = f"send {to} {name} {payload}"
+        if not self._advance(what):
+            self._ask(1, to, _text(name) + _text(payload))
+        return self._entry().answer == "sent"
+
+    def start(self, name, kind, input="", key=""):
+        """Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time."""
+        id = f"{self.id}/{name}"
+        if not self._advance(f"call {id} {kind}"):
+            self._ask(2, id, _text(key) + _text(kind) + _text(_as_text(input)))
+        return id
+
+    def result(self, id):
+        """Waits for a workflow to end."""
+        if not self._advance(f"result {id}"):
+            self._ask(3, id, b"")
+        got = self._entry().answer
+        return Result(not got.startswith("+"), got[1:] if got[:1] in "+-" else "no such workflow")
+
+    def answer(self, id):
+        """The same, but if that one failed, so does this."""
+        r = self.result(id)
+        if r.failed:
+            raise Failure(r.text)
+        return r.text
+
+    def get(self, name):
+        """A value that belongs to this workflow's key, or `None`."""
+        what = f"get {name}"
+        if not self._advance(what):
+            v = self._desk.values.get(name)
+            self._set(what, "-" if v is None else "+" + v, _DONE)
+        got = self._entry().answer
+        return got[1:] if got.startswith("+") else None
+
+    def set(self, name, value):
+        value = _as_text(value)
+        what = f"put {name} {value}"
+        if not self._advance(what):
+            self._desk.change(10, self._lane, self._step, what, name, value)
+
+    def now(self):
+        """Seconds since 1970, the same on every run."""
+        return int(self._record("now", str(self._desk.now // 1000000))) / 1000
+
+    def random(self):
+        """At least 0 and less than 1, the same on every run."""
+        return float(self._record("random", repr(_random.random())))
+
+    def fetch(self, url, *, retry, method="GET", headers=None, body="", timeout=30, most_bytes=1048576, backoff=None):
+        """An HTTP call that the engine makes, so this process is free meanwhile. It carries an
+        `Idempotency-Key` that's the same on every try. One attempt, unless you give a `backoff`."""
+        never, b, limit = _never(retry), backoff or Backoff(attempts=1), _ns(timeout)
+        what = f"fetch {method} {url}"
+        if self._advance(what):
+            e = self._entry()
+            if e.state == _DONE:
+                return _response(e.answer)
+            self._stopped_for_good(e)
+            if e.state == _WAITING:
+                self._until_due(e)
+        texts = [method, url, str(limit), str(most_bytes), body]
+        for name, value in (headers or {}).items():
+            texts += [name, value]
+        request = b"".join(b"%d:%b" % (len(t), t) for t in (x.encode() for x in texts))
+        rest = _struct.pack("<I", len(request)) + request + _struct.pack("<QBQQQQ", limit, 0 if never else 1, b.first, b.factor, b.longest, b.attempts)
+        self._ask(4, what, rest)
+
+    # ---- Side by side
+
+    def all(self, branches):
+        """Runs functions side by side, each with a context of its own. While one waits, the others carry on.
+        Gives their answers, or raises the first one's `Failure` or `Interrupted` once all of them ended."""
+        out = self.all_settled(branches)
+        for o in out:
+            if isinstance(o, Exception):
+                raise o
+        return out
+
+    def all_settled(self, branches):
+        """The same, with the exceptions among the answers."""
+        d, branches = self._desk, list(branches)
+        what = f"split {len(branches)}"
+        if not self._advance(what):
+            d.change(8, self._lane, self._step, what, len(branches))
+        first, worst, out = int(self._entry().answer), None, []
+        self._busy = True
+        for i, branch in enumerate(branches):
+            try:
+                out.append(branch(Context(d, first + i)))
+            except (Failure, Interrupted) as e:
+                out.append(e)
+            except _Stop:
+                pass
+            worst, d.stop = _worse(worst, d.stop), None
+        self._busy = False
+        if worst:
+            self._halt(*worst)
+        lanes = d.lanes[first:first + len(branches)]
+        d.lanes[self._lane].last = max([d.lanes[self._lane].last] + [l.last for l in lanes])
+        return out
+
+    # ---- Inside
+
+    def _entry(self):
+        return self._desk.lanes[self._lane].history[self._step - 1]
+
+    def _key(self):
+        return f"{self.id}#{self._step}" if self._lane == 0 else f"{self.id}#{self._lane}.{self._step}"
+
+    def _halt(self, how, detail=0):
+        self._desk.stop = (how, detail)
+        raise _Stop()
+
+    def _advance(self, what):
+        """Moves to the next step. `True` if it has been here before."""
+        if self._desk.stop:
+            raise _Stop()
+        if self._busy:
+            raise _Misuse("one step at a time: inside `run` or a branch, this context can't be used")
+        self._step += 1
+        history = self._desk.lanes[self._lane].history
+        if self._step > len(history):
+            return False
+        if history[self._step - 1].what != what:
+            self._halt(_DIVERGED, self._step)
+        return True
+
+    def _set(self, what, answer, state):
+        self._desk.change(3, self._lane, self._step, what, answer, state)
+
+    def _record(self, what, first):
+        if not self._advance(what):
+            self._set(what, first, _DONE)
+        return self._entry().answer
+
+    def _ask(self, tag, what, rest):
+        self._desk.ask(tag, self._lane, self._step, what, rest)
+        self._halt(_SUSPENDED, FOREVER)
+
+    def _settle(self):
+        """Nothing may reach the outside before everything that led to it is on disk."""
+        if self._desk.lanes[self._lane].last > self._desk.saved:
+            self._halt(_SAVING)
+
+    def _fresh(self, what):
+        self._set(what, "", _BEGUN)
+        self._entry().fresh = True
+
+    def _until_due(self, e):
+        due = int(e.answer.split(" ")[0])
+        if self._desk.now < due:
+            self._halt(_SUSPENDED, due)
+
+    def _stopped_for_good(self, e):
+        if e.state == _LOST:
+            raise Interrupted(self._step)
+        if e.state == _FAILED:
+            raise Failure(e.answer)
+
+    def _begin(self, what, never):
+        """The recorded answer, or `None` to do it now."""
+        if self._advance(what):
+            e = self._entry()
+            if e.state == _DONE:
+                return e.answer
+            self._stopped_for_good(e)
+            if e.state == _ASKED:
+                self._halt(_DIVERGED, self._step)
+            if e.state == _BEGUN:
+                self._settle()
+                if not never or e.fresh:
+                    e.fresh = False
+                    return None
+                self._set(what, "", _LOST)
+                raise Interrupted(self._step)
+            self._until_due(e)
+        if never:
+            self._fresh(what)
+        self._settle()
+        return None
+
+    def _again(self, what, why, backoff, kind):
+        d, history = self._desk, self._desk.lanes[self._lane].history
+        tries = 1 + (history[self._step - 1].tries if self._step <= len(history) else 0)
+        if tries >= backoff.attempts:
+            self._give_up(what, why)
+        wait = backoff._after(tries, f"{self.id}#{self._lane}.{self._step}")
+        due = FOREVER if wait > FOREVER - d.now else d.now + wait
+        # Or a mistake in the code would be tried for ever, and nobody would know.
+        print(f"clot: {self._key()} {what}, attempt {tries}: {kind}: {why}. Again in {wait / 1e9:.1f} s", file=_sys.stderr)
+        d.change(13, self._lane, self._step, what, f"{due} -{why}", tries)
+        self._halt(_SUSPENDED, due)
+
+    def _give_up(self, what, why):
+        self._set(what, why, _FAILED)
+        raise Failure(why) from None
+
+
+# ---- Bytes
+
+
+def _never(retry):
+    if retry not in ("safe", "never"):
+        raise ValueError('retry has to be "safe" or "never"')
+    return retry == "never"
+
+
+def _ns(seconds):
+    return round(seconds * 1000000) * 1000
+
+
+def _as_text(value):
+    """Text goes as it is, and anything else as JSON."""
+    return value if isinstance(value, str) else _json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _text(s):
+    b = s.encode()
+    return _struct.pack("<I", len(b)) + b
+
+
+def _entry(tag, lane, step, what):
+    return _struct.pack("<BQII", tag, 0, lane, step) + _text(what)
+
+
+def _worse(a, b):
+    """Which of two stops the whole run ends with."""
+    if not a or not b:
+        return a or b
+    for how in (_DIVERGED, _SAVING):
+        for x in (a, b):
+            if x[0] == how:
+                return x
+    return b if b[1] < a[1] else a
+
+
+def _response(text):
+    data, at, t = text.encode(), 0, []
+    while at < len(data):
+        colon = data.index(b":", at)
+        end = colon + 1 + int(data[at:colon])
+        t.append(data[colon + 1:end].decode())
+        at = end
+    if t[0] == "got":
+        return Response("got", int(t[1]), t[2])
+    return Response("other", int(t[1])) if t[0] == "other" else Response(t[0], reason=t[1])
+
+
+def _crc_table():
+    for n in range(256):
+        for _ in range(8):
+            n = n >> 1 ^ (0x82F63B78 if n & 1 else 0)
+        yield n
+
+
+_CRC = tuple(_crc_table())
+
+
+def _crc32c(data):
+    c = 0xFFFFFFFF
+    for b in data:
+        c = _CRC[(c ^ b) & 255] ^ c >> 8
+    return c ^ 0xFFFFFFFF
+
+
+class _Reader:
+    def __init__(self, data):
+        self.data, self.at = data, 0
+
+    def take(self, form):
+        out = _struct.unpack_from("<" + form, self.data, self.at)
+        self.at += _struct.calcsize("<" + form)
+        return out if len(out) > 1 else out[0]
+
+    def text(self):
+        n = self.take("I")
+        self.at += n
+        return self.data[self.at - n:self.at].decode()
+
+    def places(self):
+        return [self.take("II") for _ in range(self.take("I"))]
+
+
+def _unpack(r):
+    d = _Desk()
+    fresh, unsaved = r.places(), r.places()
+    if r.take("B") != 1:
+        raise ValueError("a job starts with its workflow")
+    d.id, d.key, d.kind, d.input = r.text(), r.text(), r.text(), r.text()
+    while r.at < len(r.data):
+        tag = r.take("B")
+        if tag in (2, 12):
+            r.take("Q")
+            d.inbox.append((r.text(), r.text(), tag == 12))
+        elif tag == 11:
+            r.text()
+            name = r.text()
+            d.values[name] = r.text()
+        else:
+            _, lane, step = r.take("QII")
+            what = r.text()
+            if tag == 3:
+                d.apply(tag, lane, step, what, r.text(), r.take("B"))
+            elif tag == 8:
+                d.apply(tag, lane, step, what, r.take("I"))
+            elif tag == 13:
+                d.apply(tag, lane, step, what, r.text(), r.take("Q"))
+            else:
+                raise ValueError(f"record {tag} is new to this version")
+    for l in d.lanes:
+        l.last = 0
+    for lane, _ in unsaved:
+        d.lanes[lane].last = d.count + 1
+    for lane, step in fresh:
+        d.lanes[lane].history[step - 1].fresh = True
+    return d
+
+
+def _run_job(job, desks, workflows):
+    r = _Reader(job)
+    who, place, now, carry_on = r.take("QIQB")
+    if carry_on:
+        d = desks[place]
+        d.pending, d.asks, d.asked, d.stop = bytearray(), bytearray(), 0, None
+    else:
+        d = _unpack(r)
+        if place != _NOWHERE:
+            desks[place] = d
+    d.now, d.saved = now, d.count
+    try:
+        if d.kind not in workflows:
+            raise LookupError(f"no workflow called {d.kind!r}")
+        out = workflows[d.kind](Context(d), d.input)
+        status, text = 0, _as_text("" if out is None else out)
+    except _Stop:
+        status, text = 3, ""
+    except (Failure, Interrupted) as e:
+        status, text = 1, str(e)
+    except (Exception, _Misuse) as e:
+        # A mistake in the code. Set aside, so that it can be fixed and tried again.
+        _traceback.print_exc()
+        status, text, d.stop = 2, str(e) if isinstance(e, _Misuse) else f"{type(e).__name__}: {e}", None
+    if d.stop:
+        status, text = 3, ""
+    return d.reply(status, text)
+
+
+def serve(workflows):
+    """Runs workflows for the engine until it goes away. `workflows` maps each kind to a function that gets
+    a `Context` and the input, and returns the answer."""
+    # Anything else that prints would garble what the engine hears, so that goes to stderr.
+    hears, says = _os.dup(0), _os.dup(1)
+    _os.dup2(2, 1)
+    nothing = _os.open(_os.devnull, _os.O_RDONLY)
+    _os.dup2(nothing, 0)
+    _os.close(nothing)
+    _say(says, b"ELLO")
+    desks, have = {}, bytearray()
+    while data := _os.read(hears, 1 << 20):
+        have += data
+        at = 0
+        while len(have) - at >= 4:
+            size = int.from_bytes(have[at:at + 4], "little")
+            if len(have) - at - 4 < size:
+                break
+            out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, workflows)
+            # Before the next one starts, because that might be the last thing this process does.
+            _say(says, _struct.pack("<I", len(out)) + out)
+            at += 4 + size
+        del have[:at]
+    _sys.stderr.flush()
+
+
+def _say(to, data):
+    data = memoryview(data)
+    while data:
+        data = data[_os.write(to, data):]
