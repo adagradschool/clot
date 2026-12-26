@@ -743,7 +743,10 @@ function say(data: Uint8Array) {
     try {
       data = data.subarray(writeSync(1, data));
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EAGAIN") throw e;
+      const { code } = e as NodeJS.ErrnoException;
+      // The engine is gone, and it has all that matters.
+      if (code === "EPIPE") process.exit(0);
+      if (code !== "EAGAIN") throw e;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
     }
   }
@@ -775,4 +778,134 @@ export async function serve(workflows: Record<string, Workflow>): Promise<void> 
   }
   // A step that never settles can't keep it, but a timer or a socket could.
   process.exit(0);
+}
+
+/** The workflow was set aside: its code has a mistake, or kept crashing. Fix it, then `retry`. */
+export class Stuck extends Error {
+  name = "Stuck";
+}
+
+/** The server said no. */
+export class Refused extends Error {
+  name = "Refused";
+  status: number;
+  constructor(status: number, why: string) {
+    super(`${why} (${status})`);
+    this.status = status;
+  }
+}
+
+/** The connection broke, and nobody knows whether the signal arrived. */
+export class Unsure extends Error {
+  name = "Unsure";
+}
+
+/** `result` didn't come in time. */
+export class TimedOut extends Error {
+  name = "TimedOut";
+}
+
+export type Status =
+  | { id: string; status: "running" }
+  | { id: string; status: "done"; result: string }
+  | { id: string; status: "failed" | "stuck"; reason: string };
+
+export interface ClientOptions {
+  token?: string;
+  /** If the server can't be reached, how long to keep trying, in milliseconds. */
+  patience?: number;
+}
+
+/** Starts workflows and talks to them, from any program.
+ *
+ *     const clot = new Client();
+ *     await clot.start("order-1", "order", "a book");
+ *     await clot.signal("order-1", "approval", "yes");
+ *     console.log(await clot.result("order-1"));
+ */
+export class Client {
+  #url: string;
+  #headers: Record<string, string>;
+  #patience: number;
+
+  constructor(url = "http://127.0.0.1:7878", { token, patience = 30_000 }: ClientOptions = {}) {
+    this.#url = new URL(url).href.replace(/\/+$/, "");
+    this.#headers = { "content-type": "text/plain; charset=utf-8", ...(token ? { authorization: `Bearer ${token}` } : {}) };
+    this.#patience = patience;
+  }
+
+  /** Starts a workflow. `false` if it was there already, so it's safe to repeat. If there's a different one
+   * with this id, that's `Refused`. One with a `key` waits until those before it with that key ended. */
+  async start(id: string, kind: string, input: unknown = "", { key = "" } = {}): Promise<boolean> {
+    return (await this.#call("PUT", ["workflows", id], key ? { kind, key } : { kind }, asText(input))).status === 201;
+  }
+
+  /** How it's doing, or `undefined` if there's no such workflow. */
+  async status(id: string): Promise<Status | undefined> {
+    const got = await this.#call("GET", ["workflows", id], {}, undefined, 404);
+    return got.status === 404 ? undefined : JSON.parse(got.text);
+  }
+
+  /** Waits until it ends, and gives its result. Throws `Failure`, `Stuck`, or `TimedOut` after `timeout` ms. */
+  async result(id: string, timeout = Infinity): Promise<string> {
+    const end = performance.now() + timeout;
+    for (;;) {
+      const left = Math.max(0, Math.min(30_000, end - performance.now()));
+      const s: Status = JSON.parse((await this.#call("GET", ["workflows", id], { wait: `${Math.ceil(left / 1000)}` })).text);
+      if (s.status === "done") return s.result;
+      if (s.status === "failed") throw new Failure(s.reason);
+      if (s.status === "stuck") throw new Stuck(s.reason);
+      if (performance.now() >= end) throw new TimedOut(`${id} is still running`);
+    }
+  }
+
+  /** Sends a signal. `false` if that workflow isn't running. It's never sent twice, so if the connection
+   * breaks, it throws `Unsure`. */
+  async signal(id: string, name: string, payload: unknown = ""): Promise<boolean> {
+    return (await this.#call("POST", ["workflows", id, "signals", name], {}, asText(payload), 404, 409)).status === 202;
+  }
+
+  /** Tells a workflow that a signal won't come. Its `wait` throws `Failure`. */
+  async reject(id: string, name: string, reason = ""): Promise<boolean> {
+    return (await this.#call("POST", ["workflows", id, "rejections", name], {}, reason, 404, 409)).status === 202;
+  }
+
+  /** Runs a stuck workflow again. */
+  async retry(id: string): Promise<void> {
+    await this.#call("POST", ["workflows", id, "retry"], {});
+  }
+
+  /** A value that the workflows with this key keep. */
+  async value(key: string, name: string): Promise<string | undefined> {
+    const got = await this.#call("GET", ["keys", key, name], {}, undefined, 404);
+    return got.status === 404 ? undefined : got.text;
+  }
+
+  async #call(method: string, path: string[], query: Record<string, string>, body?: string, ...fine: number[]): Promise<{ status: number; text: string }> {
+    const asked = new URLSearchParams(query).toString();
+    const url = `${this.#url}/${path.map(encodeURIComponent).join("/")}${asked && `?${asked}`}`;
+    // A signal can't be repeated, so it doesn't risk a connection that the server may have closed.
+    const once = method === "POST" && path.at(-1) !== "retry";
+    const end = performance.now() + this.#patience;
+    for (let pause = 50; ; pause = Math.min(pause * 2, 1000)) {
+      let status: number, text: string;
+      try {
+        const r = await fetch(url, { method, body, headers: this.#headers, keepalive: false, signal: AbortSignal.timeout(75_000) });
+        [status, text] = [r.status, await r.text()];
+      } catch (e) {
+        const code = `${(e as { code?: string }).code} ${((e as Error).cause as { code?: string } | undefined)?.code}`;
+        const sent = !/ECONNREFUSED|ConnectionRefused|ENOTFOUND/.test(code);
+        if (once && sent) throw new Unsure(String((e as Error).cause ?? e));
+        if (performance.now() >= end) throw e;
+        await new Promise(done => setTimeout(done, pause));
+        continue;
+      }
+      if (status < 300 || fine.includes(status)) return { status, text };
+      let why = text.slice(0, 200);
+      try {
+        why = JSON.parse(text).error ?? why;
+      } catch {}
+      throw new Refused(status, why);
+    }
+  }
 }

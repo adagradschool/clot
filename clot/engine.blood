@@ -104,6 +104,8 @@ pub service Store {
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool
     fn retry(id: str) -> bool
     fn status(id: str) -> Option<Status>
+    /// Whether the workflow called `id` was started with exactly this.
+    fn is_same(id: str, key: str, kind: str, input: str) -> bool
     fn next_wake() -> Option<i64>
     /// At most `most`, or a round's worth if that's less.
     fn take_ready(most: u64) -> Vec<Job>
@@ -127,7 +129,7 @@ pub service Store {
     /// Whoever had this call died. If they may have `began`, nobody knows whether it happened.
     fn call_lost(c: Call, began: bool)
     fn unread() -> Vec<(str, str)>
-    /// Those that finished since the last call. Only tell anyone after `save`.
+    /// Those that finished or got stuck since the last call. Only tell anyone after `save`.
     fn take_finished() -> Vec<(str, Status)>
     fn value(key: str, name: str) -> Option<str>
 }
@@ -184,6 +186,7 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
     fn status(id: str) -> Option<Status> { std.sync.Shared.with_mutex(log) { mut l => status_of(l.state, id) } }
+    fn is_same(id: str, key: str, kind: str, input: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => is_same(l.state, id, key, kind, input) } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
@@ -243,6 +246,13 @@ fn status_of(s: State, id: str) -> Option<Status> {
     .Some(s.all[who].status.clone())
 }
 
+fn is_same(s: State, id: str, key: str, kind: str, input: str) -> bool {
+    let .Some(who) = s.by_id.get_cloned(id) else { return false }
+    let its = if s.all[who].key is .Some(k) { s.keys[k].name.clone() } else { "" }
+    let w = s.all[who]
+    its == key && ((w.kind == kind && w.input == input) || (w.kind == "" && w.input == mark_of(kind, input)))
+}
+
 /// Drops alarms that no longer matter, then says when the next one is.
 fn next_alarm(mut s: State) -> Option<i64> {
     if s.ready.len() > 0 { return .Some(0) }
@@ -282,12 +292,14 @@ fn leave(mut l: Log, ended: Status) {
             if until_ns < FOREVER { l.state.alarms.push(std.Reverse { value: Alarm { at_ns: until_ns, who } }) }
         }
         .Some(.Saving) => wake_after_save(mut l.state, who)
-        .Some(.Diverged { step }) => commit(mut l, .Close { who, status: .Stuck { reason: "the code changed at step $step" } })
-        .None => {
-            commit(mut l, .Close { who, status: ended.clone() })
-            if l.report { l.finished.push((l.state.all[who].id.clone(), ended.clone())) }
-        }
+        .Some(.Diverged { step }) => close(mut l, who, .Stuck { reason: "the code changed at step $step" })
+        .None => close(mut l, who, ended)
     }
+}
+
+fn close(mut l: Log, who: u64, status: Status) {
+    commit(mut l, .Close { who, status: status.clone() })
+    if l.report { l.finished.push((l.state.all[who].id.clone(), status.clone())) }
 }
 
 fn came_back(mut s: State, who: u64) {
@@ -302,7 +314,7 @@ fn hand_in(mut l: Log, who: u64, reply: [u8]) {
     l.state.all[who].crashes = 0
     try { take_reply(mut l, who, reply)? } catch { _ => if is_running(l.state, who) {
         l.state.all[who].changed = true
-        commit(mut l, .Close { who, status: .Stuck { reason: "its worker sent something that makes no sense" } })
+        close(mut l, who, .Stuck { reason: "its worker sent something that makes no sense" })
     } }
     if missed { wake(mut l.state, who) }
 }
@@ -315,7 +327,7 @@ fn lost(mut l: Log, who: u64, why: str, most: u64) {
     came_back(mut l.state, who)
     if l.state.all[who].crashes < most { wake(mut l.state, who); return }
     l.state.all[who].crashes = 0
-    commit(mut l, .Close { who, status: .Stuck { reason: why.clone() } })
+    close(mut l, who, .Stuck { reason: why.clone() })
 }
 
 fn lasting(s: State, key: str, name: str) -> Option<str> {

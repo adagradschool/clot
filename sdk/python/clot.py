@@ -15,14 +15,18 @@ A workflow runs again from the top whenever there's something to do, and every s
 answered from its history. So all it does to the outside, and all it learns from there, has to go
 through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says.
 """
+import http.client as _http
 import json as _json
 import os as _os
 import random as _random
 import struct as _struct
 import sys as _sys
+import threading as _threading
+import time as _time
 import traceback as _traceback
+import urllib.parse as _urls
 
-__all__ = ["serve", "Failure", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context"]
+__all__ = ["serve", "Failure", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
 
 FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
@@ -617,4 +621,124 @@ def serve(workflows):
 def _say(to, data):
     data = memoryview(data)
     while data:
-        data = data[_os.write(to, data):]
+        try:
+            data = data[_os.write(to, data):]
+        except BrokenPipeError:
+            _sys.exit(0)  # The engine is gone, and it has all that matters.
+
+
+class Stuck(Exception):
+    """The workflow was set aside: its code has a mistake, or kept crashing. Fix it, then `retry`."""
+
+
+class Refused(Exception):
+    """The server said no."""
+
+    def __init__(self, status, why):
+        super().__init__(f"{why} ({status})")
+        self.status = status
+
+
+class Unsure(Exception):
+    """The connection broke, and nobody knows whether the signal arrived."""
+
+
+class Client:
+    """Starts workflows and talks to them, from any program. Threads can share one.
+
+        clot = Client()
+        clot.start("order-1", "order", "a book")
+        clot.signal("order-1", "approval", "yes")
+        print(clot.result("order-1"))
+
+    If the server can't be reached, it keeps trying for `patience` seconds."""
+
+    def __init__(self, url="http://127.0.0.1:7878", token=None, patience=30):
+        at = _urls.urlsplit(url)
+        if at.scheme not in ("http", "https") or not at.hostname:
+            raise ValueError(f"{url!r} isn't the address of a server")
+        self._at, self._patience, self._mine = at, patience, _threading.local()
+        self._headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+    def start(self, id, kind, input="", *, key=""):
+        """Starts a workflow. `False` if it was there already, so it's safe to repeat. If there's a different
+        one with this id, that's `Refused`. One with a `key` waits until those before it with that key ended."""
+        return self._call("PUT", ["workflows", id], {"kind": kind, **({"key": key} if key else {})}, _as_text(input))[0] == 201
+
+    def status(self, id):
+        """`{"id": ..., "status": "running"}`, or `done` with a `result`, or `failed` or `stuck` with a `reason`.
+        `None` if there's no such workflow."""
+        got = self._call("GET", ["workflows", id], {}, "", 404)
+        return None if got[0] == 404 else _json.loads(got[1])
+
+    def result(self, id, timeout=None):
+        """Waits until it ends, and gives its result. Raises `Failure`, `Stuck`, or `TimeoutError` after
+        `timeout` seconds."""
+        end = None if timeout is None else _time.monotonic() + timeout
+        while True:
+            left = 30 if end is None else max(0, min(30, end - _time.monotonic()))
+            wait = -int(-left // 1)
+            s = _json.loads(self._call("GET", ["workflows", id], {"wait": str(wait)}, "")[1])
+            if s["status"] == "done":
+                return s["result"]
+            if s["status"] == "failed":
+                raise Failure(s["reason"])
+            if s["status"] == "stuck":
+                raise Stuck(s["reason"])
+            if end is not None and _time.monotonic() >= end:
+                raise TimeoutError(f"{id} is still running")
+
+    def signal(self, id, name, payload=""):
+        """Sends a signal. `False` if that workflow isn't running. It's never sent twice, so if the
+        connection breaks, it raises `Unsure`."""
+        return self._call("POST", ["workflows", id, "signals", name], {}, _as_text(payload), 404, 409)[0] == 202
+
+    def reject(self, id, name, reason=""):
+        """Tells a workflow that a signal won't come. Its `wait` raises `Failure`."""
+        return self._call("POST", ["workflows", id, "rejections", name], {}, reason, 404, 409)[0] == 202
+
+    def retry(self, id):
+        """Runs a stuck workflow again."""
+        self._call("POST", ["workflows", id, "retry"], {}, "")
+
+    def value(self, key, name):
+        """A value that the workflows with this key keep, or `None`."""
+        status, body = self._call("GET", ["keys", key, name], {}, "", 404)
+        return None if status == 404 else body
+
+    def _call(self, method, path, query, body, *fine):
+        target = self._at.path.rstrip("/") + "".join("/" + _urls.quote(p, safe="") for p in path) + ("?" + _urls.urlencode(query) if query else "")
+        end, pause = _time.monotonic() + self._patience, 0.05
+        while True:
+            # A signal can't be repeated, so it doesn't risk a connection that the server may have closed.
+            c = None if method == "POST" else getattr(self._mine, "connection", None)
+            sent = False
+            try:
+                if c is None:
+                    c = (_http.HTTPSConnection if self._at.scheme == "https" else _http.HTTPConnection)(self._at.hostname, self._at.port, timeout=75)
+                    c.connect()
+                sent = True
+                c.request(method, target, body.encode(), self._headers)
+                r = c.getresponse()
+                status, text = r.status, r.read().decode()
+                break
+            except (OSError, _http.HTTPException) as e:
+                c.close()
+                self._mine.connection = None
+                if sent and method == "POST" and path[-1] != "retry":
+                    raise Unsure(str(e)) from e
+                if _time.monotonic() >= end:
+                    raise
+                _time.sleep(pause)
+                pause = min(pause * 2, 1)
+        if method == "POST":
+            c.close()
+        else:
+            self._mine.connection = c
+        if status < 300 or status in fine:
+            return status, text
+        try:
+            why = _json.loads(text)["error"]
+        except (ValueError, KeyError, TypeError):
+            why = text[:200]
+        raise Refused(status, why)

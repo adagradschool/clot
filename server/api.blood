@@ -1,0 +1,101 @@
+/// What each request does.
+///
+///     PUT  /workflows/ID?kind=K&key=K     start a workflow. The body is its input
+///     GET  /workflows/ID                  how it's doing
+///     POST /workflows/ID/signals/NAME     send it a signal. The body is what's in it
+///     POST /workflows/ID/rejections/NAME  tell it that a signal won't come. The body says why
+///     POST /workflows/ID/retry            run a stuck one again
+///     GET  /keys/KEY/NAME                 a value of a key
+///     GET  /health
+///
+/// The first two take `wait=SECONDS`, to answer once it ended, or after that time.
+namespace server
+
+pub enum Plan {
+    /// Answers with how the workflow `id` is doing, after up to `wait_ns` or once it ended. With
+    /// `plain`, the answer is only the result.
+    Follow { id: str, status: u64, wait_ns: i64, plain: bool }
+    Json { status: u64, body: str }
+    Text { body: str }
+}
+
+/// Decides what to do about a request. Whatever it changes is on disk before the answer goes out.
+pub service Front { fn plan(a: Ask) -> Plan }
+
+pub const LONGEST_WAIT: i64 = 60000000000
+
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_bytes(mut b, std.bytes.of_str(s))
+    b.to_str() ?? "\"\""
+}
+
+pub fn refuse(status: u64, why: str) -> Plan { .Json { status, body: "{\"error\":${quoted(why)}}" } }
+
+pub layer Api: Front needs { clot.Store } {
+    fn plan(a: Ask) -> Plan {
+        let p = a.path
+        match p[0] {
+            "workflows" if p.len() >= 2 && p[1] != "" => workflow(a)
+            "keys" if p.len() == 3 => {
+                if a.method != "GET" { return refuse(405, "only GET works here") }
+                if clot.Store.value(p[1], p[2]) is .Some(value) { .Text { body: value } } else { refuse(404, "there's no such value") }
+            }
+            "health" if p.len() == 1 => .Json { status: 200, body: "{\"ok\":true}" }
+            _ => refuse(404, "there's nothing here")
+        }
+    }
+}
+
+/// `.None` if it makes no sense.
+fn wait_of(a: Ask) -> Option<i64> {
+    let Some(text) = a.param("wait") else { return .Some(0) }
+    if !is_number(text) { return .None }
+    let seconds = std.num.min(std.num.parse_u64(text) ?? 60, 60)
+    .Some(std.num.min(seconds.to_i64() * 1000000000, LONGEST_WAIT))
+}
+
+fn workflow(a: Ask) -> Plan needs { clot.Store } {
+    let id = a.path[1]
+    let wait_ns = wait_of(a) ?? return refuse(400, "wait has to be a number of seconds")
+    match a.path.len() {
+        2 => match a.method {
+            "GET" => {
+                if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+                .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
+            }
+            "PUT" => {
+                let kind = a.param("kind") ?? ""
+                let key = a.param("key") ?? ""
+                if kind == "" { return refuse(400, "say which kind of workflow, with ?kind=") }
+                let new = clot.Store.start(id, key, kind, a.body)
+                if !new && !clot.Store.is_same(id, key, kind, a.body) { return refuse(409, "there's another workflow with this id") }
+                .Follow { id: id.clone(), status: if new { 201 } else { 200 }, wait_ns, plain: false }
+            }
+            _ => refuse(405, "only PUT and GET work here")
+        }
+        4 if a.path[2] == "signals" || a.path[2] == "rejections" => {
+            if a.method != "POST" { return refuse(405, "only POST works here") }
+            if clot.Store.signal(id, a.path[3], a.body, a.path[2] == "rejections") { return .Json { status: 202, body: "{\"ok\":true}" } }
+            if clot.Store.status(id) is .None { refuse(404, "there's no workflow with this id") } else { refuse(409, "it isn't running any more") }
+        }
+        3 if a.path[2] == "retry" => {
+            if a.method != "POST" { return refuse(405, "only POST works here") }
+            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            // Not being stuck is fine: it may be the second time this arrives.
+            let _ = clot.Store.retry(id)
+            .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
+        }
+        _ => refuse(404, "there's nothing here")
+    }
+}
+
+fn describe(id: str, s: clot.Status) -> str {
+    let how = match s {
+        .Running => "\"running\""
+        .Done { result } => "\"done\",\"result\":${quoted(result)}"
+        .Failed { reason } => "\"failed\",\"reason\":${quoted(reason)}"
+        .Stuck { reason } => "\"stuck\",\"reason\":${quoted(reason)}"
+    }
+    "{\"id\":${quoted(id)},\"status\":$how}"
+}

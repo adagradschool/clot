@@ -177,13 +177,17 @@ fn begin_workflow(mut s: State, id: str, key: str, kind: str, input: str) {
     wake(mut s, who)
 }
 
+/// Stands for what a finished workflow was started with.
+fn mark_of(kind: str, input: str) -> str { "${std.hash.xxh64(std.bytes.of_str("${kind.len()} $kind$input"), 0)}" }
+
 fn end_workflow(mut s: State, who: u64, status: Status) {
     s.all[who].status = status.clone()
-    // A stuck workflow might run again. A finished one never does, so only its result matters.
+    // A stuck workflow might run again. A finished one never does, so only its result matters, and
+    // enough to tell whether someone starts the same one again. In a rewritten log, it's like that already.
     if status is .Stuck { .. } { return }
     s.all[who].lanes = Vec.new()
+    if s.all[who].kind != "" { s.all[who].input = mark_of(s.all[who].kind, s.all[who].input) }
     s.all[who].kind = ""
-    s.all[who].input = ""
     let watchers = std.mem.replace<Vec<u64>>(mut s.all[who].watchers, Vec.new())
     for w in watchers { wake(mut s, w) }
     if s.all[who].key is .Some(k) && first_in_line(s, who) {

@@ -140,7 +140,40 @@ what Blood workflows can: effects, retries, sleeps, signals, children, values, b
 - **Input and answers are text.** Anything else you return or send becomes JSON.
 - **Slow work belongs in `ctx.fetch`.** A `ctx.run` step keeps its worker busy, also in a branch, and has to fit in the crew's `limit`.
 - **They're slower than Blood.** One process does about 25,000 one-step workflows a second in Python, 35,000 in Node and 45,000 in Bun, without the engine's part.
-- **The engine still has to be started from Blood**, and so do the first workflows. An HTTP API for that is next.
+
+## Running it as a server
+
+```sh
+blood build server.main --release -o clot-server
+./clot-server --log shop.log --workers 4 -- node orders.ts
+```
+
+That starts your program as workers, and an HTTP API on `127.0.0.1:7878`. `./clot-server --help` has the options.
+It can be killed at any time. Start it again with the same log, and everything carries on.
+
+| Request | |
+|---|---|
+| `PUT /workflows/ID?kind=KIND&key=KEY` | Start a workflow. The body is its input, as it is. `key` is optional |
+| `GET /workflows/ID` | `{"id":…,"status":…}`: `running`, `done` with a `result`, or `failed` or `stuck` with a `reason` |
+| `POST /workflows/ID/signals/NAME` | Send it a signal. The body is what's in it |
+| `POST /workflows/ID/rejections/NAME` | Tell it that a signal won't come. The body says why |
+| `POST /workflows/ID/retry` | Run a stuck one again |
+| `GET /keys/KEY/NAME` | A value that the workflows of a key keep |
+
+The first two take `wait=SECONDS`, up to 60, to answer as soon as it ended. Both SDKs have a client:
+
+```ts
+const clot = new Client();                             // or clot.Client() in Python
+await clot.start("order-1", "order", "a book");
+await clot.signal("order-1", "approval", "yes");
+console.log(await clot.result("order-1"));
+```
+
+- **Nothing is answered before it's on disk.**
+- **Starting is safe to repeat.** The same id with the same input is the same workflow. With something else, it's refused with a 409.
+- **Signals aren't.** Two are two. If the connection breaks while one is sent, the client raises `Unsure` rather than guess.
+- **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
+- **It's one thread and one machine.** Slow requests don't hold it up, but it can't use more cores than the engine's one and the workers'.
 
 ## Slow calls
 
@@ -191,6 +224,8 @@ blood build conformance.main --release -o clot-conformance
 python3 conformance/check.py clot-conformance same python       # or typescript, or bun
 python3 conformance/check.py clot-conformance kill typescript   # the same, with `kill -9`
 python3 conformance/sdk_check.py python                         # mistakes in workflows, and speed
+python3 conformance/api_check.py ./clot-server bun python              # clients and workflows over HTTP, with `kill -9`
+python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
 ```
 
 ## Benchmark
@@ -215,11 +250,10 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 ## Next, towards what Restate can do
 
 1. Cancelling, killing and restarting workflows
-2. An HTTP API to start, signal and ask about workflows, with clients in TypeScript and Python
-3. Races between branches
-4. Delayed calls
-5. Forgetting finished workflows, and shrinking the log while running
-6. Code versions
-7. Concurrency limits
-8. Listing and inspecting workflows
-9. Several machines: the [protocol](replica/README.md) is built and tested in simulation. Next are a real network, and connecting it to the engine. See [DISTRIBUTED.md](DISTRIBUTED.md)
+2. Races between branches
+3. Delayed calls
+4. Forgetting finished workflows, and shrinking the log while running
+5. Code versions
+6. Concurrency limits
+7. Listing and inspecting workflows
+8. Several machines: the [protocol](replica/README.md) is built and tested in simulation. Next are a real network, and connecting it to the engine. See [DISTRIBUTED.md](DISTRIBUTED.md)

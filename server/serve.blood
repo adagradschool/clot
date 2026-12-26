@@ -1,0 +1,280 @@
+/// The server. One thread does everything: it reads requests, runs a round of the engine, and
+/// sends the answers once what they say is on disk.
+namespace server
+
+pub struct Options {
+    pub address: std.sys.SocketAddr
+    /// What clients have to send as `Authorization: Bearer ...`. Without one, only programs on
+    /// this machine that aren't web pages get an answer.
+    pub token: str = ""
+    /// Runs the workflows. With no workers, they run in this process.
+    pub crew: clot.CrewOptions
+    /// Makes the slow calls. With no command, there's none.
+    pub courier: clot.CourierOptions
+    /// More than this are turned away.
+    pub connections: u64 = 1000
+    pub biggest_body: u64 = 1048576
+    /// How long a client may take to send a request, or stay without one.
+    pub patience: std.time.Duration = std.time.seconds(60)
+}
+
+struct Wait { id: str, until: u64, status: u64, plain: bool }
+
+struct Conn {
+    fd: i32
+    /// Tells a connection from an earlier one in the same slot.
+    turn: u64
+    /// When something last happened.
+    since: u64
+    open: bool = true
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    wants_write: bool = false
+    /// The workflow whose end it waits for. Until then, its next request has to wait.
+    wait: Option<Wait> = .None
+    /// It has been told to send the body.
+    told: bool = false
+    /// It ends after this answer.
+    last: bool = false
+}
+
+@derive(Copy) struct Asker { slot: u64, turn: u64 }
+
+struct Server {
+    options: Options
+    conns: Vec<Conn> = Vec.new()
+    free: Vec<u64> = Vec.new()
+    turns: u64 = 0
+    open: u64 = 0
+    waiting: u64 = 0
+    /// Who waits for each workflow.
+    askers: std.Map<str, Vec<Asker>> = std.Map.new()
+    /// Connections with an answer to send.
+    ready: Vec<u64> = Vec.new()
+    now: u64 = 0
+}
+
+const LISTENER: u64 = 18446744073709551000
+
+fn reason(status: u64) -> str {
+    match status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found"
+        405 => "Method Not Allowed", 409 => "Conflict", 411 => "Length Required", 413 => "Content Too Large", 422 => "Unprocessable Content"
+        431 => "Request Header Fields Too Large", 501 => "Not Implemented", 505 => "HTTP Version Not Supported", _ => "Error"
+    }
+}
+
+fn answer(mut s: Server, slot: u64, status: u64, kind: str, body: str) {
+    let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
+    s.conns[slot].tx.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n$last\r\n")
+    s.conns[slot].tx.push_str(body)
+    s.ready.push(slot)
+}
+
+fn tell(mut s: Server, slot: u64, w: Wait, how: clot.Status) {
+    if !w.plain { answer(mut s, slot, w.status, "application/json", describe(w.id, how)); return }
+    match how {
+        .Done { result } => answer(mut s, slot, 200, "application/json", result)
+        .Failed { reason: why } | .Stuck { reason: why } => answer(mut s, slot, 422, "application/json", quoted(why))
+        .Running => answer(mut s, slot, 202, "application/json", "null")
+    }
+}
+
+/// Whether this request may be answered at all.
+fn turned_away(o: Options, a: Ask) -> Option<Plan> {
+    if o.token != "" {
+        let given = a.header("authorization") ?? ""
+        return if std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str("Bearer ${o.token}")) { .None } else { .Some(refuse(401, "the token is missing or wrong")) }
+    }
+    // A web page can make a browser send requests here, and can give its own name this address.
+    if a.header("origin") is .Some(_) { return .Some(refuse(403, "without a token, web pages can't use this")) }
+    let host = std.text.lower(a.header("host") ?? "")
+    let name = if host.starts_with("[") { host.split("]")[0].clone() } else { host.split(":")[0].clone() }
+    if name == "localhost" || name == "127.0.0.1" || name == "[::1" { .None } else { .Some(refuse(403, "without a token, this only answers to localhost")) }
+}
+
+fn forget_wait(mut s: Server, slot: u64) {
+    let .Some(w) = s.conns[slot].wait.clone() else { return }
+    s.conns[slot].wait = .None
+    s.waiting -= 1
+    let turn = s.conns[slot].turn
+    let left = Vec<Asker>.new()
+    for a in s.askers.get_cloned(w.id) ?? Vec.new() { if a.slot != slot || a.turn != turn { left.push(a) } }
+    if left.len() == 0 { let _ = s.askers.remove(w.id) } else { let _ = s.askers.insert(w.id.clone(), left) }
+}
+
+fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
+    if !s.conns[slot].open { return }
+    forget_wait(mut s, slot)
+    s.conns[slot].open = false
+    s.conns[slot].rx = std.bytes.Bytes.new()
+    s.conns[slot].tx = std.bytes.Bytes.new()
+    s.free.push(slot)
+    s.open -= 1
+    try { std.sys.Net.close(std.os.from_raw(s.conns[slot].fd))? } catch { _ => () }
+}
+
+/// Handles the next request, if it's all there and the one before it is answered.
+fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
+    if !s.conns[slot].open || s.conns[slot].wait is .Some(_) || s.conns[slot].tx.len() > 0 || s.conns[slot].rx.len() == 0 { return }
+    match hear(s.conns[slot].rx.view_of(), s.options.biggest_body) {
+        .More { go_on } => if go_on && !s.conns[slot].told { s.conns[slot].told = true; s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n"); s.ready.push(slot) }
+        .Bad { status, why } => {
+            s.conns[slot].last = true
+            answer(mut s, slot, status, "application/json", "{\"error\":${quoted(why)}}")
+        }
+        .Whole { ask, length } => {
+            s.conns[slot].rx.consume(length)
+            s.conns[slot].told = false
+            s.conns[slot].since = s.now
+            s.conns[slot].last = !ask.again
+            match turned_away(s.options, ask) ?? Front.plan(ask) {
+                .Json { status, body } => answer(mut s, slot, status, "application/json", body)
+                .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
+                .Follow { id, status, wait_ns, plain } => {
+                    let w = Wait { id: id.clone(), until: s.now + wait_ns.to_u64(), status, plain }
+                    let how = clot.Store.status(id) ?? clot.Status.Running
+                    if wait_ns == 0 || !(how is .Running) { tell(mut s, slot, w, how); return }
+                    let list = s.askers.get_cloned(id) ?? Vec.new()
+                    list.push(Asker { slot, turn: s.conns[slot].turn })
+                    let _ = s.askers.insert(id.clone(), list)
+                    s.conns[slot].wait = .Some(w)
+                    s.waiting += 1
+                }
+            }
+        }
+    }
+}
+
+fn receive(mut s: Server, slot: u64) needs { std.sys.Net, Front, clot.Store } {
+    let fd = std.os.from_raw(s.conns[slot].fd)
+    let gone = false
+    let more = true
+    let most = s.options.biggest_body + BIGGEST_HEAD * 2
+    while more {
+        match try std.sys.Net.recv_upto(fd, mut s.conns[slot].rx, 16384) {
+            .Ok(0) => { gone = true; more = false }
+            .Ok(n) => more = n == 16384
+            .Err(e) => { gone = !(e.kind is .WouldBlock); more = false }
+        }
+        // It sends more and more without waiting for answers.
+        if s.conns[slot].rx.len() > most { gone = true; more = false }
+    }
+    let _ = std.os.into_raw(move fd)
+    if gone { close(mut s, slot); return }
+    handle(mut s, slot)
+}
+
+fn transmit(mut s: Server, mut poll: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !s.conns[slot].open || s.conns[slot].tx.len() == 0 { return }
+    let fd = std.os.from_raw(s.conns[slot].fd)
+    let got = try std.sys.Net.send_from(fd, s.conns[slot].tx, s.conns[slot].sent)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => { s.conns[slot].sent += n; if n > 0 { s.conns[slot].since = s.now } }
+        .Err(e) => if !(e.kind is .WouldBlock) { close(mut s, slot); return }
+    }
+    let done = s.conns[slot].sent == s.conns[slot].tx.len()
+    if done {
+        if s.conns[slot].last { close(mut s, slot); return }
+        s.conns[slot].tx.clear()
+        s.conns[slot].sent = 0
+    }
+    if done == s.conns[slot].wants_write {
+        s.conns[slot].wants_write = !done
+        let want = if done { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+        try { std.sys.Poll.modify(mut poll, s.conns[slot].fd, std.sys.Token { raw: slot }, want)? } catch { _ => close(mut s, slot) }
+    }
+}
+
+fn welcome(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while true {
+        let fd = match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => std.os.into_raw(move fd)
+            // Out of file descriptors, most likely. Don't spin until some are free.
+            .Err(e) => { if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }; return }
+        }
+        s.turns += 1
+        let c = Conn { fd, turn: s.turns, since: s.now }
+        let slot = s.conns.len()
+        if (try s.free.pop()) is .Ok(old) { slot = old; s.conns[slot] = move c } else { s.conns.push(move c) }
+        s.open += 1
+        if s.open > s.options.connections { close(mut s, slot); continue }
+        try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))? } catch { _ => close(mut s, slot) }
+    }
+}
+
+/// Answers whoever waited for the workflows that ended.
+fn deliver(mut s: Server) needs { clot.Store } {
+    for (id, how) in clot.Store.take_finished() {
+        for a in s.askers.get_cloned(id) ?? Vec.new() {
+            let .Some(w) = s.conns[a.slot].wait.clone() else { continue }
+            forget_wait(mut s, a.slot)
+            tell(mut s, a.slot, w, how)
+        }
+    }
+}
+
+/// Answers those who waited long enough, and drops those who take too long.
+fn sweep(mut s: Server) needs { std.sys.Net, clot.Store } {
+    for slot in 0..s.conns.len() {
+        if !s.conns[slot].open { continue }
+        if s.conns[slot].wait.clone() is .Some(w) {
+            if s.now < w.until { continue }
+            forget_wait(mut s, slot)
+            tell(mut s, slot, w, clot.Store.status(w.id) ?? clot.Status.Running)
+        } else if s.now > s.conns[slot].since + s.options.patience.ns.to_u64() { close(mut s, slot) }
+    }
+}
+
+/// How long there's nothing to do unless something arrives.
+fn idle_ns(s: Server) -> u64 needs { clot.Store, std.sys.Clock } {
+    let most: i64 = if s.waiting > 0 { 100000000 } else { 1000000000 }
+    let .Some(due) = clot.next_wake() else { return most.to_u64() }
+    std.num.max(std.num.min(due - std.sys.Clock.wall().ns, most), 0).to_u64()
+}
+
+/// Serves until something goes wrong that only a restart can fix. Being killed is fine at any time.
+/// Needs a log that was opened with `report`.
+pub fn serve(options: Options) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Front, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart } {
+    // First, because if the address is taken there's no reason to start anything.
+    let listener = std.sys.Net.listen(options.address, std.sys.ListenOptions { backlog: 4096 })?
+    defer { try { std.sys.Net.close(move listener)? } catch { _ => () } }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let crew = clot.assemble(options.crew)?
+    defer clot.dismiss(move crew)
+    let couriers = Vec.new_linear<clot.Courier>()
+    defer { for c in move couriers { clot.dismiss_courier(move c) } }
+    if options.courier.command.len() > 0 { couriers.push(clot.call_courier(options.courier)?) }
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let s = Server { options: options.clone() }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let ran = 1u64
+    let calls = 0u64
+    let swept = 0u64
+    while true {
+        let rest = if ran > 0 || s.ready.len() > 0 { 0 } else if calls > 0 { 1000000 } else { idle_ns(s) }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rest))?
+        s.now = std.sys.Clock.now()
+        for e in events {
+            let slot = e.token.raw
+            if slot == LISTENER { welcome(mut s, mut poll, listener); continue }
+            if !s.conns[slot].open { continue }
+            if e.readable || e.hangup || e.error { receive(mut s, slot) }
+            if e.writable { s.ready.push(slot) }
+        }
+        ran = if options.crew.workers == 0 { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
+        if couriers.len() > 0 { calls = clot.exchange(mut couriers[0], 0)? }
+        deliver(mut s)
+        if s.now - swept > 100000000 { swept = s.now; sweep(mut s) }
+        // Everything the answers say is on disk after this.
+        clot.Store.save()?
+        for slot in std.mem.replace<Vec<u64>>(mut s.ready, Vec.new()) {
+            transmit(mut s, mut poll, slot)
+            // The next one may have come along with it.
+            handle(mut s, slot)
+        }
+    }
+}

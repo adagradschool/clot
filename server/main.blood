@@ -1,0 +1,101 @@
+namespace server
+
+const HELP: str = "clot: durable workflows
+
+    clot [options] -- COMMAND...
+
+COMMAND is the program with your workflows, for example `node orders.ts`. clot starts it.
+
+    --log FILE           where to keep everything (clot.log)
+    --listen HOST:PORT   where to serve the API (127.0.0.1:7878)
+    --workers N          how many copies of COMMAND to run (4)
+    --limit SECONDS      how long a workflow may run without waiting (10)
+    --memory MB          how much memory a copy may use (512)
+    --allow-http         let `fetch` use http://, which isn't secret
+    --allow-private      let `fetch` reach addresses inside your network
+
+If CLOT_TOKEN is set, clients have to send it. Listening on anything but this machine needs that."
+
+pub struct Usage { pub why: str }
+
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, allow_http: bool, allow_private: bool, command: Vec<str> }
+
+fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > most { fail Usage { why: "$name has to be a number from 1 to $most" } }
+    n
+}
+
+fn understand(args: Vec<str>) -> Given fails { Usage } {
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, allow_http: false, allow_private: false, command: Vec.new() }
+    let i = 0u64
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        match name {
+            "--allow-http" => { g.allow_http = true; continue }
+            "--allow-private" => { g.allow_private = true; continue }
+            "--" => {
+                while i < args.len() { g.command.push(args[i].clone()); i += 1 }
+                break
+            }
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" => ()
+            _ => fail Usage { why: "$name isn't an option" }
+        }
+        if i == args.len() { fail Usage { why: "$name needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--log" => g.log = value
+            "--listen" => g.address = std.sys.SocketAddr.parse(value.replace("localhost", "127.0.0.1")) ?? fail Usage { why: "$value isn't an address like 127.0.0.1:7878" }
+            "--workers" => g.workers = count(name, value, 1024)?
+            "--limit" => g.limit = count(name, value, 86400)?
+            _ => g.memory = count(name, value, 1048576)?
+        }
+    }
+    if g.command.len() == 0 { fail Usage { why: "say what runs the workflows, after --" } }
+    g
+}
+
+/// The workers have the workflows.
+layer NoWorkflows: clot.Workflows { fn run(kind: str, _input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { fail clot.Failure { reason: "no workflow called $kind" } } }
+
+fn is_here(a: std.sys.SocketAddr) -> bool { let s = "${a.ip()}"; s.starts_with("127.") || s == "::1" }
+
+fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { Usage, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    let token = std.sys.Env.var("CLOT_TOKEN") ?? ""
+    if token == "" && !is_here(g.address) { fail Usage { why: "set CLOT_TOKEN to listen on ${g.address.ip()}, or anyone who reaches it could start workflows" } }
+    let courier: Vec<str> = [std.sys.Fs.resolve("/proc/self/exe")?, "courier"]
+    if g.allow_http { courier.push("--allow-http") }
+    if g.allow_private { courier.push("--allow-private") }
+    let options = Options {
+        address: g.address, token
+        crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
+        courier: clot.CourierOptions { command: courier }
+    }
+    provide { clot.WallClock, clot.FileLog(g.log, clot.Options { report: true }), Api, NoWorkflows } { serve(options)? }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Usage, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    let args: Vec<str> = Vec.new()
+    let i = 0u64
+    while std.sys.Env.arg(i) is .Some(a) { args.push(a); i += 1 }
+    if args.len() == 0 || args[0] == "--help" { std.sys.Stdio.write_out("$HELP\n")?; return }
+    if args[0] == "courier" {
+        let rules = courier.Rules { allow_http: args.contains("--allow-http"), allow_private: args.contains("--allow-private") }
+        provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(rules)? }
+        return
+    }
+    let why = try { start(understand(args)?)?; "it ended" } catch {
+        Usage { why } => why
+        clot.LogError.InUse => "another clot has this log open"
+        clot.LogError.Damaged { at } => "the log is damaged at byte $at. Something changed it, or the disk lost part of it"
+        clot.LogError.Broken => "an earlier write to the log failed. Start again to see what's there"
+        clot.LogError.Io { error } => "can't use the log: $error"
+        clot.WorkersWontStart {} => "the program with the workflows keeps ending before it's ready"
+        clot.CourierWontStart {} => "the process that makes calls won't start"
+        std.sys.IoError { kind, path } => if path == "" { "$kind" } else { "$path: $kind" }
+    }
+    std.sys.Stdio.write_err_bytes("clot: $why\n")?
+    std.sys.Process.exit(1)
+}

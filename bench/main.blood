@@ -1,52 +1,5 @@
-/// An HTTP server on one thread. It speaks what Restate's load generator speaks, so the load
-/// generator runs unchanged.
+/// clot's server, speaking what Restate's load generator speaks, so the load generator runs unchanged.
 namespace bench
-
-struct Conn {
-    fd: i32
-    /// Tells a connection from an earlier one in the same slot.
-    turn: u64
-    open: bool = true
-    rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    tx: std.bytes.Bytes = std.bytes.Bytes.new()
-    sent: u64 = 0
-    wants_write: bool = false
-}
-
-@derive(Copy) struct Asker { slot: u64, turn: u64 }
-
-struct Server {
-    conns: Vec<Conn> = Vec.new()
-    free: Vec<u64> = Vec.new()
-    turns: u64 = 0
-    /// Who is waiting for each workflow.
-    askers: std.Map<str, Vec<Asker>> = std.Map.new()
-}
-
-const LISTENER: u64 = 18446744073709551000
-
-struct Ask { method: str, path: str, id: str, body: str, length: u64 }
-
-/// The first whole request in `rx`, if there is one.
-fn parse(rx: [u8]) -> Option<Ask> {
-    let end = 0u64
-    while end + 3 < rx.len && !(rx[end] == 13 && rx[end + 1] == 10 && rx[end + 2] == 13 && rx[end + 3] == 10) { end += 1 }
-    if end + 3 >= rx.len { return .None }
-    let head = std.text.from_utf8(std.slice.to_vec(rx[0..end])) ?? return .None
-    let lines = head.split("\r\n")
-    let first = lines[0].split(" ")
-    if first.len() < 2 { return .None }
-    let id = ""
-    let size = 0u64
-    for i in 1..lines.len() {
-        // Go writes header names in this exact form.
-        if lines[i].starts_with("Idempotency-Key: ") { id = lines[i][17..lines[i].len()].clone() }
-        if lines[i].starts_with("Content-Length: ") { size = number(lines[i][16..lines[i].len()]) }
-    }
-    if rx.len < end + 4 + size { return .None }
-    let body = std.text.from_utf8(std.slice.to_vec(rx[end + 4..end + 4 + size])) ?? ""
-    .Some(Ask { method: first[0].clone(), path: first[1].clone(), id, body, length: end + 4 + size })
-}
 
 /// The numbers in a piece of JSON, separated by `by`.
 fn numbers(json: str, by: str) -> str {
@@ -69,136 +22,24 @@ fn field(json: str, name: str) -> str {
     numbers(parts[1], " ").split(" ")[0].clone()
 }
 
-fn reply(mut c: Conn, status: str, body: str) {
-    c.tx.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+/// Its clients wait as long as it takes, and only want the result.
+fn follow(a: server.Ask, key: str, kind: str, input: str) -> server.Plan needs { clot.Store } {
+    let id = a.header("idempotency-key") ?? return server.refuse(400, "no Idempotency-Key")
+    let _ = clot.Store.start(id, key, kind, input)
+    .Follow { id, status: 200, wait_ns: clot.FOREVER / 2, plain: true }
 }
 
-/// Starts what was asked for. The answer comes when it's finished and on disk.
-fn handle(mut s: Server, slot: u64, a: Ask) needs { clot.Store } {
-    let p = a.path.split("/")
-    let (key, kind, input) = match p[1] {
-        "w" if p.len() == 4 => ("", p[2].clone(), p[3].clone())
-        "w" if p.len() == 3 => ("", p[2].clone(), "")
-        "counter" if p.len() == 4 => (p[2].clone(), "add", "${field(a.body, "idx")} ${field(a.body, "delta")}")
-        "Counter" if p.len() == 4 && p[3] == "init" => (p[2].clone(), "init", numbers(a.body, ","))
-        "Counter" if p.len() == 4 && p[3] == "get" => {
-            reply(mut s.conns[slot], "200 OK", "[${clot.Store.value(p[2], "vals") ?? "0,0,0,0,0,0,0,0,0,0"}]")
-            return
+layer LoadgenApi: server.Front needs { clot.Store } {
+    fn plan(a: server.Ask) -> server.Plan {
+        let p = a.path
+        match p[0] {
+            "w" if p.len() == 3 => follow(a, "", p[1], p[2])
+            "w" if p.len() == 2 => follow(a, "", p[1], "")
+            "counter" if p.len() == 3 => follow(a, p[1], "add", "${field(a.body, "idx")} ${field(a.body, "delta")}")
+            "Counter" if p.len() == 3 && p[2] == "init" => follow(a, p[1], "init", numbers(a.body, ","))
+            "Counter" if p.len() == 3 && p[2] == "get" => .Json { status: 200, body: "[${clot.Store.value(p[1], "vals") ?? "0,0,0,0,0,0,0,0,0,0"}]" }
+            _ => server.refuse(404, "there's nothing here")
         }
-        _ => { reply(mut s.conns[slot], "404 Not Found", "null"); return }
-    }
-    if a.id == "" { reply(mut s.conns[slot], "400 Bad Request", "\"no Idempotency-Key\""); return }
-    if !clot.Store.start(a.id, key, kind, input) {
-        // It's here already. If it's finished, that was on disk before this request was read.
-        match clot.Store.status(a.id) {
-            .Some(.Done { result }) => { reply(mut s.conns[slot], "200 OK", result); return }
-            .Some(.Failed { reason }) => { reply(mut s.conns[slot], "422 Unprocessable Entity", "\"$reason\""); return }
-            _ => ()
-        }
-    }
-    let list = s.askers.get_cloned(a.id) ?? Vec.new()
-    list.push(Asker { slot, turn: s.conns[slot].turn })
-    let _ = s.askers.insert(a.id.clone(), list)
-}
-
-fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
-    if !s.conns[slot].open { return }
-    s.conns[slot].open = false
-    s.conns[slot].rx.clear()
-    s.conns[slot].tx.clear()
-    s.free.push(slot)
-    try { std.sys.Net.close(std.os.from_raw(s.conns[slot].fd))? } catch { _ => () }
-}
-
-/// Reads what has arrived, and handles every whole request in it.
-fn receive(mut s: Server, slot: u64) needs { std.sys.Net, clot.Store } {
-    let fd = std.os.from_raw(s.conns[slot].fd)
-    let gone = false
-    let more = true
-    while more {
-        match try std.sys.Net.recv_upto(fd, mut s.conns[slot].rx, 16384) {
-            .Ok(0) => { gone = true; more = false }
-            .Ok(n) => more = n == 16384
-            .Err(e) => { gone = !(e.kind is .WouldBlock); more = false }
-        }
-    }
-    let _ = std.os.into_raw(move fd)
-    if gone { close(mut s, slot); return }
-    while parse(s.conns[slot].rx.view_of()) is .Some(a) {
-        s.conns[slot].rx.consume(a.length)
-        handle(mut s, slot, a)
-    }
-}
-
-fn transmit(mut s: Server, mut poll: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
-    if !s.conns[slot].open || s.conns[slot].tx.len() == 0 { return }
-    let fd = std.os.from_raw(s.conns[slot].fd)
-    let got = try std.sys.Net.send_from(fd, s.conns[slot].tx, s.conns[slot].sent)
-    let _ = std.os.into_raw(move fd)
-    match got {
-        .Ok(n) => s.conns[slot].sent += n
-        .Err(e) => if !(e.kind is .WouldBlock) { close(mut s, slot); return }
-    }
-    let done = s.conns[slot].sent == s.conns[slot].tx.len()
-    if done { s.conns[slot].tx.clear(); s.conns[slot].sent = 0 }
-    if done == s.conns[slot].wants_write {
-        s.conns[slot].wants_write = !done
-        let want = if done { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
-        try { std.sys.Poll.modify(mut poll, s.conns[slot].fd, std.sys.Token { raw: slot }, want)? } catch { _ => () }
-    }
-}
-
-fn welcome(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
-    while true {
-        let fd = match try std.sys.Net.accept_nonblocking(listener) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => return }
-        s.turns += 1
-        let c = Conn { fd, turn: s.turns }
-        let slot = s.conns.len()
-        if (try s.free.pop()) is .Ok(old) { slot = old; s.conns[slot] = move c } else { s.conns.push(move c) }
-        try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))? } catch { _ => close(mut s, slot) }
-    }
-}
-
-/// Everything these answers depend on is on disk by now.
-fn deliver(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, clot.Store } {
-    for (id, status) in clot.Store.take_finished() {
-        let Some(list) = s.askers.get_cloned(id) else { continue }
-        let _ = s.askers.remove(id)
-        for a in list {
-            if !s.conns[a.slot].open || s.conns[a.slot].turn != a.turn { continue }
-            match status {
-                .Done { result } => reply(mut s.conns[a.slot], "200 OK", result)
-                _ => reply(mut s.conns[a.slot], "422 Unprocessable Entity", "\"failed\"")
-            }
-            transmit(mut s, mut poll, a.slot)
-        }
-    }
-}
-
-/// With `workers`, workflows run in that many other processes. With none, they run in this one.
-fn serve(port: u16, workers: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
-    let crew = clot.assemble(crew_of(workers, 10000, 256))?
-    defer clot.dismiss(move crew)
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 4096 })?
-    defer { try { std.sys.Net.close(move listener)? } catch { _ => () } }
-    std.sys.Net.set_nonblocking(listener, true)?
-    let poll = std.sys.Poll.open()?
-    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    let s = Server {}
-    let events: Vec<std.sys.PollEvent> = Vec.new()
-    let ran = 0u64
-    while true {
-        // With work to do, only look at what has arrived. With none, wait for something.
-        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(if ran > 0 { 0u64 } else { 1000000000u64 }))?
-        for e in events {
-            if e.token.raw == LISTENER { welcome(mut s, mut poll, listener); continue }
-            let slot = e.token.raw
-            if !s.conns[slot].open { continue }
-            if e.readable { receive(mut s, slot) }
-            transmit(mut s, mut poll, slot)
-        }
-        ran = if workers == 0 { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
-        deliver(mut s, mut poll)
     }
 }
 
@@ -232,8 +73,17 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         _ => ()
     }
     let port = std.num.parse_u16(std.sys.Env.arg(1) ?? "3000") ?? 3000
+    // How many workers, and what they run. Without a command, it's this program.
+    let crew = crew_of(number(std.sys.Env.arg(2) ?? "0"), 10000, 256)
+    if std.sys.Env.arg(3) is .Some(_) {
+        crew.command = Vec.new()
+        crew.megabytes = 1024
+        let i = 3u64
+        while std.sys.Env.arg(i) is .Some(word) { crew.command.push(word); i += 1 }
+    }
+    let options = server.Options { address: std.sys.SocketAddr.localhost(port), crew, courier: clot.CourierOptions { command: Vec.new() }, connections: 100000 }
     provide {
         clot.WallClock, clot.FileLog(path, clot.Options { report: true })
-        clot.DurableWorkers, clot.DurableValues, Workloads
-    } { serve(port, number(std.sys.Env.arg(2) ?? "0"))? }
+        clot.DurableWorkers, clot.DurableValues, Workloads, LoadgenApi
+    } { server.serve(options)? }
 }

@@ -1,0 +1,114 @@
+namespace server
+
+fn is_whole(h: Heard) -> bool { h is .Whole { .. } }
+fn whole(text: str) -> Ask fails { NotFound } { if hear(std.bytes.of_str(text), 100) is .Whole { ask, .. } { ask } else { fail NotFound {} } }
+fn status_for(text: str) -> u64 { if hear(std.bytes.of_str(text), 100) is .Bad { status, .. } { status } else { 0 } }
+
+const GOOD: str = "PUT /workflows/a%2Fb/x?kind=order&key=a+b%26&odd HTTP/1.1\r\nHost: h\r\nX-Thing:  two words \r\ncontent-LENGTH: 5\r\n\r\nh\u{e9}\r\n"
+
+test "a request is read, and never before it's whole" {
+    let a = whole(GOOD)?
+    assert a.method == "PUT" && a.path == ["workflows", "a/b", "x"] && a.again
+    assert a.param("kind") == .Some("order") && a.param("key") == .Some("a b&") && a.param("odd") == .Some("") && a.param("none") is .None
+    assert a.header("x-thing") == .Some("two words") && a.body == "h\u{e9}\r\n"
+    let all = std.bytes.of_str(GOOD)
+    for i in 0..all.len() { assert hear(all[0..i], 100) is .More { .. } }
+    // What comes after it stays.
+    let two = "$GOOD$GOOD"
+    if hear(std.bytes.of_str(two), 100) is .Whole { length, .. } { assert length == all.len() } else { assert false }
+}
+
+test "what others might read differently is refused" {
+    let cases: Vec<(u64, str)> = [
+        (400, "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab")
+        (400, "GET / HTTP/1.1\r\nContent-Length: +1\r\n\r\na")
+        (400, "GET / HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\na")
+        (400, "GET / HTTP/1.1\r\nContent-Length : 1\r\n\r\na")
+        (400, "GET / HTTP/1.1\r\n folded: 1\r\n\r\n")
+        (400, "GET / HTTP/1.1\r\nA: b\nContent-Length: 1\r\n\r\n")
+        (400, "GET / HTTP/1.1\r\nno name\r\n\r\n")
+        (411, "PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        (411, "PUT / HTTP/1.1\r\nContent-Length: 1\r\ntransfer-encoding: identity\r\n\r\n0")
+        (413, "PUT / HTTP/1.1\r\nContent-Length: 101\r\n\r\n")
+        (413, "PUT / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n")
+        (400, "GET  / HTTP/1.1\r\n\r\n")
+        (400, "GET http://x/ HTTP/1.1\r\n\r\n")
+        (400, "GET /%zz HTTP/1.1\r\n\r\n")
+        (400, "GET /%ff HTTP/1.1\r\n\r\n")
+        (400, "GET /?a=%4 HTTP/1.1\r\n\r\n")
+        (505, "GET / HTTP/2.0\r\n\r\n")
+    ]
+    for (status, text) in cases { assert status_for(text) == status }
+    let long = "GET / HTTP/1.1\r\nA: "
+    for _ in 0..2000u64 { long = "${long}xxxxxxxxxx" }
+    assert status_for(long) == 431
+}
+
+test "whatever arrives, reading it is safe" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..300u64 {
+        let bytes = std.slice.to_vec(std.bytes.of_str(GOOD))
+        for _ in 0..rng.below(6) { bytes[rng.below(bytes.len())] = rng.below(256).to_u8() }
+        match hear(bytes, 100) {
+            .Whole { length, .. } => assert length <= bytes.len()
+            .Bad { status, .. } => assert status >= 400
+            .More { .. } => ()
+        }
+    }
+}
+
+fn ask(method: str, target: str, headers: str) -> Ask fails { NotFound } { whole("$method $target HTTP/1.1\r\n$headers\r\n\r\n")? }
+
+fn options(token: str) -> Options { Options { address: std.sys.SocketAddr.localhost(1), token: token.clone(), crew: clot.CrewOptions { command: Vec.new() }, courier: clot.CourierOptions { command: Vec.new() } } }
+
+test "only programs on this machine, or with the token, get in" {
+    for host in ["localhost", "127.0.0.1:7878", "LocalHost:1", "[::1]:7878"] { assert turned_away(options(""), ask("GET", "/", "Host: $host")?) is .None }
+    for headers in ["Host: evil.com", "Host: localhost.evil.com", "Host: 127.0.0.1.evil.com", "X: y", "Host: localhost\r\nOrigin: http://evil.com", "Host: localhost\r\nOrigin: null"] {
+        assert turned_away(options(""), ask("GET", "/", headers)?) is .Some(_)
+    }
+    assert turned_away(options("abc"), ask("GET", "/", "Host: far.away\r\nAuthorization: Bearer abc")?) is .None
+    for headers in ["Host: localhost", "Authorization: Bearer ab", "Authorization: Bearer abcd", "Authorization: abc", "Authorization: Bearer"] {
+        assert turned_away(options("abc"), ask("GET", "/", headers)?) is .Some(_)
+    }
+}
+
+fn code(p: Plan) -> u64 { match p { .Follow { status, .. } | .Json { status, .. } => status, .Text { .. } => 200 } }
+
+layer Echo: clot.Workflows { fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { input.clone() } }
+
+/// 201 is new, 200 is the same one again, 409 is a different one.
+fn put(target: str) -> u64 needs { Front } fails { NotFound } { code(Front.plan(ask("PUT", target, "Host: h")?)) }
+
+fn repeats(compact_over: u64) needs { std.sys.Fs } fails { clot.LogError, NotFound } {
+    provide { Noon, clot.FileLog("/c.log", clot.Options { compact_over }), Echo, Api } {
+        assert put("/workflows/a?kind=k&key=q")? == 200 && put("/workflows/a?kind=k")? == 409 && put("/workflows/a?kind=kk&key=q")? == 409
+        assert clot.Store.is_same("a", "q", "k", "") && !clot.Store.is_same("a", "q", "k", "x") && !clot.Store.is_same("b", "q", "k", "")
+    }
+}
+
+test "starting one again is noticed, also after it finished and the log was rewritten" {
+    provide { std.sys.MemFs } {
+        provide { Noon, clot.FileLog("/c.log", clot.Options {}), Echo, Api } {
+            assert put("/workflows/a?kind=k&key=q")? == 201
+            for i in 0..50u64 { let _ = put("/workflows/more$i?kind=k")? }
+            clot.run_until_idle()?
+            assert clot.status("a")? is .Some(.Done { .. })
+        }
+        repeats(1048576)?
+        repeats(0)?
+        repeats(0)?
+    }
+}
+
+layer Noon: clot.Now { fn ns() -> i64 { 0 } }
+
+test "every route" {
+    provide { std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), Api } {
+        for (status, method, target) in [
+            (201u64, "PUT", "/workflows/a?kind=k&key=q"), (200, "PUT", "/workflows/a?kind=k&key=q"), (409, "PUT", "/workflows/a?kind=k"), (409, "PUT", "/workflows/a?kind=j&key=q")
+            (400, "PUT", "/workflows/b"), (404, "GET", "/workflows/b"), (200, "GET", "/workflows/a?wait=3"), (400, "GET", "/workflows/a?wait=soon"), (405, "DELETE", "/workflows/a")
+            (202, "POST", "/workflows/a/signals/s"), (202, "POST", "/workflows/a/rejections/s"), (404, "POST", "/workflows/b/signals/s"), (405, "GET", "/workflows/a/signals/s")
+            (200, "POST", "/workflows/a/retry"), (404, "POST", "/workflows/b/retry"), (404, "GET", "/keys/q/v"), (404, "GET", "/keys/q"), (404, "GET", "/"), (404, "GET", "/workflows/"), (200, "GET", "/health")
+        ] { assert code(Front.plan(ask(method, target, "Host: h")?)) == status }
+    }
+}
