@@ -3,17 +3,22 @@
 ///     clot-bench calls URL COUNT KIND [AT ONCE] [WORKERS]
 namespace bench
 
+fn often(attempts: u64) -> clot.Backoff { clot.Backoff { first: std.time.millis(200), longest: std.time.seconds(1), attempts } }
+
 layer Calls(url: str): clot.Workflows needs { clot.Web, clot.Journal } {
-    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
         let to = "$url/$kind/$input"
         try {
             let r = match kind {
                 "never" => clot.Web.fetch(clot.Request { method: "POST", url: to, body: input.clone() }, .Never)?
+                "busy" => clot.Web.fetch(clot.Request { method: "POST", url: to, body: input.clone(), backoff: often(std.u64.MAX) }, .Safe)?
+                "busy3" => clot.Web.fetch(clot.Request { method: "POST", url: to, body: input.clone(), backoff: often(3) }, .Safe)?
                 "short" => clot.Web.fetch(clot.Request { url: to, timeout: std.time.seconds(1) }, .Safe)?
                 "small" => clot.Web.fetch(clot.Request { url: to, most_bytes: 1000 }, .Safe)?
                 _ => clot.Web.fetch(clot.Request { method: "POST", url: to, body: input.clone() }, .Safe)?
             }
             match r {
+                .Got { status: 503, .. } => "busy"
                 .Got { status, body } => "got $status ${body.len()} ${if body.len() < 60 { body } else { "" }}"
                 .GotOther { status } => "other $status"
                 .NotSent { reason } => "not-sent $reason"
@@ -35,12 +40,12 @@ fn calls(url: str, count: u64, kind: str, most: u64, workers: u64) needs { std.s
         clot.Store.save()?
         let c = clot.call_courier(clot.CourierOptions { command, most })?
         defer clot.dismiss_courier(move c)
-        if workers == 0 { clot.run_until_idle_with(mut c)? } else {
+        if workers == 0 { while true { clot.run_until_idle_with(mut c)?; if !clot.rest() { break } } } else {
             let own = crew_of(workers, 5000, 64)
             own.command.push(url.clone())
             let crew = clot.assemble(own)?
             defer clot.dismiss(move crew)
-            clot.run_until_idle_apart_with(mut crew, mut c)?
+            while true { clot.run_until_idle_apart_with(mut crew, mut c)?; if !clot.rest() { break } }
         }
         let out = std.bytes.Bytes.new()
         for id in ids { out.push_str("$id ${clot.status(id)?}\n") }

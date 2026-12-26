@@ -6,12 +6,14 @@ const DAY: i64 = 86400000000000
 /// The outside world. It isn't on our disk, so a power cut doesn't undo it.
 @derive(Copy, Eq, Show) struct Seen { charges: u64 = 0, repeats: u64 = 0, emails: u64 = 0, packed: u64 = 0 }
 
-struct WorldState { seen: Seen = Seen {}, keys: std.Map<str, ()> = std.Map.new() }
+struct WorldState { seen: Seen = Seen {}, tries: u64 = 0, keys: std.Map<str, ()> = std.Map.new() }
 
 service Shop {
     fn charge(key: str, note: str) -> str
     fn email(text: str)
     fn pack(key: str)
+    /// Books a table, if there is one.
+    fn book(key: str, label: str) -> Attempt
 }
 shareable service World { fn seen() -> Seen; fn reset() }
 
@@ -35,38 +37,53 @@ layer FakeWorld: Shop, World {
     }
     fn pack(key: str) { std.sync.Shared.with_mutex(w) { mut s => if first_time(mut s, key) { s.seen.packed += 1 } } }
     fn email(text: str) { std.sync.Shared.with_mutex(w) { mut s => s.seen.emails += 1 } }
+    /// Full, the first three times.
+    fn book(_key: str, label: str) -> Attempt {
+        std.sync.Shared.with_mutex(w) { mut s => {
+            s.tries += 1
+            if label == "closed" { .GiveUp { reason: "closed" } } else if s.tries <= 3 { .Again { reason: "full (${s.tries})" } } else { .Did { answer: "table ${s.tries}" } }
+        } }
+    }
     fn seen() -> Seen { std.sync.Shared.with_mutex(w) { mut s => s.seen } }
     fn reset() { std.sync.Shared.with_mutex(w) { mut s => s = WorldState {} } }
 }
 
 service DurableShop {
     /// `note` is what the workflow believes at this point. The tests check that it stays true.
-    fn charge(note: str) -> str fails { Stop, Interrupted }
-    fn email(text: str) fails { Stop, Interrupted }
-    fn pack() fails { Stop, Interrupted }
+    fn charge(note: str) -> str fails { Stop, Interrupted, Failure }
+    fn email(text: str) fails { Stop, Interrupted, Failure }
+    fn pack() fails { Stop, Interrupted, Failure }
+    fn book(label: str, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure }
+}
+
+fn book(label: str, retry: Retry, backoff: Backoff) -> str needs { Shop, Journal } fails { Stop, Interrupted, Failure } {
+    run("book $label", retry, backoff) { Shop.book(Journal.key(), label) }?
 }
 
 layer LoggedShop: DurableShop needs { Shop, Journal } {
-    fn charge(note: str) -> str fails { Stop, Interrupted } {
+    fn charge(note: str) -> str fails { Stop, Interrupted, Failure } {
         if Journal.begin("charge", .Safe)? is .Some(a) { return a.clone() }
         let txn = Shop.charge(Journal.key(), note)
         Journal.finish("charge", txn)?
         txn
     }
-    fn email(text: str) fails { Stop, Interrupted } {
+    fn email(text: str) fails { Stop, Interrupted, Failure } {
         if Journal.begin("email $text", .Never)? is .Some(_) { return }
         Shop.email(text)
         Journal.finish("email $text", "")?
     }
-    fn pack() fails { Stop, Interrupted } {
+    fn pack() fails { Stop, Interrupted, Failure } {
         if Journal.begin("pack", .Safe)? is .Some(_) { return }
         Shop.pack(Journal.key())
         Journal.finish("pack", "")?
     }
+    fn book(label: str, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } {
+        book(label, retry, backoff)?
+    }
 }
 
 /// Charges, waits up to three days for approval, then hands the order to the warehouse.
-fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
+fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted, Failure } {
     let _ = DurableShop.charge("")?
     let answer = Signals.wait_for("approval", std.time.seconds(3 * 86400))? ?? "timed out"
     if answer != "yes" { return "cancelled: $answer" }
@@ -76,7 +93,7 @@ fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrup
 }
 
 /// A durable actor: it keeps its state in ordinary local variables, between messages and crashes.
-fn warehouse(count: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
+fn warehouse(count: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted, Failure } {
     let packed = ""
     for _ in 0..(std.num.parse_u64(count) ?? 0) {
         let item = Signals.wait("order")?
@@ -87,7 +104,7 @@ fn warehouse(count: str) -> str needs { DurableShop, Signals } fails { Stop, Int
 }
 
 /// Charges every 30 days, three times.
-fn subscription() -> str needs { DurableShop, Timers } fails { Stop, Interrupted } {
+fn subscription() -> str needs { DurableShop, Timers } fails { Stop, Interrupted, Failure } {
     for _ in 0..3u64 {
         let _ = DurableShop.charge("")?
         Timers.sleep(std.time.seconds(30 * 86400))?
@@ -96,14 +113,14 @@ fn subscription() -> str needs { DurableShop, Timers } fails { Stop, Interrupted
 }
 
 /// Wrongly treats every failure as a missing approval.
-fn careless() -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
+fn careless() -> str needs { DurableShop, Signals } fails { Stop, Interrupted, Failure } {
     let got = try { Signals.wait("approval")? } catch { _ => "carried on" }
     let _ = try { DurableShop.charge("")? } catch { _ => "" }
     got
 }
 
 layer ShopWorkflows: Workflows needs { DurableShop, Signals, Timers } {
-    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
         match kind {
             "order" => order(input)?
             "warehouse" => warehouse(input)?
@@ -116,7 +133,7 @@ layer ShopWorkflows: Workflows needs { DurableShop, Signals, Timers } {
 
 /// The same program after a deploy that changed what `subscription` does first.
 layer EditedWorkflows: Workflows needs { DurableShop } {
-    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
         DurableShop.email("new first step")?
         ""
     }

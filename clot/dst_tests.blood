@@ -18,8 +18,10 @@ enum Op {
     Send { to: u64 }
     /// Three branches at once: each charges, sleeps and charges again, and the second emails.
     Split { hours: i64 }
-    /// Another workflow, which charges and sleeps.
+    /// Another workflow, which charges and sleeps. Half of them then fail.
     Child
+    /// Books a table, which may take a few attempts. `never` means it must never be booked twice.
+    Book { never: bool, attempts: u64 }
     /// Another workflow, which adds one to a number that every program shares.
     Count
     /// Three calls at once. The first and last charge and may be repeated. The second emails.
@@ -27,7 +29,7 @@ enum Op {
 }
 
 fn random_op(programs: u64) -> Op needs { Dice } {
-    match Dice.roll(14) {
+    match Dice.roll(16) {
         0 | 1 => .Charge
         2 => .Email
         3 => .Sleep { hours: 1 + Dice.roll(100).to_i64() }
@@ -36,12 +38,13 @@ fn random_op(programs: u64) -> Op needs { Dice } {
         7 => .Child
         8 | 9 => .Count
         10 | 11 => .Calls
+        12 | 13 => .Book { never: Dice.roll(2) == 0, attempts: if Dice.roll(3) == 0 { std.u64.MAX } else { 1 + Dice.roll(4) } }
         _ => .Send { to: Dice.roll(programs) }
     }
 }
 
 /// `trace` records what the program saw, for the checks at the end.
-fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Signals, Workers, Journal } fails { Stop, Interrupted } {
+fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Signals, Workers, Journal } fails { Stop, Interrupted, Failure } {
     let trace = ""
     let n = 0u64
     for op in ops {
@@ -50,15 +53,18 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
             .Charge => { let _ = DurableShop.charge(trace)?; "charged" }
             .Email => try { DurableShop.email("$id.$n")?; "emailed" } catch { Interrupted { .. } => "unsure", _ => ? }
             .Sleep { hours } => { Timers.sleep(std.time.seconds(hours * 3600))?; "slept" }
-            .Wait { hours } => if Signals.wait_for("msg", std.time.seconds(hours * 3600))? is .Some(m) { "got $m" } else { "nothing" }
+            .Wait { hours } => try { if Signals.wait_for("msg", std.time.seconds(hours * 3600))? is .Some(m) { if m.starts_with("no-") { "mixed up" } else { "got $m" } } else { "nothing" } } catch { Failure { reason } => if reason.starts_with("no-") { "got ${reason[3..reason.len()]}" } else { "mixed up" }, _ => ? }
+            .Book { never, attempts } => try {
+                DurableShop.book("$id.$n", if never { .Never } else { .Safe }, Backoff { first: std.time.seconds(3600), longest: std.time.seconds(5 * 3600), attempts })?
+            } catch { Interrupted { .. } => "unsure", Failure { reason } => "gave up: $reason", _ => ? }
             .Send { to } => if Signals.send("p$to", "msg", "$id.$n")? { "sent" } else { "gone" }
             .Split { hours } => {
                 let saw = all<bool>(3) { i => try { branch("$id.$n", trace, i, hours)? } }?
                 if saw[0] is .None || saw[2] is .None { "broken" } else if saw[1] is .None { "unsure" } else { "split" }
             }
             .Child => {
-                let kid = Workers.start("$n", "", "child", "")?
-                if Workers.result(kid)? is .Done { result } { result } else { "lost" }
+                let kid = Workers.start("$n", "", "child", if n % 2 == 0 { "fail" } else { "" })?
+                try { Workers.answer(kid)? } catch { Failure { reason } => reason, _ => ? }
             }
             .Count => {
                 let kid = Workers.start("$n", "total", "count", "")?
@@ -77,18 +83,19 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
 }
 
 /// The answer has to be to this call, and not to another one.
-fn one_call(label: str, note: str, i: u64) -> str needs { Web, Journal } fails { Stop, Interrupted } {
-    let r = if i == 1 { Web.fetch(Request { url: "mail", body: label.clone() }, .Never)? } else { Web.fetch(Request { url: "charge", body: note.clone() }, .Safe)? }
+fn one_call(label: str, note: str, i: u64) -> str needs { Web, Journal } fails { Stop, Interrupted, Failure } {
+    let often = Backoff { first: std.time.seconds(600), attempts: 1 + label.len() % 3 }
+    let r = if i == 1 { Web.fetch(Request { url: "mail", body: label.clone(), backoff: often }, .Never)? } else { Web.fetch(Request { url: "charge", body: note.clone(), backoff: often }, .Safe)? }
     let mine = Journal.key()
     match r {
         .Got { status: 200, body } if body == mine => "got"
         .NotSent { .. } => "not"
-        .Unsure { .. } => "unsure"
+        .Unsure { .. } | .Got { status: 503, .. } => "unsure"
         _ => "nonsense"
     }
 }
 
-fn branch(label: str, note: str, i: u64, hours: i64) -> bool needs { DurableShop, Timers } fails { Stop, Interrupted } {
+fn branch(label: str, note: str, i: u64, hours: i64) -> bool needs { DurableShop, Timers } fails { Stop, Interrupted, Failure } {
     let _ = DurableShop.charge(note)?
     Timers.sleep(std.time.seconds(i.to_i64() * hours * 3600))?
     let _ = DurableShop.charge("")?
@@ -96,14 +103,15 @@ fn branch(label: str, note: str, i: u64, hours: i64) -> bool needs { DurableShop
     true
 }
 
-fn child() -> str needs { DurableShop, Timers } fails { Stop, Interrupted } {
+fn child(how: str) -> str needs { DurableShop, Timers } fails { Stop, Interrupted, Failure } {
     let _ = DurableShop.charge("")?
     Timers.sleep(std.time.seconds(3600))?
+    if how == "fail" { fail Failure { reason: "ran away" } }
     "grown"
 }
 
 /// Goes outside between reading and writing, so two of these at once would lose a count.
-fn count_one() -> str needs { DurableShop, Values } fails { Stop, Interrupted } {
+fn count_one() -> str needs { DurableShop, Values } fails { Stop, Interrupted, Failure } {
     let n = std.num.parse_u64(Values.get("n")? ?? "0") ?? 0
     let _ = DurableShop.charge("")?
     Values.set("n", "${n + 1}")?
@@ -125,6 +133,9 @@ struct Facts {
     /// When each charge first happened, by key.
     charged_at: std.Map<str, i64> = std.Map.new()
     emails: std.Map<str, u64> = std.Map.new()
+    /// How often a table was booked, and how often that failed.
+    booked: std.Map<str, u64> = std.Map.new()
+    full: std.Map<str, u64> = std.Map.new()
     /// What each workflow believed when it charged.
     notes: Vec<(str, str)> = Vec.new()
     /// Programs and outside messages the engine said it had accepted.
@@ -141,6 +152,7 @@ struct Facts {
 shareable service Outside {
     fn charge(key: str, note: str, at: i64)
     fn email(text: str)
+    fn book(label: str, worked: bool)
     fn new_message() -> str
     fn accept(message: str)
     fn accept_start(i: u64)
@@ -160,6 +172,10 @@ layer Recorder(programs: Vec<Vec<Op>>): Outside {
     let f: std.sync.Shared<std.sync.Mutex<Facts>> = new_facts(programs)
     fn charge(key: str, note: str, at: i64) { std.sync.Shared.with_mutex(f) { mut s => s.notes.push((key.clone(), note.clone())); if !s.charged_at.contains(key) { let _ = s.charged_at.insert(key.clone(), at) } } }
     fn email(text: str) { std.sync.Shared.with_mutex(f) { mut s => { let n = s.emails.get(text) ?? 0; let _ = s.emails.insert(text.clone(), n + 1) } } }
+    fn book(label: str, worked: bool) { std.sync.Shared.with_mutex(f) { mut s => {
+        if worked { let n = s.booked.get(label) ?? 0; let _ = s.booked.insert(label.clone(), n + 1) }
+        else { let n = s.full.get(label) ?? 0; let _ = s.full.insert(label.clone(), n + 1) }
+    } } }
     fn new_message() -> str { std.sync.Shared.with_mutex(f) { mut s => { s.attempts += 1; "x.${s.attempts}" } } }
     fn accept(message: str) { std.sync.Shared.with_mutex(f) { mut s => s.accepted.push(message.clone()) } }
     fn accept_start(i: u64) { std.sync.Shared.with_mutex(f) { mut s => s.started[i] = true } }
@@ -182,6 +198,13 @@ layer BusyShop: Shop needs { Outside, Now, Dice, Store } {
     fn charge(key: str, note: str) -> str { interrupt(); Outside.charge(key, note, Now.ns()); interrupt(); "txn" }
     fn email(text: str) { interrupt(); Outside.email(text); interrupt() }
     fn pack(key: str) { }
+    fn book(_key: str, label: str) -> Attempt {
+        interrupt()
+        let worked = Dice.roll(3) == 0
+        Outside.book(label, worked)
+        interrupt()
+        if worked { .Did { answer: "booked" } } else { .Again { reason: "full" } }
+    }
 }
 
 fn interrupt() needs { Outside, Dice, Store } {
@@ -190,12 +213,13 @@ fn interrupt() needs { Outside, Dice, Store } {
 
 fn send_message() needs { Outside, Dice, Store } fails { LogError } {
     let message = Outside.new_message()
-    if signal("p${Dice.roll(4)}", "msg", message)? { Outside.accept(message) }
+    let to = "p${Dice.roll(4)}"
+    if (if Dice.roll(4) == 0 { reject(to, "msg", "no-$message")? } else { signal(to, "msg", message)? }) { Outside.accept(message) }
 }
 
 layer Programs: Workflows needs { Outside, DurableShop, Web, Timers, Signals, Workers, Values, Journal } {
-    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
-        if kind == "child" { return child()? }
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        if kind == "child" { return child(input)? }
         if kind == "count" { return count_one()? }
         interpret(input, Outside.program(std.num.parse_u64(input[1..input.len()]) ?? 0))?
     }
@@ -236,12 +260,14 @@ fn drive() -> u64 needs { Store, Van, Outside, Dice, Calendar } fails { LogError
     }
     for p in all {
         if Dice.roll(2) == 0 { Van.put_back(p); continue }
-        let luck = Dice.roll(8)
+        let luck = Dice.roll(9)
         if luck > 1 { get_through(p.call) }
         if p.orphan { continue }
         Store.call_done(p.call, write_response(match luck {
             0 => .NotSent { reason: "" }
             1 | 2 => .Unsure { reason: "" }
+            // Says it's busy, whether or not it did it. A client has to assume that it may have.
+            3 => .Got { status: 503, body: "" }
             _ => .Got { status: 200, body: p.call.key.clone() }
         }))
     }
@@ -364,7 +390,10 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
     if f.problem is .Some(p) { return .Some(p.clone()) }
     // Who read each message, or where it's still waiting.
     let places: std.Map<str, u64> = std.Map.new()
-    for (_, m) in left { let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1) }
+    for (_, text) in left {
+        let m = if text.starts_with("no-") { text[3..text.len()].clone() } else { text.clone() }
+        let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1)
+    }
     let sent: Vec<str> = f.accepted.clone()
     let charges = 0u64
     let counts: std.Set<u64> = std.Set.new()
@@ -441,14 +470,20 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
                     if last_charge is .Some(before) && at < before + slept { return .Some("$id/$n came too early") }
                     last_charge = .Some(at)
                     slept = if op == .Child { HOUR } else { 0 }
-                    if op == .Child && what != "grown" { return .Some("$id/$n ended with $what") }
+                    if op == .Child && what != (if n % 2 == 0 { "ran away" } else { "grown" }) { return .Some("$id/$n ended with $what") }
                     if op == .Count {
                         let got = try { std.num.parse_u64(what[6..what.len()])? } catch { _ => return .Some("$id/$n ended with $what") }
                         if !counts.insert(got) { return .Some("$id/$n: two workflows both counted $got") }
                     }
                 }
+                .Book { never, attempts } => {
+                    let good = f.booked.get("$id.$n") ?? 0
+                    let bad = f.full.get("$id.$n") ?? 0
+                    let honest = match what { "booked" => good >= 1, "gave up: full" => bad >= attempts && (good == 0 || !never), "unsure" => never, _ => false }
+                    if !honest || (never && good > 1) { return .Some("$id.$n: booked $good times, and failed $bad times of $attempts, but said $what") }
+                }
                 .Sleep { hours } => slept += hours * HOUR
-                .Wait { .. } => if what.starts_with("got ") {
+                .Wait { .. } => if what == "mixed up" { return .Some("$id.$n took a rejection for a message, or the other way round") } else if what.starts_with("got ") {
                     let m = what[4..what.len()]
                     let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1)
                 }
@@ -512,6 +547,8 @@ test "the simulation is rough enough to mean something" {
         let charges = 0u64
         let got = 0u64
         let not = 0u64
+        let booked = 0u64
+        let gave_up = 0u64
         for seed in 1000..1040u64 {
             let f = play(seed)?.facts
             crashes += f.crashes
@@ -522,12 +559,14 @@ test "the simulation is rough enough to mean something" {
                 messages += r.split("got ").len() - 1
                 got += r.split("got/").len() - 1
                 not += r.split("not/").len() - 1
+                booked += r.split("booked").len() - 1
+                gave_up += r.split("gave up").len() - 1
                 splits += r.split("split").len() - 1
                 counts += r.split("count ").len() - 1
             }
         }
-        let _ = dbg("40 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent")
-        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10 && got > 10 && not > 2
+        let _ = dbg("40 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent, $booked booked, $gave_up gave up")
+        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10 && got > 10 && not > 0 && booked > 5 && gave_up > 5
     }
 }
 

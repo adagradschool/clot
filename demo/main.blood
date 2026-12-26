@@ -2,7 +2,7 @@
 namespace demo
 
 layer Steps: clot.Workflows needs { clot.Journal } {
-    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
         for i in 0..10u64 {
             if clot.Journal.begin("step $i", .Safe)? is .None { clot.Journal.finish("step $i", "ok")? }
         }

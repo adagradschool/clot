@@ -84,9 +84,9 @@ test "2,000 sleeping workflows on one thread" {
 }
 
 layer Naps: Workflows needs { Timers, Journal } {
-    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } { naps()? }
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } { naps()? }
 }
-fn naps() -> str needs { Timers, Journal } fails { Stop } {
+fn naps() -> str needs { Timers, Journal } fails { Stop, Failure } {
     let _ = all<bool>(3) { i => try { Timers.sleep(std.time.seconds((3 - i.to_i64()) * 3600))?; true } }?
     "rested"
 }

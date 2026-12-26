@@ -17,14 +17,14 @@ Counted per test in the original (`@Test`, not per parameter).
 | KillRuntime, StopRuntime | 2 | 2 | |
 | NonDeterminismErrors | 1 | 1 | clot leaves the workflow stuck, so a fix can rescue it. Restate's test kills it |
 | WorkflowAPI | 1 | 1 | |
-| Signals | 3 | 2 | failing on purpose |
+| Signals | 3 | 3 | |
 | ServiceToServiceCommunication | 5 | 4 | delayed calls |
 | State | 3 | 2 | listing and clearing values |
-| Combinators | 11 | 3 | races, failing on purpose |
+| Combinators | 11 | 3 | races |
 | SignalsFuzz | 1 | 0 | races. `dst_tests.blood` does much of this already |
-| UserErrors | 10 | 0 | failing on purpose, retries |
-| RunRetry | 3 | 0 | retries |
-| RunFlush | 1 | 0 | nothing: to look at |
+| UserErrors | 10 | 5 | extra data with a failure (4); starting a whole workflow over (1) |
+| RunRetry | 3 | 3 | |
+| RunFlush | 1 | 0 | doesn't apply: it wants a run to stop until an effect is saved. Clot runs on, and holds back what others can see |
 | Cancellation, KillInvocation | 3 | 0 | cancelling |
 | Preemption, ServiceToServiceScopeConcurrency | 4 | 0 | concurrency limits |
 | GetStateWithProjection, Custom, ProxyRequestSigning | 4 | 0 | about Restate's SDKs and HTTP protocol, so not planned |
@@ -35,7 +35,7 @@ Counted per test in the original (`@Test`, not per parameter).
 | Suite | Tests | Ported | Waiting for |
 |---|---|---|---|
 | IngressTest | 5 | 3 | expiry of old requests; private handlers |
-| AwakeableIngressEndpointTest | 2 | 1 | failing on purpose |
+| AwakeableIngressEndpointTest | 2 | 2 | |
 | JournalRetentionTest, RestartAsNewInvocationTest | 3 | 0 | retention, restarting |
 | PauseResumeTest, PauseResumeChangingDeploymentTest | 2 | 0 | pausing |
 | StatePatchingTest | 1 | 0 | editing values from outside |

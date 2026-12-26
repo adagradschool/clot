@@ -13,7 +13,7 @@ layer Counting: Moody {
 fn as_number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
 
 /// The `Counter` object: "old new".
-fn add_to_counter(by: str) -> str needs { Values } fails { Stop } {
+fn add_to_counter(by: str) -> str needs { Values } fails { Stop, Failure } {
     let old = as_number(Values.get("counter")? ?? "0")
     let new = old + as_number(by)
     Values.set("counter", "$new")?
@@ -21,14 +21,14 @@ fn add_to_counter(by: str) -> str needs { Values } fails { Stop } {
 }
 
 /// The `ListObject`.
-fn append(item: str) -> str needs { Values } fails { Stop } {
+fn append(item: str) -> str needs { Values } fails { Stop, Failure } {
     let old = Values.get("list")? ?? ""
     Values.set("list", "$old$item,")?
     ""
 }
 
 /// `Proxy.manyCalls`: `b` starts a call in the background, `w` starts one that's waited for.
-fn many_calls(input: str) -> str needs { Workers } fails { Stop } {
+fn many_calls(input: str) -> str needs { Workers } fails { Stop, Failure } {
     let words = input.split(" ")
     let waiting: Vec<str> = Vec.new()
     for i in 1..words.len() {
@@ -39,14 +39,14 @@ fn many_calls(input: str) -> str needs { Workers } fails { Stop } {
     ""
 }
 
-fn sleeps(input: str) -> str needs { Timers, Journal } fails { Stop } {
+fn sleeps(input: str) -> str needs { Timers, Journal } fails { Stop, Failure } {
     let ms = input.split(" ")
     let done = all<bool>(ms.len()) { i => try { Timers.sleep(std.time.millis(as_number(ms[i]).to_i64()))?; true } }?
     "${done.len()}"
 }
 
 /// `NonDeterministic`: asks for something else on every run.
-fn wavering(how: str) -> str needs { Moody, Timers, Workers, Values } fails { Stop } {
+fn wavering(how: str) -> str needs { Moody, Timers, Workers, Values } fails { Stop, Failure } {
     let odd = Moody.next() % 2 == 1
     match how {
         "eitherSleepOrCall" => if odd { Timers.sleep(std.time.millis(100))? } else { let _ = Workers.start("a", "", "echo", "")? }
@@ -60,22 +60,34 @@ fn wavering(how: str) -> str needs { Moody, Timers, Workers, Values } fails { St
     ""
 }
 
-fn signals_in_order(input: str) -> str needs { Signals } fails { Stop } {
+fn signals_in_order(input: str) -> str needs { Signals } fails { Stop, Failure } {
     let first = Signals.wait("other")?
     let a = Signals.wait("sig")?
     let b = Signals.wait("sig")?
     "$first $a $b"
 }
 
-fn three_signals() -> str needs { Signals, Journal } fails { Stop } {
+fn three_signals() -> str needs { Signals, Journal } fails { Stop, Failure } {
     let got = all<str>(3) { i => try { Signals.wait("sig$i")? } }?
     let out = ""
     for value in got { if value is .Some(v) { out = "$out$v|" } }
     out
 }
 
+fn gives_up(why: str) -> str needs { Journal } fails { Stop, Interrupted, Failure } {
+    run("fails", .Safe, Backoff {}) { Attempt.GiveUp { reason: why.clone() } }?
+}
+
+fn never_works(attempts: u64) -> str needs { Moody, Journal } fails { Stop, Interrupted, Failure } {
+    run("fails", .Safe, Backoff { attempts }) { Attempt.Again { reason: "attempt ${Moody.next()}" } }?
+}
+
+fn works_after(least: u64) -> str needs { Moody, Journal } fails { Stop, Interrupted, Failure } {
+    run("works", .Safe, Backoff {}) { let n = Moody.next(); if n < least { Attempt.Again { reason: "" } } else { Attempt.Did { answer: "$n" } } }?
+}
+
 layer Ported: Workflows needs { Moody, Timers, Signals, Workers, Values, Journal } {
-    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
         match kind {
             "add" => add_to_counter(input)?
             "append" => append(input)?
@@ -94,6 +106,12 @@ layer Ported: Workflows needs { Moody, Timers, Signals, Workers, Values, Journal
                 let promise = Signals.wait("durable-promise")?
                 if Values.get("my-state")? == .Some(promise.clone()) { promise } else { "lost its state" }
             }
+            "fail" => fail Failure { reason: input.clone() }
+            "propagate" => Workers.answer(Workers.start("c", "", "fail", input)?)?
+            "add then fail" => { let _ = add_to_counter(input)?; fail Failure { reason: Journal.id() } }
+            "failing run" => never_works(as_number(input))?
+            "failing run, for good" => gives_up(input)?
+            "run that works in the end" => works_after(as_number(input))?
             _ => ""
         }
     }
@@ -282,5 +300,47 @@ test "IngressTest and AwakeableIngressEndpointTest: send, look, resolve from out
         assert signal("held", "sig", "response")?
         finish_all()?
         assert result_of("held")? == "response"
+    }
+}
+
+test "UserErrors: a failure ends the workflow, passes to its parent, and comes from a side effect" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        // `failSeveralTimes`: and it keeps working after that.
+        for n in 0..3u64 {
+            for kind in ["fail", "propagate", "failing run, for good"] {
+                let _ = start("$kind $n", kind, "my error")?
+                finish_all()?
+                assert status("$kind $n")? == .Some(.Failed { reason: "my error" })
+            }
+        }
+    }
+}
+
+test "UserErrors.setStateThenFailShouldPersistState" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start_with_key("c", "my-failure-counter", "add then fail", "1")?
+        finish_all()?
+        assert status("c")? == .Some(.Failed { reason: "c" })
+        assert Store.value("my-failure-counter", "counter") == .Some("1")
+    }
+}
+
+test "RunRetry: withSuccess, executedOnlyOnce and withExhaustedAttempts" {
+    for (kind, input, ends) in [("run that works in the end", "3", Status.Done { result: "3" }), ("failing run", "1", Status.Failed { reason: "attempt 1" }), ("failing run", "3", Status.Failed { reason: "attempt 3" })] {
+        provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+            let _ = start("r", kind, input)?
+            finish_all()?
+            assert status("r")? == .Some(ends.clone())
+        }
+    }
+}
+
+test "Signals.reject, and AwakeableIngressEndpointTest.completeWithFailure" {
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        let _ = start("s", "one signal", "")?
+        finish_all()?
+        assert reject("s", "sig", "my bad")?
+        finish_all()?
+        assert status("s")? == .Some(.Failed { reason: "my bad" })
     }
 }

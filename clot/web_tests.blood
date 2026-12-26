@@ -1,20 +1,20 @@
 namespace clot
 
 layer Mailer: Workflows needs { Web, Journal } {
-    fn run(kind: str, input: str) -> str fails { Stop, Interrupted } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
         if kind == "two" { return both(input)? }
-        try { told(Web.fetch(Request { url: input.clone() }, if kind == "once" { .Never } else { .Safe })?) } catch { Interrupted { .. } => "in doubt", _ => ? }
+        try { told(Web.fetch(Request { url: input.clone(), backoff: Backoff { first: std.time.seconds(1), factor: 2, longest: std.time.seconds(9), attempts: if kind.starts_with("patient") { 3 } else { 1 } } }, if kind.ends_with("once") { .Never } else { .Safe })?) } catch { Interrupted { .. } => "in doubt", _ => ? }
     }
 }
 
-fn both(url: str) -> str needs { Web, Journal } fails { Stop } {
+fn both(url: str) -> str needs { Web, Journal } fails { Stop, Failure } {
     let saw = all<str>(2) { i => try { safely("$url/$i")? } }?
     let out = ""
     for s in saw { match s { .Some(t) => out = "$out$t;", .None => out = "$out?;" } }
     out
 }
 
-fn safely(url: str) -> str needs { Web } fails { Stop, Interrupted } { told(Web.fetch(Request { url: url.clone() }, .Safe)?) }
+fn safely(url: str) -> str needs { Web } fails { Stop, Interrupted, Failure } { told(Web.fetch(Request { url: url.clone() }, .Safe)?) }
 
 fn told(r: Response) -> str {
     match r {
@@ -142,4 +142,60 @@ test "a request comes out of the log as it went in" {
     assert write_request(back) == write_request(r)
     assert back.headers.len() == 2 && back.headers[0].1 == "1:" && back.body == r.body && back.most_bytes == 9 && back.timeout.ns == 7000000000
     assert read_request("nonsense") is .None && read_request("3:GET") is .None
+}
+
+test "a busy server is asked again, later each time, and the last answer counts" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        let _ = start("o", "patient", "x")?
+        run_until_idle()?
+        let last = Now.ns()
+        for n in 1..4u64 {
+            let calls = Store.take_calls(10)?
+            assert calls.len() == 1
+            Store.call_done(calls[0], write_response(.Got { status: 503, body: "busy $n" }))
+            run_until_idle()?
+            assert Store.calls_waiting() == 0
+            if n < 3 {
+                let .Some(at) = next_wake() else { assert false; return }
+                let wait = at - Now.ns()
+                assert wait >= 500000000 * n.to_i64() && wait <= 1000000000 * n.to_i64()
+                Calendar.set(at)
+                run_until_idle()?
+            }
+        }
+        assert next_wake() is .None && Now.ns() > last
+        assert status("o")? == .Some(.Done { result: "503 busy 3" })
+    } }
+}
+
+test "a call that wasn't sent is tried again even if it mustn't be repeated, but one that's in doubt isn't" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+        let _ = start("o", "patient once", "x")?
+        for answer in [Response.NotSent { reason: "refused" }, Response.Unsure { reason: "broke off" }] {
+            run_until_idle()?
+            if next_wake() is .Some(at) { Calendar.set(at) }
+            run_until_idle()?
+            Store.call_done(Store.take_calls(1)?[0], write_response(answer))
+        }
+        run_until_idle()?
+        assert status("o")? == .Some(.Done { result: "unsure: broke off" })
+    } }
+}
+
+test "'not sent' takes every attempt into account, also across a restart" {
+    provide { std.sys.MemFs, TestTime } {
+        for (n, answer) in [(0u64, Response.Unsure { reason: "broke off" }), (1u64, Response.NotSent { reason: "refused" }), (2u64, Response.NotSent { reason: "refused" })] {
+            provide { FileLog("/clot.log", Options {}), DurableWeb, Mailer } {
+                let _ = start("o", "patient", "x")?
+                run_until_idle()?
+                if next_wake() is .Some(at) { Calendar.set(at) }
+                run_until_idle()?
+                let calls = Store.take_calls(1)?
+                assert calls.len() == 1 && calls[0].again == (n > 0)
+                Store.call_done(calls[0], write_response(answer))
+                run_until_idle()?
+                if n == 2 { assert status("o")? == .Some(.Done { result: "unsure: refused" }) }
+            }
+        }
+    }
 }

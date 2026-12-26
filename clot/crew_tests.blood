@@ -60,7 +60,7 @@ test "a worker can't change anyone else's history" {
         assert admit(l.state, 0, .Set { who: 0, lane: 0, step: 2, what: "charge", answer: "1", state: .Done }) is .None
         assert admit(l.state, 0, .Close { who: 0, status: .Done { result: "" } }) is .None
         assert admit(l.state, 0, .Start { id: "new", key: "", kind: "", input: "" }) is .None
-        assert admit(l.state, 0, .Signal { to: 1, name: "approval", payload: "yes" }) is .None
+        assert admit(l.state, 0, .Signal { to: 1, name: "approval", payload: "yes", bad: false }) is .None
         assert admit(l.state, 0, .Fork { who: 0, lane: 0, step: 1, what: "${SPLIT}3", count: 3 }) is .Some(_)
         assert admit(l.state, 0, .Fork { who: 0, lane: 0, step: 1, what: "${SPLIT}3", count: 4 }) is .None
         assert admit(l.state, 0, .Fork { who: 0, lane: 0, step: 1, what: "${SPLIT}9000000000", count: 9000000000 }) is .None

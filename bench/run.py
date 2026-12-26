@@ -123,12 +123,14 @@ def main():
         if workload == 'a1':
             preload(system, entities)
         if how == 'at':
+            acks = []  # of every run so far: they all add to the same counters
             for rate in sys.argv[4:]:
                 r = load(system, workload, float(rate), int(os.environ.get('SECONDS_EACH', '20')), 5, extra)
                 show('at', r)
                 if workload == 'a1':
                     url = {'clot': 'http://127.0.0.1:3000', 'restate': 'http://127.0.0.1:8080'}[name]
-                    v = subprocess.run([f'{WORK}/loadgen', 'verify', '--system', 'restate', '--restate-ingress', url, '--acks', f"{r['out']}/a1-acks.csv",
+                    acks.append(f"{r['out']}/a1-acks.csv")
+                    v = subprocess.run([f'{WORK}/loadgen', 'verify', '--system', 'restate', '--restate-ingress', url, '--acks', ','.join(acks),
                                         '--out', r['out'], *extra], env=ENV, capture_output=True, text=True)
                     print('verify:', 'every counter is right' if v.returncode == 0 else v.stdout + v.stderr)
             return

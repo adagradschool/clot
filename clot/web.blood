@@ -12,6 +12,9 @@ pub struct Request {
     pub timeout: std.time.Duration = std.time.seconds(30)
     /// A longer answer counts as `Unsure`.
     pub most_bytes: u64 = 1048576
+    /// Tries again if it wasn't sent. With `.Safe`, also if that's unsure, or if the server says that
+    /// it's busy or broken (408, 425, 429 and 5xx). Once is all, unless you say so.
+    pub backoff: Backoff = Backoff { attempts: 1 }
 }
 
 @derive(Eq, Show)
@@ -30,11 +33,11 @@ pub enum Response {
 pub service Web {
     /// With `.Safe`, it's sent again if a crash gets in between. With `.Never` it isn't, and the
     /// workflow gets `Interrupted`.
-    fn fetch(r: Request, retry: Retry) -> Response fails { Stop, Interrupted }
+    fn fetch(r: Request, retry: Retry) -> Response fails { Stop, Interrupted, Failure }
 }
 pub layer DurableWeb: Web needs { Journal } {
-    fn fetch(r: Request, retry: Retry) -> Response fails { Stop, Interrupted } {
-        read_response(Journal.outside("fetch ${r.method} ${r.url}", write_request(r), r.timeout.ns, retry)?)
+    fn fetch(r: Request, retry: Retry) -> Response fails { Stop, Interrupted, Failure } {
+        read_response(Journal.outside("fetch ${r.method} ${r.url}", write_request(r), r.timeout.ns, retry, r.backoff)?)
     }
 }
 
@@ -47,6 +50,7 @@ pub struct Call {
     pub request: str
     pub limit_ns: i64
     pub retry: Retry
+    backoff: Backoff
     /// An earlier try may have got through.
     again: bool
     /// How many couriers died while they had it.
@@ -120,27 +124,47 @@ fn read_response(text: str) -> Response {
     .Unsure { reason: "the courier's answer makes no sense" }
 }
 
+const MAYBE: str = "maybe"
+
+fn worth_repeating(r: Response, retry: Retry) -> bool {
+    match r {
+        .NotSent { .. } => true
+        .Unsure { .. } => retry == .Safe
+        .Got { status, .. } | .GotOther { status } => retry == .Safe && (status >= 500 || status == 429 || status == 408 || status == 425)
+    }
+}
+
 /// Asks for a call, or gives its answer if that's here.
-fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry) -> str fails { Stop, Interrupted } {
+fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff, now: i64) -> str fails { Stop, Interrupted, Failure } {
     let who = l.run.who
     let lane = l.run.lane
     let again = false
+    // An earlier attempt may have got through. The entry remembers that until there's an answer.
+    let maybe = ""
     if advance(mut l, what)? {
         match state(l) {
             .Done => return answer(l)
             .Lost => fail Interrupted { step: l.run.step }
             .Asked => ()
             .Begun => again = true
+            .Failed => fail Failure { reason: answer(l) }
+            .Waiting => {
+                let due = due_again(answer(l))
+                if now < due { halt<()>(mut l, .Suspended { until_ns: due })? }
+                if answer(l).split(" ")[1].starts_with("+") { maybe = MAYBE }
+                set(mut l, what, maybe, if retry == .Never { .Asked } else { .Begun })
+            }
         }
+        if answer(l) == MAYBE { again = true }
         if l.state.all[who].lanes[lane].history[l.run.step - 1].out { halt<()>(mut l, .Suspended { until_ns: FOREVER })? }
         // Nobody has it, so it went out before a crash.
-        if again && retry == .Never {
+        if state(l) == .Begun && retry == .Never {
             set(mut l, what, "", .Lost)
             fail Interrupted { step: l.run.step }
         }
     } else { set(mut l, what, "", if retry == .Never { .Asked } else { .Begun }) }
     l.state.all[who].lanes[lane].history[l.run.step - 1].out = true
-    l.calls.push_back(Call { who, lane, step: l.run.step, key: step_key(l), request: request.clone(), limit_ns, retry, again })
+    l.calls.push_back(Call { who, lane, step: l.run.step, key: step_key(l), request: request.clone(), limit_ns, retry, backoff, again })
     halt<str>(mut l, .Suspended { until_ns: FOREVER })?
 }
 
@@ -167,7 +191,18 @@ fn awaited(s: State, c: Call) -> bool {
     s.all[c.who].lanes[c.lane].history[c.step - 1].out
 }
 
-fn call_done(mut l: Log, c: Call, answer: str) {
+fn call_done(mut l: Log, c: Call, answer: str, now: i64) {
+    if !awaited(l.state, c) { return }
+    let r = read_response(answer)
+    if worth_repeating(r, c.retry) {
+        let what = l.state.all[c.who].lanes[c.lane].history[c.step - 1].what.clone()
+        if put_off(mut l, c.who, c.lane, c.step, what, "", c.again || !(r is .NotSent { .. }), c.backoff, now) {
+            l.state.all[c.who].changed = true
+            // It has to say how long it waits now.
+            wake(mut l.state, c.who)
+            return
+        }
+    }
     // This try didn't get through, but that says nothing about the one before the crash.
     if c.again && read_response(answer) is .NotSent { reason } { settle_call(mut l, c, write_response(.Unsure { reason }), .Done); return }
     settle_call(mut l, c, answer, .Done)

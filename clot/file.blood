@@ -44,8 +44,8 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             put_text(mut b, kind)
             put_text(mut b, input)
         }
-        .Signal { to, name, payload } => {
-            b.push_byte(2)
+        .Signal { to, name, payload, bad } => {
+            b.push_byte(if bad { 12 } else { 2 })
             b.push_u64_le(to)
             put_text(mut b, name)
             put_text(mut b, payload)
@@ -53,7 +53,12 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         .Set { who, lane, step, what, answer, state } => {
             put_entry(mut b, 3, who, lane, step, what)
             put_text(mut b, answer)
-            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3 })
+            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5 })
+        }
+        .Again { who, lane, step, what, answer, tries } => {
+            put_entry(mut b, 13, who, lane, step, what)
+            put_text(mut b, answer)
+            b.push_u64_le(tries)
         }
         .Take { who, lane, step, what, name } => {
             put_entry(mut b, 4, who, lane, step, what)
@@ -116,17 +121,18 @@ fn get_text(mut r: std.bytes.Reader) -> str fails { Unreadable } {
 }
 
 fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
-    match get_byte(mut r)? {
+    let tag = get_byte(mut r)?
+    match tag {
         1 => {
             let id = get_text(mut r)?
             let key = get_text(mut r)?
             let kind = get_text(mut r)?
             .Start { id, key, kind, input: get_text(mut r)? }
         }
-        2 => {
+        2 | 12 => {
             let to = get_u64(mut r)?
             let name = get_text(mut r)?
-            .Signal { to, name, payload: get_text(mut r)? }
+            .Signal { to, name, payload: get_text(mut r)?, bad: tag == 12 }
         }
         3 => {
             let who = get_u64(mut r)?
@@ -134,7 +140,7 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
-            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, _ => fail Unreadable {} }
+            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, _ => fail Unreadable {} }
             .Set { who, lane, step, what, answer, state }
         }
         4 => {
@@ -190,6 +196,14 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let key = get_text(mut r)?
             let name = get_text(mut r)?
             .Keep { key, name, value: get_text(mut r)? }
+        }
+        13 => {
+            let who = get_u64(mut r)?
+            let lane = get_u32(mut r)?
+            let step = get_u32(mut r)?
+            let what = get_text(mut r)?
+            let answer = get_text(mut r)?
+            .Again { who, lane, step, what, answer, tries: get_u64(mut r)? }
         }
         _ => fail Unreadable {}
     }

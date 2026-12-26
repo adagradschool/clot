@@ -37,31 +37,35 @@ pub layer WallClock: Now needs { std.sys.Clock } { fn ns() -> i64 { std.sys.Cloc
 pub service Journal {
     /// The recorded answer to the next effect, or `.None` if the caller should do it now and
     /// then call `finish`.
-    fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted }
-    fn finish(what: str, answer: str) fails { Stop }
+    fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted, Failure }
+    fn finish(what: str, answer: str) fails { Stop, Failure }
+    /// Call this in place of `finish` if the effect didn't work. It's tried again later, or if it's
+    /// had all its attempts, this fails with `why`. `run` does this for you.
+    fn failed(what: str, why: str, backoff: Backoff) fails { Stop, Failure }
     /// The recorded answer, or `answer` if this is the first time here.
-    fn record(what: str, answer: str) -> str fails { Stop }
+    fn record(what: str, answer: str) -> str fails { Stop, Failure }
     /// Has the courier make a call, and gives its answer. The run ends until that's here.
-    fn outside(what: str, request: str, limit_ns: i64, retry: Retry) -> str fails { Stop, Interrupted }
+    fn outside(what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure }
     /// Ends the run until then.
-    fn suspend(until_ns: i64) fails { Stop }
-    /// The next unread signal called `name`, or `.None` once `timeout_ns` has passed.
-    fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop }
+    fn suspend(until_ns: i64) fails { Stop, Failure }
+    /// The next unread signal called `name`, or `.None` once `timeout_ns` has passed. `Failure` if
+    /// it was rejected.
+    fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure }
     /// Signals another workflow, exactly once. `false` if it isn't running.
-    fn send(to: str, name: str, payload: str) -> bool fails { Stop }
+    fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure }
     /// Starts another workflow, exactly once. `key` is `""` for none.
-    fn call(id: str, key: str, kind: str, input: str) fails { Stop }
+    fn call(id: str, key: str, kind: str, input: str) fails { Stop, Failure }
     /// Waits until the workflow `id` ends.
-    fn result(id: str) -> Status fails { Stop }
+    fn result(id: str) -> Status fails { Stop, Failure }
     /// Reads a value that belongs to this workflow's key.
-    fn get(name: str) -> Option<str> fails { Stop }
-    fn put(name: str, value: str) fails { Stop }
+    fn get(name: str) -> Option<str> fails { Stop, Failure }
+    fn put(name: str, value: str) fails { Stop, Failure }
     /// Splits this workflow into `count` branches. `all` does this for you.
-    fn split(count: u64) fails { Stop }
+    fn split(count: u64) fails { Stop, Failure }
     fn enter_branch(i: u64)
     fn leave_branch()
     /// Ends the run if any branch still has something to wait for.
-    fn join() fails { Stop }
+    fn join() fails { Stop, Failure }
     /// The id of the workflow that's running.
     fn id() -> str
     /// The same on every run, so an outside service can spot a repeat.
@@ -92,7 +96,7 @@ fn step_key(l: Log) -> str {
 }
 
 /// Moves to the next step. `true` if it has been here before.
-fn advance(mut l: Log, what: str) -> bool fails { Stop } {
+fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
     if l.run.stop is .Some(s) { fail s }
     l.run.step += 1
     let who = l.run.who
@@ -116,19 +120,24 @@ fn settle(mut l: Log) fails { Stop } {
     if l.state.all[l.run.who].lanes[l.run.lane].last > l.saved { halt<()>(mut l, .Saving)? }
 }
 
-fn begin(mut l: Log, what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted } {
+fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { Stop, Interrupted, Failure } {
     let who = l.run.who
     if !advance(mut l, what)? {
-        if retry == .Never {
-            set(mut l, what, "", .Begun)
-            l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh = true
-        }
+        if retry == .Never { set_fresh(mut l, what) }
         settle(mut l)?
         return .None
     }
     match state(l) {
         .Done => .Some(answer(l))
         .Lost => fail Interrupted { step: l.run.step }
+        .Failed => fail Failure { reason: answer(l) }
+        .Waiting => {
+            let due = due_again(answer(l))
+            if now < due { halt<()>(mut l, .Suspended { until_ns: due })? }
+            if retry == .Never { set_fresh(mut l, what) }
+            settle(mut l)?
+            .None
+        }
         .Asked => halt<Option<str>>(mut l, .Diverged { step: l.run.step })?
         .Begun => {
             settle(mut l)?
@@ -143,18 +152,24 @@ fn begin(mut l: Log, what: str, retry: Retry) -> Option<str> fails { Stop, Inter
     }
 }
 
-fn finish(mut l: Log, what: str, answer: str) fails { Stop } {
+/// Begun, but surely not attempted.
+fn set_fresh(mut l: Log, what: str) {
+    set(mut l, what, "", .Begun)
+    l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].fresh = true
+}
+
+fn finish(mut l: Log, what: str, answer: str) fails { Stop, Failure } {
     if l.run.stop is .Some(s) { fail s }
     set(mut l, what, answer, .Done)
 }
 
-fn record(mut l: Log, what: str, first: str) -> str fails { Stop } {
+fn record(mut l: Log, what: str, first: str) -> str fails { Stop, Failure } {
     if !advance(mut l, what)? { set(mut l, what, first, .Done) }
     answer(l)
 }
 
-/// While it's waiting, the entry's answer is the deadline. Once done, it's `+payload` or `-`.
-fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails { Stop } {
+/// While it's waiting, the entry's answer is the deadline. Once done, it's `+payload`, `!why` or `-`.
+fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails { Stop, Failure } {
     let what = "wait $name $timeout_ns"
     if !advance(mut l, what)? {
         let due = if timeout_ns >= FOREVER - now { FOREVER } else { now + timeout_ns }
@@ -172,10 +187,11 @@ fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails {
         }
     }
     let got = answer(l)
+    if got.starts_with("!") { fail Failure { reason: got[1..got.len()].clone() } }
     if got.starts_with("+") { .Some(got[1..got.len()].clone()) } else { .None }
 }
 
-fn send(mut l: Log, to: str, name: str, payload: str) -> bool fails { Stop } {
+fn send(mut l: Log, to: str, name: str, payload: str) -> bool fails { Stop, Failure } {
     let what = "send $to $name $payload"
     if !advance(mut l, what)? {
         if running(l.state, to) is .Some(target) {
@@ -193,7 +209,7 @@ fn running(s: State, id: str) -> Option<u64> {
     if is_running(s, who) { .Some(who) } else { .None }
 }
 
-fn call(mut l: Log, id: str, key: str, kind: str, input: str) fails { Stop } {
+fn call(mut l: Log, id: str, key: str, kind: str, input: str) fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { return }
     if l.state.by_id.contains(id) { set(mut l, what, "", .Done) } else {
@@ -205,7 +221,7 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str) fails { Stop } {
 }
 
 /// The answer starts with how it ended: `+` for done, `-` for failed, `?` for no such workflow.
-fn result(mut l: Log, id: str) -> Status fails { Stop } {
+fn result(mut l: Log, id: str) -> Status fails { Stop, Failure } {
     let what = "result $id"
     if !advance(mut l, what)? {
         if l.state.by_id.get_cloned(id) is .Some(other) {
@@ -229,7 +245,7 @@ fn how_it_ended(got: str) -> Status {
     if got.starts_with("+") { .Done { result: text } } else if got.starts_with("-") { .Failed { reason: text } } else { .Failed { reason: "no such workflow" } }
 }
 
-fn get(mut l: Log, name: str) -> Option<str> fails { Stop } {
+fn get(mut l: Log, name: str) -> Option<str> fails { Stop, Failure } {
     let what = "get $name"
     if !advance(mut l, what)? {
         let now = value_of(l, name)
@@ -245,13 +261,13 @@ fn value_of(l: Log, name: str) -> Option<str> {
     .None
 }
 
-fn put_value(mut l: Log, name: str, value: str) fails { Stop } {
+fn put_value(mut l: Log, name: str, value: str) fails { Stop, Failure } {
     let what = "put $name $value"
     if advance(mut l, what)? { return }
     commit(mut l, .Put { who: l.run.who, lane: l.run.lane, step: l.run.step, what, name: name.clone(), value: value.clone() })
 }
 
-fn split(mut l: Log, count: u64) fails { Stop } {
+fn split(mut l: Log, count: u64) fails { Stop, Failure } {
     let what = "$SPLIT$count"
     if !advance(mut l, what)? { commit(mut l, .Fork { who: l.run.who, lane: l.run.lane, step: l.run.step, what, count }) }
     let first = std.num.parse_u64(answer(l)) ?? 0
@@ -284,7 +300,7 @@ fn worse(a: Option<Stop>, b: Option<Stop>) -> Option<Stop> {
     a
 }
 
-fn join(mut l: Log) fails { Stop } {
+fn join(mut l: Log) fails { Stop, Failure } {
     let s = l.run.splits.pop() ?? return
     if s.stop is .Some(why) { halt<()>(mut l, why)? }
     // What comes next depends on everything the branches did.

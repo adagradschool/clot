@@ -1,0 +1,82 @@
+/// Failing on purpose, and trying again.
+namespace clot
+
+/// The workflow can't do what it was asked to, and trying again won't help. It ends as `Failed`,
+/// unless something catches this. That's the place to undo what was already done:
+///
+///     try { ship()? } catch { Failure { reason } => { refund()?; fail Failure { reason } }, _ => ? }
+@derive(Eq, Show) pub struct Failure { pub reason: str }
+
+/// How long to wait between attempts: `first`, then `factor` times as long each time, up to
+/// `longest`. Each wait is cut short by up to half, so that everything that failed together
+/// doesn't come back together.
+@derive(Copy, Eq)
+pub struct Backoff {
+    pub first: std.time.Duration = std.time.millis(100)
+    pub factor: u64 = 2
+    pub longest: std.time.Duration = std.time.seconds(60)
+    /// Including the first one.
+    pub attempts: u64 = std.u64.MAX
+}
+
+/// How an attempt at an effect went.
+pub enum Attempt {
+    Did { answer: str }
+    /// It didn't happen, or doing it again is harmless.
+    Again { reason: str }
+    /// Trying again won't help.
+    GiveUp { reason: str }
+}
+
+/// Does an effect that can fail. Nothing runs between attempts, so they can go on for days.
+/// `Failure` if it gives up.
+///
+///     let id = run("book", .Safe, Backoff {}) { book(Journal.key()) }?
+pub fn run(what: str, retry: Retry, backoff: Backoff, attempt: || -> Attempt) -> str needs { Journal } fails { Stop, Interrupted, Failure } {
+    if Journal.begin(what, retry)? is .Some(a) { return a.clone() }
+    match attempt() {
+        .Did { answer } => { Journal.finish(what, answer)?; answer.clone() }
+        .Again { reason } => { Journal.failed(what, reason, backoff)?; "" }
+        .GiveUp { reason } => { Journal.failed(what, reason, Backoff { attempts: 1 })?; "" }
+    }
+}
+
+/// The wait after attempt number `n`. It's the same on every run.
+fn wait_after(b: Backoff, n: u64, key: str) -> i64 {
+    let longest = std.num.max(b.longest.ns, 0)
+    let ns = std.num.min(std.num.max(b.first.ns, 0), longest)
+    let factor = std.num.min(b.factor, 1000000).to_i64()
+    for _ in 1..n {
+        if ns == 0 || factor <= 1 || ns >= longest { break }
+        ns = if ns > longest / factor { longest } else { ns * factor }
+    }
+    let half = ns / 2
+    ns - (std.hash.crc32c(std.bytes.of_str("$key $n")).to_u64() % (half.to_u64() + 1)).to_i64()
+}
+
+/// Writes down that this step failed and when it's tried again. `false` if it's had all its
+/// attempts. `maybe` says that one of them could have got through all the same.
+fn put_off(mut l: Log, who: u64, lane: u64, step: u64, what: str, why: str, maybe: bool, backoff: Backoff, now: i64) -> bool {
+    let tries = 1 + if step <= l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[step - 1].tries } else { 0 }
+    if tries >= backoff.attempts { return false }
+    let wait = wait_after(backoff, tries, "${l.state.all[who].id}#$lane.$step")
+    let due = if wait > FOREVER - now { FOREVER } else { now + wait }
+    commit(mut l, .Again { who, lane, step, what: what.clone(), answer: "$due ${if maybe { "+" } else { "-" }}$why", tries })
+    true
+}
+
+/// When a step that failed is due again.
+fn due_again(answer: str) -> i64 { std.num.parse_i64(answer.split(" ")[0]) ?? 0 }
+
+/// The effect that was just attempted didn't work.
+fn failed(mut l: Log, what: str, why: str, backoff: Backoff, now: i64) fails { Stop, Failure } {
+    if l.run.stop is .Some(s) { fail s }
+    let who = l.run.who
+    let lane = l.run.lane
+    let step = l.run.step
+    if put_off(mut l, who, lane, step, what, why, false, backoff, now) {
+        halt<()>(mut l, .Suspended { until_ns: due_again(answer(l)) })?
+    }
+    set(mut l, what, why, .Failed)
+    fail Failure { reason: why.clone() }
+}

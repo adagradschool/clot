@@ -5,7 +5,7 @@ namespace bench
 const PAD: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
 /// A durable step: 128 bytes, no I/O. It's on disk before the next step starts.
-fn step(name: str, i: u64) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted } {
+fn step(name: str, i: u64) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     if clot.Journal.begin(name, .Safe)? is .Some(done) { return done.clone() }
     let head = "step-$i:"
     let out = "$head${PAD[0..128 - head.len()]}"
@@ -19,26 +19,26 @@ fn list(items: Vec<Option<str>>) -> str {
     "[$out]"
 }
 
-fn three_steps(i: u64) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted } {
+fn three_steps(i: u64) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let _ = step("1", i)?
     let _ = step("2", i)?
     step("3", i)?
 }
 
-fn fanout() -> str needs { clot.Journal } fails { clot.Stop } { list(clot.all<str>(8) { i => try { step("s", i)? } }?) }
-fn fanout_local() -> str needs { clot.Journal } fails { clot.Stop } { list(clot.all<str>(8) { i => try { three_steps(i)? } }?) }
+fn fanout() -> str needs { clot.Journal } fails { clot.Stop, clot.Failure } { list(clot.all<str>(8) { i => try { step("s", i)? } }?) }
+fn fanout_local() -> str needs { clot.Journal } fails { clot.Stop, clot.Failure } { list(clot.all<str>(8) { i => try { three_steps(i)? } }?) }
 
 /// W2 and W4 run these on other machines. Here they're workflows of their own, in this process.
-fn call(name: str, kind: str, input: str) -> str needs { clot.Workers } fails { clot.Stop } { clot.Workers.start(name, "", kind, input)? }
+fn call(name: str, kind: str, input: str) -> str needs { clot.Workers } fails { clot.Stop, clot.Failure } { clot.Workers.start(name, "", kind, input)? }
 
-fn answer(id: str) -> str needs { clot.Workers } fails { clot.Stop } {
+fn answer(id: str) -> str needs { clot.Workers } fails { clot.Stop, clot.Failure } {
     if clot.Workers.result(id)? is .Done { result } { result } else { "" }
 }
 
 fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
 
 pub layer Workloads: clot.Workflows needs { clot.Journal, clot.Workers, clot.Values } {
-    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
         match kind {
             // W1a, W1b
             "seq" => {

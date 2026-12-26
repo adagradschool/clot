@@ -7,7 +7,7 @@ namespace bench
 
 /// Everything that can go wrong in code that the engine doesn't control.
 layer Trouble: clot.Workflows needs { clot.Journal } {
-    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
         let n = number(input)
         // One durable step first, so there's something that could be lost or repeated.
         let first = step("s", n)?
@@ -25,7 +25,7 @@ fn deep(n: u64) -> u64 { if n == 0 { 0 } else { let more = Vec.filled<u64>(4, n)
 
 /// Sends one email, which nothing may ever repeat. A line on stderr stands for an email.
 layer Mail: clot.Workflows needs { clot.Journal, std.sys.Stdio } {
-    fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted } {
+    fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
         let _ = step("s", 1)?
         let sent = try {
             if clot.Journal.begin("email", .Never)? is .None {

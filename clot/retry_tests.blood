@@ -1,0 +1,113 @@
+namespace clot
+
+/// Books a table, in the way that `kind` says.
+layer Diner: Workflows needs { DurableShop, Timers, Signals, Workers, Values, Journal } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        let b = Backoff { first: std.time.seconds(10), longest: std.time.seconds(30), attempts: std.num.parse_u64(input) ?? std.u64.MAX }
+        match kind {
+            "safe" => DurableShop.book("two", .Safe, b)?
+            "never" => DurableShop.book("two", .Never, b)?
+            "closed" => DurableShop.book("closed", .Safe, b)?
+            "undo" => {
+                let _ = DurableShop.charge("")?
+                try { DurableShop.book("two", .Safe, b)? } catch { Failure { reason } => { DurableShop.pack()?; fail Failure { reason: "undone: $reason" } }, _ => ? }
+            }
+            "side by side" => {
+                side_by_side(b)?
+            }
+            "careless" => try { DurableShop.book("two", .Safe, b)? } catch { _ => "carried on" }
+            _ => ""
+        }
+    }
+}
+
+fn side_by_side(b: Backoff) -> str needs { DurableShop, Timers, Journal } fails { Stop, Failure } {
+    let done = all<str>(2) { i => try { either(i, b)? } }?
+    let out = ""
+    for d in done { if d is .Some(what) { out = "$out$what, " } }
+    out
+}
+
+fn either(i: u64, b: Backoff) -> str needs { DurableShop, Timers } fails { Stop, Interrupted, Failure } {
+    if i == 0 { DurableShop.book("two", .Safe, b)? } else { Timers.sleep(std.time.seconds(1))?; "slept" }
+}
+
+/// Runs it to the end, and says when each wait was over, in seconds.
+fn waits() -> Vec<i64> needs { Store, Workflows, Now, Calendar } fails { LogError } {
+    let out: Vec<i64> = Vec.new()
+    let last = Now.ns()
+    run_until_idle()?
+    while next_wake() is .Some(ns) {
+        out.push((ns - last + 500000000) / 1000000000)
+        last = ns
+        Calendar.set(ns)
+        run_until_idle()?
+    }
+    out
+}
+
+test "an effect is tried until it works, with longer waits each time" {
+    for kind in ["safe", "never"] {
+        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+            let _ = start("o", kind, "")?
+            let w = waits()?
+            assert status("o")? == .Some(.Done { result: "table 4" })
+            assert w.len() == 3
+            assert w[0] >= 5 && w[0] <= 10 && w[1] >= 10 && w[1] <= 20 && w[2] >= 15 && w[2] <= 30
+        }
+    }
+}
+
+test "after its last attempt, or if trying again won't help, the workflow is told" {
+    for (kind, attempts, ends, tries) in [("safe", "3", "full (3)", 3u64), ("never", "1", "full (1)", 1u64), ("closed", "", "closed", 1u64), ("undo", "2", "undone: full (2)", 2u64)] {
+        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+            let _ = start("o", kind, attempts)?
+            assert waits()?.len() == tries - 1
+            assert status("o")? == .Some(.Failed { reason: ends.clone() })
+            assert World.seen().packed == if kind == "undo" { 1u64 } else { 0u64 }
+        }
+    }
+}
+
+test "attempts are counted across restarts, also after the log is rewritten" {
+    provide { std.sys.MemFs, TestTime, FakeWorld } {
+        for life in 0..3u64 {
+            provide { FileLog("/clot.log", Options { compact_over: if life == 1 { 0 } else { 1048576 } }), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+                let _ = start("o", "never", "3")?
+                run_until_idle()?
+                assert status("o")? == .Some(if life < 2 { Status.Running } else { Status.Failed { reason: "full (3)" } })
+                // Too early, so nothing happens.
+                run_until_idle()?
+                if next_wake() is .Some(ns) { Calendar.set(ns) }
+            }
+        }
+    }
+}
+
+test "while one branch waits to try again, the others carry on" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+        let _ = start("o", "side by side", "")?
+        assert waits()?[0] == 1
+        assert status("o")? == .Some(.Done { result: "table 4, slept, " })
+    }
+}
+
+test "a workflow that swallows everything still waits for the next attempt" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, Diner } {
+        let _ = start("o", "careless", "")?
+        let _ = waits()?
+        assert status("o")? == .Some(.Done { result: "table 4" })
+    }
+}
+
+test "waits never go wrong, whatever the settings" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..200u64 {
+        let some: Vec<u64> = Vec.new()
+        for _ in 0..3 { some.push(r.next() >> (1 + r.below(63)).to_u32()) }
+        let b = Backoff { first: std.time.Duration { ns: some[0].to_i64() }, factor: some[1], longest: std.time.Duration { ns: some[2].to_i64() } }
+        let w = wait_after(b, 1 + r.below(100), "key")
+        assert w >= 0 && (w <= b.longest.ns || b.longest.ns < 0)
+    }
+    assert wait_after(Backoff {}, 1000000000, "a") >= 30000000000
+}

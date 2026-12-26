@@ -3,13 +3,13 @@ namespace clot
 
 /// The workflows a program can run. `kind` says which one.
 pub service Workflows {
-    fn run(kind: str, input: str) -> str fails { Stop, Interrupted }
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure }
 }
 
 /// Waiting, for a workflow. None of it holds a thread.
-pub service Timers { fn sleep(d: std.time.Duration) fails { Stop } }
+pub service Timers { fn sleep(d: std.time.Duration) fails { Stop, Failure } }
 pub layer DurableTimers: Timers needs { Journal, Now } {
-    fn sleep(d: std.time.Duration) fails { Stop } {
+    fn sleep(d: std.time.Duration) fails { Stop, Failure } {
         let now = Now.ns()
         let due = std.num.parse_i64(Journal.record("sleep ${d.ns}", "${now + d.ns}")?) ?? now
         if now < due { Journal.suspend(due)? }
@@ -18,44 +18,53 @@ pub layer DurableTimers: Timers needs { Journal, Now } {
 
 /// Signals, for a workflow: from people, web hooks or other workflows.
 pub service Signals {
-    fn wait(name: str) -> str fails { Stop }
+    fn wait(name: str) -> str fails { Stop, Failure }
     /// `.None` if nothing came in time.
-    fn wait_for(name: str, timeout: std.time.Duration) -> Option<str> fails { Stop }
+    fn wait_for(name: str, timeout: std.time.Duration) -> Option<str> fails { Stop, Failure }
     /// Exactly once. `false` if `to` isn't running.
-    fn send(to: str, name: str, payload: str) -> bool fails { Stop }
+    fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure }
 }
 pub layer DurableSignals: Signals needs { Journal } {
-    fn wait(name: str) -> str fails { Stop } { Journal.wait(name, FOREVER)? ?? "" }
-    fn wait_for(name: str, timeout: std.time.Duration) -> Option<str> fails { Stop } { Journal.wait(name, timeout.ns)? }
-    fn send(to: str, name: str, payload: str) -> bool fails { Stop } { Journal.send(to, name, payload)? }
+    fn wait(name: str) -> str fails { Stop, Failure } { Journal.wait(name, FOREVER)? ?? "" }
+    fn wait_for(name: str, timeout: std.time.Duration) -> Option<str> fails { Stop, Failure } { Journal.wait(name, timeout.ns)? }
+    fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure } { Journal.send(to, name, payload)? }
 }
 
 /// Other workflows, for a workflow.
 pub service Workers {
     /// Starts one, exactly once, and gives its id. `key` is `""`, or the name of something only
     /// one workflow at a time may work on.
-    fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop }
+    fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
     /// Waits for one to end.
-    fn result(id: str) -> Status fails { Stop }
+    fn result(id: str) -> Status fails { Stop, Failure }
+    /// The same, but if that one failed, so does this.
+    fn answer(id: str) -> str fails { Stop, Failure }
 }
 pub layer DurableWorkers: Workers needs { Journal } {
-    fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop } {
+    fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
         let id = "${Journal.id()}/$name"
         Journal.call(id, key, kind, input)?
         id
     }
-    fn result(id: str) -> Status fails { Stop } { Journal.result(id)? }
+    fn result(id: str) -> Status fails { Stop, Failure } { Journal.result(id)? }
+    fn answer(id: str) -> str fails { Stop, Failure } {
+        match Journal.result(id)? {
+            .Done { result } => result
+            .Failed { reason } | .Stuck { reason } => fail Failure { reason }
+            .Running => ""
+        }
+    }
 }
 
 /// Values that outlive the workflow and belong to its key. Workflows with the same key run one
 /// at a time, so nothing changes them in between.
 pub service Values {
-    fn get(name: str) -> Option<str> fails { Stop }
-    fn set(name: str, value: str) fails { Stop }
+    fn get(name: str) -> Option<str> fails { Stop, Failure }
+    fn set(name: str, value: str) fails { Stop, Failure }
 }
 pub layer DurableValues: Values needs { Journal } {
-    fn get(name: str) -> Option<str> fails { Stop } { Journal.get(name)? }
-    fn set(name: str, value: str) fails { Stop } { Journal.put(name, value)? }
+    fn get(name: str) -> Option<str> fails { Stop, Failure } { Journal.get(name)? }
+    fn set(name: str, value: str) fails { Stop, Failure } { Journal.put(name, value)? }
 }
 
 /// Runs `branch` for every number below `count`, side by side, and waits for all of them. While
@@ -63,8 +72,8 @@ pub layer DurableValues: Values needs { Journal } {
 ///
 ///     let answers = clot.all<str>(3) { i => try { ask(i)? } }?
 ///
-/// An answer is `.None` if that branch ended with `Interrupted`.
-pub fn all<T>(count: u64, branch: |u64| -> Option<T>) -> Vec<Option<T>> needs { Journal } fails { Stop } {
+/// An answer is `.None` if that branch ended with `Interrupted` or `Failure`.
+pub fn all<T>(count: u64, branch: |u64| -> Option<T>) -> Vec<Option<T>> needs { Journal } fails { Stop, Failure } {
     Journal.split(count)?
     let out: Vec<Option<T>> = Vec.new()
     for i in 0..count {
@@ -92,7 +101,7 @@ pub struct Job { who: u64, kind: str, input: str }
 /// The engine's side of the log. Programs use the functions below instead.
 pub service Store {
     fn start(id: str, key: str, kind: str, input: str) -> bool
-    fn signal(id: str, name: str, payload: str) -> bool
+    fn signal(id: str, name: str, payload: str, bad: bool) -> bool
     fn retry(id: str) -> bool
     fn status(id: str) -> Option<Status>
     fn next_wake() -> Option<i64>
@@ -140,29 +149,39 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
     defer close_file(move fd)
     let log: std.sync.Shared<std.sync.Mutex<Log>> = share(fd, options)?
 
-    fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted } { std.sync.Shared.with_mutex(log) { mut l => begin(mut l, what, retry)? } }
-    fn finish(what: str, answer: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => finish(mut l, what, answer)? } }
-    fn record(what: str, answer: str) -> str fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => record(mut l, what, answer)? } }
-    fn outside(what: str, request: str, limit_ns: i64, retry: Retry) -> str fails { Stop, Interrupted } { std.sync.Shared.with_mutex(log) { mut l => outside(mut l, what, request, limit_ns, retry)? } }
-    fn suspend(until_ns: i64) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => halt<()>(mut l, .Suspended { until_ns })? } }
-    fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop } {
+    fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted, Failure } {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => begin(mut l, what, retry, now)? }
+    }
+    fn failed(what: str, why: str, backoff: Backoff) fails { Stop, Failure } {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => failed(mut l, what, why, backoff, now)? }
+    }
+    fn finish(what: str, answer: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => finish(mut l, what, answer)? } }
+    fn record(what: str, answer: str) -> str fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => record(mut l, what, answer)? } }
+    fn outside(what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => outside(mut l, what, request, limit_ns, retry, backoff, now)? }
+    }
+    fn suspend(until_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => halt<()>(mut l, .Suspended { until_ns })? } }
+    fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure } {
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => wait(mut l, name, timeout_ns, now)? }
     }
-    fn send(to: str, name: str, payload: str) -> bool fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => send(mut l, to, name, payload)? } }
-    fn call(id: str, key: str, kind: str, input: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input)? } }
-    fn result(id: str) -> Status fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
-    fn get(name: str) -> Option<str> fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
-    fn put(name: str, value: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => put_value(mut l, name, value)? } }
-    fn split(count: u64) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => split(mut l, count)? } }
+    fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => send(mut l, to, name, payload)? } }
+    fn call(id: str, key: str, kind: str, input: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input)? } }
+    fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
+    fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
+    fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => put_value(mut l, name, value)? } }
+    fn split(count: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => split(mut l, count)? } }
     fn enter_branch(i: u64) { std.sync.Shared.with_mutex(log) { mut l => enter_branch(mut l, i) } }
     fn leave_branch() { std.sync.Shared.with_mutex(log) { mut l => leave_branch(mut l) } }
-    fn join() fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
+    fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
     fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
 
     fn start(id: str, key: str, kind: str, input: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input) } }
-    fn signal(id: str, name: str, payload: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload) } }
+    fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
     fn status(id: str) -> Option<Status> { std.sync.Shared.with_mutex(log) { mut l => status_of(l.state, id) } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
@@ -184,7 +203,10 @@ pub layer FileLog(path: str, options: Options): Journal, Store needs { std.sys.F
         std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { save(fd, mut l)? }; calls } }
     }
     fn calls_waiting() -> u64 { std.sync.Shared.with_mutex(log) { mut l => l.calls.len() } }
-    fn call_done(c: Call, answer: str) { std.sync.Shared.with_mutex(log) { mut l => call_done(mut l, c, answer) } }
+    fn call_done(c: Call, answer: str) {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => call_done(mut l, c, answer, now) }
+    }
     fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => call_lost(mut l, c, began) } }
     fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(l.state) } }
     fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
@@ -203,9 +225,9 @@ fn add(mut l: Log, id: str, key: str, kind: str, input: str) -> bool {
     true
 }
 
-fn post(mut l: Log, id: str, name: str, payload: str) -> bool {
+fn post(mut l: Log, id: str, name: str, payload: str, bad: bool) -> bool {
     let .Some(to) = running(l.state, id) else { return false }
-    commit(mut l, .Signal { to, name: name.clone(), payload: payload.clone() })
+    commit(mut l, .Signal { to, name: name.clone(), payload: payload.clone(), bad })
     true
 }
 
@@ -330,7 +352,14 @@ pub fn start_all(ids: [str], kind: str, input: str) needs { Store } fails { LogE
 
 /// Sends a signal from outside. It waits in line until the workflow asks for it.
 pub fn signal(id: str, name: str, payload: str) -> bool needs { Store } fails { LogError } {
-    let running = Store.signal(id, name, payload)
+    let running = Store.signal(id, name, payload, false)
+    Store.save()?
+    running
+}
+
+/// Tells a workflow that the signal it waits for won't come. Its wait fails with `reason`.
+pub fn reject(id: str, name: str, reason: str) -> bool needs { Store } fails { LogError } {
+    let running = Store.signal(id, name, reason, true)
     Store.save()?
     running
 }
@@ -351,12 +380,24 @@ pub fn retry(id: str) -> bool needs { Store } fails { LogError } {
 /// When the next workflow is due, or `.None` if only a signal can wake one.
 pub fn next_wake() -> Option<i64> needs { Store } { Store.next_wake() }
 
+/// Sleeps until the next workflow is due. `false`, at once, if only a signal can wake one. To run
+/// until there's nothing left to wait for:
+///
+///     while true { run_until_idle()?; if !rest() { break } }
+pub fn rest() -> bool needs { Store, Now, std.sys.Clock } {
+    let .Some(due) = next_wake() else { return false }
+    let now = Now.ns()
+    if due > now { std.sys.Clock.sleep(std.time.Duration { ns: due - now }) }
+    true
+}
+
 /// `.Running` if it had to stop. The journal knows why.
 fn run_one(kind: str, input: str) -> Status needs { Workflows } {
     try {
         Status.Done { result: Workflows.run(kind, input)? }
     } catch {
         Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
+        Failure { reason } => Status.Failed { reason }
         Stop.Suspended { .. } | Stop.Saving | Stop.Diverged { .. } => Status.Running
     }
 }

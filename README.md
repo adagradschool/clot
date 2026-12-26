@@ -3,7 +3,7 @@
 Durable workflows for [Blood](https://github.com/anomalyco/blood). Write ordinary code. If the process dies, it carries on where it left off.
 
 ```blood
-fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted } {
+fn order(item: str) -> str needs { DurableShop, Signals } fails { Stop, Interrupted, Failure } {
     let _ = DurableShop.charge()?
     let answer = Signals.wait_for("approval", std.time.seconds(3 * 86400))? ?? "timed out"
     if answer != "yes" { return "cancelled: $answer" }
@@ -39,6 +39,39 @@ A workflow runs again from the top whenever there's something to do, and past ef
 | `clot/web.blood`, `clot/courier.blood` | HTTP calls, from the engine's side |
 | `courier/` | The process that makes them |
 | `replica/` | A protocol for keeping the log on several machines. Not connected yet |
+
+## Failing and trying again
+
+A workflow that can't do what it was asked fails, and ends as `Failed`. Catch it to undo what was done:
+
+```blood
+try { ship(order)? } catch {
+    Failure { reason } => { refund(order)?; fail Failure { reason } }
+    _ => ?
+}
+```
+
+An effect can be tried until it works. Nothing runs in between, so that can take days:
+
+```blood
+let table = clot.run("book", .Safe, Backoff { first: std.time.seconds(1), attempts: 10 }) {
+    book(Journal.key())     // Attempt.Did { answer }, .Again { reason } or .GiveUp { reason }
+}?
+```
+
+- **Each wait is longer than the last**, up to `longest`, and cut short by up to half, so that everything that failed together doesn't come back together.
+- **Attempts survive restarts.** They're counted in the log, in one step, so a long outage doesn't make the history longer. A crash in the middle of an attempt doesn't count as one.
+- **After the last attempt the workflow gets `Failure`**, with the last reason. It gets the same one after every restart.
+- **`.Never` effects can be tried again too**, because `.Again` says it didn't happen. If a crash leaves that unclear, it's still `Interrupted`.
+- **Calls** take a `backoff` in the `Request`. They're tried again if they weren't sent, and with `.Safe` also if that's unsure or the server is busy or broken (408, 425, 429, 5xx). The last answer is what the workflow gets. If that's a 503, an earlier attempt may still have got through, unless the server looks at the `Idempotency-Key`.
+- **A child's failure passes on** with `Workers.answer(id)?`. `Workers.result(id)?` lets you look at it instead.
+- **`reject(id, name, reason)`** makes a workflow's wait for a signal fail.
+
+`run_until_idle` doesn't wait for sleeps or the next attempt. `rest` does:
+
+```blood
+while true { run_until_idle()?; if !rest() { break } }
+```
 
 ## Isolation
 
@@ -130,8 +163,8 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Next, towards what Restate can do
 
-1. Failing on purpose, and retries with backoff
-2. Cancelling, killing and restarting workflows
+1. Cancelling, killing and restarting workflows
+2. SDKs: workflows in TypeScript and Python, as workers, and an HTTP API to start and signal them
 3. Races between branches
 4. Delayed calls
 5. Forgetting finished workflows, and shrinking the log while running

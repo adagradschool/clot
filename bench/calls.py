@@ -73,8 +73,10 @@ def one_round(n, kind):
         times = saw["seen"].get(f"/{kind}/{who}", 0)
         if kind == "never" and times > 1: wrong.append(f"{who} was sent {times} times")
         if how == "got" and times == 0: wrong.append(f"{who} has an answer, but the server never saw it")
+        if kind.startswith("busy") and (how == "got") != (saw["did"].get(f"/{kind}/{who}", 0) > 0): wrong.append(f"{who} says {how}, but the server did it {saw['did'].get(f'/{kind}/{who}', 0)} times")
+        if how == "busy" and times < 3: wrong.append(f"{who} gave up after {times} attempts")
         if how == "not-sent" and times > 0: wrong.append(f"{who} says it wasn't sent, but it was")
-        if how not in ("got", "not-sent", "unsure"): wrong.append(f"{who} ended as {rest}")
+        if how not in ("got", "not-sent", "unsure") + (("busy",) if kind == "busy3" else ()): wrong.append(f"{who} ended as {rest}")
         if saw["keys"].get(f"/{kind}/{who}", 1) != 1: wrong.append(f"{who} used more than one key")
     if kind == "never" and ends["unsure"] > AT_ONCE * sum(killed.values()): wrong.append(f"round {n}: {ends['unsure']} in doubt after {sum(killed.values())} kills")
     if sum(ends.values()) != CALLS: wrong.append(f"round {n}: {sum(ends.values())} of {CALLS} ended")
@@ -84,8 +86,9 @@ def one_round(n, kind):
 
 bad = False
 for n in range(ROUNDS):
-    kind = ("never", "slow")[n % 2]
-    wrong, killed, ends = one_round(n + int(os.environ.get("SEED", 0)), kind)
+    n += int(os.environ.get("SEED", 0))
+    kind = ("never", "slow", "busy", "busy3")[n % 4]
+    wrong, killed, ends = one_round(n, kind)
     print(f"{kind}: killed {dict(killed)}, ended {dict(ends)}", *wrong[:5], sep="\n    " if wrong else "", flush=True)
     bad |= bool(wrong)
 sys.exit(bad)

@@ -9,6 +9,10 @@ enum Step {
     /// Started, and no answer yet.
     Begun
     Done
+    /// It didn't work, and will be tried again. The answer is when, and why.
+    Waiting
+    /// It didn't work, and the workflow has been told. The answer is why.
+    Failed
     /// A crash interrupted it, and the workflow has been told.
     Lost
 }
@@ -16,8 +20,11 @@ enum Step {
 /// Every way the state can change. `who` and `to` are positions in `State.all`.
 enum Record {
     Start { id: str, key: str, kind: str, input: str }
-    Signal { to: u64, name: str, payload: str }
+    /// `bad` means that whatever was waited for won't come, and `payload` says why.
+    Signal { to: u64, name: str, payload: str, bad: bool }
     Set { who: u64, lane: u64, step: u64, what: str, answer: str, state: Step }
+    /// A step failed for the `tries`th time, and will be tried again.
+    Again { who: u64, lane: u64, step: u64, what: str, answer: str, tries: u64 }
     /// Reads the next signal called `name`.
     Take { who: u64, lane: u64, step: u64, what: str, name: str }
     /// Sends a signal and notes that it was sent, together.
@@ -42,9 +49,11 @@ struct Entry {
     fresh: bool = false
     /// A call that this process has sent, or is about to.
     out: bool = false
+    /// How many attempts have failed.
+    tries: u64 = 0
 }
 
-struct Letter { name: str, payload: str }
+struct Letter { name: str, payload: str, bad: bool }
 
 /// One line of steps. A workflow has one, and one more for every branch it splits into.
 struct Lane {
@@ -122,15 +131,16 @@ fn wake_after_save(mut s: State, who: u64) {
     s.ready.push_front(who)
 }
 
-fn deliver(mut s: State, to: u64, name: str, payload: str) {
+fn deliver(mut s: State, to: u64, name: str, payload: str, bad: bool) {
     s.all[to].changed = true
-    s.all[to].inbox.push(Letter { name: name.clone(), payload: payload.clone() })
+    s.all[to].inbox.push(Letter { name: name.clone(), payload: payload.clone(), bad })
     wake(mut s, to)
 }
 
 fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: str, state: Step) {
     let entry = Entry { what: what.clone(), answer: answer.clone(), state }
     if step <= s.all[who].lanes[lane].history.len() {
+        entry.tries = s.all[who].lanes[lane].history[step - 1].tries
         s.all[who].lanes[lane].history[step - 1] = move entry
     } else {
         s.all[who].lanes[lane].history.push(move entry)
@@ -193,15 +203,19 @@ fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
         .Start { id, key, kind, input } => begin_workflow(mut s, id, key, kind, input)
-        .Signal { to, name, payload } => deliver(mut s, to, name, payload)
+        .Signal { to, name, payload, bad } => deliver(mut s, to, name, payload, bad)
         .Set { who, lane, step, what, answer, state } => write_entry(mut s, who, lane, step, what, answer, state)
+        .Again { who, lane, step, what, answer, tries } => {
+            write_entry(mut s, who, lane, step, what, answer, .Waiting)
+            s.all[who].lanes[lane].history[step - 1].tries = tries
+        }
         .Take { who, lane, step, what, name } => if find_letter(s, who, name) is .Some(i) {
-            write_entry(mut s, who, lane, step, what, "+${s.all[who].inbox[i].payload}", .Done)
+            write_entry(mut s, who, lane, step, what, "${if s.all[who].inbox[i].bad { "!" } else { "+" }}${s.all[who].inbox[i].payload}", .Done)
             let _ = try s.all[who].inbox.remove(i)
         }
         .Send { who, lane, step, what, to, name, payload } => {
             write_entry(mut s, who, lane, step, what, "sent", .Done)
-            deliver(mut s, to, name, payload)
+            deliver(mut s, to, name, payload, false)
         }
         .Fork { who, lane, step, what, count } => {
             // The branches depend on what came before the split, but not on the split itself: if
@@ -235,7 +249,7 @@ fn fits(s: State, r: Record) -> bool {
     match r {
         .Start { id, .. } => !s.by_id.contains(id)
         .Signal { to, .. } => to < s.all.len()
-        .Set { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } => has_place(s, who, lane, step)
+        .Set { who, lane, step, .. } | .Again { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } => has_place(s, who, lane, step)
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && to < s.all.len()
         .Call { who, lane, step, id, .. } => has_place(s, who, lane, step) && !s.by_id.contains(id)
@@ -258,7 +272,7 @@ fn snapshot(s: State) -> Vec<Record> {
     for k in s.keys { for (name, value) in k.values { out.push(.Keep { key: k.name.clone(), name: name.clone(), value: value.clone() }) } }
     for who in 0..s.all.len() {
         write_lanes(s, who, who, mut out)
-        for m in s.all[who].inbox { out.push(.Signal { to: who, name: m.name.clone(), payload: m.payload.clone() }) }
+        for m in s.all[who].inbox { out.push(.Signal { to: who, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
         if !is_running(s, who) { out.push(.Close { who, status: s.all[who].status.clone() }) }
     }
     out
@@ -283,7 +297,9 @@ fn write_lanes(s: State, who: u64, to: u64, mut out: Vec<Record>) {
                     out.push(.Fork { who: to, lane, step: i + 1, what, count })
                     known += count
                 } else {
-                    out.push(.Set { who: to, lane, step: i + 1, what, answer, state: s.all[who].lanes[lane].history[i].state })
+                    let tries = s.all[who].lanes[lane].history[i].tries
+                    if tries > 0 { out.push(.Again { who: to, lane, step: i + 1, what: what.clone(), answer: answer.clone(), tries }) }
+                    if s.all[who].lanes[lane].history[i].state != .Waiting { out.push(.Set { who: to, lane, step: i + 1, what, answer, state: s.all[who].lanes[lane].history[i].state }) }
                 }
                 written[lane] = i + 1
                 moved = true
