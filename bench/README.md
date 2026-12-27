@@ -166,33 +166,42 @@ Not run: W2, soak and overload tests, and the real failover tests, which need se
 
 ## Several engines on one machine
 
-One engine is one thread. This is an experiment with several, each with its own share of the workflows, on a computer with 4 cores.
-`clot-bench cores FILE ENGINES WORKFLOWS WAVE [apart]` runs 10 compiled steps for each workflow, with nothing else on the machine: no
-workers, no HTTP. Workflows a second, the middle one of three runs with 2,000 at a time:
+One engine is one thread. With [`--engines`](../README.md#using-more-cores), there are several, each with its own log and its own part of the
+workflows. They leave each other messages in those logs. On a computer with 4 cores, `clot-bench cores FILE ENGINES WORKFLOWS WAVE KIND` runs
+10 compiled steps for each workflow, with nothing else on the machine: no workers, no HTTP. Workflows a second with 2,000 at a time in each
+engine, the average of two runs:
 
-| Engines | One log for all | A log for each |
-|---|---|---|
-| 1 | 53,600 | 58,200 |
-| 2 | 97,500 | 98,900 |
-| 3 | 103,000 | 143,000 |
-| 4 | 111,000 | 189,000 |
+| Engines | Without keys | With a key, which belongs to any engine | Each starts one more with a key, and waits for it |
+|---|---|---|---|
+| 1 | 58,200 | 55,400 | 45,700 |
+| 2 | 113,800 | 86,100 | 67,000 |
+| 3 | 158,900 | 120,600 | 95,000 |
+| 4 | 200,400 | 144,500 | 119,300 |
 
-**One log stops at about twice as much as one engine.** Its thread is busy for only about a third of the time; the engines wait for one flush
-after another, while logs of their own are flushed side by side. Other sizes, from 500 to 20,000 at a time, don't change that.
+- **Messages cost about a quarter.** With 4 engines, three of four workflows with a key run at another engine than the one with their id.
+- **More engines than cores cost next to nothing.** With 8,000 at a time in all, 4, 8 and 16 engines did 208,000, 197,000 and 211,000 a second
+  without keys, and 141,000, 135,000 and 137,000 with them. That was one run each.
+- The last column counts pairs, so it's twice as many workflows.
 
-With TypeScript, 10 steps, 2 Node.js processes and the load generator on the same 4 cores (`ENGINES=2` for one log; two whole servers
-for a log each):
+With TypeScript, 2 Node.js processes and the load generator on the same 4 cores, one run each:
 
-| | Half done within, 8,000 a second | 13,000 a second |
-|---|---|---|
-| One engine | 4–5 ms | falls behind |
-| Two engines, one log | 20–28 ms | falls behind |
-| Two engines, a log each | 5 ms | keeps up |
+| | Engines | Half done within | 99% within | Cores for Clot |
+|---|---|---|---|---|
+| 10 steps, 8,000 a second | 1 | 3.0 ms | 7.9 ms | 0.61 |
+| | 2 | 4.7 ms | 13.2 ms | 0.92 |
+| 10 steps, 13,000 a second | 1 | 6.5 ms | 22.8 ms | 0.65 |
+| | 2 | 10.5 ms | 31.2 ms | 0.98 |
+| | 3 | 16.2 ms | 46.9 ms | 1.07 |
+| Keyed counters, 14,000 a second | 1 | 0.7 ms | 3.4 ms | 0.56 |
+| | 2 | 1.0 ms | 3.8 ms | 0.95 |
 
-So one log for all isn't worth finishing. **It's only here to be measured:** `clot-server` has no option for it, because workflows with keys,
-signals and children would go wrong when they belong to different engines.
+**So on 4 cores, several engines don't help with TypeScript.** Node.js and the load generator need the cores, and one engine isn't busy yet. Each
+engine flushes for itself, so two of them do more work for the same workflows. A bigger computer is needed to see where it starts to help.
 
-What came out of it is that an engine in a cluster doesn't stand still any more while the others save what it did. It goes on, and holds
+Before this, one log for all engines was tried. It stopped at about twice as much as one engine: 53,600, 97,500, 103,000 and 111,000 a second for 1 to 4.
+Its thread was busy for only about a third of the time; the engines waited for one flush after another.
+
+What came out of that is that an engine in a cluster doesn't stand still any more while the others save what it did. It goes on, and holds
 back only what it has to say. In two runs each, one after the other, a cluster of three did 21,100–21,800 workflows of three steps a second, up from
 16,700–17,200.
 

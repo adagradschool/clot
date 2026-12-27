@@ -1,95 +1,79 @@
 /// How much more several engines get done than one, without workers or clients that need the same cores: 10 durable
-/// steps for each workflow, compiled, on a real disk. `clot-bench cores FILE ENGINES WORKFLOWS WAVE [apart]` starts WAVE
-/// workflows at a time in each engine. With `apart`, each engine has a log of its own.
+/// steps for each workflow, compiled, on a real disk. `clot-bench cores FILE ENGINES WORKFLOWS WAVE [KIND]` keeps WAVE
+/// workflows going in each engine. With `keyed`, each has a key, and that belongs to any engine. So most of them run at another
+/// one than the one that they're started at. With `child`, each starts one more that has a key, and waits for it.
 namespace bench
 
-layer TenSteps: clot.Workflows needs { clot.Journal } {
-    fn run(_kind: str, _input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+layer TenSteps: clot.Workflows needs { clot.Journal, clot.Workers } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+        if kind == "child" { let kid = clot.Workers.start("kid", input, "steps", "")?; return clot.Workers.answer(kid)? }
         for i in 0..10u64 { if clot.Journal.begin("step $i", .Safe)? is .None { clot.Journal.finish("step $i", "ok")? } }
         "done"
     }
 }
 
-shareable service Track { fn arrive() -> u64; fn here() -> u64; fn lap(from: u64, to: u64); fn fail_with(why: str); fn finish() -> u64; fn read() -> (u64, str) }
-struct Lap { from: u64 = std.u64.MAX, to: u64 = 0, ready: u64 = 0, ended: u64 = 0, wrong: str = "" }
+shareable service Track { fn arrive() -> u64; fn here() -> u64; fn did(n: u64); fn done() -> u64; fn lap(from: u64, to: u64); fn fail_with(why: str); fn read() -> (u64, str) }
+struct Lap { from: u64 = std.u64.MAX, to: u64 = 0, ready: u64 = 0, done: u64 = 0, wrong: str = "" }
 
 layer Tracked: Track {
     let all: std.sync.Shared<std.sync.Mutex<Lap>> = std.sync.Shared.new_mutex<Lap>(Lap {})
     fn arrive() -> u64 { std.sync.Shared.with_mutex(all) { mut a => { a.ready += 1; a.ready } } }
     fn here() -> u64 { std.sync.Shared.with_mutex(all) { mut a => a.ready } }
+    fn did(n: u64) { std.sync.Shared.with_mutex(all) { mut a => a.done += n } }
+    /// Nobody waits for one that failed.
+    fn done() -> u64 { std.sync.Shared.with_mutex(all) { mut a => if a.wrong != "" { std.u64.MAX } else { a.done } } }
     fn lap(from: u64, to: u64) { std.sync.Shared.with_mutex(all) { mut a => { a.from = std.num.min(a.from, from); a.to = std.num.max(a.to, to) } } }
     fn fail_with(why: str) { std.sync.Shared.with_mutex(all) { mut a => a.wrong = why.clone() } }
-    fn finish() -> u64 { std.sync.Shared.with_mutex(all) { mut a => { a.ended += 1; a.ended } } }
     fn read() -> (u64, str) { std.sync.Shared.with_mutex(all) { mut a => ((a.to - std.num.min(a.from, a.to)) / 1000, a.wrong.clone()) } }
 }
 
-/// Starts and runs what belongs to this engine.
-fn run_mine(me: u64, engines: u64, count: u64, wave: u64) needs { Track, clot.Store, clot.Workflows, std.sys.Clock } fails { clot.LogError } {
-    let ids: Vec<str> = Vec.new()
-    for i in 0..count { if clot.home_of("w$i", engines) == me { ids.push("w$i") } }
+/// Starts what belongs to this engine, and runs what's there, until all engines are done.
+fn run_mine(me: u64, engines: u64, count: u64, wave: u64, kind: str) needs { Track, server.Hall, clot.Store, clot.Workflows, std.sys.Clock } fails { clot.LogError } {
+    let ids: Vec<u64> = Vec.new()
+    for i in 0..count { if clot.home_of("w$i", engines) == me { ids.push(i) } }
     let _ = Track.arrive()
     while Track.here() < engines { std.sys.Clock.sleep(std.time.millis(1)) }
     let from = std.sys.Clock.now()
-    let at = 0u64
-    while at < ids.len() {
-        let end = std.num.min(at + wave, ids.len())
-        clot.start_all(ids.view_of()[at..end], "steps", "")?
-        // While one half is on its way to the disk, the other goes on.
-        clot.run_until_idle_in_halves(wave / 2)?
-        at = end
+    let next = 0u64
+    let open = 0u64
+    while Track.done() < count {
+        // A save for each half of them: while one is on its way, the other goes on.
+        let most = std.num.min(ids.len(), next + std.num.min(wave - std.num.min(wave, open), wave / 2))
+        while next < most {
+            let i = ids[next]
+            let _ = clot.Store.start("w$i", if kind == "steps" { "" } else if kind == "keyed" { "k$i" } else { "" }, if kind == "child" { "child" } else { "steps" }, if kind == "child" { "k$i" } else { "" })
+            next += 1
+            open += 1
+        }
+        for (other, m) in server.Hall.letters(me) { clot.Store.bring_mail(other, m) }
+        let ran = clot.run_due()?
+        let _ = clot.Store.save_later()?
+        let _ = clot.Store.landed(false)?
+        let more = engines > 1
+        while more { more = false; for (to, m) in clot.Store.take_mail() { server.Hall.post(to, me, m); more = true } }
+        let ended = 0u64
+        for (id, _) in clot.Store.take_finished() { if !id.contains("/") && clot.home_of(id, engines) == me { ended += 1 } }
+        open -= ended
+        if ended > 0 { Track.did(ended) }
+        if ran == 0 && ended == 0 && (next == ids.len() || open >= wave) { std.sys.Clock.sleep(std.time.Duration { ns: 20000 }) }
     }
     Track.lap(from, std.sys.Clock.now())
 }
 
-fn why(e: clot.LogError) -> str { match e { .Io { error } => "${error.path}", .Replaced => "replaced", .Broken => "broken", .Damaged { .. } => "damaged", _ => "something else" } }
-
-fn cores(file: str, engines: u64, count: u64, wave: u64, apart: bool) needs { Track, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { replica.KeeperError, std.sys.IoError } {
-    let log = clot.Options {}
-    if apart {
+fn cores(file: str, engines: u64, count: u64, wave: u64, kind: str) needs { Track, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.tasks.Tasks } {
+    provide { server.SharedHall(engines) } {
         scope {
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for me in 0..engines {
                 crew.push(fork {
-                    try { provide { clot.WallClock, clot.FileLog("$file.$me", log), clot.Ledger(log), TenSteps } { run_mine(me, engines, count, wave)? } } catch { e => Track.fail_with(why(e)) }
+                    let log = clot.Options { report: true, part: clot.Part { me, of: engines } }
+                    try { provide { clot.WallClock, clot.FileLog(server.log_of(file, me), log), clot.Ledger(log), clot.DurableWorkers, TenSteps } { run_mine(me, engines, count, wave, kind)? } } catch { e => Track.fail_with("$e") }
                 })
             }
             for e in move crew { e.join_ok() }
         }
-    } else {
-        let member = server.on_its_own(file)?
-        let raw = std.os.into_raw(replica.open_shelf(member, replica.new_who()?)?)
-        let door = server.open_door(std.sys.SocketAddr.localhost(0))?
-        defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
-        let poll = std.sys.Poll.open()?
-        let waker = poll.waker(replica.WAKE_KEEPER)?
-        defer std.sys.Waker.release(move waker)
-        let answers = Vec.new_linear<std.sync.Channel<replica.Answer>>()
-        defer { for a in move answers { let _ = std.sync.Channel.into_vec<replica.Answer>(move a) } }
-        for _ in 0..engines { answers.push(std.sync.Channel.unbounded<replica.Answer>()) }
-        let jobs = std.sync.Channel.unbounded<replica.Job>()
-        defer { let _ = std.sync.Channel.into_vec<replica.Job>(move jobs) }
-        provide { replica.OpenOffice(waker, answers, jobs), server.SharedCommons } {
-            scope {
-                let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-                for me in 0..engines {
-                    crew.push(fork {
-                        while replica.Office.lead().term is .None { std.sys.Clock.sleep(std.time.millis(1)) }
-                        let term = replica.Office.lead().term ?? 0
-                        try { provide { server.ClusterClock, server.ClusterLog(term, file, log, server.Share { me, of: engines }), clot.Ledger(log), TenSteps } { run_mine(me, engines, count, wave)? } } catch { e => Track.fail_with(why(e)) }
-                        // The keeper would go on forever.
-                        if Track.finish() == engines { say_lap(engines, count, wave, "one log"); std.sys.Process.exit(0) }
-                    })
-                }
-                let _ = try replica.run(member, raw, mut poll, door)
-                for e in move crew { e.join_ok() }
-            }
-        }
     }
-    say_lap(engines, count, wave, "a log each")
-}
-
-fn say_lap(engines: u64, count: u64, wave: u64, what: str) needs { Track, std.sys.Stdio } {
     let (us, wrong) = Track.read()
-    let text = if wrong != "" { "it failed: $wrong\n" } else { "$engines engines, $what, $wave at a time: ${count * 1000000 / us} workflows a second\n" }
+    let text = if wrong != "" { "it failed: $wrong\n" } else { "$engines engines, $kind, $wave at a time: ${count * 1000000 / us} workflows a second\n" }
     try { std.sys.Stdio.write_out(text)? } catch { _ => () }
 }

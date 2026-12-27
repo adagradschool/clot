@@ -55,7 +55,8 @@ pub service Paper {
     /// Whether the log may say that it's there. In a cluster, others need it first.
     fn box_ready(id: u64) -> bool
     fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { LogError }
-    /// The log says that nobody needs it.
+    /// The log says that nobody needs it, or will, once everything that was added before this is safe. So whoever saves later
+    /// also has to wait with this.
     fn box_drop(id: u64)
     /// Right after loading: these are all that the log knows of.
     fn box_only(ids: Vec<u64>)
@@ -1040,9 +1041,7 @@ fn end_copy(mut f: Files, path: str, most: u64) -> Option<u64> needs { std.sys.F
 fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { try { std.sys.Fs.close(move fd)? } catch { _ => () } }
 
 /// Next to the log.
-fn new_cabinet(path: str) -> std.sync.Shared<std.sync.Mutex<Cabinet>> { std.sync.Shared.new_mutex<Cabinet>(Cabinet { folder: "$path.results" }) }
-/// The same, for one of several engines that share a folder.
-pub fn new_cabinet_of(path: str, engine: u64) -> std.sync.Shared<std.sync.Mutex<Cabinet>> { std.sync.Shared.new_mutex<Cabinet>(Cabinet { folder: "$path.results", temp: if engine == 0 { "new" } else { "new.$engine" } }) }
+pub fn new_cabinet(path: str) -> std.sync.Shared<std.sync.Mutex<Cabinet>> { std.sync.Shared.new_mutex<Cabinet>(Cabinet { folder: "$path.results" }) }
 fn close_cabinet(c: std.sync.Shared<std.sync.Mutex<Cabinet>>) needs { std.sys.Fs } { std.sync.Shared.with_mutex(c) { mut c => put_away(mut c) } }
 
 /// Waits until no other process has this log, but not for longer than `patience`. After that, opening it still says who has it.

@@ -5,6 +5,9 @@ namespace server
 /// A connection on its way to another engine, with what it asked for, and what it had sent after that.
 pub struct Caller { fd: i32, ask: Ask, rest: std.bytes.Bytes }
 
+/// Which of the engines this is, and how many there are. Each has some of the workflows. See `split.blood`.
+@derive(Copy) pub struct Share { pub me: u64 = 0, pub of: u64 = 1 }
+
 /// Which engine this is.
 pub service Here { fn share() -> Share }
 pub layer At(share: Share): Here { fn share() -> Share { share } }

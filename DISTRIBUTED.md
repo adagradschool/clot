@@ -122,7 +122,7 @@ saved something, that already proves it.
    simulated cluster isn't
 6. Fencing numbers for effects
 7. ~~Shrinking the log, and helping a machine that was away for longer than it goes back~~ Done, see [below](#dropping-the-start-of-the-log)
-8. Partitions and messages between them
+8. Partitions and messages between them. Done [on one machine](#partitions). In a cluster, each partition needs its own group of three, with its own leader
 9. ~~Replacing machines~~ Done, see [below](#replacing-a-machine). Adding them isn't
 10. Restate's F2 and S3 tests
 
@@ -217,6 +217,23 @@ one, and this shows it.
 flushed, so the routine note overwrote the only sign of the damage. After a crash the machine had forgotten
 what it vouched for, and committed entries were lost. Now the note never goes backwards, and no repair
 starts before the promise is on disk.
+
+## Partitions
+
+[Several engines](README.md#using-more-cores) on one machine are partitions: each has a log, a thread and some of the workflows. `clot/split.blood` says
+who has what, and `clot/mail.blood` is how they reach each other.
+
+- **Where something is:** `hash(id) % N`, and the same for keys. Children stay with their parent unless they have a key. This isn't consistent hashing,
+  because N never changes. To use more threads or machines, whole partitions move, with their logs, so nothing has to be sorted into other logs.
+  That needs more partitions than threads from the start, and a table that says where each one runs. For now each has a thread of its own.
+- **A message is saved together with whatever caused it**, and it only leaves once that's safe. It has a number. Whoever gets it saves that number
+  together with what it did about it, so if it comes again, it's skipped. Then the sender may forget it.
+- **No partition acts on what another one hasn't saved.** Netherite tried that and took it out again, because one crash then takes others along.
+- **If a log is older than what the others know of it**, that partition stops instead of guessing.
+- **A workflow runs where its key is.** The partition with its id has a placeholder, which gets the result.
+
+The simulation runs 2 to 4 partitions with disk errors, power cuts, restarts and disks that are late, and checks that every message, charge and
+result is there once.
 
 ## Not settled
 

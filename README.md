@@ -452,6 +452,26 @@ await client.restart("order-1", "order-1b", { steps: 1 });    // once the bug is
 
 Counters start at 0 again when the engine does, or when another machine leads. At most 100 kinds of workflow get numbers of their own.
 
+## Using more cores
+
+An engine is one thread. With `--engines 4`, there are four, each with its own part of the workflows, its own log and its own workers:
+
+```sh
+./clot-server --log shop.log --engines 4 --workers 4 -- node orders.ts    # shop.log, shop.log.1, shop.log.2, shop.log.3
+```
+
+Nothing changes for workflows and clients. They reach every workflow and every key, whichever engine has it.
+
+- **When it helps:** when `clot-server` keeps one core busy. Before that, one engine is quicker, because every engine flushes for itself. [Numbers](bench/README.md#several-engines-on-one-machine)
+- **You can't change the number later**, because it decides where everything is. Clot refuses to start with another one. More engines than cores cost little.
+- **Back up and restore all the logs together**, and their folders with results. If one is older than what the others know, Clot says so and stops.
+- **One busy key doesn't get faster**: everything with that key runs at one engine, one after the other.
+- **An id belongs to one engine, and so does a key.** If those differ, the workflow runs where its key is, and its id's engine keeps a note
+  of it in memory until it's forgotten. The engines leave each other messages in their logs, so that a crash loses nothing and nothing happens twice.
+- `clot_workflows_in_memory` counts those notes too. After a workflow with such a key has ended, its children can't be looked up from outside.
+- `restart` only takes a new id that begins with the old one and a `/`, and not for a workflow whose key is at another engine.
+- **Not yet with several engines:** a cluster, `--function`, `open` in the SDKs, and limits.
+
 ## Running a cluster
 
 With three machines, clot goes on when one of them dies, and nothing it acknowledged is lost with it. Start the same program on each:
@@ -562,12 +582,13 @@ python3 conformance/rolling_check.py ./clot-server                     # one new
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
 python3 conformance/function_check.py ./clot-server                    # functions on a pretend platform: how many get called, with `kill -9` for all
 python3 conformance/open_check.py ./clot-server                        # programs with clot inside, with `kill -9` for them and for the engine
+python3 conformance/engines_check.py ./clot-server 3 typescript        # three engines that need each other, with `kill -9`. Or python, or bun
 python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
 python3 conformance/pause_check.py ./clot-server                       # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3
 python3 conformance/upgrade_check.py OLD_SERVER ./clot-server          # going on where an older version of clot stopped
-python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
+python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush. With a 3 at the end, for three engines
 ```
 
 ## Benchmark
@@ -583,7 +604,7 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Limits
 
-- The engine is one thread, also in a [cluster](#running-a-cluster): more machines make it safer, not faster. A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
+- In a [cluster](#running-a-cluster), the engine is one thread: more machines make it safer, not faster. On one machine there can be [several](#using-more-cores). A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
 - [Some workflows that wait](#workflows-that-wait) stay in memory, however long that takes: mostly those with children. The results of a workflow's children stay in memory until it ends.
 - Without [versions](#changing-the-code), changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
@@ -591,4 +612,4 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 ## Next, towards what Restate can do
 
 1. Workers that only have some of the workflows
-2. Clusters: making them bigger or smaller, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)
+2. Clusters with [several engines](#using-more-cores), whose leaders are spread over the machines. Then making clusters bigger or smaller, and a number that lets others refuse a replaced leader. See [DISTRIBUTED.md](DISTRIBUTED.md)

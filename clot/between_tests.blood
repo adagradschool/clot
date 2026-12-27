@@ -322,5 +322,49 @@ test "commands about versions reach every engine" {
         go_on(mut c, ["v1", "v2"])?
         enter(mut c, 1)
         assert has_said(a)? == "v1"
+        // Only one engine has met a worker with this. That's enough for the others.
+        enter(mut c, 0)
+        are_here(["v4"])
+        assert Store.promote("v4", false) is .None
+        enter(mut c, 1)
+        assert Store.move_all("v1", "v4", false) is .Some(_) && Store.move_all("v1", "v4", true) is .None
+        assert Store.promote("v5", false) is .Some(_) && Store.promote("v5", true) is .None
+    } } }
+}
+
+test "one that's cancelled still hears whether its signal arrived" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        let (id, other) = (id_at("a", 0, 2), id_at("b", 1, 2))
+        enter(mut c, 1)
+        let _ = start(other, "waits", "")?
+        enter(mut c, 0)
+        let _ = start(id, "tells", other)?
+        Store.meet("v1", false)
+        work_with(["v1"])?
+        assert cancel(id)?
+        work_with(["v1"])?
+        assert has_said(id)? == "running"
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(id)? == "sent"
+    } } }
+}
+
+test "one that starts later waits only where it runs" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        let id = id_at("a", 0, 2)
+        enter(mut c, 0)
+        assert Store.start_at(id, key_at(1, 2), "", "", Now.ns() + HOUR, -1, "")
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert Store.next_wake() is .None && has_said(id)? == "running"
+        enter(mut c, 1)
+        assert Store.next_wake() is .Some(_)
+        Calendar.pass(2 * HOUR)
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(id)? == "v1"
     } } }
 }

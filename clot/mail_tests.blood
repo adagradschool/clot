@@ -84,7 +84,7 @@ layer Floor(of: u64): Where, Turn {
     fn give(me: u64) { std.sync.Shared.with_mutex(on) { mut n => n = me } }
 }
 
-struct Drawer { files: Files = Files { log: -1 }, cabinet: Cabinet = Cabinet { folder: "" }, open: bool = false, slow: bool = false, late: Vec<(u64, u64, std.bytes.Bytes)> = Vec.new() }
+struct Drawer { files: Files = Files { log: -1 }, cabinet: Cabinet = Cabinet { folder: "" }, open: bool = false, slow: bool = false, late: Vec<(u64, u64, std.bytes.Bytes)> = Vec.new(), drops: Vec<u64> = Vec.new() }
 
 fn new_drawers(n: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Drawer>>> { std.sync.Shared.new_mutex<Vec<Drawer>>(Vec.filled<Drawer>(n + 1, Drawer {})) }
 
@@ -95,6 +95,7 @@ fn catch_up(mut d: Drawer, all: bool) needs { std.sys.Fs, Dice } fails { LogErro
         let _ = add_frame_to(mut d.files, number, at, records)?
         d.files.later += 1
     }
+    if d.late.len() == 0 { for id in std.mem.replace<Vec<u64>>(mut d.drops, Vec.new()) { box_drop(d.cabinet, id) } }
 }
 
 /// Everyone's log. It's `FileLog`, once for each, and before the first one is there it's empty.
@@ -136,7 +137,7 @@ layer Drawers(of: u64, options: Options): Paper, Desks needs { std.sys.Fs, Where
     fn box_done(id: u64, _size: u64) -> bool { std.sync.Shared.with_mutex(all) { mut a => box_done(mut a[Where.me()].cabinet, id) } }
     fn box_ready(_id: u64) -> bool { true }
     fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => box_read(a[Where.me()].cabinet, id, at, size)? } }
-    fn box_drop(id: u64) { std.sync.Shared.with_mutex(all) { mut a => box_drop(a[Where.me()].cabinet, id) } }
+    fn box_drop(id: u64) { std.sync.Shared.with_mutex(all) { mut a => if a[Where.me()].late.len() > 0 { a[Where.me()].drops.push(id) } else { box_drop(a[Where.me()].cabinet, id) } } }
     fn box_only(ids: Vec<u64>) { std.sync.Shared.with_mutex(all) { mut a => box_only(a[Where.me()].cabinet, ids) } }
     fn confirm(_certain: bool) fails { LogError } { }
 }

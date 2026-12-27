@@ -200,6 +200,10 @@ no, and trying again won't help. After a 5xx, or when the connection breaks, con
 In a cluster, a machine that doesn't lead answers `307` with the leader's address in `Location`, or `503` while there's none.
 Go there with the same token, but never from `https` to `http`. When a connection breaks, try the next address you were given.
 
+A server can have several engines, each with some of the workflows and workers of its own. Then the answer also has
+`Clot-Engines: N`. That connection is with one of them. So connect to the others as well, with `GET /worker?engine=0` up to
+`N-1`, or their workflows only get the workers that others start for them.
+
 Two frames without contents are new:
 
 | Length | From | |

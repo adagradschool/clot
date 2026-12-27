@@ -17,81 +17,37 @@ pub layer ClusterClock: clot.Now, Floor needs { std.sys.Clock } {
 /// How much there is in the log, and in the copy that it starts with. While there's a new copy: which entry it
 /// goes up to, how big it is, how much came after that, and the part that hasn't been added yet. Also how big the
 /// files are that the log mentions, and how much of that nobody needs any more.
-struct Room { size: u64 = 0, copy: u64 = 0, last: u64 = 0, upto: u64 = 0, copied: u64 = 0, since: u64 = 0, held: std.bytes.Bytes = std.bytes.Bytes.new(), held_boxes: Vec<clot.BoxNote> = Vec.new(), sizes: std.Map<u64, u64> = std.Map.new(), stale: u64 = 0, landed: u64 = 0, floating: std.VecDeque<u64> = std.VecDeque.new(), lost: bool = false }
+struct Room { size: u64 = 0, copy: u64 = 0, last: u64 = 0, upto: u64 = 0, copied: u64 = 0, since: u64 = 0, held: std.bytes.Bytes = std.bytes.Bytes.new(), held_boxes: Vec<clot.BoxNote> = Vec.new(), sizes: std.Map<u64, u64> = std.Map.new(), stale: u64 = 0, landed: u64 = 0, floating: u64 = 0, lost: bool = false }
 
 /// Takes note of the entries that are safe by now, or with `wait`, of all of them. `false` if another machine leads.
-fn catch_up(term: u64, share: Share, mut r: Room, wait: bool) -> bool needs { replica.Office, Commons } {
-    while !r.lost && r.floating.len() > 0 {
-        let .Some(a) = replica.Office.reply_to(share.me, wait) else { return true }
+fn catch_up(term: u64, mut r: Room, wait: bool) -> bool needs { replica.Office } {
+    while !r.lost && r.floating > 0 {
+        let .Some(a) = replica.Office.reply_to(0, wait) else { return true }
         let .Yes { index } = a else { r.lost = true; break }
         r.last = index
         r.landed += 1
-        Commons.grew(term, index, r.floating.pop_front() ?? 0)
+        r.floating -= 1
     }
     !r.lost
 }
 
 /// Adds an entry, without waiting until it's safe.
-fn leave_entry(term: u64, share: Share, mut r: Room, records: std.bytes.Bytes, boxes: Vec<clot.BoxNote>) needs { replica.Office, clot.Now } {
+fn leave_entry(term: u64, mut r: Room, records: std.bytes.Bytes, boxes: Vec<clot.BoxNote>) needs { replica.Office, clot.Now } {
     let b = std.bytes.Bytes.new()
     replica.put_files(mut b, files_of(boxes))
-    put_share(mut b, share)
     b.push_u64_le(clot.Now.ns().to_u64())
     b.push_bytes(records.view_of())
     r.size += b.len()
     r.since += b.len()
-    r.floating.push_back(b.len())
+    r.floating += 1
     for f in boxes { let _ = r.sizes.insert(f.id, f.size) }
-    replica.Office.post(share.me, .Add { term, contents: move b })
+    replica.Office.post(0, .Add { term, contents: move b })
 }
 
 /// Asks for something else than an entry. Answers come in order, so those that are on their way come first.
-fn ask_now(term: u64, share: Share, mut r: Room, move o: replica.Order) -> replica.Answer needs { replica.Office, Commons } {
-    if !catch_up(term, share, mut r, true) { return .Replaced }
-    replica.Office.ask(share.me, move o)
-}
-
-/// Which of the engines this is, and how many share the log. Each has some of the workflows. See `split.blood`.
-@derive(Copy) pub struct Share { pub me: u64 = 0, pub of: u64 = 1 }
-
-/// What engines on one log have to know about each other's copies. The start of the log can only go once every
-/// engine has a copy that stands for its part of it.
-pub shareable service Commons {
-    /// The last entry that anyone knows of, after adding `bytes`.
-    fn grew(term: u64, last: u64, bytes: u64)
-    fn end(term: u64) -> u64
-    /// How much was added since this engine's last copy began.
-    fn since_copy(term: u64, me: u64) -> u64
-    fn begin_copy(term: u64, me: u64)
-    /// What nobody needs any more once this engine has a copy up to `upto`. 0 for nothing.
-    fn droppable(term: u64, share: Share, upto: u64) -> u64
-    /// It has one, and it's in the log.
-    fn copied(term: u64, me: u64, upto: u64)
-}
-
-struct Common { term: u64 = 0, last: u64 = 0, written: u64 = 0, begun: std.Map<u64, u64> = std.Map.new(), upto: std.Map<u64, u64> = std.Map.new() }
-
-pub layer SharedCommons: Commons {
-    let all: std.sync.Shared<std.sync.Mutex<Common>> = std.sync.Shared.new_mutex<Common>(Common {})
-    fn grew(term: u64, last: u64, bytes: u64) { std.sync.Shared.with_mutex(all) { mut c => if is_now(mut c, term) { c.last = std.num.max(c.last, last); c.written += bytes } } }
-    fn end(term: u64) -> u64 { std.sync.Shared.with_mutex(all) { mut c => if is_now(mut c, term) { c.last } else { 0 } } }
-    fn since_copy(term: u64, me: u64) -> u64 { std.sync.Shared.with_mutex(all) { mut c => if is_now(mut c, term) { c.written - (c.begun.get_cloned(me) ?? 0) } else { 0 } } }
-    fn begin_copy(term: u64, me: u64) { std.sync.Shared.with_mutex(all) { mut c => if is_now(mut c, term) { let _ = c.begun.insert(me, c.written) } } }
-    fn droppable(term: u64, share: Share, upto: u64) -> u64 {
-        std.sync.Shared.with_mutex(all) { mut c => {
-            if !is_now(mut c, term) { return 0 }
-            let least = upto
-            for i in 0..share.of { if i != share.me { least = std.num.min(least, c.upto.get_cloned(i) ?? 0) } }
-            least
-        } }
-    }
-    fn copied(term: u64, me: u64, upto: u64) { std.sync.Shared.with_mutex(all) { mut c => if is_now(mut c, term) { let _ = c.upto.insert(me, upto) } } }
-}
-
-/// An engine that hasn't noticed yet that its term is over has no say any more.
-fn is_now(mut c: Common, term: u64) -> bool {
-    if term > c.term { c = Common { term } }
-    term == c.term
+fn ask_now(term: u64, mut r: Room, move o: replica.Order) -> replica.Answer needs { replica.Office } {
+    if !catch_up(term, mut r, true) { return .Replaced }
+    replica.Office.ask(0, move o)
 }
 
 /// The log that most of the machines agree on, for as long as this one leads in `term`.
@@ -106,25 +62,23 @@ fn is_now(mut c: Common, term: u64) -> bool {
 /// If the records mention files with results, the entry starts with a list of those. The machines see to it that
 /// whoever has the entry has the files. They stay until nothing in the log mentions them.
 ///
-/// If several engines share the log, each entry says after that whose it is: SHARE u64 | engine u32 | how many
-/// there are u32. Each has copies of its own.
-pub layer ClusterLog(term: u64, file: str, options: clot.Options, share: Share): clot.Paper needs { replica.Office, Commons, clot.Now, Floor, std.sys.Fs } {
+pub layer ClusterLog(term: u64, file: str, options: clot.Options): clot.Paper needs { replica.Office, clot.Now, Floor, std.sys.Fs } {
     let room: std.sync.Shared<std.sync.Mutex<Room>> = std.sync.Shared.new_mutex<Room>(Room {})
 
-    let cabinet: std.sync.Shared<std.sync.Mutex<clot.Cabinet>> = cabinet_for(file, share)
+    let cabinet: std.sync.Shared<std.sync.Mutex<clot.Cabinet>> = clot.new_cabinet(file)
     defer clot.close_cabinet(cabinet)
 
     fn load() -> clot.Log fails { clot.LogError } {
         // If this machine has led before, some of what it added then may still be under way.
-        replica.Office.clear(share.me)
-        std.sync.Shared.with_mutex(room) { mut r => if share.of == 1 { load_shared(term, mut r)? } else { load_share(term, share, mut r)? } }
+        replica.Office.clear(0)
+        std.sync.Shared.with_mutex(room) { mut r => load_shared(term, mut r)? }
     }
     fn box_new() -> bool { std.sync.Shared.with_mutex(cabinet) { mut c => clot.box_new(mut c) } }
     fn box_add(bytes: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(cabinet) { mut c => clot.box_add(mut c, bytes.view_of()) } }
     fn box_done(id: u64, size: u64) -> bool {
-        std.sync.Shared.with_mutex(cabinet) { mut c => clot.box_done(mut c, id) } && std.sync.Shared.with_mutex(room) { mut r => ask_now(term, share, mut r, .Offer { term, file: replica.File { id, size } }) is .Yes { .. } }
+        std.sync.Shared.with_mutex(cabinet) { mut c => clot.box_done(mut c, id) } && std.sync.Shared.with_mutex(room) { mut r => ask_now(term, mut r, .Offer { term, file: replica.File { id, size } }) is .Yes { .. } }
     }
-    fn box_ready(id: u64) -> bool { std.sync.Shared.with_mutex(room) { mut r => ask_now(term, share, mut r, .IsStocked { term, id }) is .Yes { index } && index == 1 } }
+    fn box_ready(id: u64) -> bool { std.sync.Shared.with_mutex(room) { mut r => ask_now(term, mut r, .IsStocked { term, id }) is .Yes { index } && index == 1 } }
     fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { clot.LogError } {
         try { std.sync.Shared.with_mutex(cabinet) { mut c => clot.box_read(c, id, at, size)? } } catch {
             // The next leader may have done without it.
@@ -138,36 +92,29 @@ pub layer ClusterLog(term: u64, file: str, options: clot.Options, share: Share):
     fn add(_number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<clot.BoxNote>) -> u64 fails { clot.LogError } {
         std.sync.Shared.with_mutex(room) { mut r => {
             if r.lost { fail clot.LogError.Replaced }
-            leave_entry(term, share, mut r, records, boxes)
-            if !catch_up(term, share, mut r, true) { fail clot.LogError.Replaced }
+            leave_entry(term, mut r, records, boxes)
+            if !catch_up(term, mut r, true) { fail clot.LogError.Replaced }
             r.landed -= 1
         } }
         at
     }
     fn add_later(_number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<clot.BoxNote>) -> u64 fails { clot.LogError } {
-        std.sync.Shared.with_mutex(room) { mut r => { if r.lost { fail clot.LogError.Replaced }; leave_entry(term, share, mut r, records, boxes) } }
+        std.sync.Shared.with_mutex(room) { mut r => { if r.lost { fail clot.LogError.Replaced }; leave_entry(term, mut r, records, boxes) } }
         at
     }
     fn landed(wait: bool) -> u64 fails { clot.LogError } {
-        std.sync.Shared.with_mutex(room) { mut r => { if !catch_up(term, share, mut r, wait) { fail clot.LogError.Replaced }; r.landed } }
+        std.sync.Shared.with_mutex(room) { mut r => { if !catch_up(term, mut r, wait) { fail clot.LogError.Replaced }; r.landed } }
     }
-    fn is_big() -> bool { std.sync.Shared.with_mutex(room) { mut r => {
-        if is_long(r, options.compact_over) { return true }
-        // One with little to do mustn't keep the others from dropping what they don't need any more.
-        let since = if share.of == 1 { 0 } else { Commons.since_copy(term, share.me) }
-        since > 2 * share.of * options.compact_over && since / 2 >= r.copy
-    } } }
+    fn is_big() -> bool { std.sync.Shared.with_mutex(room) { mut r => is_long(r, options.compact_over) } }
     fn begin_copy(_end: u64) -> bool { std.sync.Shared.with_mutex(room) { mut r => {
         // The copy stands for everything up to now.
-        if !catch_up(term, share, mut r, true) { return false }
-        // Whatever this one adds from now on comes after what anyone has added so far.
-        r.upto = std.num.max(r.last, Commons.end(term))
-        Commons.begin_copy(term, share.me)
+        if !catch_up(term, mut r, true) { return false }
+        r.upto = r.last
         r.copied = 0; r.since = 0; r.held.clear(); r.held_boxes.clear(); true } } }
     // The last one has to say that it is, so each waits for the next.
     fn add_copy(records: std.bytes.Bytes, boxes: Vec<clot.BoxNote>) -> bool {
         std.sync.Shared.with_mutex(room) { mut r => {
-            let good = r.held.len() == 0 || slip(term, share, mut r, 0)
+            let good = r.held.len() == 0 || slip(term, mut r, 0)
             r.held.push_bytes(records.view_of())
             r.held_boxes = boxes.clone()
             good
@@ -175,8 +122,7 @@ pub layer ClusterLog(term: u64, file: str, options: clot.Options, share: Share):
     }
     fn end_copy() -> Option<u64> fails { clot.LogError } {
         std.sync.Shared.with_mutex(room) { mut r => {
-            if !slip(term, share, mut r, Commons.droppable(term, share, r.upto)) { fail clot.LogError.Replaced }
-            Commons.copied(term, share.me, r.upto)
+            if !slip(term, mut r, r.upto) { fail clot.LogError.Replaced }
             r.copy = r.copied
             r.size = r.copied + r.since
             // What the copy doesn't mention goes together with what it stands for.
@@ -189,30 +135,12 @@ pub layer ClusterLog(term: u64, file: str, options: clot.Options, share: Share):
     fn confirm(certain: bool) fails { clot.LogError } {
         if replica.Office.lead().term != .Some(term) { fail clot.LogError.Replaced }
         if !certain { return }
-        let good = std.sync.Shared.with_mutex(room) { mut r => ask_now(term, share, mut r, .Vouch { term }) is .Yes { .. } }
+        let good = std.sync.Shared.with_mutex(room) { mut r => ask_now(term, mut r, .Vouch { term }) is .Yes { .. } }
         if !good { fail clot.LogError.Replaced }
     }
 }
 
 const PART: u64 = std.u64.MAX
-const SHARE: u64 = std.u64.MAX - 7
-
-fn cabinet_for(file: str, share: Share) -> std.sync.Shared<std.sync.Mutex<clot.Cabinet>> { clot.new_cabinet_of(file, share.me) }
-
-fn put_share(mut b: std.bytes.Bytes, share: Share) {
-    if share.of == 1 { return }
-    b.push_u64_le(SHARE)
-    b.push_u32_le(share.me.to_u32())
-    b.push_u32_le(share.of.to_u32())
-}
-
-/// Whose the entry is, and what comes after that.
-fn share_in(b: [u8]) -> (Share, u64) {
-    let r = std.bytes.Reader.new(b)
-    if r.u64_le() != .Some(SHARE) { return (Share {}, 0) }
-    let me = (r.u32_le() ?? 0).to_u64()
-    (Share { me, of: (r.u32_le() ?? 0).to_u64() }, 16)
-}
 
 fn files_of(boxes: Vec<clot.BoxNote>) -> Vec<replica.File> {
     let files: Vec<replica.File> = Vec.new()
@@ -229,10 +157,9 @@ fn is_long(r: Room, most: u64) -> bool {
 }
 
 /// Adds the part that's held back. Nobody waits for it, because the next frame can't be safe before it is.
-fn slip(term: u64, share: Share, mut r: Room, drops: u64) -> bool needs { replica.Office, Commons, clot.Now } {
+fn slip(term: u64, mut r: Room, drops: u64) -> bool needs { replica.Office, clot.Now } {
     let b = std.bytes.Bytes.new()
     replica.put_files(mut b, files_of(r.held_boxes))
-    put_share(mut b, share)
     b.push_u64_le(PART)
     b.push_u64_le(clot.Now.ns().to_u64())
     b.push_u64_le(r.upto)
@@ -240,8 +167,7 @@ fn slip(term: u64, share: Share, mut r: Room, drops: u64) -> bool needs { replic
     r.held.clear()
     let size = b.len()
     r.copied += size
-    let .Yes { index } = ask_now(term, share, mut r, .Slip { term, contents: move b, drops }) else { return false }
-    Commons.grew(term, index, size)
+    let .Yes { index } = ask_now(term, mut r, .Slip { term, contents: move b, drops }) else { return false }
     r.last = index
     true
 }
@@ -261,8 +187,6 @@ fn load_shared(term: u64, mut r: Room) -> clot.Log needs { replica.Office, Floor
             if entries[i].len() == 0 { continue }
             let (files, at) = replica.files_in(entries[i].view_of())
             for f in files { let _ = r.sizes.insert(f.id, f.size) }
-            let (whose, _) = share_in(entries[i].view_of()[at..entries[i].len()])
-            if whose.of != 1 { fail clot.LogError.Engines { of: whose.of } }
             let e = std.bytes.Bytes.new()
             e.push_bytes(entries[i].view_of()[at..entries[i].len()])
             let head = std.bytes.Reader.new(e.view_of())
@@ -286,78 +210,6 @@ fn load_shared(term: u64, mut r: Room) -> clot.Log needs { replica.Office, Floor
     }
     if start > 0 && !clot.is_whole(l) { fail clot.LogError.Damaged { at: start } }
     move l
-}
-
-/// Every entry from `from` on that belongs to this engine: what files it needs, and the rest of what's in it. `f` says whether it
-/// makes sense. Gives after what the log starts, where it ends, and how big it is.
-fn each_of_mine(term: u64, share: Share, from: u64, f: |Vec<replica.File>, std.bytes.Bytes| -> bool) -> (u64, u64, u64) needs { replica.Office } fails { clot.LogError } {
-    let next = from
-    let (start, last, bytes) = (0u64, 0u64, 0u64)
-    while true {
-        let .Contents { entries, from: first, next: after, base } = replica.Office.ask(share.me, .Fetch { term, from: next }) else { fail clot.LogError.Replaced }
-        start = base
-        for i in 0..entries.len() {
-            last = first + i
-            bytes += entries[i].len()
-            if entries[i].len() == 0 { continue }
-            let (files, at) = replica.files_in(entries[i].view_of())
-            let (whose, more) = share_in(entries[i].view_of()[at..entries[i].len()])
-            if whose.of != share.of { fail clot.LogError.Engines { of: whose.of } }
-            if whose.me != share.me { continue }
-            let e = std.bytes.Bytes.new()
-            e.push_bytes(entries[i].view_of()[at + more..entries[i].len()])
-            if !f(files, e) { fail clot.LogError.Damaged { at: first + i } }
-        }
-        next = after
-        if next == 0 { break }
-    }
-    (start, last, bytes)
-}
-
-/// The last whole copy so far, and the one that's being read.
-struct Copies { best: clot.Log = clot.empty_log(), upto: u64 = 0, size: u64 = 0, now: clot.Log = clot.empty_log(), now_upto: u64 = 0, now_size: u64 = 0 }
-
-fn read_part(mut c: Copies, e: std.bytes.Bytes) -> bool needs { Floor } {
-    let head = std.bytes.Reader.new(e.view_of())
-    let first = head.u64_le() ?? 0
-    if first != PART { Floor.raise(first.to_i64()); return true }
-    Floor.raise((head.u64_le() ?? 0).to_i64())
-    let of = head.u64_le() ?? 0
-    // The one before was never finished.
-    if of != c.now_upto { c.now = clot.empty_log(); c.now_upto = of; c.now_size = 0 }
-    c.now_size += e.len()
-    if !clot.add_part(mut c.now, e.view_of()[24..e.len()]) { return false }
-    if clot.is_whole(c.now) {
-        c.best = std.mem.replace<clot.Log>(mut c.now, clot.empty_log())
-        c.upto = c.now_upto
-        c.size = c.now_size
-        c.now_upto = 0
-    }
-    true
-}
-
-fn read_frame(mut l: clot.Log, mut r: Room, files: Vec<replica.File>, e: std.bytes.Bytes) -> bool {
-    for f in files { let _ = r.sizes.insert(f.id, f.size) }
-    let head = std.bytes.Reader.new(e.view_of())
-    if head.u64_le() == .Some(PART) { return true }
-    r.size += e.len()
-    clot.add_frame(mut l, e.view_of()[8..e.len()])
-}
-
-/// What one of several engines has in the log. It looks for its last whole copy first, and then for what came after
-/// the moment that's of. Those can be mixed.
-fn load_share(term: u64, share: Share, mut r: Room) -> clot.Log needs { replica.Office, Commons, Floor } fails { clot.LogError } {
-    let c = Copies {}
-    let (_, last, bytes) = each_of_mine(term, share, 0) { _files, e => read_part(mut c, e) }?
-    r.last = last
-    r.copy = c.size
-    r.size = c.size
-    let (base, _, _) = each_of_mine(term, share, c.upto + 1) { files, e => read_frame(mut c.best, mut r, files, e) }?
-    // Nobody drops what this engine still needs.
-    if base > c.upto { fail clot.LogError.Damaged { at: base } }
-    Commons.grew(term, last, if share.me == 0 { bytes } else { 0 })
-    Commons.copied(term, share.me, c.upto)
-    std.mem.replace<clot.Log>(mut c.best, clot.empty_log())
 }
 
 /// An engine with nothing to do, for a machine that doesn't lead. It ends when that changes.
@@ -403,8 +255,8 @@ priv layer InCharge: Front needs { Front, Accent, Here, clot.Store, replica.Offi
 }
 
 /// Leads whenever the others agree to it, and otherwise points to whoever does.
-/// `door` is where clients connect. All engines share it.
-fn take_part(options: Options, share: Share, door: std.os.Fd, file: str, log: clot.Options) needs { replica.Office, Commons, Hall, Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+/// `door` is where clients connect.
+fn take_part(options: Options, door: std.os.Fd, file: str, log: clot.Options) needs { replica.Office, Hall, Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     // Whoever takes over has to be quick. It can make the log shorter while it works.
     let log = clot.Options { report: log.report, keep: log.keep, keep_kinds: log.keep_kinds.clone(), history: log.history, history_kinds: log.history_kinds.clone(), compact_over: log.compact_over, compact_bytes: log.compact_bytes, compact_first: false, round: log.round, pack_over: log.pack_over, park_over: log.park_over, park_after: log.park_after }
     let engine = options.clone()
@@ -416,10 +268,10 @@ fn take_part(options: Options, share: Share, door: std.os.Fd, file: str, log: cl
     while true {
         try {
             if replica.Office.lead().term is .Some(term) {
-                if share.me == 0 { note("leads now, in term $term") }
-                provide { At(share), ClusterClock, ClusterLog(term, file, log, share), clot.Ledger(log), Api, NoWorkflows } { provide { InCharge } { serve(engine, door)? } }
+                note("leads now, in term $term")
+                provide { At(Share {}), ClusterClock, ClusterLog(term, file, log), clot.Ledger(log), Api, NoWorkflows } { provide { InCharge } { serve(engine, door)? } }
             } else {
-                provide { At(share), clot.WallClock, Bystander, clot.Ledger(log), Elsewhere, NoWorkflows } { serve(idle, door)? }
+                provide { At(Share {}), clot.WallClock, Bystander, clot.Ledger(log), Elsewhere, NoWorkflows } { serve(idle, door)? }
             }
         } catch {
             clot.LogError.Replaced => ()
@@ -451,19 +303,9 @@ layer Ringing: replica.Office needs { replica.Office, Hall } {
     fn close() { replica.Office.close() }
 }
 
-/// Several engines on one machine keep their log like a cluster would that has no other machines.
-pub fn on_its_own(file: str) -> replica.KeeperOptions needs { std.sys.Fs, std.sys.Random } fails { replica.KeeperError, std.sys.IoError } {
-    let me = replica.Member { address: std.sys.SocketAddr.localhost(0), url: "http://localhost" }
-    replica.KeeperOptions { file: file.clone(), me: 1, members: [me].to_vec(), secret: "nobody else ${replica.new_who()?}", first_time: !std.sys.Fs.exists(file)? }
-}
-
 /// Runs one machine until something breaks. Every thread ends with the program.
 pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.Options) needs { Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let raw = std.os.into_raw(replica.open_shelf(member, replica.new_who()?)?)
-    let engines = std.num.max(options.engines, 1)
-    let mine = options.clone()
-    mine.connections = std.num.max(options.connections / engines, 1)
-    if engines > 1 && mine.crew.workers > 0 { mine.crew.workers = std.num.max(mine.crew.workers / engines, 1) }
     let front = open_door(options.address)?
     defer { try { std.sys.Net.close(move front)? } catch { _ => () } }
     let door = open_door(member.members[member.me - 1].address)?
@@ -473,36 +315,33 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
     defer std.sys.Waker.release(move waker)
     let answers = Vec.new_linear<std.sync.Channel<replica.Answer>>()
     defer { for a in move answers { let _ = std.sync.Channel.into_vec<replica.Answer>(move a) } }
-    for _ in 0..engines { answers.push(std.sync.Channel.unbounded<replica.Answer>()) }
+    answers.push(std.sync.Channel.unbounded<replica.Answer>())
     let jobs = std.sync.Channel.unbounded<replica.Job>()
     defer { let _ = std.sync.Channel.into_vec<replica.Job>(move jobs) }
-    provide { replica.OpenOffice(waker, answers, jobs), SharedCommons, SharedHall(engines) } { provide { Ringing } {
+    provide { replica.OpenOffice(waker, answers, jobs), SharedHall(1) } { provide { Ringing } {
         scope {
             let writer = fork { replica.write_all(member.file, raw) }
-            let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for me in 0..engines {
-                crew.push(fork {
-                    let ended = try { take_part(mine, Share { me, of: engines }, front, member.file, log)?; "it ended" } catch {
-                        clot.LogError.InUse => why_log(.InUse)
-                        clot.LogError.Damaged { at } => why_log(.Damaged { at })
-                        clot.LogError.Broken => why_log(.Broken)
-                        clot.LogError.Io { error } => why_log(.Io { error: error.clone() })
-                        clot.LogError.Replaced => why_log(.Replaced)
-                        clot.LogError.Engines { of } => why_log(.Engines { of })
-                        clot.LogError.Lost { engine } => why_log(.Lost { engine })
-                        clot.LogError.Results { id } => {
-                            // Then the others give it a good one.
-                            let path = clot.box_path(replica.folder_of(member.file), id)
-                            try { std.sys.Fs.rename(path, "$path.bad")? } catch { _ => () }
-                            why_log(.Results { id })
-                        }
-                        clot.WorkersWontStart {} => NO_WORKERS
-                        clot.CourierWontStart {} => NO_COURIER
-                        std.sys.IoError { kind, path } => why_io(kind, path)
+            let engine = fork {
+                let ended = try { take_part(options, front, member.file, log)?; "it ended" } catch {
+                    clot.LogError.InUse => why_log(.InUse)
+                    clot.LogError.Damaged { at } => why_log(.Damaged { at })
+                    clot.LogError.Broken => why_log(.Broken)
+                    clot.LogError.Io { error } => why_log(.Io { error: error.clone() })
+                    clot.LogError.Replaced => why_log(.Replaced)
+                    clot.LogError.Engines { of } => why_log(.Engines { of })
+                    clot.LogError.Lost { engine } => why_log(.Lost { engine })
+                    clot.LogError.Results { id } => {
+                        // Then the others give it a good one.
+                        let path = clot.box_path(replica.folder_of(member.file), id)
+                        try { std.sys.Fs.rename(path, "$path.bad")? } catch { _ => () }
+                        why_log(.Results { id })
                     }
-                    note(ended)
-                    std.sys.Process.exit(1)
-                })
+                    clot.WorkersWontStart {} => NO_WORKERS
+                    clot.CourierWontStart {} => NO_COURIER
+                    std.sys.IoError { kind, path } => why_io(kind, path)
+                }
+                note(ended)
+                std.sys.Process.exit(1)
             }
             let why = try { replica.run(member, raw, mut poll, door)?; "it ended" } catch {
                 replica.KeeperError.Io { error } => why_keeper(.Io { error: error.clone() })
@@ -514,7 +353,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
             }
             note(why)
             std.sys.Process.exit(1)
-            for e in move crew { e.join_ok() }
+            engine.join_ok()
             writer.join_ok()
         }
     } }

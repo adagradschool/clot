@@ -4,8 +4,8 @@
 
 A third finishes, a third fails after a few steps, and a third waits for a letter. Lists are read all the time
 meanwhile. In the end every workflow has to be in the list exactly once and as it is, those that failed still know what
-they did, and they can all start again after the steps that went well. With CLUSTER=3, that's three machines."""
-import json, os, random, socket, subprocess, sys, tempfile, threading, time, urllib.request
+they did, and they can all start again after the steps that went well. With CLUSTER=3, that's three machines, and with ENGINES=3 three engines in one."""
+import glob, json, os, random, socket, subprocess, sys, tempfile, threading, time, urllib.request
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
 import clot
@@ -15,14 +15,14 @@ if len(sys.argv) > 1 and sys.argv[1] == "work":
     def bad(ctx, x):
         a = ctx.run("one", lambda key: "first " + x[:9], retry="safe")
         b = ctx.run("two", lambda key: key, retry="safe")
-        if ctx.id.startswith("w"): raise clot.Failure("not today")
+        if ctx.id.startswith("w") and "/" not in ctx.id: raise clot.Failure("not today")
         return f"{a} {b}"
     def letter(ctx, x): return ctx.wait("a")
     clot.serve({"fine": fine, "bad": bad, "letter": letter})
     sys.exit()
 
 server, total, kills, seed = sys.argv[1], *(int(a) for a in (sys.argv[2:] + ["6000", "8", "1"][len(sys.argv) - 2:]))
-rng, folder, size = random.Random(seed), tempfile.mkdtemp(), int(os.environ.get("CLUSTER", "1"))
+rng, folder, size, engines = random.Random(seed), tempfile.mkdtemp(), int(os.environ.get("CLUSTER", "1")), int(os.environ.get("ENGINES", "1"))
 def port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
@@ -32,7 +32,7 @@ members = ",".join(f"127.0.0.1:{port()}={u}" for u in urls)
 env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()} | {"CLOT_SECRET": "a secret for the test", "CLOT_TOKEN": "a token for the test"}
 said = open(os.path.join(folder, "said"), "w")
 def boot(i, first=False):
-    return subprocess.Popen([server, "--log", os.path.join(folder, f"{i}.log"), "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--idle", "1s",
+    return subprocess.Popen([server, "--log", os.path.join(folder, f"{i}.log"), "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--idle", "1s", *(["--engines", str(engines)] if engines > 1 else []),
                              *(["--members", members, "--member", str(i + 1)] if size > 1 else []), *(["--first-time"] if first and size > 1 else []), "--",
                              sys.executable, os.path.abspath(__file__), "work"], stderr=said, env=env)
 children, wrong, began, slow = [boot(i, True) for i in range(size)], [], time.time(), []
@@ -49,7 +49,7 @@ started, stop = [0] * 8, threading.Event()
 def fill(t):
     c = client()
     for i in range(t, total, 8):
-        ask(lambda: c.start(f"w{i}", kinds[i % 3], text(i), key=f"k{i % 50}" if i % 3 != 2 else ""))
+        ask(lambda: c.start(f"w{i}", kinds[i % 3], text(i), key=f"k{i % 50}" if i % 3 == 0 or i % 3 == 1 and engines == 1 else ""))
         started[t] = i + 8
 def look():
     c = client()
@@ -63,6 +63,8 @@ def look():
 threads = [threading.Thread(target=fill, args=(t,)) for t in range(8)]
 watcher = threading.Thread(target=look)
 for t in threads + [watcher]: t.start()
+# With several engines, one that starts again has to stay where it was: its name begins the same, and it has no key.
+def again(i): return f"again{i}" if engines == 1 else f"w{i}/again"
 def kill():
     i = rng.randrange(size)
     children[i].kill(); children[i].wait()
@@ -71,7 +73,7 @@ def kill():
 for _ in range(kills // 2): time.sleep(rng.uniform(0.5, 2.5)); kill()
 for t in threads: t.join()
 c = client()
-def files(): return b"".join(open(os.path.join(d, f), "rb").read()[-64:] for i in range(size) for d in [os.path.join(folder, f"{i}.log.results")] if os.path.isdir(d) for f in os.listdir(d))
+def files(): return b"".join(open(os.path.join(d, f), "rb").read()[-64:] for d in glob.glob(os.path.join(glob.escape(folder), "*.log*.results")) for f in os.listdir(d))
 # Until those that wait are only in files.
 def settle():
     end = time.time() + 60
@@ -98,13 +100,13 @@ for i, h in before.items():
 for _ in range(kills - kills // 2): time.sleep(rng.uniform(0.3, 1)); kill()
 if as_it_is() != first: wrong.append("the list changed though nothing happened")
 if histories() != before: wrong.append("a history changed though nothing happened")
-again = [i for i in some if i % 3 == 1]
-for n, i in enumerate(again):
-    ask(lambda: c.restart(f"w{i}", f"again{i}", steps=n % 3))
+those = [i for i in some if i % 3 == 1]
+for n, i in enumerate(those):
+    ask(lambda: c.restart(f"w{i}", again(i), steps=n % 3))
     if n % 9 == 0: kill()
-    ask(lambda: c.restart(f"w{i}", f"again{i}", steps=n % 3))
-for n, i in enumerate(again):
-    got, old = ask(lambda: c.result(f"again{i}", timeout=60)), json.loads(before[i]["steps"][1]["answer"])
+    ask(lambda: c.restart(f"w{i}", again(i), steps=n % 3))
+for n, i in enumerate(those):
+    got, old = ask(lambda: c.result(again(i), timeout=60)), json.loads(before[i]["steps"][1]["answer"])
     one, two = got[: len(("first " + text(i)[:9]))], got[len(("first " + text(i)[:9])) + 1 :]
     if one != ("first " + text(i)[:9]) or (two == old) != (n % 3 == 2): wrong.append(f"again{i} says {got}, and w{i} had {old}")
 # The other client says the same.
@@ -113,12 +115,12 @@ const c = new Client({json.dumps(urls)}, {{ token: "{env['CLOT_TOKEN']}" }}), id
 for await (const w of c.list({{ kind: "bad", status: "failed" }})) ids.push(w.id);
 let refused = false;
 try {{ await c.restart("w0", "x"); }} catch (e) {{ refused = e instanceof Refused; }}
-await c.restart("w1", "again-ts", {{ steps: 1 }});
-console.log(JSON.stringify([ids, await c.history("w1"), await c.history("nobody") === undefined, refused, await c.result("again-ts")]));"""
+await c.restart("w1", "w1/again-ts", {{ steps: 1 }});
+console.log(JSON.stringify([ids, await c.history("w1"), await c.history("nobody") === undefined, refused, await c.result("w1/again-ts")]));"""
 got = subprocess.run(["node", "--input-type=module", "-e", code], env=env, capture_output=True, text=True)
 want = [sorted(w["id"] for w in ask(lambda: list(c.list(kind="bad", status="failed")))), ask(lambda: c.history("w1")), True, True]
 its = json.loads(got.stdout) if got.returncode == 0 else [[], got.stderr[-300:]]
-if [sorted(its[0]), *its[1:4]] != want or its[4] != f"first {text(1)[:9]} again-ts#2": wrong.append(f"TypeScript says {str(its[1:])[:400]}")
+if [sorted(its[0]), *its[1:4]] != want or its[4] != f"first {text(1)[:9]} w1/again-ts#2": wrong.append(f"TypeScript says {str(its[1:])[:400]}")
 stop.set(); watcher.join()
 try: c.restart("w0", "x"); wrong.append("one without a history started again")
 except clot.Refused: pass
