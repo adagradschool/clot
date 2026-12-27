@@ -121,7 +121,10 @@ def main():
                 new += bool(re.search(r"\bnew\b", how))
                 if not how.startswith(("done", "failed on purpose")) and not cut_off and not called_off: wrong.append(f"{who} ended as {how}")
             if MODE == "same":
-                jobs = sum(int(open(f).read()) for f in glob.glob(f"{d}/report.*"))
+                # The last ones may still be writing theirs.
+                end = time.time() + 10
+                while any(not os.path.getsize(f) for f in glob.glob(f"{d}/report.*")) and time.time() < end: time.sleep(0.1)
+                jobs = sum(int(open(f).read() or 0) for f in glob.glob(f"{d}/report.*"))
                 note = f"{jobs} jobs, the same bytes; {old} went the old way, {new} the new one"
                 if os.path.exists(f"{d}/report"): wrong.append(open(f"{d}/report").read()[:3000])
                 if jobs < COUNT: wrong.append(f"only {jobs} jobs")

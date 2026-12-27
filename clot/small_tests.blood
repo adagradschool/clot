@@ -65,6 +65,7 @@ test "any reason and any data can be told apart again" {
     let odd: Vec<str> = Vec.new()
     for s in ["", "a", ":", "\u{1}", "\u{1}1:a", "\u{1}9:a", "\u{1}:", "é☃", "3:é"] { odd.push(s.clone()) }
     for a in odd { for b in odd { assert read_failure(write_failure(Failure { reason: a.clone(), data: b.clone() })) == Failure { reason: a.clone(), data: b.clone() } } }
+    for text in ["\u{1}9:a", "\u{1}2:é☃", "\u{1}1:é", "\u{1}18446744073709551615:a", "\u{1}a"] { assert read_failure(text) == Failure { reason: text.clone() } || text == "\u{1}2:é☃" }
     // From before there was any data.
     assert write_failure(Failure { reason: "plain" }) == "plain" && read_failure("\u{1}x:y") == Failure { reason: "\u{1}x:y" }
 }
@@ -188,6 +189,28 @@ test "a paused workflow can wait on disk" {
             for i in 0..50u64 { assert status("w$i")? == .Some(.Done { result: "$i" }) }
         }
     }
+}
+
+test "one that's paused stays on disk when its timer is due" {
+    let o = Options { park_after: hours(1), park_over: 0 }
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            for i in 0..20u64 { let _ = start_after(hours(9), "w$i", "", "naps", "")?; assert pause("w$i")? }
+            for _ in 0..12u64 { Calendar.pass(HOUR); for _ in 0..9u64 { run_until_idle()?; Store.save()? } }
+            let (here, away) = Store.counts()
+            assert here == 0 && away == 20 && next_wake() == .None
+            for i in 0..20u64 { assert resume("w$i")? }
+            run_until_idle()?
+            assert tale("w3").steps.len() == 2
+        }
+    }
+}
+
+test "a key that nobody needs any more takes no memory" {
+    let s = State {}
+    let one: Option<str> = .Some("1")
+    for value in [one.clone(), .None, .None] { apply(mut s, .Edit { key: "k", name: .Some("a"), value: value.clone(), later: false }) }
+    assert s.by_key.len() == 0
 }
 
 test "State: listStateAndClearAll" {

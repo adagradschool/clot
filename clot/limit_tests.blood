@@ -7,12 +7,17 @@ layer Askers: Workflows needs { Web, Timers, Signals, Workers, Journal } {
             "naps" => { let _ = Web.fetch(Request { url: "one" }, .Safe)?; Timers.sleep(hours(1))?; let _ = Web.fetch(Request { url: "two" }, .Safe)?; "ok" }
             "steps" => { let _ = Journal.record("a", "")?; let _ = Journal.record("b", "")?; let _ = Web.fetch(Request { url: "x" }, .Safe)?; "ok" }
             "waits" => Signals.wait("go")?
+            "races" => { call_or_signal()?; Signals.wait("then")? }
             "both" => { let _ = Signals.wait("go")?; let _ = Web.fetch(Request { url: "x" }, .Safe)?; "ok" }
             "parent" => { let kid = Workers.start_in("a", hours(0), "kid", "", if input == "deep" { "parent" } else { "asks" }, "")?; Workers.answer(kid)? }
             "fan" => { for i in 0..4u64 { let _ = Workers.start_in("scope/key", hours(0), "$i", "", "asks", "")? }; "ok" }
             _ => { let _ = Web.fetch(Request { url: "x" }, .Safe)?; "ok" }
         }
     }
+}
+
+fn call_or_signal() needs { Web, Signals, Journal } fails { Stop, Failure } {
+    let _ = race<str>(2) { i => try { if i == 0 { let _ = Web.fetch(Request { url: "x" }, .Safe)?; "x" } else { Signals.wait("go")? } } }?
 }
 
 fn answer_all(calls: Vec<Call>) needs { Store } { for c in calls { Store.call_done(c, got("y")) } }
@@ -393,6 +398,18 @@ test "one that's paused while its call is under way makes room after that" {
     } }
 }
 
+test "one that's paused right after its call makes room too" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("a", .Some(1))?
+        for id in ["1", "2"] { let _ = start_in("a", id, "", "asks", "")? }
+        run_until_idle()?
+        answer_all(Store.take_calls(9)?)
+        assert pause("1")? && info_of("a").running == 0
+        run_until_idle()?
+        assert Store.take_calls(9)?[0].key.starts_with("2#")
+    } }
+}
+
 test "one that a worker may have had before a crash is told, even if it's held now" {
     provide { std.sys.MemFs, TestTime } {
         provide { FileLog("/l", Options {}), Ledger(Options {}) } { let _ = start_in("a", "w", "", "waits", "")? }
@@ -467,4 +484,53 @@ test "new ones only get a version once there's room, and those in line move with
         // Begun once more, it's in the same pool.
         assert Store.restart("p", "p2", 0) is .None && tale("p2").pool == "a"
     }
+}
+
+test "with one at a time, nobody slips in while someone is being called" {
+    let o = Options { round: 1 }
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", o), Ledger(o), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("a", .Some(1))?
+        for id in ["x", "y"] { let _ = start_in("a", id, "", "asks", "")? }
+        run_until_idle()?
+        // `x` is about to end, and right behind it comes `new`, before `y` hears that there's room.
+        answer_all(Store.take_calls(9)?)
+        let _ = start_in("a", "new", "", "asks", "")?
+        run_until_idle()?
+        let calls = Store.take_calls(9)?
+        assert calls.len() == 1 && calls[0].key.starts_with("y#")
+    } }
+}
+
+test "whoever got through one limit keeps its turn for the next one" {
+    let o = Options { round: 1 }
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", o), Ledger(o), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("a", .Some(2))?
+        let _ = limit("a/x", .Some(1))?
+        for (id, pool) in [("p", "a/x"), ("z", "a/y"), ("q", "a/x")] { let _ = start_in(pool, id, "", "asks", "")? }
+        run_until_idle()?
+        let calls = Store.take_calls(9)?
+        assert calls.len() == 2 && tale("q").behind == "a"
+        for c in calls { if c.key.starts_with("z#") { Store.call_done(c, got("y")) } }
+        let _ = start_in("a/x", "r", "", "asks", "")?
+        run_until_idle()?
+        assert tale("q").behind == "a/x" && tale("r").behind == "a/x"
+        for c in calls { if c.key.starts_with("p#") { Store.call_done(c, got("y")) } }
+        run_until_idle()?
+        assert Store.take_calls(9)?[0].key.starts_with("q#")
+    } }
+}
+
+test "a call that lost a race doesn't count" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("a", .Some(1))?
+        let _ = start_in("a", "r", "", "races", "")?
+        run_until_idle()?
+        let calls = Store.take_calls(9)?
+        assert calls.len() == 1 && info_of("a").running == 1
+        let _ = signal("r", "go", "")?
+        run_until_idle()?
+        assert tale("r").doing == .Waiting && info_of("a").running == 0
+        answer_all(calls)
+        assert info_of("a").running == 0
+    } }
 }

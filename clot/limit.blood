@@ -158,7 +158,8 @@ fn call_in(mut s: State) {
             s.all[p.who].queued = false
             if !may_go(s, p.who) { continue }
             s.all[p.who].called = .Some(g)
-            get_ready(mut s, p.who, false)
+            // Ahead of the rest, or one that came later could take its place.
+            get_ready(mut s, p.who, true)
             // If nobody can run it, it's in nobody's way either.
             if has_runner(s, p.who) { room -= 1 }
         }

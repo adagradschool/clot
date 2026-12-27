@@ -820,9 +820,9 @@ function fromFailure(e: Failure, reason: string): string {
 
 function toFailure(text: string): Failure {
   const colon = text.indexOf(":");
-  if (!text.startsWith(HAS_DATA) || colon < 0) return new Failure(text);
   const bytes = utf8.encode(text.slice(colon + 1));
-  const size = Number(text.slice(1, colon));
+  const size = /^\d+$/.test(text.slice(1, colon)) ? Number(text.slice(1, colon)) : Infinity;
+  if (!text.startsWith(HAS_DATA) || size > bytes.length || (bytes[size] & 0xc0) === 0x80) return new Failure(text);
   return new Failure(text8.decode(bytes.subarray(0, size)), text8.decode(bytes.subarray(size)));
 }
 

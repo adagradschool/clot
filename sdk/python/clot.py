@@ -54,10 +54,14 @@ class Failure(Exception):
 
 
 def _failure(text):
-    if not text.startswith("\1") or ":" not in text:
+    size, colon, rest = text[1:].partition(":")
+    rest = rest.encode()
+    if not text.startswith("\1") or not colon or not (size.isascii() and size.isdigit()) or int(size) > len(rest):
         return Failure(text)
-    size, rest = text[1:].split(":", 1)
-    return Failure(rest.encode()[:int(size)].decode(), rest.encode()[int(size):].decode())
+    try:
+        return Failure(rest[:int(size)].decode(), rest[int(size):].decode())
+    except UnicodeDecodeError:
+        return Failure(text)
 
 
 class Cancelled(Failure):
