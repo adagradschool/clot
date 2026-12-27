@@ -196,7 +196,7 @@ Two frames without contents are new:
 
 | Length | From | |
 |---|---|---|
-| 0 | worker | "Still here." Send it every 5 seconds. The engine sends one back. After 20 seconds of silence without work, either side can hang up |
+| 0 | worker | "Still here." Send it every 5 seconds, or every second to a cluster. If a machine of a cluster says nothing for longer, and its `/health` does not answer within a second while the one of another machine names a leader, go there. The engine sends one back. After 20 seconds of silence without work, either side can hang up |
 | `0xFFFFFFFF` | worker | "Goodbye. I won't start on anything I haven't answered." Then wait for the engine to hang up |
 
 - **One connection has one job at a time**, like a process does. To run several at once, open several.

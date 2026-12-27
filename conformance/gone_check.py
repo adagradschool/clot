@@ -1,0 +1,93 @@
+"""The leader goes silent without closing its connections, as if it lost its power. How long do clients and workers stay with it?
+
+    gone_check.py CLOT python|typescript|bun
+"""
+import json, os, signal, subprocess, sys, tempfile, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CLOT, LANGUAGE = os.path.abspath(sys.argv[1]), sys.argv[2]
+ALL, NET = (1, 2, 3), f"127.{os.getpid() % 200 + 20}.{os.getpid() // 200 % 250}"
+at = lambda i: f"{NET}.{i}"
+URLS = [f"http://{at(i)}:7878" for i in ALL]
+clean = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()} | {"CLOT_TOKEN": "secret", "CLOT_SECRET": "sixteen letters or more"}
+opener, wrong = urllib.request.build_opener(urllib.request.ProxyHandler({})), 0
+
+PYTHON = """
+import sys, threading, time
+sys.path.insert(0, sys.argv[1]); import clot
+c = clot.Client(sys.argv[2].split(","), token="secret")
+t = threading.Thread(target=lambda: print("waited", c.result("waits"), flush=True)); t.start()
+end, last, longest, n = time.time() + 9, time.time(), 0, 0
+while time.time() < end:
+    n += 1; c.start(f"c{n}", "collect", ""); longest, last = max(longest, time.time() - last), time.time(); time.sleep(0.01)
+print("longest", longest, flush=True)
+c.signal("waits", "m", "end"); t.join()
+"""
+SCRIPT = """
+const { Client } = await import(process.argv[2] + "/clot.ts");
+const c = new Client(process.argv[3].split(","), { token: "secret" });
+const waits = c.result("waits").then(x => console.log("waited", x));
+let [end, last, longest, n] = [Date.now() + 9000, Date.now(), 0, 0];
+while (Date.now() < end) {
+  await c.start(`c${++n}`, "collect", ""); longest = Math.max(longest, Date.now() - last); last = Date.now(); await new Promise(d => setTimeout(d, 10));
+}
+console.log("longest", longest / 1000);
+await c.signal("waits", "m", "end"); await waits;
+"""
+
+
+def check(what, ok, more=""):
+    global wrong
+    wrong += not ok
+    print("" if ok else "WRONG ", LANGUAGE, ": ", what, " ", more, sep="", flush=True)
+
+
+def ask(i, method, path, wait=1):
+    r = urllib.request.Request(URLS[i - 1] + path, method=method, data=b"" if method == "PUT" else None, headers={"Authorization": "Bearer secret"})
+    try: return json.loads(opener.open(r, timeout=wait).read())
+    except (OSError, ValueError): return {}
+
+
+def leader(but=0, within=15):
+    end = time.time() + within
+    while time.time() < end:
+        for i in ALL:
+            if i != but and ask(i, "GET", "/health").get("role") == "leader": return i
+        time.sleep(0.02)
+    sys.exit("nobody leads")
+
+
+with tempfile.TemporaryDirectory() as d:
+    procs = []
+    try:
+        for i in ALL:
+            os.mkdir(f"{d}/{i}")
+            procs.append(subprocess.Popen([CLOT, "--log", f"{d}/{i}/log", "--listen", f"{at(i)}:7878", "--member", str(i), "--members", ",".join(f"{at(j)}:7900={URLS[j - 1]}" for j in ALL), "--first-time"], env=clean, stdout=open(f"{d}/{i}/out", "w"), stderr=subprocess.STDOUT))
+        old = leader()
+        run = [sys.executable, f"{HERE}/api.py"] if LANGUAGE == "python" else [{"typescript": "node"}.get(LANGUAGE, LANGUAGE), f"{HERE}/api.ts"]
+        # It has nothing to do when it happens, so only the silence can tell it.
+        worker = subprocess.Popen([*run, "far", ",".join(URLS), "1"], env=clean | {"EFFECTS": f"{d}/effects"}, stdout=open(f"{d}/worker", "w"), stderr=subprocess.STDOUT)
+        procs.append(worker)
+        check("a worker works", ask(old, "PUT", "/workflows/first?kind=nap&wait=9", 10).get("status") == "done", open(f"{d}/worker").read()[-300:])
+        ask(old, "PUT", "/workflows/waits?kind=collect")
+        if LANGUAGE == "python": args = [sys.executable, "-c", PYTHON, f"{HERE}/../sdk/python", ",".join(URLS)]
+        else:
+            open(f"{d}/client.mjs", "w").write(SCRIPT); args = [run[0], f"{d}/client.mjs", f"{HERE}/../sdk/typescript", ",".join(URLS)]
+        client = subprocess.Popen(args, env=clean, stdout=open(f"{d}/client", "w"), stderr=subprocess.STDOUT)
+        # Something that takes long isn't gone.
+        time.sleep(3.5)
+        said = open(f"{d}/worker").read()
+        check("nobody leaves a leader that's there", "again" not in said, said[-200:])
+        procs[old - 1].send_signal(signal.SIGSTOP)
+        t = time.time(); new = leader(old)
+        check("another one leads", True, f"after {time.time() - t:.2f} s")
+        ask(new, "PUT", "/workflows/second?kind=nap")
+        while ask(new, "GET", "/workflows/second").get("status") != "done" and time.time() < t + 30: time.sleep(0.02)
+        check("the worker is back within 5 s", time.time() - t < 5, f"after {time.time() - t:.2f} s")
+        client.wait(40)
+        said = open(f"{d}/client").read()
+        longest = [float(l.split()[1]) for l in said.splitlines() if l.startswith("longest")]
+        check("the client is back within 5 s", longest and longest[0] < 5, said.strip().replace("\n", ", ")[-300:])
+    finally:
+        for p in procs: p.kill()
+sys.exit(wrong > 0)

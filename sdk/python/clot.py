@@ -23,6 +23,7 @@ import os as _os
 import random as _random
 import signal as _signal
 import secrets as _secrets
+import selectors as _selectors
 import socket as _socket
 import ssl as _ssl
 import struct as _struct
@@ -863,7 +864,9 @@ _HERE, _GOODBYE = b"\0\0\0\0", b"\xff\xff\xff\xff"
 class _Where:
     """Where the engine is. Any machine of a cluster says which one leads."""
 
-    def __init__(self, urls):
+    def __init__(self, urls, token=None):
+        self._headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self._looks, self._looking = {}, _threading.Lock()
         self.all = [u.rstrip("/") for u in ([urls] if isinstance(urls, str) else urls)]
         for u in self.all:
             at = _urls.urlsplit(u)
@@ -872,6 +875,34 @@ class _Where:
         if not self.all:
             raise ValueError("there's no address")
         self.at = self.all[0]
+
+    def gone(self, at):
+        """Whether the machine at `at` is gone while another one works. One that lost its power never closes a connection, so
+        whoever hears nothing asks this. A slow one still says that it's there."""
+        if len(self.all) < 2:
+            return False
+        # The others wait for whoever asks first.
+        with self._looking:
+            when, gone = self._looks.get(at, (0, False))
+            if not when or _time.monotonic() - when > 1:
+                gone = self._ask(at) is None and any((self._ask(u) or {}).get("leader") for u in self.all if u != at)
+                self._looks[at] = _time.monotonic(), gone
+            return gone
+
+    def _ask(self, url):
+        at, c = _urls.urlsplit(url), None
+        try:
+            c = (_http.HTTPSConnection if at.scheme == "https" else _http.HTTPConnection)(at.hostname, at.port, timeout=1)
+            c.request("GET", at.path + "/health", headers=self._headers)
+            said = c.getresponse().read()
+            return _json.loads(said)
+        except ValueError:
+            return {}
+        except (OSError, _http.HTTPException):
+            return None
+        finally:
+            if c:
+                c.close()
 
     def next(self):
         self.at = self.all[(self.all.index(self.at) + 1) % len(self.all) if self.at in self.all else 0]
@@ -905,7 +936,7 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
     hello = _hello(version)
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, no = _threading.Event(), []
-    lines = [_Line(_Where(url), token, workflows, leaving, hello, ahead) for _ in range(at_once)]
+    lines = [_Line(_Where(url, token), token, workflows, leaving, hello, ahead) for _ in range(at_once)]
 
     def stay(line):
         try:
@@ -951,7 +982,8 @@ class _Line:
         pause = 0.1
         while not self.leaving.is_set():
             began = _time.monotonic()
-            self.at = _urls.urlsplit(self.where.at)
+            self.url = self.where.at
+            self.at = _urls.urlsplit(self.url)
             try:
                 self.visit()
             except _Moved as e:
@@ -970,7 +1002,7 @@ class _Line:
 
     def visit(self):
         secure = self.at.scheme == "https"
-        s = _socket.create_connection((self.at.hostname, self.at.port or (443 if secure else 80)), timeout=10)
+        s = _socket.create_connection((self.at.hostname, self.at.port or (443 if secure else 80)), timeout=2 if len(self.where.all) > 1 else 10)
         try:
             s.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
             if secure:
@@ -1006,6 +1038,8 @@ class _Line:
     def work(self, s, have):
         desks, heard = {}, _time.monotonic()
         spoke = heard
+        # In a cluster another machine takes over in less than a second, so then it looks more often.
+        often = 1 if len(self.where.all) > 1 else 5
         s.settimeout(self.nap)
         while True:
             at = 0
@@ -1035,9 +1069,11 @@ class _Line:
             except TimeoutError:
                 if _time.monotonic() - heard > 20:
                     raise ConnectionError("it's gone silent") from None
+                if _time.monotonic() - heard > 1.2 * often and self.where.gone(self.url):
+                    raise ConnectionError("it's gone") from None
                 data = None
             # While there's work, nobody expects this.
-            if _time.monotonic() - spoke > 5:
+            if _time.monotonic() - spoke > often:
                 spoke = _time.monotonic()
                 s.sendall(_HERE)
             if data is None:
@@ -1083,7 +1119,7 @@ class Client:
     For a cluster, give a list with the addresses of all its machines. If the server can't be reached, it keeps trying for `patience` seconds."""
 
     def __init__(self, url="http://127.0.0.1:7878", token=None, patience=30):
-        self._where, self._patience, self._mine = _Where(url), patience, _threading.local()
+        self._where, self._patience, self._mine = _Where(url, token), patience, _threading.local()
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     def start(self, id, kind, input="", *, key="", after=0, keep=None, pool=""):
@@ -1232,13 +1268,21 @@ class Client:
             if c and self._mine.at != here:
                 c.close()
                 c = None
-            sent = False
+            sent, patience, cluster = False, 15 + float(query.get("wait", 0)), len(where.all) > 1
             try:
                 if c is None:
-                    c = (_http.HTTPSConnection if at.scheme == "https" else _http.HTTPConnection)(at.hostname, at.port, timeout=15 + float(query.get("wait", 0)))
+                    c = (_http.HTTPSConnection if at.scheme == "https" else _http.HTTPConnection)(at.hostname, at.port, timeout=2 if cluster else patience)
                     c.connect()
+                c.sock.settimeout(patience)
                 sent = True
                 c.request(method, at.path + target, body.encode(), self._headers)
+                if cluster:
+                    with _selectors.DefaultSelector() as s:
+                        s.register(c.sock, _selectors.EVENT_READ)
+                        late = _time.monotonic() + patience
+                        while not s.select(1) and _time.monotonic() < late:
+                            if where.gone(here):
+                                raise ConnectionError(f"{here} is gone")
                 r = c.getresponse()
                 status, text = r.status, r.read().decode()
                 if status not in (307, 503) or _time.monotonic() >= end:
@@ -1398,7 +1442,7 @@ def lend(workflows, url=None, token=None, version=None, at_once=8, idle=0.3, mos
     leaving, tally, hello, why = _threading.Event(), _Tally(), _hello(version), []
 
     def stay():
-        line = _Line(_Where(url), token, workflows, leaving, hello, 4)
+        line = _Line(_Where(url, token), token, workflows, leaving, hello, 4)
         line.tally, line.nap = tally, 0.02
         for _ in range(2 * len(line.where.all) + 1):
             if leaving.is_set():

@@ -1111,11 +1111,32 @@ const GOODBYE = Buffer.alloc(4, 255);
 class Where {
   all: string[];
   at: string;
-  constructor(urls: string | string[]) {
+  #headers: Record<string, string>;
+  #looks = new Map<string, { when: number; gone: Promise<boolean> }>();
+  constructor(urls: string | string[], token?: string) {
+    this.#headers = token ? { Authorization: `Bearer ${token}` } : {};
     this.all = [urls].flat().map(u => new URL(u).href.replace(/\/+$/, ""));
     for (const u of this.all) if (!/^https?:/.test(u)) throw new TypeError(`${u} isn't the address of an engine`);
     if (!this.all.length) throw new TypeError("there's no address");
     this.at = this.all[0];
+  }
+  /** Whether the machine at `at` is gone while another one works. One that lost its power never closes a connection, so
+   * whoever hears nothing asks this. A slow one still says that it's there. */
+  gone(at: string): Promise<boolean> {
+    if (this.all.length < 2) return Promise.resolve(false);
+    let look = this.#looks.get(at);
+    if (!look || performance.now() - look.when > 1000) this.#looks.set(at, (look = { when: performance.now(), gone: this.#look(at) }));
+    return look.gone;
+  }
+  async #look(at: string): Promise<boolean> {
+    const ask = async (url: string) => {
+      try {
+        const r = await fetch(`${url}/health`, { headers: this.#headers, keepalive: false, redirect: "manual", signal: AbortSignal.timeout(1000) });
+        return { leader: undefined, ...(await r.json().catch(() => ({}))) };
+      } catch {}
+    };
+    if (await ask(at)) return false;
+    return (await Promise.all(this.all.filter(u => u !== at).map(ask))).some(said => said?.leader);
   }
   next() {
     this.at = this.all[(this.all.indexOf(this.at) + 1) % this.all.length];
@@ -1156,7 +1177,7 @@ export async function connect(workflows: Record<string, Workflow>, url: string |
   process.once("SIGTERM", leave).once("SIGINT", leave);
   const token = options.token ?? process.env.CLOT_TOKEN ?? "";
   try {
-    await Promise.all(Array.from({ length: options.atOnce ?? 1 }, () => stay(new Where(url), token, workflows, life)));
+    await Promise.all(Array.from({ length: options.atOnce ?? 1 }, () => stay(new Where(url, token), token, workflows, life)));
   } catch (e) {
     leave();
     throw e;
@@ -1176,7 +1197,7 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
     const began = Date.now();
     const at = new URL(where.at);
     try {
-      const to = await visit(at, token, workflows, life);
+      const to = await visit(where, token, workflows, life);
       // Unless it's sent back and forth, it can go there at once.
       if (to && where.follow(to, "/worker") && pause < 400) {
         pause *= 2;
@@ -1199,7 +1220,9 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
 }
 
 /** One connection, from beginning to end. Gives where to go instead, if it's told to. */
-function visit(at: URL, token: string, workflows: Record<string, Workflow>, life: Life): Promise<string | undefined> {
+function visit(where: Where, token: string, workflows: Record<string, Workflow>, life: Life): Promise<string | undefined> {
+  const from = where.at;
+  const at = new URL(from);
   return new Promise((done, broken) => {
     const secure = at.protocol === "https:";
     const host = at.hostname.replace(/^\[|\]$/g, "");
@@ -1227,10 +1250,14 @@ function visit(at: URL, token: string, workflows: Record<string, Workflow>, life
       setTimeout(end, 2000);
     };
     life.wake.add(leave);
-    const beat = setInterval(() => {
-      if (Date.now() - heard > 20000 && !busy) end(new Error("it's gone silent"));
-      else if (open && !left) socket.write(HERE);
-    }, 5000);
+    // In a cluster another machine takes over in less than a second, so then it looks more often.
+    const often = where.all.length > 1 ? 1000 : 5000;
+    const beat = setInterval(async () => {
+      const silent = Date.now() - heard;
+      if (silent > 20000 && !busy) return end(new Error("it's gone silent"));
+      if (open && !left) socket.write(HERE);
+      if (silent > 1.2 * often && !busy && (await where.gone(from)) && Date.now() - heard > silent && !busy) end(new Error("it's gone"));
+    }, often);
     const work = async () => {
       if (busy) return;
       busy = true;
@@ -1405,7 +1432,7 @@ export class Client {
   #patience: number;
 
   constructor(url: string | string[] = "http://127.0.0.1:7878", { token, patience = 30_000 }: ClientOptions = {}) {
-    this.#where = new Where(url);
+    this.#where = new Where(url, token);
     this.#headers = { "content-type": "text/plain; charset=utf-8", ...(token ? { authorization: `Bearer ${token}` } : {}) };
     this.#patience = patience;
   }
@@ -1574,9 +1601,17 @@ export class Client {
       // Another call may move it meanwhile.
       const at = where.at;
       try {
-        const patience = 15_000 + 1000 * Number(query.wait ?? 0);
-        const r = await fetch(at + target, { method, body, headers: this.#headers, keepalive: false, redirect: "manual", signal: AbortSignal.timeout(patience) });
-        [status, text] = [r.status, await r.text()];
+        const stop = new AbortController();
+        const patience = setTimeout(() => stop.abort(new Error(`${at} doesn't answer`)), 15_000 + 1000 * Number(query.wait ?? 0));
+        const look = where.all.length > 1 ? setInterval(async () => (await where.gone(at)) && stop.abort(new Error(`${at} is gone`)), 1000) : undefined;
+        let r: Awaited<ReturnType<typeof fetch>>;
+        try {
+          r = await fetch(at + target, { method, body, headers: this.#headers, keepalive: false, redirect: "manual", signal: stop.signal });
+          [status, text] = [r.status, await r.text()];
+        } finally {
+          clearTimeout(patience);
+          clearInterval(look);
+        }
         if (status === 307 && performance.now() < end) {
           if (where.at === at && !where.follow(r.headers.get("location"), target)) throw new Refused(status, "it points to nowhere");
           if (sentOn++ % 3 === 2) await new Promise(done => setTimeout(done, pause));
@@ -1687,7 +1722,7 @@ export async function open(path: string, workflows: Record<string, Workflow>, op
     if (life.leaving) child.stdin!.end();
   };
   const url = `http://${at}`;
-  const lines = Array.from({ length: options.atOnce ?? 16 }, () => stay(new Where(url), token, workflows, life));
+  const lines = Array.from({ length: options.atOnce ?? 16 }, () => stay(new Where(url, token), token, workflows, life));
   for (const l of lines) l.catch(e => console.error(e));
   let closing: Promise<void> | undefined;
   return new Clot(url, token, () => (closing ??= (async () => {
@@ -1735,10 +1770,10 @@ export async function lend(workflows: Record<string, Workflow>, options: LendOpt
   }, 20);
   let why: unknown;
   const line = async () => {
-    const where = new Where(url);
+    const where = new Where(url, token);
     for (let tries = 0; tries < 2 * where.all.length + 1 && !life.leaving; tries++) {
       try {
-        const to = await visit(new URL(where.at), token, workflows, life);
+        const to = await visit(where, token, workflows, life);
         if (!to) return;
         if (!where.follow(to, "/worker")) where.next();
       } catch (e) {
@@ -1778,7 +1813,7 @@ async function answerCall(method: string, auth: string | null | undefined, workf
  *     export const POST = onRequest({ order });
  *
  * Give its URL to the engine with `--function`. */
-export function onRequest(workflows: Record<string, Workflow>, options: LendOptions = {}): (request: Request) => Promise<Response> {
+export function onRequest(workflows: Record<string, Workflow>, options: LendOptions = {}): (request: Request) => Promise<globalThis.Response> {
   return async request => {
     const [status, text] = await answerCall(request.method, request.headers.get("authorization"), workflows, options);
     return new Response(text, { status });
