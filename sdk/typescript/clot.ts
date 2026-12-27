@@ -1121,7 +1121,8 @@ class Where {
     this.at = this.all[0];
   }
   /** Whether the machine at `at` is gone while another one works. One that lost its power never closes a connection, so
-   * whoever hears nothing asks this. A slow one still says that it's there. */
+   * whoever hears nothing asks this. A slow one still says that it's there,
+   * and it gets enough time for that from the other side of the world. */
   gone(at: string): Promise<boolean> {
     if (this.all.length < 2) return Promise.resolve(false);
     let look = this.#looks.get(at);
@@ -1131,7 +1132,7 @@ class Where {
   async #look(at: string): Promise<boolean> {
     const ask = async (url: string) => {
       try {
-        const r = await fetch(`${url}/health`, { headers: this.#headers, keepalive: false, redirect: "manual", signal: AbortSignal.timeout(1000) });
+        const r = await fetch(`${url}/health`, { headers: this.#headers, keepalive: false, redirect: "manual", signal: AbortSignal.timeout(2000) });
         return { leader: undefined, ...(await r.json().catch(() => ({}))) };
       } catch {}
     };

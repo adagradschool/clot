@@ -878,7 +878,8 @@ class _Where:
 
     def gone(self, at):
         """Whether the machine at `at` is gone while another one works. One that lost its power never closes a connection, so
-        whoever hears nothing asks this. A slow one still says that it's there."""
+        whoever hears nothing asks this. A slow one still says that it's there,
+        and it gets enough time for that from the other side of the world."""
         if len(self.all) < 2:
             return False
         # The others wait for whoever asks first.
@@ -892,7 +893,7 @@ class _Where:
     def _ask(self, url):
         at, c = _urls.urlsplit(url), None
         try:
-            c = (_http.HTTPSConnection if at.scheme == "https" else _http.HTTPConnection)(at.hostname, at.port, timeout=1)
+            c = (_http.HTTPSConnection if at.scheme == "https" else _http.HTTPConnection)(at.hostname, at.port, timeout=2)
             c.request("GET", at.path + "/health", headers=self._headers)
             said = c.getresponse().read()
             return _json.loads(said)
@@ -1265,7 +1266,8 @@ class Client:
             at = _urls.urlsplit(here)
             # A signal can't be repeated, so it doesn't risk a connection that the server may have closed.
             c = None if method == "POST" else getattr(self._mine, "connection", None)
-            if c and self._mine.at != here:
+            # `http.client` leaves one without a socket if the other side closed it after its last answer.
+            if c and (self._mine.at != here or c.sock is None):
                 c.close()
                 c = None
             sent, patience, cluster = False, 15 + float(query.get("wait", 0)), len(where.all) > 1

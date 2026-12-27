@@ -2,7 +2,7 @@
 
     gone_check.py CLOT python|typescript|bun
 """
-import json, os, signal, subprocess, sys, tempfile, time, urllib.request
+import http.server, json, os, signal, subprocess, sys, tempfile, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLOT, LANGUAGE = os.path.abspath(sys.argv[1]), sys.argv[2]
@@ -57,6 +57,24 @@ def leader(but=0, within=15):
     sys.exit("nobody leads")
 
 
+class Closes(http.server.BaseHTTPRequestHandler):
+    """A proxy that closes the connection after each answer."""
+    protocol_version = "HTTP/1.1"
+    def do_PUT(self):
+        self.rfile.read(int(self.headers.get("content-length") or 0))
+        self.send_response(201); self.send_header("Content-Length", "2"); self.send_header("Connection", "close"); self.end_headers()
+        self.wfile.write(b"{}")
+    def log_message(self, *_): pass
+
+
+proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Closes)
+threading.Thread(target=proxy.serve_forever, daemon=True).start()
+to = f"http://127.0.0.1:{proxy.server_port}"
+TWICE = {"python": [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import clot; c = clot.Client(sys.argv[2]); [c.start(f'x{i}', 'k') for i in range(3)]; print('fine')", f"{HERE}/../sdk/python", to]}.get(
+    LANGUAGE, [{"typescript": "node"}.get(LANGUAGE, LANGUAGE), "-e", f"import('{HERE}/../sdk/typescript/clot.ts').then(async m => {{ const c = new m.Client('{to}'); for (const i of [1, 2, 3]) await c.start(`x${{i}}`, 'k'); console.log('fine'); }})"])
+p = subprocess.run(TWICE, env=clean, capture_output=True, text=True, timeout=30)
+check("a proxy may close each connection", p.stdout.strip() == "fine", p.stderr[-200:])
+
 with tempfile.TemporaryDirectory() as d:
     procs = []
     try:
@@ -83,7 +101,7 @@ with tempfile.TemporaryDirectory() as d:
         check("another one leads", True, f"after {time.time() - t:.2f} s")
         ask(new, "PUT", "/workflows/second?kind=nap")
         while ask(new, "GET", "/workflows/second").get("status") != "done" and time.time() < t + 30: time.sleep(0.02)
-        check("the worker is back within 5 s", time.time() - t < 5, f"after {time.time() - t:.2f} s")
+        check("the worker is back within 7 s", time.time() - t < 7, f"after {time.time() - t:.2f} s")
         client.wait(40)
         said = open(f"{d}/client").read()
         longest = [float(l.split()[1]) for l in said.splitlines() if l.startswith("longest")]
