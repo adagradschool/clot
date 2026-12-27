@@ -20,15 +20,15 @@ def quick(attempts):
     return clot.Backoff(first=0.001, factor=3, longest=0.02, attempts=int(attempts))
 
 
-def refuse(kind, reason):
-    raise kind(reason)
+def refuse(kind, *why):
+    raise kind(*why)
 
 
 def caught(do):
     try:
         return do()
     except clot.Failure as e:
-        return f"failed {e.reason}"
+        return f"failed {e.reason}" + (f" ({e.data})" if e.data else "")
 
 
 def steps(ctx, program, by):
@@ -90,6 +90,16 @@ def step(ctx, op):
         case "get":
             got = ctx.get(w[1])
             return "none" if got is None else got
+        case "remove":
+            ctx.remove(w[1])
+            return "removed"
+        case "clear":
+            ctx.clear()
+            return "cleared"
+        case "values":
+            return "&".join(f"{name}={value}" for name, value in ctx.values().items())
+        case "sorry":
+            return caught(lambda: ctx.run(op, lambda key: refuse(clot.Failure, "é:x", w[1]), retry="safe"))
         case "child":
             return ctx.start(w[1], "program", " ".join(w[3:]).replace("_", " ").replace("~", ";"), key=w[2])
         case "later":
@@ -119,6 +129,8 @@ def step(ctx, op):
                 return "|".join(ctx.all_good([may_fail(b) for b in " ".join(w[1:]).split("|")]))
             except (clot.Failure, clot.Interrupted):
                 return "bad"
+        case "failwith":
+            raise clot.Failure(" ".join(w[2:]), w[1])
         case "fail":
             raise clot.Failure(" ".join(w[1:]))
     return "what?"

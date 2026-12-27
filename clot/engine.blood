@@ -67,7 +67,8 @@ pub layer DurableWorkers: Workers needs { Journal, Now } {
     fn answer(id: str) -> str fails { Stop, Failure } {
         match Journal.result(id)? {
             .Done { result } => result
-            .Failed { reason } | .Stuck { reason } => fail Failure { reason }
+            .Failed { reason, data } => fail Failure { reason, data }
+            .Stuck { reason } => fail Failure { reason }
             .Running => ""
         }
     }
@@ -85,10 +86,18 @@ fn later(now: i64, wait: std.time.Duration) -> i64 { if wait.ns <= 0 { 0 } else 
 pub service Values {
     fn get(name: str) -> Option<str> fails { Stop, Failure }
     fn set(name: str, value: str) fails { Stop, Failure }
+    /// All of them, in the order they were first set.
+    fn list() -> Vec<(str, str)> fails { Stop, Failure }
+    fn remove(name: str) fails { Stop, Failure }
+    /// Removes all of them.
+    fn clear() fails { Stop, Failure }
 }
 pub layer DurableValues: Values needs { Journal } {
     fn get(name: str) -> Option<str> fails { Stop, Failure } { Journal.get(name)? }
     fn set(name: str, value: str) fails { Stop, Failure } { Journal.put(name, value)? }
+    fn list() -> Vec<(str, str)> fails { Stop, Failure } { Journal.values()? }
+    fn remove(name: str) fails { Stop, Failure } { Journal.drop(.Some(name.clone()))? }
+    fn clear() fails { Stop, Failure } { Journal.drop(.None)? }
 }
 
 /// Runs `branch` for every number below `count`, side by side, and waits for all of them. While
@@ -163,7 +172,7 @@ fn contest<T>(count: u64, what: str, only_good: bool, branch: |u64| -> Option<T>
 pub enum Status {
     Running
     Done { result: str }
-    Failed { reason: str }
+    Failed { reason: str, data: str = "" }
     /// Its code no longer matches its history. Fix the code, then `retry`.
     Stuck { reason: str }
 }
@@ -180,6 +189,8 @@ pub service Store {
     fn kill_one(id: str) -> bool
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool
     fn retry(id: str) -> bool
+    /// `false` if there's no unfinished workflow with this id.
+    fn pause(id: str, on: bool) -> bool
     /// Only believe `.None` after `confirm`: the disk may have failed.
     fn status(id: str) -> Option<Status>
     /// Whether the workflow called `id` was started with exactly this.
@@ -228,6 +239,10 @@ pub service Store {
     /// Those that finished or got stuck since the last call. Only tell anyone after `save`.
     fn take_finished() -> Vec<(str, Status)>
     fn value(key: str, name: str) -> Option<str>
+    fn all_values(key: str) -> Vec<(str, str)>
+    /// Changes a value of a key, or without a `value`, removes it, or without a `name` either, all of them. If a
+    /// workflow has the key, that waits until it's done, and this gives its id.
+    fn edit(key: str, name: Option<str>, value: Option<str>) -> Option<str>
     /// These only read. See `look.blood`.
     fn list(f: Filter, from: u64, most: u64) -> Page fails { LogError }
     fn inspect(id: str) -> Option<Story>
@@ -300,6 +315,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
     fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => put_value(mut l, name, value)? } }
+    fn drop(name: Option<str>) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => drop_value(mut l, name)? } }
+    fn values() -> Vec<(str, str)> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get_values(mut l)? } }
     fn split(count: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => split(mut l, count)? } }
     fn enter_branch(i: u64) { std.sync.Shared.with_mutex(log) { mut l => enter_branch(mut l, i) } }
     fn leave_branch() -> bool { std.sync.Shared.with_mutex(log) { mut l => leave_branch(mut l) } }
@@ -316,6 +333,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; kill_by_id(mut l, id) } } }
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
+    fn pause(id: str, on: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => pause_by_id(mut l, id, on) } }
     fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(mut l, id) } } }
     fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; is_same(mut l, id, key, kind, input) } } }
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut l => { let n = 0u64; for p in l.state.parks { n += p.left }; (l.state.by_id.len(), n) } } }
@@ -376,6 +394,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut l => metrics_of(l) } }
     fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_of(mut l, id) } } }
     fn restart(id: str, new: str, steps: u64) -> Option<str> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; restart(mut l, id, new, steps) } } }
+    fn all_values(key: str) -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); if l.state.by_key.get_cloned(key) is .Some(k) { l.state.keys[k].values.clone() } else { Vec.new() } } } }
+    fn edit(key: str, name: Option<str>, value: Option<str>) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => edit_value(mut l, key, name, value) } }
     fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); lasting(l.state, key, name) } } }
 }
 
@@ -613,6 +633,22 @@ fn unstick(mut l: Log, id: str) -> bool needs { Paper } {
     true
 }
 
+fn pause_by_id(mut l: Log, id: str, on: bool) -> bool needs { Paper } {
+    let .Some(who) = fetch(mut l, id) else { return false }
+    if l.state.all[who].paused == on { return true }
+    commit(mut l, .Pause { who, on })
+    settle_pool(mut l, who)
+    true
+}
+
+fn edit_value(mut l: Log, key: str, name: Option<str>, value: Option<str>) -> Option<str> needs { Paper } {
+    fetch_key(mut l, key)
+    // The one that has the key relies on nobody else changing its values.
+    let has: Option<u64> = if l.state.by_key.get_cloned(key) is .Some(k) { next_in_line(l.state, k) } else { .None }
+    commit(mut l, .Edit { key: key.clone(), name: name.clone(), value: value.clone(), later: has is .Some(_) })
+    if has is .Some(who) { .Some(l.state.all[who].id.clone()) } else { .None }
+}
+
 fn status_of(mut l: Log, id: str) -> Option<Status> needs { Paper } {
     if l.state.by_id.get_cloned(id) is .Some(who) { return .Some(l.state.all[who].status.clone()) }
     if find_parked(mut l, "w$id") is .Some(f) { return .Some(f.status.clone()) }
@@ -842,6 +878,19 @@ pub fn retry(id: str) -> bool needs { Store } fails { LogError } {
     was_stuck
 }
 
+/// Has a workflow do nothing until `resume`. Whatever it's in the middle of gets finished first. Signals and results still
+/// reach it, but it only looks at them later. If it has a key, those behind it wait too. `false` if
+/// there's no unfinished workflow with this id.
+pub fn pause(id: str) -> bool needs { Store } fails { LogError } { let there = Store.pause(id, true); Store.save()?; there }
+pub fn resume(id: str) -> bool needs { Store } fails { LogError } { let there = Store.pause(id, false); Store.save()?; there }
+
+/// The values of a key, from outside. If a workflow has the key, changes wait until it has ended, because it relies on
+/// nobody else changing them. Then these give its id.
+pub fn values(key: str) -> Vec<(str, str)> needs { Store } { Store.all_values(key) }
+pub fn set_value(key: str, name: str, value: str) -> Option<str> needs { Store } fails { LogError } { let who = Store.edit(key, .Some(name.clone()), .Some(value.clone())); Store.save()?; who }
+pub fn remove_value(key: str, name: str) -> Option<str> needs { Store } fails { LogError } { let who = Store.edit(key, .Some(name.clone()), .None); Store.save()?; who }
+pub fn clear_values(key: str) -> Option<str> needs { Store } fails { LogError } { let who = Store.edit(key, .None, .None); Store.save()?; who }
+
 /// When the next workflow is due, or `.None` if only a signal can wake one.
 /// Whether calling `save` soon is useful, even if nothing else happens.
 pub fn is_tidying() -> bool needs { Store } { Store.is_tidying() }
@@ -864,7 +913,7 @@ fn run_one(kind: str, input: str) -> Status needs { Workflows } {
         Status.Done { result: Workflows.run(kind, input)? }
     } catch {
         Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
-        Failure { reason } => Status.Failed { reason }
+        Failure { reason, data } => Status.Failed { reason, data }
         Stop.Suspended { .. } | Stop.Saving | Stop.Diverged { .. } => Status.Running
     }
 }

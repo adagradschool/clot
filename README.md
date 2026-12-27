@@ -68,6 +68,7 @@ let table = clot.run("book", .Safe, Backoff { first: std.time.seconds(1), attemp
 - **`.Never` effects can be tried again too**, because `.Again` says it didn't happen. If a crash leaves that unclear, it's still `Interrupted`.
 - **Calls** take a `backoff` in the `Request`. They're tried again if they weren't sent, and with `.Safe` also if that's unsure or the server is busy or broken (408, 425, 429, 5xx). The last answer is what the workflow gets. If that's a 503, an earlier attempt may still have got through, unless the server looks at the `Idempotency-Key`.
 - **A child's failure passes on** with `Workers.answer(id)?`. `Workers.result(id)?` lets you look at it instead.
+- **A failure can carry data** for the code that handles it: `fail Failure { reason, data }`, or `throw new Failure("declined", { code: 7 })`. It's text, or in the SDKs anything that JSON can say. A child's data gets to its parent, and a client finds it in the failure that `result` throws.
 - **`reject(id, name, reason)`** makes a workflow's wait for a signal fail.
 
 `run_until_idle` doesn't wait for sleeps or the next attempt. `rest` does:
@@ -93,6 +94,36 @@ things after a failure works here too.
 - **Every branch that waits is told**, because each may have something to undo. In a `race`, the first one that's told ends it. The
   branches after that aren't told, and nor are the children they wait for.
 - **`kill(id)`** ends a workflow at once, with the children it waits for. Nothing gets undone. It's also the way to get rid of one that's stuck.
+
+## Pausing
+
+```ts
+await client.pause("order-1");      // it does nothing until
+await client.resume("order-1");
+```
+
+- **Whatever it's in the middle of gets finished first:** what a worker is doing, a call that's on its way, and a step it was about to do that mustn't be repeated.
+- **It misses nothing.** Signals, results and timers wait until it goes on. It can still be cancelled, which it hears of when it goes on, or killed.
+- **It keeps its `key`**, so those behind it wait too. It doesn't count for a [limit](#limiting-how-many-run-at-once).
+- It stays paused after a restart. `list({ status: "paused" })` has all of them. In Blood, it's `clot.pause(id)?` and `clot.resume(id)?`.
+
+## Values of a key
+
+Workflows with the same `key` run one at a time, and share values:
+
+```ts
+await ctx.set("count", n);  await ctx.get("count");  await ctx.values();  await ctx.remove("count");  await ctx.clear();
+```
+
+From outside, for looking and for repairs:
+
+```ts
+await client.values("customer-7");                      // { count: "3" }
+await client.setValue("customer-7", "count", 4);        // or removeValue(key, name), or removeValue(key) for all
+```
+
+**A workflow can rely on nobody changing the values while it has the key.** So if one has it, the change waits until that one has ended, and the call gives its id. Then it's
+made before the next one begins. It's on disk by then, so it isn't lost.
 
 ## Racing
 
@@ -299,12 +330,13 @@ It can be killed at any time. Start it again with the same log, and everything c
 | Request | |
 |---|---|
 | `PUT /workflows/ID?kind=KIND&key=KEY&after=SECONDS&keep=SECONDS&pool=POOL` | Start a workflow. The body is its input, as it is. Only `kind` is required |
-| `GET /workflows/ID` | `{"id":…,"status":…}`: `running`, `done` with a `result`, or `failed` or `stuck` with a `reason` |
+| `GET /workflows/ID` | `{"id":…,"status":…}`: `running`, `done` with a `result`, or `failed` or `stuck` with a `reason`, and `data` if the failure came with any |
 | `POST /workflows/ID/signals/NAME` | Send it a signal. The body is what's in it |
 | `POST /workflows/ID/rejections/NAME` | Tell it that a signal won't come. The body says why |
 | `POST /workflows/ID/cancel` | Ask it to stop. It can undo what it did |
 | `POST /workflows/ID/kill` | End it at once |
 | `POST /workflows/ID/retry` | Run a stuck one again |
+| `POST /workflows/ID/pause`, `…/resume` | Have it do nothing [for a while](#pausing) |
 | `POST /workflows/ID/move?to=VERSION` | Run it on another [version](#changing-the-code) of the code |
 | `GET /workflows/ID/history` | What it did, step by step, and what it waits for. See [Looking into it](#looking-into-it) |
 | `POST /workflows/ID/restart?as=NEWID&steps=N` | Start one that has ended once more, as `NEWID`. It doesn't do the first `N` steps again |
@@ -315,7 +347,10 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `POST /versions/VERSION/move?to=OTHER` | Workers with `OTHER` run what began on `VERSION` |
 | `PUT /limits?pool=POOL&most=N` | At most `N` of this [pool](#limiting-how-many-run-at-once) run at once. `DELETE /limits?pool=POOL` takes that away |
 | `GET /limits` | All limits, how many run, and how many wait |
-| `GET /keys/KEY/NAME` | A value that the workflows of a key keep |
+| `GET /keys/KEY` | `{"values":{…}}`: what the workflows of a [key](#values-of-a-key) keep |
+| `GET /keys/KEY/NAME` | One of them, as it is |
+| `PUT /keys/KEY/NAME` | Set it to the body. If a workflow has the key, the answer is 202, with its id as `after`: the change waits for it |
+| `DELETE /keys/KEY/NAME`, `DELETE /keys/KEY` | Remove one, or all. The same goes for that |
 
 The first two take `wait=SECONDS`, up to 60, to answer as soon as it ended. Both SDKs have a client:
 
@@ -330,6 +365,7 @@ console.log(await clot.result("order-1"));
 - **Starting is safe to repeat**, for as long as the workflow is [remembered](#how-long-workflows-are-remembered). The same id with the same input is the same workflow. With something else, it's refused with a 409.
 - **Signals aren't.** Two are two. If the connection breaks while one is sent, the client raises `Unsure` rather than guess.
 - **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
+- **`--private KIND`** keeps clients from starting that kind: only other workflows can. Someone who knows the token can still do everything else with it, and restart it.
 - **The engine is one thread.** Slow requests don't hold it up, but it can't use more than one core. Workers can be [anywhere](#workers-on-other-machines).
 
 ## Looking into it
@@ -454,6 +490,7 @@ python3 conformance/rolling_check.py ./clot-server                     # one new
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
+python3 conformance/pause_check.py ./clot-server                       # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3
 python3 conformance/upgrade_check.py OLD_SERVER ./clot-server          # going on where an older version of clot stopped
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
 ```

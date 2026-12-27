@@ -156,7 +156,7 @@ fn call_in(mut s: State) {
             let _ = s.gates.all[g].line.pop()
             step_out(mut s, p.who)
             s.all[p.who].queued = false
-            if !is_running(s, p.who) || !has_turn(s, p.who) { continue }
+            if !may_go(s, p.who) { continue }
             s.all[p.who].called = .Some(g)
             get_ready(mut s, p.who, false)
             // If nobody can run it, it's in nobody's way either.
@@ -211,7 +211,7 @@ fn regate(mut s: State) {
         s.all[who].inside = move its
     }
     waiting.sort()
-    for (p, _) in waiting { s.all[p.who].queued = false; if is_running(s, p.who) && has_turn(s, p.who) { get_ready(mut s, p.who, false) } }
+    for (p, _) in waiting { s.all[p.who].queued = false; if may_go(s, p.who) { get_ready(mut s, p.who, false) } }
 }
 
 fn set_limit(mut s: State, pool: str, most: u64) {

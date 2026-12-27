@@ -150,7 +150,7 @@ fn desk_outside(mut d: Desk, what: str, request: str, limit_ns: i64, retry: Retr
         match state(d.log) {
             .Done | .Patched => return answer(d.log)
             .Lost => fail Interrupted { step: d.log.run.step }
-            .Failed | .Cancelled => fail Failure { reason: answer(d.log) }
+            .Failed | .Cancelled => fail read_failure(answer(d.log))
             .Waiting => {
                 let due = due_again(answer(d.log))
                 if d.now < due {
@@ -189,6 +189,8 @@ pub layer WorkerDesk: Journal, Seat, Now {
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_result(mut o.desks[o.now_at], id)? } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => get(mut o.desks[o.now_at].log, name)? } }
     fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => put_value(mut o.desks[o.now_at].log, name, value)? } }
+    fn drop(name: Option<str>) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => drop_value(mut o.desks[o.now_at].log, name)? } }
+    fn values() -> Vec<(str, str)> fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => get_values(mut o.desks[o.now_at].log)? } }
     fn split(count: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => split(mut o.desks[o.now_at].log, count)? } }
     fn enter_branch(i: u64) { std.sync.Shared.with_mutex(desk) { mut o => enter_branch(mut o.desks[o.now_at].log, i) } }
     fn leave_branch() -> bool { std.sync.Shared.with_mutex(desk) { mut o => leave_branch(mut o.desks[o.now_at].log) } }
@@ -262,12 +264,13 @@ fn admit(s: State, who: u64, r: Record) -> Option<Record> {
         .Again { who: 0, lane, step, what, answer, tries } => .Again { who, lane, step, what: what.clone(), answer: answer.clone(), tries }
         .Take { who: 0, lane, step, what, name } => .Take { who, lane, step, what: what.clone(), name: name.clone() }
         .Fork { who: 0, lane, step, what, count } if split_size(what) == .Some(count) && count <= MOST_BRANCHES => .Fork { who, lane, step, what: what.clone(), count }
+        .Drop { who: 0, lane, step, what, name } => .Drop { who, lane, step, what: what.clone(), name: name.clone() }
         .Put { who: 0, lane, step, what, name, value } => .Put { who, lane, step, what: what.clone(), name: name.clone(), value: value.clone() }
         _ => return .None
     }
     if !fits(s, real) { return .None }
     let (lane, step, what): (u64, u64, str) = match real {
-        .Set { lane, step, what, .. } | .Again { lane, step, what, .. } | .Take { lane, step, what, .. } | .Fork { lane, step, what, .. } | .Put { lane, step, what, .. } => (lane, step, what.clone())
+        .Set { lane, step, what, .. } | .Again { lane, step, what, .. } | .Take { lane, step, what, .. } | .Fork { lane, step, what, .. } | .Put { lane, step, what, .. } | .Drop { lane, step, what, .. } => (lane, step, what.clone())
         _ => return .None
     }
     let gives_in = real is .Set { state: .Cancelled, .. }

@@ -421,6 +421,7 @@ fn engine(count: u64, calm: bool, apart: bool, options: Options) -> bool needs {
 fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
     start_programs(count)?
     if calm {
+        for i in 0..count { let _ = resume("p$i")? }
         // Nothing breaks any more: everything has to finish, going only by `next_wake`.
         for _ in 0..500u64 {
             all_idle()?
@@ -432,7 +433,8 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
         return false
     }
     for _ in 0..(1 + Dice.roll(12)) {
-        match Dice.roll(8) {
+        match Dice.roll(9) {
+            8 => for i in 0..count { match Dice.roll(4) { 0 => { let _ = pause("p$i")? }, 1 => { let _ = resume("p$i")? }, _ => () } }
             7 => { let _ = limit(["program", "child", "count", "visit"][Dice.roll(4)], if Dice.roll(3) == 0 { .None } else { .Some(1 + Dice.roll(2)) })? }
             5 => visit(Dice.roll(ROOMS))?
             6 => { Store.save()?; Store.save()? }
@@ -459,6 +461,7 @@ fn watched_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, 
 fn engine_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Ledger(Options { keep: ALWAYS, round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
         start_programs(count)?
+        for i in 0..count { let _ = resume("p$i")? }
         all_idle()?
         for _ in 0..letters { send_message()? }
         all_idle()?

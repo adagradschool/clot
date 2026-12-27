@@ -7,6 +7,7 @@ layer Askers: Workflows needs { Web, Timers, Signals, Workers, Journal } {
             "naps" => { let _ = Web.fetch(Request { url: "one" }, .Safe)?; Timers.sleep(hours(1))?; let _ = Web.fetch(Request { url: "two" }, .Safe)?; "ok" }
             "steps" => { let _ = Journal.record("a", "")?; let _ = Journal.record("b", "")?; let _ = Web.fetch(Request { url: "x" }, .Safe)?; "ok" }
             "waits" => Signals.wait("go")?
+            "both" => { let _ = Signals.wait("go")?; let _ = Web.fetch(Request { url: "x" }, .Safe)?; "ok" }
             "parent" => { let kid = Workers.start_in("a", hours(0), "kid", "", if input == "deep" { "parent" } else { "asks" }, "")?; Workers.answer(kid)? }
             "fan" => { for i in 0..4u64 { let _ = Workers.start_in("scope/key", hours(0), "$i", "", "asks", "")? }; "ok" }
             _ => { let _ = Web.fetch(Request { url: "x" }, .Safe)?; "ok" }
@@ -253,7 +254,9 @@ test "whatever happens, never more than the limit, and nobody waits for nothing"
                         7 => Calendar.pass(Dice.roll(3).to_i64() * HOUR)
                         _ => if ids.len() > 0 {
                             let id = ids[Dice.roll(ids.len())].clone()
-                            match Dice.roll(3) {
+                            match Dice.roll(5) {
+                                3 => { let _ = pause(id)? }
+                                4 => { let _ = resume(id)? }
                                 0 => { if kill(id)? { j.out.retain({ c => c.key.split("#")[0] != id }) } }
                                 1 => { let _ = cancel(id)? }
                                 _ => { let _ = signal(id, "go", "x")? }
@@ -269,6 +272,7 @@ test "whatever happens, never more than the limit, and nobody waits for nothing"
         // With a little room, everyone gets there.
         provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
             for i in 0..RULES.len() { if j.most[i] is .Some(m) { let _ = limit(RULES[i], .Some(std.num.max(m, 1)))? } }
+            for id in ids { let _ = resume(id)? }
             for _ in 0..400u64 {
                 for id in ids { let _ = signal(id, "go", "x")? }
                 run_until_idle()?
@@ -337,5 +341,130 @@ test "a worker that dies, or gives its job back, makes room" {
         let _ = Store.hand_out(next[0].who, NOWHERE, false)
         Store.lost(next[0].who, "gone", 1)
         assert has_said("w1")? == "stuck: gone" && info_of("a").running == 0
+    }
+}
+
+test "nobody gets past those that waited longer" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("a", .Some(1))?
+        for id in ["x", "y"] { let _ = start_in("a", id, "", "both", "")? }
+        run_until_idle()?
+        let _ = start_in("a", "z", "", "asks", "")?
+        run_until_idle()?
+        let calls = Store.take_calls(9)?
+        // Both had their turn before, so only this counts: `y` was first this time.
+        for id in ["y", "x"] { let _ = signal(id, "go", "")?; run_until_idle()? }
+        answer_all(calls)
+        run_until_idle()?
+        let calls = Store.take_calls(9)?
+        assert calls.len() == 1 && calls[0].key.starts_with("y#")
+        // One that comes just before there's room, while the other one has been in line for long.
+        let _ = start_in("a", "new", "", "asks", "")?
+        answer_all(calls)
+        run_until_idle()?
+        let calls = Store.take_calls(9)?
+        assert calls.len() == 1 && calls[0].key.starts_with("x#")
+        let _ = start_in("a", "newer", "", "asks", "")?
+        answer_all(calls)
+        run_until_idle()?
+        assert Store.take_calls(9)?[0].key.starts_with("new#")
+    } }
+}
+
+test "one that's paused while its call is under way makes room after that" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("a", .Some(1))?
+        for id in ["1", "2", "3"] { let _ = start_in("a", id, "", "asks", "")? }
+        run_until_idle()?
+        for i in 1..3u64 {
+            let calls = Store.take_calls(9)?
+            assert calls.len() == 1 && calls[0].key.starts_with("$i#") && pause("$i")?
+            if i == 1 { Store.call_done(calls[0], got("y")) } else {
+                // It's sent again, until that has gone wrong too often.
+                Store.call_lost(calls[0], true)
+                for _ in 0..2u64 { assert info_of("a").running == 1; Store.call_lost(Store.take_calls(9)?[0], true) }
+            }
+            assert info_of("a").running == 0
+            run_until_idle()?
+        }
+        answer_all(Store.take_calls(9)?)
+        run_until_idle()?
+        assert status("3")? == .Some(.Done { result: "ok" }) && status("1")? == .Some(.Running)
+    } }
+}
+
+test "one that a worker may have had before a crash is told, even if it's held now" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}) } { let _ = start_in("a", "w", "", "waits", "")? }
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+            let _ = limit("a", .Some(0))?
+            let _ = start_in("a", "new", "", "waits", "")?
+            run_until_idle()?
+            assert cancel("w")? && cancel("new")?
+            assert status("w")? == .Some(.Running) && status("new")? == .Some(.Failed { reason: CANCELLED })
+        }
+    }
+}
+
+test "one with no worker doesn't keep its place between two steps" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/l", Options {}), Ledger(Options {}) } {
+        let _ = limit("a", .Some(1))?
+        Store.meet("v1", false)
+        let _ = start_in("a", "old", "", "waits", "")?
+        work_with(["v1"])?
+        // Its worker hears of the first signal and leaves before the second.
+        let _ = signal("old", "go", "")?
+        let jobs = Store.take_for(rooms_of(["v1"]))
+        assert jobs.len() == 1
+        Store.give_back(jobs[0].who)
+        Store.meet("v2", false)
+        are_here(["v2"])
+        assert promote_version("v2")? is .None
+        let _ = start_in("a", "new", "", "x", "")?
+        work_with(["v2"])?
+        assert has_said("new")? == "v2" && has_said("old")? == "running"
+    }
+}
+
+test "a child that a worker starts gets its pool" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), FileLog("/l", Options {}), Ledger(Options {}) } { provide { WorkerDesk, DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers, Memory, Apart(1000000) } {
+        let _ = start("f", "fan", "")?
+        for _ in 0..20u64 { let _ = Runs.due()? }
+        assert tale("f/0").pool == "scope/key"
+    } }
+}
+
+test "new ones only get a version once there's room, and those in line move with theirs" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/l", Options { history: .All }), Ledger(Options { history: .All }) } {
+        let _ = limit("a", .Some(1))?
+        Store.meet("v1", false)
+        for i in 0..3u64 { let _ = start_in("a", "w$i", "", "x", "")? }
+        // It pins those that can run, and then takes them.
+        let _ = Store.take_for(rooms_of(["v1"]))
+        Store.save()?
+        let first = Store.take_for(rooms_of(["v1"]))
+        assert first.len() == 1 && tale("w1").about.version == "" && tale("w2").about.version == ""
+        Store.meet("v2", false)
+        are_here(["v1", "v2"])
+        assert promote_version("v2")? is .None
+        let reply = run_as(first[0].who, "v1")
+        Store.hand_in(first[0].who, reply.view_of())
+        work_with(["v1", "v2"])?
+        assert has_said("w0")? == "v1" && has_said("w1")? == "v2" && has_said("w2")? == "v2"
+        // One that's held goes to another version. It's still behind the others, and runs once.
+        let _ = start_in("a", "p", "", "waits", "")?
+        work_with(["v2"])?
+        let _ = signal("p", "go", "")?
+        let jobs = Store.take_for(rooms_of(["v2"]))
+        let _ = start_in("a", "q", "", "x", "")?
+        assert jobs.len() == 1 && Store.take_for(rooms_of(["v2"])).len() == 0 && tale("q").doing == .Limited
+        assert move_workflow("q", "v1")? is .None
+        assert Store.take_for(rooms_of(["v1", "v2"])).len() == 0 && info_of("a") == LimitInfo { pool: "a", most: 1, running: 1, waiting: 1 }
+        let reply = run_as(jobs[0].who, "v2")
+        Store.hand_in(jobs[0].who, reply.view_of())
+        work_with(["v1", "v2"])?
+        assert has_said("p")? == "v2" && has_said("q")? == "v1" && info_of("a").running == 0
+        // Begun once more, it's in the same pool.
+        assert Store.restart("p", "p2", 0) is .None && tale("p2").pool == "a"
     }
 }

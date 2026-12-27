@@ -28,9 +28,16 @@ import net from "node:net";
 import tls from "node:tls";
 import { Worker as Thread } from "node:worker_threads";
 
-/** It can't be done, and trying again won't help. A workflow that throws this ends as failed. */
+/** It can't be done, and trying again won't help. A workflow that throws this ends as failed.
+ *
+ * `data` is for whoever looks into it with code. It's kept as text: what isn't text already, as JSON. */
 export class Failure extends Error {
   name = "Failure";
+  data: string;
+  constructor(reason = "", data: unknown = "") {
+    super(reason);
+    this.data = asText(data).toWellFormed();
+  }
 }
 
 /** The workflow was asked to stop. It's a `Failure`, so whatever undoes things after one works for this too. */
@@ -88,6 +95,8 @@ export type Response =
 export interface Result {
   failed: boolean;
   text: string;
+  /** What the failure came with. */
+  data?: string;
 }
 
 export type Settled<T> = { ok: true; value: T } | { ok: false; error: Failure | Interrupted };
@@ -96,6 +105,7 @@ export type Workflow = (ctx: Context, input: string) => unknown;
 const CANCELLED = "cancelled";
 const FOREVER = 2n ** 63n - 1n;
 const NOWHERE = 0xffffffff;
+const HAS_DATA = "\u0001";
 const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7 } as const;
 const How = { Suspended: 0, Saving: 1, Diverged: 2, Ended: 3 } as const;
 
@@ -108,7 +118,9 @@ type Change =
   | { tag: 4; what: string; name: string }
   | { tag: 8; what: string; count: number }
   | { tag: 10; what: string; name: string; value: string }
-  | { tag: 13; what: string; answer: string; tries: bigint };
+  | { tag: 13; what: string; answer: string; tries: bigint }
+  | { tag: 45; what: string; name: string }
+  | { tag: 46; what: string };
 
 /** Never settles. A new one each time: whatever waits for a promise lives as long as that promise. */
 const never = () => new Promise<never>(() => {});
@@ -148,7 +160,8 @@ class Desk {
     else if (c.tag === 4) w.text(c.name);
     else if (c.tag === 8) w.u32(c.count);
     else if (c.tag === 10) w.text(c.name).text(c.value);
-    else w.text(c.answer).u64(c.tries);
+    else if (c.tag === 45) w.text(c.name);
+    else if (c.tag === 13) w.text(c.answer).u64(c.tries);
     this.apply(lane, step, c);
   }
 
@@ -165,6 +178,10 @@ class Desk {
     } else if (c.tag === 10) {
       this.write(lane, step, c.what, "", Step.Done);
       if (this.key) this.values.set(c.name, c.value);
+    } else if (c.tag === 45 || c.tag === 46) {
+      this.write(lane, step, c.what, "", Step.Done);
+      if (c.tag === 45) this.values.delete(c.name);
+      else this.values.clear();
     } else {
       this.write(lane, step, c.what, c.answer, Step.Waiting);
       this.lanes[lane].history[step - 1].tries = c.tries;
@@ -249,7 +266,7 @@ export class Context {
       this.#alive();
       if (why instanceof Misuse) throw why;
       const reason = (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
-      if (why instanceof Failure) return this.#giveUp(what, reason);
+      if (why instanceof Failure) return this.#giveUp(what, fromFailure(why, reason));
       if (once && !(why instanceof NotDone)) {
         this.#set(what, "", Step.Lost);
         throw new Interrupted(`interrupted at step ${this.#step}`, { cause: why });
@@ -360,7 +377,7 @@ export class Context {
   answer(id: string): Promise<string> {
     return this.#enter(() => {
       const r = this.#result(id);
-      if (r.failed) throw new Failure(r.text);
+      if (r.failed) throw new Failure(r.text, r.data);
       return r.text;
     });
   }
@@ -383,6 +400,32 @@ export class Context {
       const text = asText(value);
       const what = `put ${name} ${text}`;
       if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 10, what, name, value: text });
+    });
+  }
+
+  /** All values that belong to this workflow's key. */
+  values(): Promise<Record<string, string>> {
+    return this.#enter(() => {
+      const t = splitTexts(this.#record("values", () => joinTexts([...this.#desk.values].flat())));
+      const all: [string, string][] = [];
+      for (let i = 0; i < t.length; i += 2) all.push([t[i], t[i + 1]]);
+      return Object.fromEntries(all);
+    });
+  }
+
+  remove(name: string): Promise<void> {
+    name = name.toWellFormed();
+    return this.#enter(() => {
+      const what = `remove ${name}`;
+      if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 45, what, name });
+    });
+  }
+
+  /** Removes all values that belong to this workflow's key. */
+  clear(): Promise<void> {
+    return this.#enter(() => {
+      const what = "clear values";
+      if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 46, what });
     });
   }
 
@@ -652,7 +695,9 @@ export class Context {
   #result(id: string): Result {
     if (!this.#advance(`result ${id}`)) this.#ask(this.#cancelled() ? 7 : 3, id, () => {});
     const got = this.#entry().answer;
-    return { failed: got[0] !== "+", text: got[0] === "+" || got[0] === "-" ? got.slice(1) : "no such workflow" };
+    if (got[0] === "+") return { failed: false, text: got.slice(1) };
+    const why = toFailure(got[0] === "-" ? got.slice(1) : "no such workflow");
+    return { failed: true, text: why.message, ...(why.data && { data: why.data }) };
   }
 
   /** Nothing may reach the outside before everything that led to it is on disk. */
@@ -666,7 +711,7 @@ export class Context {
 
   #stoppedForGood(e: Entry) {
     if (e.state === Step.Lost) throw new Interrupted(`interrupted at step ${this.#step}`);
-    if (e.state === Step.Failed) throw new Failure(e.answer);
+    if (e.state === Step.Failed) throw toFailure(e.answer);
   }
 
   /** The recorded answer, or `undefined` to do it now. */
@@ -710,7 +755,7 @@ export class Context {
 
   #giveUp(what: string, why: string): never {
     this.#set(what, why, Step.Failed);
-    throw new Failure(why);
+    throw toFailure(why);
   }
 }
 
@@ -768,6 +813,19 @@ function asText(value: unknown): string {
   return typeof value === "string" ? value.toWellFormed() : asJson(value);
 }
 
+/** A failure as one text. Most have no data, and then it's just the reason. */
+function fromFailure(e: Failure, reason: string): string {
+  return e.data || reason.startsWith(HAS_DATA) ? `${HAS_DATA}${utf8.encode(reason).length}:${reason}${e.data}` : reason;
+}
+
+function toFailure(text: string): Failure {
+  const colon = text.indexOf(":");
+  if (!text.startsWith(HAS_DATA) || colon < 0) return new Failure(text);
+  const bytes = utf8.encode(text.slice(colon + 1));
+  const size = Number(text.slice(1, colon));
+  return new Failure(text8.decode(bytes.subarray(0, size)), text8.decode(bytes.subarray(size)));
+}
+
 function asJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
@@ -781,7 +839,7 @@ function joinTexts(texts: string[]): string {
   return texts.map(t => t.toWellFormed()).map(t => `${utf8.encode(t).length}:${t}`).join("");
 }
 
-function toResponse(joined: string): Response {
+function splitTexts(joined: string): string[] {
   const data = utf8.encode(joined);
   const t: string[] = [];
   for (let at = 0; at < data.length; ) {
@@ -790,6 +848,11 @@ function toResponse(joined: string): Response {
     t.push(text8.decode(data.subarray(from, to)));
     at = to;
   }
+  return t;
+}
+
+function toResponse(joined: string): Response {
+  const t = splitTexts(joined);
   if (t[0] === "got") return { kind: "got", status: Number(t[1]), body: t[2] };
   if (t[0] === "other") return { kind: "other", status: Number(t[1]) };
   return { kind: t[0] as "not sent" | "unsure", reason: t[1] };
@@ -965,7 +1028,7 @@ async function runJob(r: Reader, line: Line, workflows: Record<string, Workflow>
   try {
     if (!Object.hasOwn(workflows, d.kind)) throw new Error(`no workflow called ${JSON.stringify(d.kind)}`);
     const ended = await new Context(d).attempt(ctx => workflows[d.kind](ctx, d.input));
-    if (ended) [status, text] = ended.ok ? [0, ended.value === undefined ? "" : asText(ended.value)] : [1, ended.error.message.toWellFormed()];
+    if (ended) [status, text] = ended.ok ? [0, ended.value === undefined ? "" : asText(ended.value)] : [1, ended.error instanceof Failure ? fromFailure(ended.error, ended.error.message.toWellFormed()) : ended.error.message.toWellFormed()];
   } catch (e) {
     // A mistake in the code. Set aside, so that it can be fixed and tried again.
     console.error(e);
@@ -1264,7 +1327,7 @@ export class TimedOut extends Error {
 export type Status =
   | { id: string; status: "running" }
   | { id: string; status: "done"; result: string }
-  | { id: string; status: "failed" | "stuck"; reason: string };
+  | { id: string; status: "failed" | "stuck"; reason: string; data?: string };
 
 /** `unfinished` counts the workflows that began on it, and `ready` those that wait for a worker. They're not there
  * for workers without a version. If other workers run its workflows, `runs_on` says which. */
@@ -1289,10 +1352,10 @@ export interface ClientOptions {
  * For a cluster, give the addresses of all its machines.
  */
 /** Which workflows to list. `prefix` is what their id begins with. */
-export type Which = { status?: Status["status"]; kind?: string; key?: string; version?: string; prefix?: string };
+export type Which = { status?: Status["status"] | "paused"; kind?: string; key?: string; version?: string; prefix?: string };
 
 /** Times are in milliseconds since 1970. `wakes` is when it goes on by itself. */
-export type Listed = Status & { id: string; kind?: string; key?: string; version?: string; began?: number; ended?: number; wakes?: number };
+export type Listed = Status & { id: string; kind?: string; key?: string; version?: string; began?: number; ended?: number; wakes?: number; paused?: true };
 
 /** One step. `until` is how long it waits. Answers are as the engine keeps them: that of a `wait` begins with `+`, or
  * `!` if it was rejected, or is `-` if the time was up. */
@@ -1302,6 +1365,8 @@ export type Step = {
   what: string;
   state: "begun" | "done" | "waiting" | "calling" | "retrying" | "failed" | "unsure" | "cancelled" | "patched";
   answer?: string;
+  /** What a failure came with. */
+  data?: string;
   tries?: number;
   at?: number;
   until?: number;
@@ -1309,7 +1374,7 @@ export type Step = {
 
 export type History = Listed & {
   /** `behind` is who has its key, if it's in line for that, or the pool that has no room for it. */
-  doing?: "working" | "ready" | "waiting" | "later" | "in line" | "limited";
+  doing?: "working" | "ready" | "waiting" | "later" | "in line" | "limited" | "paused";
   pool?: string;
   behind?: string;
   waits_for?: string[];
@@ -1358,7 +1423,7 @@ export class Client {
       const left = Math.max(0, Math.min(30_000, end - performance.now()));
       const s: Status = JSON.parse((await this.#call("GET", ["workflows", id], { wait: `${Math.ceil(left / 1000)}` })).text);
       if (s.status === "done") return s.result;
-      if (s.status === "failed") throw new Failure(s.reason);
+      if (s.status === "failed") throw new Failure(s.reason, s.data);
       if (s.status === "stuck") throw new Stuck(s.reason);
       if (performance.now() >= end) throw new TimedOut(`${id} is still running`);
     }
@@ -1389,6 +1454,16 @@ export class Client {
   /** Runs a stuck workflow again. */
   async retry(id: string): Promise<void> {
     await this.#call("POST", ["workflows", id, "retry"], {});
+  }
+
+  /** Has a workflow do nothing until `resume`. Whatever it's in the middle of gets finished first. Signals and results
+   * still reach it, but it only looks at them later. If it has a key, those behind it wait too. */
+  async pause(id: string): Promise<void> {
+    await this.#call("POST", ["workflows", id, "pause"], {});
+  }
+
+  async resume(id: string): Promise<void> {
+    await this.#call("POST", ["workflows", id, "resume"], {});
   }
 
   /** Every workflow that fits, one after the other. They come in no useful order, and one that ends meanwhile can
@@ -1454,6 +1529,21 @@ export class Client {
   async value(key: string, name: string): Promise<string | undefined> {
     const got = await this.#call("GET", ["keys", key, name], {}, undefined, 404);
     return got.status === 404 ? undefined : got.text;
+  }
+
+  async values(key: string): Promise<Record<string, string>> {
+    return JSON.parse((await this.#call("GET", ["keys", key], {})).text).values;
+  }
+
+  /** Changes a value of a key from outside. If a workflow has the key, that waits until it has ended, because it
+   * relies on nobody else changing them. Then this gives its id. */
+  async setValue(key: string, name: string, value: unknown): Promise<string | undefined> {
+    return JSON.parse((await this.#call("PUT", ["keys", key, name], {}, asText(value))).text).after;
+  }
+
+  /** The same, to remove one. Without `name`, that's all of them. */
+  async removeValue(key: string, name?: string): Promise<string | undefined> {
+    return JSON.parse((await this.#call("DELETE", ["keys", key, ...(name === undefined ? [] : [name])], {})).text).after;
   }
 
   async #call(method: string, path: string[], query: Record<string, string>, body?: string, ...fine: number[]): Promise<{ status: number; text: string }> {

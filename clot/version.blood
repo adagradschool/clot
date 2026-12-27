@@ -71,7 +71,7 @@ fn next_ready(mut s: State, line: Option<u64>) -> Option<u64> {
         let next = if line is .Some(v) { s.versions[v].ready.pop_front() ?? return .None } else { s.ready.pop_front() ?? return .None }
         if !s.all[next].queued || s.all[next].held is .Some(_) || line_of(s, next) != line { continue }
         s.all[next].queued = false
-        if is_running(s, next) && has_turn(s, next) { return .Some(next) }
+        if may_go(s, next) { return .Some(next) }
     }
     .None
 }

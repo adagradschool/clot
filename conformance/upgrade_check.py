@@ -22,14 +22,21 @@ def ask(what):
         try: return what()
         except clot.Refused: raise
         except Exception: time.sleep(0.05)
-def ends(): return b"".join(open(f"{folder}/log.results/{f}", "rb").read()[-64:] for f in os.listdir(f"{folder}/log.results")) if os.path.isdir(f"{folder}/log.results") else b""
+def files():
+    try: return [f for f in os.listdir(f"{folder}/log.results") if os.path.getsize(f"{folder}/log.results/{f}") > 100000]
+    except OSError: return []
 def text(i): return f"{i} " + "x" * (24000000 // total)
 p = boot(old)
 for i in range(total): ask(lambda: c.start(f"w{i}", ["echo", "letter"][i % 2], text(i)))
 end = time.time() + 40
-while not all(k in ends() for k in (b"CARK", b"CBOX")) and time.time() < end: time.sleep(0.2)
-before = ends()
-if b"CARK" not in before or b"CBOX" not in before: wrong.append("the old one wrote no files")
+# One with results, and one with workflows that wait.
+while len(files()) < 2 and time.time() < end: time.sleep(0.2)
+time.sleep(2)
+if len(files()) < 2: wrong.append("the old one wrote no files")
+# Older versions didn't write down any times, or can't say.
+try: first = c.history("w1")
+except clot.Refused: first = None
+times = bool(first) and "began" in first
 p.kill(); p.wait(); p = boot(new)
 for i in range(0, total, 7):
     s = ask(lambda: c.status(f"w{i}"))
@@ -37,7 +44,7 @@ for i in range(0, total, 7):
 there = ask(lambda: [w["id"] for w in c.list()])
 if sorted(there) != sorted(f"w{i}" for i in range(total)): wrong.append(f"{len(set(there))} in the list")
 h = c.history("w1")
-if [(s["what"], s["state"], "at" in s) for s in h["steps"]][:1] != [("one", "done", False)] or "began" in h: wrong.append(f"w1 did {str(h)[:300]}")
+if [(s["what"], s["state"], "at" in s) for s in h["steps"]][:1] != [("one", "done", times)] or ("began" in h) != times: wrong.append(f"w1 did {str(h)[:300]}")
 for i in range(1, total, 2): ask(lambda: c.signal(f"w{i}", "a", "yes"))
 for i in range(1, total, 2):
     got = ask(lambda: c.result(f"w{i}", timeout=60))

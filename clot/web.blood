@@ -157,7 +157,7 @@ fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, bac
             .Lost => fail Interrupted { step: l.run.step }
             .Asked => ()
             .Begun => again = true
-            .Failed | .Cancelled => fail Failure { reason: answer(l) }
+            .Failed | .Cancelled => fail read_failure(answer(l))
             .Waiting => {
                 let due = due_again(answer(l))
                 if now < due {

@@ -39,11 +39,25 @@ _SUSPENDED, _SAVING, _DIVERGED, _ENDED = range(4)
 
 
 class Failure(Exception):
-    """It can't be done, and trying again won't help. A workflow that raises this ends as failed."""
+    """It can't be done, and trying again won't help. A workflow that raises this ends as failed.
 
-    def __init__(self, reason=""):
+    `data` is for whoever looks into it with code. It's kept as text: what isn't text already, as JSON."""
+
+    def __init__(self, reason="", data=""):
         super().__init__(reason)
-        self.reason = str(reason)
+        self.reason, self.data = str(reason), _as_text(data)
+
+    def _text(self):
+        """As one text. Most have no data, and then it's just the reason."""
+        r = self.reason
+        return f"\1{len(r.encode())}:{r}{self.data}" if self.data or r.startswith("\1") else r
+
+
+def _failure(text):
+    if not text.startswith("\1") or ":" not in text:
+        return Failure(text)
+    size, rest = text[1:].split(":", 1)
+    return Failure(rest.encode()[:int(size)].decode(), rest.encode()[int(size):].decode())
 
 
 class Cancelled(Failure):
@@ -102,10 +116,10 @@ class Response:
 
 
 class Result:
-    """How another workflow ended: its answer in `text`, or if `failed`, the reason."""
+    """How another workflow ended: its answer in `text`, or if `failed`, the reason, and in `data` what came with it."""
 
-    def __init__(self, failed, text):
-        self.failed, self.text = failed, text
+    def __init__(self, failed, text, data=""):
+        self.failed, self.text, self.data = failed, text, data
 
 
 class _Entry:
@@ -142,6 +156,8 @@ class _Desk:
             self.pending += _struct.pack("<I", rest[0])
         elif tag == 10:
             self.pending += _text(rest[0]) + _text(rest[1])
+        elif tag == 45:
+            self.pending += _text(rest[0])
         elif tag == 13:
             self.pending += _text(rest[0]) + _struct.pack("<Q", rest[1])
         self.apply(tag, lane, step, what, *rest)
@@ -162,6 +178,12 @@ class _Desk:
             self.write(lane, step, what, "", _DONE)
             if self.key:
                 self.values[rest[0]] = rest[1]
+        elif tag in (45, 46):
+            self.write(lane, step, what, "", _DONE)
+            if tag == 45:
+                self.values.pop(rest[0], None)
+            else:
+                self.values.clear()
         elif tag == 13:
             self.write(lane, step, what, rest[0], _WAITING)
             self.lanes[lane].history[step - 1].tries = rest[1]
@@ -217,7 +239,7 @@ class Context:
         try:
             answer = _json.dumps(do(key), ensure_ascii=False, separators=(",", ":"))
         except Failure as why:
-            self._give_up(what, why.reason)
+            self._give_up(what, why._text())
         except Exception as why:
             if never and not isinstance(why, NotDone):
                 self._set(what, "", _LOST)
@@ -284,13 +306,16 @@ class Context:
         if not self._advance(f"result {id}"):
             self._ask(7 if self._cancelled() else 3, id, b"")
         got = self._entry().answer
-        return Result(not got.startswith("+"), got[1:] if got[:1] in "+-" else "no such workflow")
+        if got.startswith("+"):
+            return Result(False, got[1:])
+        why = _failure(got[1:] if got.startswith("-") else "no such workflow")
+        return Result(True, why.reason, why.data)
 
     def answer(self, id):
         """The same, but if that one failed, so does this."""
         r = self.result(id)
         if r.failed:
-            raise Failure(r.text)
+            raise Failure(r.text, r.data)
         return r.text
 
     def get(self, name):
@@ -307,6 +332,21 @@ class Context:
         what = f"put {name} {value}"
         if not self._advance(what):
             self._desk.change(10, self._lane, self._step, what, name, value)
+
+    def values(self):
+        """All values that belong to this workflow's key, in the order they were first set."""
+        t = _split(self._record("values", _join_texts([x for v in self._desk.values.items() for x in v])))
+        return dict(zip(t[::2], t[1::2]))
+
+    def remove(self, name):
+        what = f"remove {name}"
+        if not self._advance(what):
+            self._desk.change(45, self._lane, self._step, what, name)
+
+    def clear(self):
+        """Removes all values that belong to this workflow's key."""
+        if not self._advance("clear values"):
+            self._desk.change(46, self._lane, self._step, "clear values")
 
     def now(self):
         """Seconds since 1970, the same on every run."""
@@ -337,7 +377,7 @@ class Context:
         texts = [method, url, str(limit), str(most_bytes), body]
         for name, value in (headers or {}).items():
             texts += [name, value]
-        request = b"".join(b"%d:%b" % (len(t), t) for t in (x.encode() for x in texts))
+        request = _join_texts(texts).encode()
         rest = _struct.pack("<I", len(request)) + request + _struct.pack("<QBQQQQ", limit, 0 if never else 1, b.first, b.factor, b.longest, b.attempts)
         self._ask(4, what, rest)
 
@@ -546,7 +586,7 @@ class Context:
         if e.state == _LOST:
             raise Interrupted(self._step)
         if e.state == _FAILED:
-            raise Failure(e.answer)
+            raise _failure(e.answer)
 
     def _begin(self, what, never):
         """The recorded answer, or `None` to do it now."""
@@ -586,7 +626,7 @@ class Context:
 
     def _give_up(self, what, why):
         self._set(what, why, _FAILED)
-        raise Failure(why) from None
+        raise _failure(why) from None
 
 
 # ---- Bytes
@@ -632,13 +672,22 @@ def _worse(a, b):
     return b if b[1] < a[1] else a
 
 
-def _response(text):
+def _join_texts(texts):
+    return b"".join(b"%d:%b" % (len(t), t) for t in (x.encode() for x in texts)).decode()
+
+
+def _split(text):
     data, at, t = text.encode(), 0, []
     while at < len(data):
         colon = data.index(b":", at)
         end = colon + 1 + int(data[at:colon])
         t.append(data[colon + 1:end].decode())
         at = end
+    return t
+
+
+def _response(text):
+    t = _split(text)
     if t[0] == "got":
         return Response("got", int(t[1]), t[2])
     return Response("other", int(t[1])) if t[0] == "other" else Response(t[0], reason=t[1])
@@ -736,7 +785,7 @@ def _run_job(job, desks, workflows):
     except _Stop:
         status, text = 3, ""
     except (Failure, Interrupted) as e:
-        status, text = 1, str(e)
+        status, text = 1, e._text() if isinstance(e, Failure) else str(e)
     except (Exception, _Misuse) as e:
         # A mistake in the code. Set aside, so that it can be fixed and tried again.
         _traceback.print_exc()
@@ -1046,7 +1095,7 @@ class Client:
             if s["status"] == "done":
                 return s["result"]
             if s["status"] == "failed":
-                raise Failure(s["reason"])
+                raise Failure(s["reason"], s.get("data", ""))
             if s["status"] == "stuck":
                 raise Stuck(s["reason"])
             if end is not None and _time.monotonic() >= end:
@@ -1074,10 +1123,18 @@ class Client:
         """Runs a stuck workflow again."""
         self._call("POST", ["workflows", id, "retry"], {}, "")
 
+    def pause(self, id):
+        """Has a workflow do nothing until `resume`. Whatever it's in the middle of gets finished first. Signals and
+        results still reach it, but it only looks at them later. If it has a key, those behind it wait too."""
+        self._call("POST", ["workflows", id, "pause"], {}, "")
+
+    def resume(self, id):
+        self._call("POST", ["workflows", id, "resume"], {}, "")
+
     def list(self, *, status="", kind="", key="", version="", prefix=""):
         """Every workflow that fits, one after the other: `{"id": ..., "status": ..., "kind": ..., "began": ...}`, with
-        `ended` or `wakes`, and times in milliseconds since 1970. `status` is `running`, `stuck`, `done` or
-        `failed`, and `prefix` is what the id begins with. They come in no useful order, and one that ends
+        `ended` or `wakes`, and times in milliseconds since 1970. `status` is `running`, `stuck`, `done`,
+        `failed` or `paused`, and `prefix` is what the id begins with. They come in no useful order, and one that ends
         meanwhile can come twice."""
         query = {k: v for k, v in dict(status=status, kind=kind, key=key, version=version, prefix=prefix).items() if v}
         while query is not None:
@@ -1130,6 +1187,18 @@ class Client:
         """A value that the workflows with this key keep, or `None`."""
         status, body = self._call("GET", ["keys", key, name], {}, "", 404)
         return None if status == 404 else body
+
+    def values(self, key):
+        return _json.loads(self._call("GET", ["keys", key], {}, "")[1])["values"]
+
+    def set_value(self, key, name, value):
+        """Changes a value of a key from outside. If a workflow has the key, that waits until it has ended, because it
+        relies on nobody else changing them. Then this gives its id."""
+        return _json.loads(self._call("PUT", ["keys", key, name], {}, _as_text(value))[1]).get("after")
+
+    def remove_value(self, key, name=None):
+        """The same, to remove one. Without `name`, that's all of them."""
+        return _json.loads(self._call("DELETE", ["keys", key] + ([] if name is None else [name]), {}, "")[1]).get("after")
 
     def _call(self, method, path, query, body, *fine):
         target = "".join("/" + _urls.quote(p, safe="") for p in path) + ("?" + _urls.urlencode(query) if query else "")

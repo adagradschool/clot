@@ -11,6 +11,8 @@ pub struct Options {
     pub crew: clot.CrewOptions
     /// Lets workers connect, from this machine or others.
     pub guests: bool = false
+    /// Kinds of workflow that only other workflows can start.
+    pub private: Vec<str> = Vec.new()
     /// Makes the slow calls. With no command, there's none.
     pub courier: clot.CourierOptions
     /// More than this are turned away.
@@ -121,6 +123,11 @@ fn turned_away(o: Options, a: Ask) -> Option<Plan> {
     if name == "localhost" || name == "127.0.0.1" || name == "[::1" { .None } else { .Some(refuse(403, "without a token, this only answers to localhost")) }
 }
 
+fn is_private(o: Options, a: Ask) -> bool {
+    if o.private.len() == 0 || a.method != "PUT" || a.path.len() != 2 || a.path[0] != "workflows" { return false }
+    o.private.contains(a.param("kind") ?? "")
+}
+
 fn forget_wait(mut s: Server, slot: u64) {
     let .Some(w) = s.conns[slot].wait.clone() else { return }
     s.conns[slot].wait = .None
@@ -173,6 +180,7 @@ fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
             s.conns[slot].since = s.now
             s.conns[slot].last = !ask.again
             let no = turned_away(s.options, ask)
+            if no is .None && is_private(s.options, ask) { no = .Some(refuse(403, "only other workflows can start one of this kind")) }
             if no is .None && ask.path.len() == 1 && ask.path[0] == "worker" && s.options.guests { take_in(mut s, slot, ask); return }
             if no is .None && is_for_people(ask) {
                 s.patient.push(Asker { slot, turn: s.conns[slot].turn })

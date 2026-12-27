@@ -18,6 +18,7 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --history WHICH      whose steps to keep for as long as their result: failed (what you get without
                          this), all or none. KIND=WHICH is only for one kind of workflow, like above
     --idle TIME          how long a workflow waits in memory, before it only waits on disk (1m)
+    --private KIND       only let other workflows start this kind, and not clients. Can be repeated
     --memory MB          how much memory a copy may use (512)
     --member N           which machine of a cluster this is, from 1
     --members LIST       all of them, the same everywhere: PEER=URL,PEER=URL,...
@@ -32,7 +33,7 @@ The machines of a cluster need the same CLOT_SECRET. What they tell each other i
 
 pub struct Usage { pub why: str }
 
-struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, command: Vec<str> }
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, private: Vec<str>, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? 0
@@ -41,7 +42,7 @@ fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
 }
 
 fn understand(args: Vec<str>) -> Given fails { Usage } {
-    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, command: Vec.new() }
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, private: Vec.new(), command: Vec.new() }
     let i = 0u64
     while i < args.len() {
         let name = args[i].clone()
@@ -54,7 +55,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--history" | "--idle" | "--member" | "--members" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--history" | "--idle" | "--private" | "--member" | "--members" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -69,6 +70,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--keep" => keep_what(value, mut g.keep)?
             "--history" => history_of(value, mut g.keep)?
             "--idle" => g.keep.park_after = length(value)?
+            "--private" => g.private.push(value)
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
         }
@@ -130,7 +132,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     if g.allow_http { courier.push("--allow-http") }
     if g.allow_private { courier.push("--allow-private") }
     let options = Options {
-        address: g.address, token, guests: true
+        address: g.address, token, guests: true, private: g.private.clone()
         crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }
     }

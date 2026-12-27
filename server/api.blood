@@ -55,10 +55,7 @@ pub layer Api: Front needs { clot.Store, clot.Now } {
         match p[0] {
             "workflows" if p.len() >= 2 && p[1] != "" => workflow(a)
             "workflows" if p.len() == 1 => list(a)
-            "keys" if p.len() == 3 => {
-                if a.method != "GET" { return refuse(405, "only GET works here") }
-                if clot.Store.value(p[1], p[2]) is .Some(value) { .Text { body: value } } else { refuse(404, "there's no such value") }
-            }
+            "keys" if (p.len() == 2 || p.len() == 3) && p[1] != "" => values(a)
             "versions" if p.len() == 1 || p.len() == 3 => versions(a)
             "limits" if p.len() == 1 => limits(a)
             "metrics" if p.len() == 1 => if a.method == "GET" { .Text { body: clot.Store.metrics() } } else { refuse(405, "only GET works here") }
@@ -104,6 +101,30 @@ fn versions(a: Ask) -> Plan needs { clot.Store } {
     }
 }
 
+fn values(a: Ask) -> Plan needs { clot.Store } {
+    let key = a.path[1]
+    if a.path.len() == 2 {
+        if a.method == "DELETE" { return changed(clot.Store.edit(key, .None, .None)) }
+        if a.method != "GET" { return refuse(405, "only GET and DELETE work here") }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"values\":{")
+        let first = true
+        for (name, value) in clot.Store.all_values(key) { b.push_str("${if first { "" } else { "," }}${quoted(name)}:${quoted(value)}"); first = false }
+        b.push_str("}}")
+        return .Json { status: 200, body: b.to_str() ?? "" }
+    }
+    let name: Option<str> = .Some(a.path[2].clone())
+    match a.method {
+        "GET" => if clot.Store.value(key, a.path[2]) is .Some(value) { .Text { body: value } } else { refuse(404, "there's no such value") }
+        "PUT" => changed(clot.Store.edit(key, name, .Some(a.body.clone())))
+        "DELETE" => changed(clot.Store.edit(key, name, .None))
+        _ => refuse(405, "only GET, PUT and DELETE work here")
+    }
+}
+
+/// `who` has the key, so it only changes once that one has ended.
+fn changed(who: Option<str>) -> Plan { if who is .Some(id) { .Json { status: 202, body: "{\"ok\":true,\"after\":${quoted(id)}}" } } else { done(.None) } }
+
 fn limits(a: Ask) -> Plan needs { clot.Store } {
     let pool = a.param("pool") ?? ""
     match a.method {
@@ -135,7 +156,7 @@ const MOST_LISTED: u64 = 1000
 fn list(a: Ask) -> Plan needs { clot.Store } {
     if a.method != "GET" { return refuse(405, "only GET works here. To start one, PUT /workflows/ID") }
     let status = a.param("status") ?? ""
-    if status != "" && status != "running" && status != "stuck" && status != "done" && status != "failed" { return refuse(400, "status has to be running, stuck, done or failed") }
+    if status != "" && status != "running" && status != "stuck" && status != "done" && status != "failed" && status != "paused" { return refuse(400, "status has to be running, stuck, done, failed or paused") }
     let most = count_of(a, "limit", 100) ?? 0
     if most == 0 || most > MOST_LISTED { return refuse(400, "limit has to be a number from 1 to $MOST_LISTED") }
     let from = count_of(a, "from", 0) ?? return refuse(400, "from has to be the next of another answer")
@@ -166,6 +187,7 @@ fn write_listed(mut b: std.bytes.Bytes, w: clot.Listed) {
     write_time(mut b, "began", w.began_ns)
     write_time(mut b, "ended", w.ended_ns)
     write_time(mut b, "wakes", w.wakes_ns)
+    if w.paused { b.push_str(",\"paused\":true") }
 }
 
 fn write_story(t: clot.Story) -> str {
@@ -181,6 +203,7 @@ fn write_story(t: clot.Story) -> str {
         .Later => write_text(mut b, "doing", "later")
         .InLine => write_text(mut b, "doing", "in line")
         .Limited => write_text(mut b, "doing", "limited")
+        .Paused => write_text(mut b, "doing", "paused")
     }
     write_text(mut b, "pool", t.pool)
     write_text(mut b, "behind", t.behind)
@@ -197,6 +220,7 @@ fn write_story(t: clot.Story) -> str {
         if s.lane > 0 { b.push_str(",\"branch\":${s.lane}") }
         b.push_str(",\"what\":${quoted(s.what)},\"state\":\"${name_of_state(s)}\"")
         if s.answer != "" && !(s.state is .Asked) && s.until_ns == 0 { write_text(mut b, "answer", s.answer) }
+        write_text(mut b, "data", s.data)
         if s.tries > 0 { b.push_str(",\"tries\":${s.tries}") }
         write_time(mut b, "at", s.at_ns)
         write_time(mut b, "until", s.until_ns)
@@ -255,6 +279,13 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
             let _ = if a.path[2] == "cancel" { clot.Store.cancel_one(id) } else { clot.Store.kill_one(id) }
             .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
         }
+        3 if a.path[2] == "pause" || a.path[2] == "resume" => {
+            if a.method != "POST" { return refuse(405, "only POST works here") }
+            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            // One that ended meanwhile is fine: there's nothing left to pause.
+            let _ = clot.Store.pause(id, a.path[2] == "pause")
+            .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
+        }
         3 if a.path[2] == "history" => {
             if a.method != "GET" { return refuse(405, "only GET works here") }
             if clot.Store.inspect(id) is .Some(t) { .Json { status: 200, body: write_story(t) } } else { refuse(404, "there's no workflow with this id") }
@@ -290,7 +321,7 @@ fn how(s: clot.Status) -> str {
     let its = match s {
         .Running => "\"running\""
         .Done { result } => "\"done\",\"result\":${quoted(result)}"
-        .Failed { reason } => "\"failed\",\"reason\":${quoted(reason)}"
+        .Failed { reason, data } => "\"failed\",\"reason\":${quoted(reason)}${if data == "" { "" } else { ",\"data\":${quoted(data)}" }}"
         .Stuck { reason } => "\"stuck\",\"reason\":${quoted(reason)}"
     }
     "\"status\":$its"

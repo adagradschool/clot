@@ -38,14 +38,19 @@ fn new_copy(s: State, frames: u64) -> Copying {
 /// Call this before `r` changes anything.
 fn before_change(mut c: Copying, s: State, r: Record) {
     match r {
-        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } => copy_workflow(mut c, s, who)
+        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } => copy_workflow(mut c, s, who)
         .Signal { to, .. } => copy_workflow(mut c, s, to)
         .Send { who, to, .. } | .Call { who, to, .. } => { copy_workflow(mut c, s, who); copy_workflow(mut c, s, to) }
-        .Put { who, .. } => {
+        .Close { who, .. } => {
+            copy_workflow(mut c, s, who)
+            // Changes to its key may have waited for this.
+            if s.all[who].key is .Some(k) && s.keys[k].edits.len() > 0 { copy_key(mut c, s, k) }
+        }
+        .Put { who, .. } | .Drop { who, .. } => {
             copy_workflow(mut c, s, who)
             if s.all[who].key is .Some(k) { copy_key(mut c, s, k) }
         }
-        .Keep { key, .. } => if s.by_key.get_cloned(key) is .Some(k) { copy_key(mut c, s, k) }
+        .Keep { key, .. } | .Edit { key, .. } => if s.by_key.get_cloned(key) is .Some(k) { copy_key(mut c, s, k) }
         .Moved { park, who, .. } => {
             copy_workflow(mut c, s, who)
             if s.all[who].key is .Some(k) { copy_key(mut c, s, k) }
@@ -79,6 +84,8 @@ fn tell_workflow(s: State, who: u64) -> Vec<Record> {
     let in_line = w.due_ns == 0 && w.key is .Some(_)
     out.push(.At { ns: w.began_ns })
     out.push(.Start { who, id: w.id.clone(), key, kind: w.kind.clone(), input: w.input.clone(), at_ns: if in_line { 1 } else { w.due_ns } })
+    // Before anything could wake it. And whoever lists workflows only reads as far as the version.
+    if w.paused { out.push(.Pause { who, on: true }) }
     if w.pool != "" { out.push(.Pool { who, pool: w.pool.clone() }) }
     if w.version is .Some(v) { out.push(.Pin { who, version: s.versions[v].name.clone(), back: false }) }
     if in_line { out.push(.Lined { who, turn: w.turn }) }
@@ -108,6 +115,7 @@ fn copy_key(mut c: Copying, s: State, k: u64) {
 fn tell_key(s: State, k: u64) -> Vec<Record> {
     let out: Vec<Record> = Vec.new()
     for (name, value) in s.keys[k].values { out.push(.Keep { key: s.keys[k].name.clone(), name: name.clone(), value: value.clone() }) }
+    for e in s.keys[k].edits { out.push(.Edit { key: s.keys[k].name.clone(), name: e.name.clone(), value: e.value.clone(), later: true }) }
     move out
 }
 

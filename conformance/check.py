@@ -19,7 +19,7 @@ def word():
 
 
 def step(depth, n):
-    kinds = ["run"] * 3 + ["patch", "patch", "fails", "again", "giveup", "sleep", "wait", "wait", "send", "send", "put", "put", "get", "get", "fetch"]
+    kinds = ["run"] * 3 + ["patch", "patch", "fails", "again", "giveup", "sleep", "wait", "wait", "send", "send", "put", "put", "get", "get", "remove", "clear", "values", "values", "sorry", "fetch"]
     kinds += ["never"] * 2 if MODE == "same" else ["once"] * 2
     kind = dice.choice(kinds + (["all", "all", "child", "child", "race", "race", "any", "good"] if depth == 0 else ["all"] if depth == 1 and dice.random() < 0.2 else []))
     if kind in ("run", "never", "once"): return f"{kind} {dice.randrange(1000)}"
@@ -29,6 +29,8 @@ def step(depth, n):
     if kind == "wait": return f"wait {dice.choice('mn')} {dice.choice([0, 5, 60])}"
     if kind == "send": return f"send p{dice.randrange(COUNT)} {dice.choice('mn')} {word()} {word()}"
     if kind == "put": return f"put {dice.choice('kl')} {word()} {dice.randrange(9)}"
+    if kind == "remove": return f"remove {dice.choice('kl')}"
+    if kind == "sorry": return f"sorry {word()}"
     if kind == "get": return f"get {dice.choice('kl')}"
     if kind == "fetch": return f"fetch {dice.choice(['fast', 'error', 'hangup', 'binary'])} {dice.choice(['safe', 'never'])} {dice.randint(1, 3)}"
     if kind == "child":  # With a key of its own, because its parent may be waiting for it.
@@ -50,7 +52,7 @@ def program():
         if out[-1].startswith(("child", "later")):
             if dice.random() < 0.3: out.append(f"cancel c{n}")
             if dice.random() < 0.7: out.append(f"answer c{n}")
-    if dice.random() < 0.1: out.append("fail on purpose é")
+    if dice.random() < 0.1: out.append(dice.choice(["fail on purpose é", "failwith {\"a\":\"☃\"} on purpose: é"]))
     if dice.random() < 0.03: out.insert(0, "answer nobody")
     return ";".join(out)
 

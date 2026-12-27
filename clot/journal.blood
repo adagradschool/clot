@@ -65,6 +65,10 @@ pub service Journal {
     /// Reads a value that belongs to this workflow's key.
     fn get(name: str) -> Option<str> fails { Stop, Failure }
     fn put(name: str, value: str) fails { Stop, Failure }
+    /// Takes one value away, or without a name all of them.
+    fn drop(name: Option<str>) fails { Stop, Failure }
+    /// All there are, in the order they were first set.
+    fn values() -> Vec<(str, str)> fails { Stop, Failure }
     /// Splits this workflow into `count` branches. `all` does this for you.
     fn split(count: u64) fails { Stop, Failure }
     fn enter_branch(i: u64)
@@ -198,7 +202,7 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
     match state(l) {
         .Done | .Patched => .Some(answer(l))
         .Lost => fail Interrupted { step: l.run.step }
-        .Failed | .Cancelled => fail Failure { reason: answer(l) }
+        .Failed | .Cancelled => fail read_failure(answer(l))
         .Waiting => {
             let due = due_again(answer(l))
             if now < due { rest_until<()>(mut l, what, due)? }
@@ -313,7 +317,7 @@ fn cancel_child(mut l: Log, who: u64, other: u64) {
 
 /// One that has surely never run just ends. Any other is told.
 fn cancel_one(mut l: Log, who: u64) {
-    if has_turn(l.state, who) && (l.state.all[who].ran || l.state.all[who].held is .None) { if !l.state.all[who].cancelled { commit(mut l, .Cancel { who }) } }
+    if has_turn(l.state, who) && (l.state.all[who].ran || l.state.all[who].held is .None && !l.state.all[who].paused) { if !l.state.all[who].cancelled { commit(mut l, .Cancel { who }) } }
     else { close(mut l, who, .Failed { reason: CANCELLED }) }
 }
 
@@ -335,7 +339,7 @@ fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure }
         }
         match status_of(mut l, id) ?? Status.Running {
             .Done { result } => set(mut l, what, "+$result", .Done)
-            .Failed { reason } => set(mut l, what, "-$reason", .Done)
+            .Failed { reason, data } => set(mut l, what, "-${write_failure(Failure { reason, data })}", .Done)
             _ => set(mut l, what, "?", .Done)
         }
     }
@@ -344,7 +348,7 @@ fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure }
 
 fn how_it_ended(got: str) -> Status {
     let text = got[1..got.len()].clone()
-    if got.starts_with("+") { .Done { result: text } } else if got.starts_with("-") { .Failed { reason: text } } else { .Failed { reason: "no such workflow" } }
+    if got.starts_with("+") { .Done { result: text } } else if got.starts_with("-") { failed_as(text) } else { .Failed { reason: "no such workflow" } }
 }
 
 fn get(mut l: Log, name: str) -> Option<str> fails { Stop, Failure } {
@@ -367,6 +371,24 @@ fn put_value(mut l: Log, name: str, value: str) fails { Stop, Failure } {
     let what = "put $name $value"
     if advance(mut l, what)? { return }
     commit(mut l, .Put { who: l.run.who, lane: l.run.lane, step: l.run.step, what, name: name.clone(), value: value.clone() })
+}
+
+fn drop_value(mut l: Log, name: Option<str>) fails { Stop, Failure } {
+    let what = if name is .Some(n) { "remove $n" } else { "clear values" }
+    if advance(mut l, what)? { return }
+    commit(mut l, .Drop { who: l.run.who, lane: l.run.lane, step: l.run.step, what, name: name.clone() })
+}
+
+fn get_values(mut l: Log) -> Vec<(str, str)> fails { Stop, Failure } {
+    if !advance(mut l, "values")? {
+        let all: Vec<str> = Vec.new()
+        if l.state.all[l.run.who].key is .Some(k) { for (name, value) in l.state.keys[k].values { all.push(name.clone()); all.push(value.clone()) } }
+        set(mut l, "values", join_texts(all), .Done)
+    }
+    let all = split_texts(answer(l)) ?? Vec.new()
+    let out: Vec<(str, str)> = Vec.new()
+    for i in 0..all.len() / 2 { out.push((all[2 * i].clone(), all[2 * i + 1].clone())) }
+    out
 }
 
 fn split(mut l: Log, count: u64) fails { Stop, Failure } {

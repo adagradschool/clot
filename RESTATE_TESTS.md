@@ -19,10 +19,10 @@ Counted per test in the original (`@Test`, not per parameter).
 | WorkflowAPI | 1 | 1 | |
 | Signals | 3 | 3 | |
 | ServiceToServiceCommunication | 5 | 5 | |
-| State | 3 | 2 | listing and clearing values |
+| State | 3 | 3 | |
 | Combinators | 11 | 11 | |
 | SignalsFuzz | 1 | 1 | |
-| UserErrors | 10 | 5 | extra data with a failure (4); starting a whole workflow over (1) |
+| UserErrors | 10 | 9 | starting a whole workflow over (1) |
 | RunRetry | 3 | 3 | |
 | RunFlush | 1 | 0 | doesn't apply: it wants a run to stop until an effect is saved. Clot runs on, and holds back what others can see |
 | Cancellation, KillInvocation | 3 | 3 | |
@@ -34,11 +34,11 @@ Counted per test in the original (`@Test`, not per parameter).
 
 | Suite | Tests | Ported | Waiting for |
 |---|---|---|---|
-| IngressTest | 5 | 4 | private handlers |
+| IngressTest | 5 | 5 | |
 | AwakeableIngressEndpointTest | 2 | 2 | |
 | JournalRetentionTest, RestartAsNewInvocationTest | 3 | 3 | |
-| PauseResumeTest, PauseResumeChangingDeploymentTest | 2 | 1 | pausing. clot doesn't pause the second one, and moves it while it keeps failing |
-| StatePatchingTest | 1 | 0 | editing values from outside |
+| PauseResumeTest, PauseResumeChangingDeploymentTest | 2 | 2 | clot doesn't pause the second one, and moves it while it keeps failing |
+| StatePatchingTest | 1 | 1 | clot makes the change once the workflow that has the key has ended |
 | UpgradeTest | 2 | 2 | clot has to be told which version is current. Restate takes the latest |
 | BackwardCompatibilityTest, ForwardCompatibilityTest | 16 | 0 | a log format that has shipped |
 | ConcurrencyLimitTest, PreemptionTest, ScopeIsolationTest | 3 | 2 | doesn't apply: in Restate the same id can be used once in every scope. In clot an id is one workflow, whatever its pool |

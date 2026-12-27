@@ -5,7 +5,29 @@ namespace clot
 /// unless something catches this. That's the place to undo what was already done:
 ///
 ///     try { ship()? } catch { Failure { reason } => { refund()?; fail Failure { reason } }, _ => ? }
-@derive(Eq, Show) pub struct Failure { pub reason: str }
+///
+/// `data` is for whoever looks into it with code: anything that fits in a text, like JSON.
+@derive(Eq, Show) pub struct Failure { pub reason: str, pub data: str = "" }
+
+/// A failure as one text. Most have no data, and then it's just the reason.
+fn write_failure(f: Failure) -> str {
+    if f.data == "" && !f.reason.starts_with(HAS_DATA) { f.reason.clone() } else { "$HAS_DATA${f.reason.len()}:${f.reason}${f.data}" }
+}
+const HAS_DATA: str = "\u{1}"
+
+fn read_failure(text: str) -> Failure {
+    let plain = Failure { reason: text.clone() }
+    if !text.starts_with(HAS_DATA) { return plain }
+    let colon = try { std.text.find(text, ":")? } catch { _ => return plain }
+    let n = std.num.parse_u64(text[1..colon]) ?? return plain
+    let bytes = std.bytes.of_str(text)
+    let from = colon + 1
+    if n > bytes.len() - from { return plain }
+    let reason = std.text.from_utf8(std.slice.to_vec(bytes[from..from + n])) ?? return plain
+    Failure { reason, data: std.text.from_utf8(std.slice.to_vec(bytes[from + n..bytes.len()])) ?? return plain }
+}
+
+fn failed_as(text: str) -> Status { let f = read_failure(text); .Failed { reason: f.reason, data: f.data } }
 
 /// How long to wait between attempts: `first`, then `factor` times as long each time, up to
 /// `longest`. Each wait is cut short by up to half, so that everything that failed together
@@ -25,7 +47,7 @@ pub enum Attempt {
     /// It didn't happen, or doing it again is harmless.
     Again { reason: str }
     /// Trying again won't help.
-    GiveUp { reason: str }
+    GiveUp { reason: str, data: str = "" }
 }
 
 /// Does an effect that can fail. Nothing runs between attempts, so they can go on for days.
@@ -36,8 +58,8 @@ pub fn run(what: str, retry: Retry, backoff: Backoff, attempt: || -> Attempt) ->
     if Journal.begin(what, retry)? is .Some(a) { return a.clone() }
     match attempt() {
         .Did { answer } => { Journal.finish(what, answer)?; answer.clone() }
-        .Again { reason } => { Journal.failed(what, reason, backoff)?; "" }
-        .GiveUp { reason } => { Journal.failed(what, reason, Backoff { attempts: 1 })?; "" }
+        .Again { reason } => { Journal.failed(what, write_failure(Failure { reason: reason.clone() }), backoff)?; "" }
+        .GiveUp { reason, data } => { Journal.failed(what, write_failure(Failure { reason: reason.clone(), data: data.clone() }), Backoff { attempts: 1 })?; "" }
     }
 }
 
@@ -82,5 +104,5 @@ fn failed(mut l: Log, what: str, why: str, backoff: Backoff, now: i64) fails { S
         halt<()>(mut l, .Suspended { until_ns: due_again(answer(l)) })?
     }
     set(mut l, what, why, .Failed)
-    fail Failure { reason: why.clone() }
+    fail read_failure(why)
 }

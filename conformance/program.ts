@@ -25,7 +25,7 @@ async function caught(step: Promise<unknown>, how = "failed"): Promise<string> {
   try {
     return String(await step);
   } catch (e) {
-    if (e instanceof Failure) return `${how} ${e.message}`;
+    if (e instanceof Failure) return `${how} ${e.message}${e.data && ` (${e.data})`}`;
     throw e;
   }
 }
@@ -87,6 +87,16 @@ async function step(ctx: Context, op: string): Promise<string> {
       return "put";
     case "get":
       return (await ctx.get(w[1])) ?? "none";
+    case "remove":
+      await ctx.remove(w[1]);
+      return "removed";
+    case "clear":
+      await ctx.clear();
+      return "cleared";
+    case "values":
+      return Object.entries(await ctx.values()).map(([name, value]) => `${name}=${value}`).join("&");
+    case "sorry":
+      return caught(ctx.run(op, { retry: "safe" }, () => refuse(new Failure("é:x", w[1]))));
     case "child":
       return ctx.start(w[1], "program", after(3).replaceAll("_", " ").replaceAll("~", ";"), { key: w[2] });
     case "later":
@@ -109,6 +119,8 @@ async function step(ctx: Context, op: string): Promise<string> {
       return or("none", ctx.any(after(1).split("|").map(mayFail)));
     case "good":
       return or("bad", ctx.allGood(after(1).split("|").map(mayFail)).then(all => all.join("|")));
+    case "failwith":
+      throw new Failure(after(2), w[1]);
     case "fail":
       throw new Failure(after(1));
   }

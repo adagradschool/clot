@@ -89,6 +89,13 @@ enum Record {
     Tell { who: u64 }
     /// It isn't in the pool that's named after its kind.
     Pool { who: u64, pool: str }
+    /// It does nothing as long as this is `on`.
+    Pause { who: u64, on: bool }
+    /// Takes away one value of its key, or without a name all of them.
+    Drop { who: u64, lane: u64, step: u64, what: str, name: Option<str> }
+    /// Someone from outside changes a value, or without one removes it, or without a name either, all of them. `later` is
+    /// once the workflow that has the key has ended.
+    Edit { key: str, name: Option<str>, value: Option<str>, later: bool }
     /// See `limit.blood`.
     Limit { pool: str, most: u64 }
     /// A workflow that has ended, like `Past`, with everything that's known about it. Only `Past` is in older logs.
@@ -173,6 +180,7 @@ struct Workflow {
     held: Option<u64> = .None
     /// The gate that just called it.
     called: Option<u64> = .None
+    paused: bool = false
     /// It may have run. After a restart, nobody knows about those that did nothing worth writing down.
     ran: bool = false
     /// Its turn, or 0 if it doesn't want to go on.
@@ -188,12 +196,17 @@ struct Past { mark: u64, status: Status, until_ns: i64, about: About = About {},
 struct About { kind: str = "", key: str = "", version: str = "", began_ns: i64 = 0, ended_ns: i64 = 0 }
 
 /// A key's lasting values, and the unfinished workflows that share it. Only the first may run.
+/// See the record of the same name.
+struct Edit { name: Option<str>, value: Option<str> }
+
 struct Key {
     name: str
     /// How many unfinished workflows have it, in line or not.
     users: u64 = 0
     values: Vec<(str, str)> = Vec.new()
     line: std.VecDeque<u64> = std.VecDeque.new()
+    /// Changes that wait until the first in line has ended. There's always one then.
+    edits: Vec<Edit> = Vec.new()
     /// Which record last changed any of this.
     stamp: u64 = 0
 }
@@ -288,22 +301,29 @@ fn first_in_line(s: State, who: u64) -> bool {
     s.keys[k].line.get(0) is .Some(first) && first == who
 }
 
+/// Whether it may run if it has something to do. One that's paused right before an effect that can't be repeated still
+/// does that. Otherwise a crash would leave it in doubt, although nobody even tried.
+fn may_go(s: State, who: u64) -> bool { is_running(s, who) && has_turn(s, who) && (!s.all[who].paused || is_about_to(s, who)) }
+
+fn is_about_to(s: State, who: u64) -> bool {
+    for lane in s.all[who].lanes { if lane.history.len() > 0 { let e = lane.history[lane.history.len() - 1]; if e.fresh && e.state == .Begun && !lane.lost { return true } } }
+    false
+}
+
 /// Whether it's come to its turn. If not, it has surely never run.
 fn has_turn(s: State, who: u64) -> bool { s.all[who].due_ns == 0 && first_in_line(s, who) }
 
 /// Gives a workflow something to do. If it's in the middle of a run, it runs again after.
 fn wake(mut s: State, who: u64) {
     if s.all[who].away { s.all[who].missed = true; return }
-    if s.all[who].queued || !is_running(s, who) || !has_turn(s, who) { return }
+    if s.all[who].queued || !may_go(s, who) { return }
     get_ready(mut s, who, false)
 }
 
 /// Like `wake`, but ahead of the rest if it's about to do an effect that can't be repeated. Until
 /// it's done, a crash would leave it in doubt, so as few as possible should be at that point.
 fn wake_after_save(mut s: State, who: u64) {
-    let about_to = false
-    for lane in s.all[who].lanes { if lane.history.len() > 0 { let e = lane.history[lane.history.len() - 1]; if e.fresh && e.state == .Begun { about_to = true } } }
-    if !about_to || s.all[who].away || s.all[who].queued || !is_running(s, who) || !has_turn(s, who) { wake(mut s, who); return }
+    if !is_about_to(s, who) || s.all[who].away || s.all[who].queued || !may_go(s, who) { wake(mut s, who); return }
     get_ready(mut s, who, true)
 }
 
@@ -349,6 +369,12 @@ fn put(mut s: State, k: u64, name: str, value: str) {
         }
     }
     s.keys[k].values.push((name.clone(), value.clone()))
+}
+
+fn edit(mut s: State, k: u64, e: Edit) {
+    s.keys[k].stamp = s.count
+    let .Some(name) = e.name else { s.keys[k].values.clear(); return }
+    if e.value is .Some(value) { put(mut s, k, name, value) } else { s.keys[k].values.retain({ v => v.0 != name }) }
 }
 
 fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: str, at_ns: i64, version: Option<u64>) {
@@ -401,6 +427,7 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
 fn leave_key(mut s: State, k: u64, who: u64) {
     if next_in_line(s, k) == .Some(who) {
         let _ = s.keys[k].line.pop_front()
+        for e in std.mem.replace<Vec<Edit>>(mut s.keys[k].edits, Vec.new()) { edit(mut s, k, e) }
         if next_in_line(s, k) is .Some(next) { wake(mut s, next) }
     } else {
         // It was cancelled or killed before its turn, so it may be anywhere, or not in line yet.
@@ -444,7 +471,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -462,6 +489,21 @@ fn apply(mut s: State, r: Record) {
         .Tell { who } => s.all[who].told = true
         .Pool { who, pool } => s.all[who].pool = pool.clone()
         .Limit { pool, most } => set_limit(mut s, pool, most)
+        .Pause { who, on } => {
+            s.all[who].paused = on
+            if on && !is_about_to(s, who) { step_out(mut s, who); s.all[who].queued = false }
+            // Whatever would have woken it didn't. If it can't begin yet, that's still to come.
+            if !on { wake(mut s, who) }
+        }
+        .Drop { who, lane, step, what, name } => {
+            write_entry(mut s, who, lane, step, what, "", .Done)
+            if s.all[who].key is .Some(k) { edit(mut s, k, Edit { name: name.clone(), value: .None }) }
+        }
+        .Edit { key, name, value, later } => {
+            let k = key_of(mut s, key)
+            let e = Edit { name: name.clone(), value: value.clone() }
+            if later { s.keys[k].edits.push(e); s.keys[k].stamp = s.count } else { edit(mut s, k, e); if s.keys[k].users == 0 { drop_key(mut s, k) } }
+        }
         .Seal => {
             s.sealed = std.mem.replace<std.Map<str, Past>>(mut s.past, std.Map.new())
             s.sealed_places = std.mem.replace<Vec<u64>>(mut s.past_places, Vec.new())
@@ -576,13 +618,13 @@ fn fits(s: State, r: Record) -> bool {
     match r {
         .Start { who, id, .. } => can_begin(s, who, id)
         .Signal { to, .. } => is_there(s, to)
-        .Set { who, lane, step, .. } | .Again { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } => has_place(s, who, lane, step)
+        .Set { who, lane, step, .. } | .Again { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } | .Drop { who, lane, step, .. } => has_place(s, who, lane, step)
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
-        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Hold { who, .. } | .Pin { who, .. } | .Pool { who, .. } => is_there(s, who)
+        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Hold { who, .. } | .Pin { who, .. } | .Pool { who, .. } | .Pause { who, .. } => is_there(s, who)
         .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0
-        .Keep { .. } | .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } => true
+        .Keep { .. } | .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Edit { .. } => true
         .Seal => s.sealed.len() == 0
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)

@@ -35,6 +35,8 @@ pub struct Listed {
     pub ended_ns: i64
     /// When it goes on by itself, or `FOREVER` if only something else can make it.
     pub wakes_ns: i64
+    /// See `pause`. Then its status is `.Running`, or `.Stuck` if it was.
+    pub paused: bool = false
 }
 
 /// Without `next`, that was the last page.
@@ -42,10 +44,10 @@ pub struct Page { pub all: Vec<Listed>, pub next: Option<u64> }
 
 /// One step of a workflow. `lane` is 0, or the number of a branch.
 @derive(Eq, Show)
-pub struct Told { pub lane: u64, pub step: u64, pub what: str, pub state: Step, pub answer: str, pub tries: u64, pub at_ns: i64, pub until_ns: i64 }
+pub struct Told { pub lane: u64, pub step: u64, pub what: str, pub state: Step, pub answer: str, pub data: str = "", pub tries: u64, pub at_ns: i64, pub until_ns: i64 }
 
 /// What a workflow is doing.
-@derive(Copy, Eq, Show) pub enum Doing { Nothing, Working, Ready, Waiting, Later, InLine, Limited }
+@derive(Copy, Eq, Show) pub enum Doing { Nothing, Working, Ready, Waiting, Later, InLine, Limited, Paused }
 
 pub struct Story {
     pub about: Listed
@@ -103,14 +105,14 @@ fn skip_item(mut r: std.bytes.Reader) fails { Unreadable } {
 
 fn fits_filter(f: Filter, w: Listed) -> bool {
     let how = match w.status { .Running => "running", .Stuck { .. } => "stuck", .Done { .. } => "done", .Failed { .. } => "failed" }
-    (f.status == "" || f.status == how) && (f.kind == "" || f.kind == w.kind) && (f.key == "" || f.key == w.key) && (f.version == "" || f.version == w.version) && w.id.starts_with(f.prefix)
+    (f.status == "" || f.status == how || f.status == "paused" && w.paused) && (f.kind == "" || f.kind == w.kind) && (f.key == "" || f.key == w.key) && (f.version == "" || f.version == w.version) && w.id.starts_with(f.prefix)
 }
 
 /// `from` is 0 or the last page's `next`. Up to about `most` of them.
 fn list_page(mut l: Log, f: Filter, from: u64, most: u64) -> Page needs { Paper } fails { LogError } {
     let all: Vec<Listed> = Vec.new()
     let any = f.status == "" && f.kind == "" && f.key == "" && f.version == "" && f.prefix == ""
-    let alive = f.status == "" || f.status == "running" || f.status == "stuck"
+    let alive = f.status == "" || f.status == "running" || f.status == "stuck" || f.status == "paused"
     let ended = f.status == "" || f.status == "done" || f.status == "failed"
     let at = if !alive { std.num.max(from, SPACE) } else { from }
     let end = if ended { 2 * SPACE } else { SPACE }
@@ -250,7 +252,7 @@ fn about_workflow(s: State, who: u64) -> Listed {
         id: w.id.clone(), status: w.status.clone(), kind: w.kind.clone()
         key: if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
         version: if w.version is .Some(v) { s.versions[v].name.clone() } else { "" }
-        began_ns: w.began_ns, ended_ns: 0, wakes_ns: due_of(w)
+        began_ns: w.began_ns, ended_ns: 0, wakes_ns: due_of(w), paused: w.paused
     }
 }
 
@@ -264,6 +266,8 @@ fn about_parked(item: Found) -> Listed fails { Unreadable } {
         match decode(mut r)? {
             .At { ns } => { if started { return w }; now = ns }
             .Start { key, kind, .. } => { w.key = key.clone(); w.kind = kind.clone(); w.began_ns = now; started = true }
+            .Pause { on, .. } => w.paused = on
+            .Pool { .. } => ()
             .Pin { version, .. } => { w.version = version.clone(); return w }
             _ => if started { return w }
         }
@@ -295,7 +299,7 @@ fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
         let w = l.state.all[who]
         // Nobody writes down that it waits for another one. But the other one knows.
         if w.watching { for other in l.state.all { if other.watchers.contains(Watcher { who, born: w.born }) { t.waits_for.push("result ${other.id}") } } }
-        t.doing = if w.status is .Stuck { .. } { .Nothing } else if w.away || l.in_run && l.run.who == who { .Working } else if w.due_ns != 0 { .Later } else if !has_turn(l.state, who) { .InLine } else if w.held is .Some(_) { .Limited } else if w.queued { .Ready } else { .Waiting }
+        t.doing = if w.status is .Stuck { .. } { .Nothing } else if w.away || l.in_run && l.run.who == who { .Working } else if w.paused { .Paused } else if w.due_ns != 0 { .Later } else if !has_turn(l.state, who) { .InLine } else if w.held is .Some(_) { .Limited } else if w.queued { .Ready } else { .Waiting }
         if t.doing == .InLine && w.key is .Some(k) && next_in_line(l.state, k) is .Some(first) { t.behind = l.state.all[first].id.clone() }
         if w.held is .Some(g) { t.behind = l.state.gates.all[g].name.clone() }
         return .Some(t)
@@ -304,7 +308,7 @@ fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
         let garage = l.state.parks[f.garage].note.id
         let s = try { retell(f.body)? } catch { _ => { give_up(mut l, .Results { id: garage }); return .None } }
         let t = tell_story(s, 0, l.now)
-        t.doing = if f.status is .Stuck { .. } { .Nothing } else if s.all[0].due_ns != 0 { .Later } else { .Waiting }
+        t.doing = if f.status is .Stuck { .. } { .Nothing } else if s.all[0].paused { .Paused } else if s.all[0].due_ns != 0 { .Later } else { .Waiting }
         t.about.wakes_ns = f.due_ns
         return .Some(t)
     }
@@ -326,7 +330,8 @@ fn tell_story(s: State, who: u64, now: i64) -> Story {
         for i in 0..w.lanes[lane].history.len() {
             let e = w.lanes[lane].history[i]
             let until_ns = until_of(e)
-            t.steps.push(Told { lane, step: i + 1, what: plainly(e.what), state: e.state, answer: e.answer.clone(), tries: e.tries, at_ns: e.at_ns, until_ns })
+            let f = if e.state == .Failed { read_failure(e.answer) } else { Failure { reason: e.answer.clone() } }
+            t.steps.push(Told { lane, step: i + 1, what: plainly(e.what), state: e.state, answer: f.reason, data: f.data, tries: e.tries, at_ns: e.at_ns, until_ns })
             if i + 1 < w.lanes[lane].history.len() || w.lanes[lane].lost { continue }
             if e.state == .Asked || until_ns > now { t.waits_for.push(plainly(e.what)) }
         }

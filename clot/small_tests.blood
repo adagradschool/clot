@@ -1,0 +1,311 @@
+/// Failures with data, pausing, and changing the values of a key.
+namespace clot
+
+layer Smalls: Workflows needs { Timers, Signals, Workers, Values, Journal } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "fails" => fail Failure { reason: "no: money", data: input.clone() }
+            "step" => { declined()? }
+            "passes" => { let kid = Workers.start("kid", "", input, "{\"a\":1}")?; Workers.answer(kid)? }
+            "looks" => {
+                let kid = Workers.start("kid", "", input, "{\"a\":1}")?
+                match Workers.result(kid)? { .Failed { reason, data } => "$reason|$data", _ => "?" }
+            }
+            "naps" => { let _ = Journal.record("a", "")?; Timers.sleep(hours(1))?; let got = Signals.wait("go")?; got }
+            "once" => { let a = Journal.begin("pay", .Never)?; if a is .None { Journal.finish("pay", "paid")? }; "ok" }
+            "set" => { let w = input.split("="); Values.set(w[0], w[1])?; "" }
+            "remove" => { Values.remove(input)?; "" }
+            "clear" => { Values.clear()?; Values.set("new", "1")?; "" }
+            "list" => { let out = ""; for (name, value) in Values.list()? { out = "$out$name=$value;" }; out }
+            // Nobody else may change it in between.
+            "adds" => {
+                let before = Values.get("n")? ?? "0"
+                let _ = Signals.wait("go")?
+                let now = std.num.parse_u64(before) ?? 0
+                Values.set("n", "${now + 1}")?
+                "$before"
+            }
+            _ => "?"
+        }
+    }
+}
+
+fn declined() -> str needs { Journal } fails { Stop, Interrupted, Failure } { run("pay", .Safe, Backoff {}) { Attempt.GiveUp { reason: "é:", data: "{\"code\":7}" } }? }
+
+/// The values of a key, as one text.
+fn kept(key: str) -> str needs { Store } { let out = ""; for (name, value) in values(key) { out = "$out$name=$value;" }; out }
+
+fn reason_of(id: str) -> (str, str) needs { Store } fails { LogError } { if status(id)? is .Some(.Failed { reason, data }) { (reason, data) } else { ("?", "?") } }
+
+test "UserErrors with metadata: whatever a failure comes with gets to whoever sees it" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            for _ in 0..3u64 {
+                let _ = start("own", "fails", "{\"a\":1}")?
+                let _ = start("step", "step", "")?
+                let _ = start("child", "passes", "fails")?
+                let _ = start("child step", "passes", "step")?
+                let _ = start("looks", "looks", "fails")?
+                run_until_idle()?
+                assert reason_of("own")? == ("no: money", "{\"a\":1}")
+                assert reason_of("step")? == ("é:", "{\"code\":7}")
+                assert reason_of("child")? == ("no: money", "{\"a\":1}")
+                assert reason_of("child step")? == ("é:", "{\"code\":7}")
+                assert status("looks")? == .Some(.Done { result: "no: money|{\"a\":1}" })
+            }
+            let t = Store.inspect("step") ?? Story { about: tale("?").about }
+            assert t.steps[0].answer == "é:" && t.steps[0].data == "{\"code\":7}"
+        }
+        // It's on disk like that.
+        provide { FileLog("/l", Options {}), Ledger(Options {}) } { assert reason_of("child step")? == ("é:", "{\"code\":7}") }
+    }
+}
+
+test "any reason and any data can be told apart again" {
+    let odd: Vec<str> = Vec.new()
+    for s in ["", "a", ":", "\u{1}", "\u{1}1:a", "\u{1}9:a", "\u{1}:", "é☃", "3:é"] { odd.push(s.clone()) }
+    for a in odd { for b in odd { assert read_failure(write_failure(Failure { reason: a.clone(), data: b.clone() })) == Failure { reason: a.clone(), data: b.clone() } } }
+    // From before there was any data.
+    assert write_failure(Failure { reason: "plain" }) == "plain" && read_failure("\u{1}x:y") == Failure { reason: "\u{1}x:y" }
+}
+
+test "a paused workflow does nothing, and then everything it missed" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            assert !pause("nobody")?
+            for id in ["a", "b", "never"] { let _ = start(id, "naps", "")? }
+            assert pause("never")? && pause("never")?
+            run_until_idle()?
+            assert tale("never").steps.len() == 0 && tale("never").doing == .Paused && tale("a").steps.len() == 2
+            assert pause("a")?
+            assert signal("a", "go", "x")? && signal("b", "go", "y")? && signal("never", "go", "z")?
+            Calendar.pass(HOUR)
+            run_until_idle()?
+            assert status("b")? == .Some(.Done { result: "y" })
+            assert status("a")? == .Some(.Running) && tale("a").about.paused && tale("a").unread.len() == 1
+            let all = Store.list(Filter { status: "paused" }, 0, 10)?.all
+            assert all.len() == 2
+        }
+        // A restart doesn't let it go on, and neither does a rewritten log.
+        for first in [false, true] {
+            provide { FileLog("/l", Options { compact_over: 1, compact_first: first }), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+                run_until_idle()?
+                assert status("a")? == .Some(.Running) && tale("a").about.paused && !tale("b").about.paused
+            }
+        }
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            assert resume("a")? && resume("never")?
+            run_until_idle()?
+            assert status("a")? == .Some(.Done { result: "x" }) && tale("never").steps.len() == 2
+            Calendar.pass(HOUR)
+            run_until_idle()?
+            assert status("never")? == .Some(.Done { result: "z" }) && !resume("never")?
+        }
+    }
+}
+
+test "pausing in the middle of an effect that can't be repeated leaves no doubt" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            let _ = start("o", "once", "")?
+            // It has noted that it's about to pay.
+            assert run_due()? == 1 && tale("o").steps[0].state == .Begun
+            assert pause("o")?
+            assert run_due()? == 1
+            assert status("o")? == .Some(.Done { result: "ok" })
+        }
+    }
+}
+
+test "one that's paused can be cancelled, killed, begun later, or be stuck" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            for id in ["c", "k"] { let _ = start(id, "naps", "")? }
+            let _ = start("fresh", "naps", "")?
+            assert pause("fresh")? && cancel("fresh")?
+            run_until_idle()?
+            assert status("fresh")? == .Some(.Failed { reason: CANCELLED })
+            let _ = start_after(hours(1), "late", "", "list", "")?
+            for id in ["c", "k", "late"] { assert pause(id)? }
+            assert cancel("c")? && kill("k")?
+            Calendar.pass(HOUR)
+            run_until_idle()?
+            assert status("c")? == .Some(.Running) && status("k")? == .Some(.Failed { reason: KILLED }) && status("late")? == .Some(.Running)
+            assert resume("c")? && resume("late")?
+            run_until_idle()?
+            assert status("c")? == .Some(.Failed { reason: CANCELLED }) && status("late")? == .Some(.Done { result: "" })
+            // Going on doesn't make it begin sooner.
+            let _ = start_after(hours(1), "later", "", "list", "")?
+            assert pause("later")? && resume("later")?
+            run_until_idle()?
+            assert status("later")? == .Some(.Running)
+        }
+    }
+}
+
+test "a paused workflow makes room, and whoever is behind it for its key waits" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("asks", .Some(1))?
+        for id in ["1", "2", "3"] { let _ = start_with_key(id, id, "asks", "")? }
+        let _ = start_with_key("behind", "2", "other", "")?
+        run_until_idle()?
+        assert tale("2").doing == .Limited && pause("2")? && tale("2").doing == .Paused && info_of("asks").waiting == 1
+        let calls = Store.take_calls(10)?
+        assert calls.len() == 1
+        answer_all(calls)
+        run_until_idle()?
+        // The third one goes before the second.
+        let calls = Store.take_calls(10)?
+        assert calls.len() == 1 && tale("3").doing == .Waiting && tale("behind").doing == .InLine && tale("behind").behind == "2"
+        assert resume("2")?
+        answer_all(calls)
+        run_until_idle()?
+        for _ in 0..2u64 { answer_all(Store.take_calls(10)?); run_until_idle()? }
+        for id in ["1", "2", "3", "behind"] { assert status(id)? == .Some(.Done { result: "ok" }) }
+        assert info_of("asks") == LimitInfo { pool: "asks", most: 1, running: 0, waiting: 0 }
+    } }
+}
+
+test "a paused workflow can wait on disk" {
+    let o = Options { park_after: hours(1), park_over: 0 }
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            Calendar.pass(HOUR)
+            for i in 0..50u64 { let _ = start_with_key("w$i", "k$i", "naps", "")?; if i % 2 == 0 { assert pause("w$i")? } }
+            run_until_idle()?
+            for _ in 0..6u64 { Calendar.pass(HOUR); for _ in 0..20u64 { run_until_idle()?; Store.save()? } }
+            let (here, away) = Store.counts()
+            assert here == 0 && away >= 50
+            assert Store.list(Filter { status: "paused" }, 0, 1000)?.all.len() == 25
+            assert tale("w0").doing == .Paused && tale("w1").doing == .Waiting && tale("w0").about.paused
+            for i in 0..50u64 { let _ = signal("w$i", "go", "$i")? }
+            run_until_idle()?
+            assert status("w1")? == .Some(.Done { result: "1" }) && status("w0")? == .Some(.Running)
+            for i in 0..50u64 { let _ = resume("w$i")? }
+            run_until_idle()?
+            Calendar.pass(HOUR)
+            run_until_idle()?
+            for i in 0..50u64 { assert status("w$i")? == .Some(.Done { result: "$i" }) }
+        }
+    }
+}
+
+test "State: listStateAndClearAll" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+        let n = 0u64
+        for (key, kind, input) in [("m", "set", "b=1"), ("m", "set", "a=2"), ("other", "set", "c=3"), ("m", "set", "b=4"), ("m", "list", ""), ("m", "remove", "b"), ("m", "remove", "no"), ("m", "list", ""), ("m", "clear", ""), ("m", "list", ""), ("other", "list", ""), ("", "clear", ""), ("", "list", "")] {
+            let _ = start_with_key("$n", key, kind, input)?
+            n += 1
+        }
+        run_until_idle()?
+        assert status("4")? == .Some(.Done { result: "b=4;a=2;" }) && status("7")? == .Some(.Done { result: "a=2;" })
+        assert status("9")? == .Some(.Done { result: "new=1;" }) && status("10")? == .Some(.Done { result: "c=3;" }) && status("12")? == .Some(.Done { result: "" })
+        assert values("m").len() == 1 && values("nobody").len() == 0
+    } }
+}
+
+test "StatePatchingTest: shouldPatchState" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            let _ = start_with_key("s", "k", "set", "state=initial-state")?
+            run_until_idle()?
+            assert set_value("k", "state", "patched-state")? == .None && set_value("k", "more", "")? == .None && set_value("new", "n", "1")? == .None
+            let _ = start_with_key("l", "k", "list", "")?
+            run_until_idle()?
+            assert status("l")? == .Some(.Done { result: "state=patched-state;more=;" })
+            assert remove_value("k", "state")? == .None && remove_value("nobody", "x")? == .None
+            assert values("k").len() == 1 && clear_values("new")? == .None
+        }
+        provide { FileLog("/l", Options {}), Ledger(Options {}) } { assert kept("k") == "more=;" && values("new").len() == 0 }
+    }
+}
+
+test "changes from outside wait for whoever has the key" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            for i in 0..3u64 { let _ = start_with_key("a$i", "k", "adds", "")? }
+            run_until_idle()?
+            assert set_value("k", "n", "50")? == .Some("a0") && set_value("k", "n", "60")? == .Some("a0") && set_value("k", "x", "1")? == .Some("a0") && remove_value("k", "x")? == .Some("a0")
+            assert values("k").len() == 0
+        }
+        // Not even a rewritten log or a restart applies them sooner.
+        for first in [false, true] {
+            let o = Options { compact_over: 1, compact_first: first }
+            provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } { run_until_idle()?; for _ in 0..9u64 { Store.save()? }; assert values("k").len() == 0 }
+        }
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+            let _ = signal("a0", "go", "")?
+            run_until_idle()?
+            assert kept("k") == "n=60;"
+            assert clear_values("k")? == .Some("a1")
+            // One that ends in any other way makes way too.
+            assert kill("a1")?
+            run_until_idle()?
+            let _ = signal("a2", "go", "")?
+            run_until_idle()?
+            assert status("a0")? == .Some(.Done { result: "0" }) && status("a2")? == .Some(.Done { result: "0" }) && kept("k") == "n=1;"
+        }
+    }
+}
+
+/// What should be true of one key.
+struct Truth { value: u64 = 0, line: Vec<str> = Vec.new(), later: Vec<Option<u64>> = Vec.new() }
+
+/// Whoever is first, isn't paused and has its signal goes on, and then the next one.
+fn move_on(mut t: Truth, went: Vec<str>, paused: Vec<str>, mut results: Vec<(str, u64)>) {
+    while t.line.len() > 0 && went.contains(t.line[0]) && !paused.contains(t.line[0]) {
+        results.push((t.line[0].clone(), t.value))
+        t.value += 1
+        next_one(mut t)
+    }
+}
+fn next_one(mut t: Truth) {
+    let _ = t.line.remove(0) ?? return
+    for v in t.later { t.value = v ?? 0 }
+    t.later.clear()
+}
+
+test "whatever happens, nobody changes a value while a workflow has its key" (seed: u64) {
+    provide { std.sys.MemFs, TestTime, Seeded(seed) } {
+        let keys: Vec<Truth> = Vec.new()
+        for _ in 0..3u64 { keys.push(Truth {}) }
+        let went: Vec<str> = Vec.new()
+        let paused: Vec<str> = Vec.new()
+        let results: Vec<(str, u64)> = Vec.new()
+        let n = 0u64
+        for _ in 0..4u64 {
+            let o = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), compact_first: Dice.roll(2) == 0, park_over: if Dice.roll(2) == 0 { 0 } else { 4194304 }, park_after: std.time.Duration { ns: HOUR / 2 }, round: 1 + Dice.roll(6) }
+            provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
+                for _ in 0..(5 + Dice.roll(30)) {
+                    let k = Dice.roll(3)
+                    let line = keys[k].line.len()
+                    match Dice.roll(8) {
+                        0 | 1 => { assert Store.start_at("w$n", "k$k", "adds", "", 0, -1, ""); keys[k].line.push("w$n"); n += 1 }
+                        2 | 3 => {
+                            let value: Option<u64> = if Dice.roll(4) == 0 { .None } else { .Some(100 * Dice.roll(9)) }
+                            let who = if value is .Some(v) { set_value("k$k", "n", "$v")? } else if Dice.roll(2) == 0 { remove_value("k$k", "n")? } else { clear_values("k$k")? }
+                            if line > 0 { assert who == .Some(keys[k].line[0].clone()); keys[k].later.push(value) } else { assert who == .None; keys[k].value = value ?? 0 }
+                        }
+                        4 => if line > 0 { let id = keys[k].line[Dice.roll(line)].clone(); assert signal(id, "go", "")?; went.push(id) }
+                        5 => if line > 0 {
+                            let i = Dice.roll(line)
+                            assert kill(keys[k].line[i])?
+                            if i == 0 { next_one(mut keys[k]) } else { let _ = keys[k].line.remove(i)? }
+                        }
+                        6 => if line > 0 {
+                            let id = keys[k].line[Dice.roll(line)].clone()
+                            if paused.contains(id) { assert resume(id)?; paused.retain({ x => x != id }) } else { assert pause(id)?; paused.push(id) }
+                        }
+                        _ => Calendar.pass(HOUR)
+                    }
+                    run_until_idle()?
+                    for i in 0..3u64 {
+                        move_on(mut keys[i], went, paused, mut results)
+                        assert (Store.value("k$i", "n") ?? "0") == "${keys[i].value}"
+                    }
+                    for (id, before) in results { assert status(id)? == .Some(.Done { result: "$before" }) }
+                }
+            }
+        }
+    }
+}

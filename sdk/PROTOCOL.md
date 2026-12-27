@@ -53,6 +53,8 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 16 | the workflow is cancelled | `u64` | yes | |
 | 4 | take the first signal with this name | entry, name: text | | yes |
 | 10 | set a value | entry, name, value: texts | | yes |
+| 45 | remove a value | entry, name: text | | yes |
+| 46 | remove all values | entry | | yes |
 
 States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched.
 
@@ -64,6 +66,7 @@ Applying a record, for both sides:
 - **8** makes the step done. The answer is the number of the first new lane, which is how many there were.
 - **4** takes the signal out and makes the step done. The answer is `+` or, if it was rejected, `!`, and the payload.
 - **10** makes the step done with an empty answer. Without a key, the value goes nowhere.
+- **45** and **46** make the step done with an empty answer, and remove that value, or all of them.
 
 ## A run
 
@@ -82,6 +85,9 @@ Before each comparison, skip any steps in the history that are *patched* (7): th
 | wait for a signal | `wait NAME NS` | set begun, with when it's due. If there's one, take it (4). If it's not due yet, stop until then. Otherwise set done, with `-` |
 | read a value | `get NAME` | set done, with `+` and the value, or `-` |
 | set a value | `put NAME VALUE` | 10 |
+| read all values | `values` | set done, with a name and a value for each, in the order they were first set. Each text is its length in bytes, `:`, and the text |
+| remove a value | `remove NAME` | 45 |
+| remove all values | `clear values` | 46 |
 | split | `split COUNT` | 8 |
 | signal another | `send TO NAME PAYLOAD` | ask 1. Then the answer is `sent` or `gone` |
 | start another | `call ID KIND` | ask 2, or 5 to have it begin later, or 8 in another pool |
@@ -129,6 +135,10 @@ branches does, and after a race, if the winner does. A *call* is never cut off: 
 
 The wait after attempt `n` is `first * factor^(n-1)`, at most `longest`, less
 `crc32c("ID#LANE.STEP n") % (wait / 2 + 1)`.
+
+**Failures with data.** Wherever a failure is one text (the answer of a step that failed, why the workflow failed, or what follows the `-` in
+`result ID`), it's just the reason if nothing came with it. Otherwise, or if the reason starts with a byte 1, it's a byte 1, the length of the reason in
+bytes, `:`, the reason, and the data. If what follows the byte 1 makes no sense, all of it is the reason. A signal's rejection has no data.
 
 ## A reply
 
