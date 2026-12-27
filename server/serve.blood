@@ -308,6 +308,7 @@ fn sweep(mut s: Server, crew: clot.Crew) needs { std.sys.Net, clot.Store } {
 /// How long there's nothing to do unless something arrives.
 fn idle_ns(s: Server) -> u64 needs { clot.Store, std.sys.Clock } {
     let most: i64 = std.num.min(s.options.longest_nap.ns, if s.waiting > 0 || s.workers.len() > 0 { 100000000 } else { 1000000000 })
+    if clot.is_tidying() { return 1000000 }
     let .Some(due) = clot.next_wake() else { return most.to_u64() }
     std.num.max(std.num.min(due - std.sys.Clock.wall().ns, most), 0).to_u64()
 }

@@ -67,6 +67,10 @@ pub layer DurableWorkers: Workers needs { Journal, Now } {
 }
 
 /// `wait` after `now`, or 0 if that's now.
+const ONE_SECOND: std.time.Duration = std.time.Duration { ns: 1000000000 }
+/// Tidying gets one part in this many of the time.
+const TIDY_SHARE: i64 = 5
+
 fn later(now: i64, wait: std.time.Duration) -> i64 { if wait.ns <= 0 { 0 } else if wait.ns > FOREVER - now { FOREVER } else { now + wait.ns } }
 
 /// Values that outlive the workflow and belong to its key. Workflows with the same key run one
@@ -174,6 +178,7 @@ pub service Store {
     /// Whether the workflow called `id` was started with exactly this.
     fn is_same(id: str, key: str, kind: str, input: str) -> bool
     fn next_wake() -> Option<i64>
+    fn is_tidying() -> bool
     /// At most `most`, or a round's worth if that's less.
     fn take_ready(most: u64) -> Vec<Job>
     fn enter(who: u64)
@@ -214,7 +219,7 @@ pub struct Options {
     pub compact_over: u64 = 1048576
     /// How much of that to do in one go, or as much as was just added to the log if that's more. The engine works
     /// in between.
-    pub compact_bytes: u64 = 65536
+    pub compact_bytes: u64 = 16384
     /// Whether to do it all at once if it's needed when the log is opened.
     pub compact_first: bool = true
     /// Once results take more memory than this, or a hundredth of what's on disk already, they go to disk too.
@@ -274,6 +279,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
     fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(mut l, id) } } }
     fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; is_same(mut l, id, key, kind, input) } } }
+    fn is_tidying() -> bool { std.sync.Shared.with_mutex(log) { mut l => l.copying || l.joining || l.packing } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
@@ -282,7 +288,15 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { l.run = Run { who }; l.in_run = true } } }
     fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.in_run = false; leave(mut l, ended) } } }
     fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => confirm(mut l, certain)? } }
-    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; save(mut l)?; tidy(mut l, options)? } } }
+    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; save(mut l)? } }
+        // What waits for a round shouldn't wait for this every time.
+        let from = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => {
+            if from < l.tidy_at && l.tidy_at < later(from, ONE_SECOND) { return }
+            tidy(mut l, options)?
+            l.tidy_at = later(from, std.time.Duration { ns: (Now.ns() - from) * TIDY_SHARE })
+        } }
+    }
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes {
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; pack_job(mut l, who, now, place, has_it) } }
@@ -719,6 +733,8 @@ pub fn retry(id: str) -> bool needs { Store } fails { LogError } {
 }
 
 /// When the next workflow is due, or `.None` if only a signal can wake one.
+/// Whether calling `save` soon is useful, even if nothing else happens.
+pub fn is_tidying() -> bool needs { Store } { Store.is_tidying() }
 pub fn next_wake() -> Option<i64> needs { Store } { Store.next_wake() }
 
 /// Sleeps until the next workflow is due. `false`, at once, if only a signal can wake one. To run

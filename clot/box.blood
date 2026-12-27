@@ -384,7 +384,7 @@ pub fn box_new(mut c: Cabinet) -> bool needs { std.sys.Fs } {
 }
 
 /// How much to write between flushes, so that none of them takes long.
-const FLUSH_BOX: u64 = 1048576
+const FLUSH_BOX: u64 = 262144
 
 pub fn box_add(mut c: Cabinet, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let .Some(raw) = c.now else { return false }

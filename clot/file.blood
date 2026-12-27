@@ -68,7 +68,16 @@ pub layer FileLog(path: str, options: Options): Paper needs { std.sys.Fs } fails
     fn add(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } {
         let out = std.bytes.Bytes.new()
         frame(mut out, MAGIC, number, records.view_of())
-        std.sync.Shared.with_mutex(files) { mut f => { write_and_flush(f.log, at, out.view_of())?; f.end = at + out.len(); f.end } }
+        std.sync.Shared.with_mutex(files) { mut f => {
+            let end = at + out.len()
+            if end > f.room {
+                f.room = end + std.num.min(ROOM, end)
+                out.resize(f.room - at, 0)
+            }
+            write_and_flush(f.log, at, out.view_of())?
+            f.end = end
+            end
+        } }
     }
     fn is_big() -> bool { std.sync.Shared.with_mutex(files) { mut f => f.end > options.compact_over && f.end / 2 >= f.base } }
     fn begin_copy(end: u64) -> bool { std.sync.Shared.with_mutex(files) { mut f => begin_copy(mut f, path, end) } }
@@ -499,6 +508,8 @@ pub struct Log {
     left_over: u64 = 0
     /// Boxes that nobody needs once what's pending is saved.
     unboxed: Vec<u64> = Vec.new()
+    /// When there's time for more tidying.
+    tidy_at: i64 = 0
     /// Boxes that what's pending mentions.
     mentions: Vec<BoxNote> = Vec.new()
 }
@@ -560,6 +571,8 @@ fn lock_log(path: str) -> std.os.Fd needs { std.sys.Fs } fails { LogError } {
 struct Files {
     log: i32
     end: u64 = 0
+    /// Up to where there are zeros, or what was written over them.
+    room: u64 = 0
     /// How big it was right after it was last rewritten.
     base: u64 = 0
     copy: Option<i32> = .None
@@ -632,6 +645,10 @@ fn put_aside(mut f: Files, path: str) needs { std.sys.Fs } {
     try { std.sys.Fs.remove("$path.new")? } catch { _ => () }
 }
 
+/// How many zeros to write behind the log at once, or as many as it's long. A flush takes much longer if the file
+/// grew, and this way it seldom does. They're cut off when it's opened, like a frame that wasn't finished.
+const ROOM: u64 = 262144
+
 /// How much to write between flushes, so that none of them takes long.
 const FLUSH_EVERY: u64 = 4194304
 
@@ -679,6 +696,7 @@ fn end_copy(mut f: Files, path: str, most: u64) -> Option<u64> needs { std.sys.F
     f.log = raw
     f.copy = .None
     f.end = f.size
+    f.room = f.size
     f.base = f.small
     .Some(f.end)
 }

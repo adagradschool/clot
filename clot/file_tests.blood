@@ -37,11 +37,19 @@ test "a frame cut short anywhere is dropped, and only that frame" {
         fill(3)?
         let good = std.sys.Fs.read("/clot.log")?
         let whole = read_log(good.view_of())?
-        for size in whole.last_from..good.len() {
-            std.sys.Fs.write("/clot.log", std.slice.to_vec(good[0..size]))?
-            let _ = reopen(Options {})?
-            let left = read_log(std.sys.Fs.read("/clot.log")?.view_of())?
-            assert left.frames == whole.frames - 1 && left.end == whole.last_from
+        assert good.len() > whole.end
+        for size in whole.last_from..whole.end {
+            for zeros in [false, true] {
+                let bad = std.slice.to_vec(good[0..size])
+                // It was written over zeros, and the rest of them are still there.
+                if zeros { for _ in size..good.len() { bad.push(0) } }
+                // What's missing may have been zeros.
+                if zeros && bad == good { continue }
+                std.sys.Fs.write("/clot.log", bad)?
+                let _ = reopen(Options {})?
+                let left = read_log(std.sys.Fs.read("/clot.log")?.view_of())?
+                assert left.frames == whole.frames - 1 && left.end == whole.last_from
+            }
         }
     }
 }
