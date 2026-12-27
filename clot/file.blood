@@ -23,6 +23,8 @@ pub enum LogError {
     Results { id: u64 }
     /// So many engines share this log, and that's not how it was opened.
     Engines { of: u64 }
+    /// This log misses something that it told another engine it had. Is it an old copy?
+    Lost { engine: u64 }
 }
 
 /// Where the log is kept: in a file, or on several machines.
@@ -122,6 +124,14 @@ fn put_entry(mut b: std.bytes.Bytes, tag: u8, who: u64, lane: u64, step: u64, wh
     put_text(mut b, what)
 }
 
+fn put_bytes(mut b: std.bytes.Bytes, s: std.bytes.Bytes) { b.push_u32_le(s.len().to_u32()); b.push_bytes(s.view_of()) }
+
+fn get_bytes(mut r: std.bytes.Reader) -> std.bytes.Bytes fails { Unreadable } {
+    let .Some(n) = r.u32_le() else { fail Unreadable {} }
+    let .Some(bytes) = r.take(n.to_u64()) else { fail Unreadable {} }
+    std.bytes.Bytes.from_vec(std.slice.to_vec(bytes))
+}
+
 fn put_status(mut b: std.bytes.Bytes, s: Status) {
     match s {
         .Done { result } => { b.push_byte(0); put_text(mut b, result) }
@@ -187,7 +197,7 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         .Set { who, lane, step, what, answer, state } => {
             put_entry(mut b, 3, who, lane, step, what)
             put_text(mut b, answer)
-            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5, .Cancelled => 6, .Patched => 7 })
+            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5, .Cancelled => 6, .Patched => 7, .Posted => 8 })
         }
         .Again { who, lane, step, what, answer, tries } => {
             put_entry(mut b, 13, who, lane, step, what)
@@ -368,6 +378,25 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             put_text(mut b, pool)
             b.push_u64_le(most)
         }
+        .Split { me, of } => { b.push_byte(49); b.push_u64_le(me); b.push_u64_le(of) }
+        .Route { with, cleared, got } => { b.push_byte(50); b.push_u64_le(with); b.push_u64_le(cleared); b.push_u64_le(got) }
+        .Post { to, number, errand } => {
+            b.push_byte(51)
+            b.push_u64_le(to)
+            b.push_u64_le(number)
+            put_bytes(mut b, errand)
+        }
+        .Got { from, number } => { b.push_byte(52); b.push_u64_le(from); b.push_u64_le(number) }
+        .Cleared { to, number } => { b.push_byte(53); b.push_u64_le(to); b.push_u64_le(number) }
+        .Away { who, to, key, ticket } => {
+            b.push_byte(54)
+            b.push_u64_le(who)
+            b.push_u64_le(to)
+            put_text(mut b, key)
+            b.push_u64_le(ticket)
+        }
+        .Guest { who, asker } => { b.push_byte(55); b.push_u64_le(who); put_asker(mut b, asker) }
+        .Watched { who, asker } => { b.push_byte(56); b.push_u64_le(who); put_asker(mut b, asker) }
         .Recall { id, past } => {
             b.push_byte(41)
             put_text(mut b, id)
@@ -415,7 +444,7 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
-            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, 7 => .Patched, _ => fail Unreadable {} }
+            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, 7 => .Patched, 8 => .Posted, _ => fail Unreadable {} }
             .Set { who, lane, step, what, answer, state }
         }
         4 => {
@@ -536,6 +565,19 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             .Recall { id, past: get_past(mut r, false)? }
         }
         26 => .Unbox { id: get_u64(mut r)? }
+        49 => { let me = get_u64(mut r)?; .Split { me, of: get_u64(mut r)? } }
+        50 => { let with = get_u64(mut r)?; let cleared = get_u64(mut r)?; .Route { with, cleared, got: get_u64(mut r)? } }
+        51 => { let to = get_u64(mut r)?; let number = get_u64(mut r)?; .Post { to, number, errand: get_bytes(mut r)? } }
+        52 => { let from = get_u64(mut r)?; .Got { from, number: get_u64(mut r)? } }
+        53 => { let to = get_u64(mut r)?; .Cleared { to, number: get_u64(mut r)? } }
+        54 => {
+            let who = get_u64(mut r)?
+            let to = get_u64(mut r)?
+            let key = get_text(mut r)?
+            .Away { who, to, key, ticket: get_u64(mut r)? }
+        }
+        55 => { let who = get_u64(mut r)?; .Guest { who, asker: get_asker(mut r)? } }
+        56 => { let who = get_u64(mut r)?; .Watched { who, asker: get_asker(mut r)? } }
         27 => .Seal
         28 => .Emptied
         24 => .Sorted { frames: get_u64(mut r)? }
@@ -726,6 +768,8 @@ pub struct Log {
     copying: bool = false
     copy: Copying = Copying {}
     joining: bool = false
+    /// See `mail.blood`.
+    mail: Mailroom = Mailroom {}
     /// The boxes in `state`, opened, and how big they are.
     boxes: Vec<Box> = Vec.new()
     boxed: u64 = 0
@@ -774,6 +818,7 @@ fn commit_quietly(mut l: Log, r: Record) {
 /// Writes everything pending as one frame, and waits until it's safely on disk.
 fn save(mut l: Log) needs { Paper } fails { LogError } {
     check(l)?
+    clear_routes(mut l)
     if l.pending.len() == 0 { wait_for_all(mut l)?; return }
     // Until this works, assume it didn't. After a failed flush, a second one proves nothing.
     l.broken = true
@@ -785,6 +830,7 @@ fn save(mut l: Log) needs { Paper } fails { LogError } {
     // They come one after another.
     l.landed = l.left
     count_frame(mut l)
+    mail_is_safe(mut l)
 }
 
 fn count_frame(mut l: Log) {
@@ -798,6 +844,7 @@ fn count_frame(mut l: Log) {
 /// leave this process, and nothing that was read since then either.
 fn save_later(mut l: Log) -> u64 needs { Paper } fails { LogError } {
     check(l)?
+    clear_routes(mut l)
     if l.pending.len() == 0 { return l.left }
     l.broken = true
     l.wrote += l.pending.len()
@@ -806,6 +853,7 @@ fn save_later(mut l: Log) -> u64 needs { Paper } fails { LogError } {
     l.broken = false
     l.left += 1
     count_frame(mut l)
+    mark_mail(mut l)
     l.left
 }
 
@@ -815,6 +863,7 @@ fn land(mut l: Log, wait: bool) -> u64 needs { Paper } fails { LogError } {
     l.broken = true
     l.landed = Paper.landed(wait)?
     l.broken = false
+    land_mail(mut l)
     l.landed
 }
 
@@ -876,7 +925,9 @@ fn folder_is_safe(path: str) needs { std.sys.Fs } fails { LogError } {
 }
 
 /// Makes sure there's a log at `path`.
-fn open_files(path: str) -> std.sync.Shared<std.sync.Mutex<Files>> needs { std.sys.Fs } fails { LogError } {
+fn open_files(path: str) -> std.sync.Shared<std.sync.Mutex<Files>> needs { std.sys.Fs } fails { LogError } { std.sync.Shared.new_mutex<Files>(find_files(path)?) }
+
+fn find_files(path: str) -> Files needs { std.sys.Fs } fails { LogError } {
     if !io(try { std.sys.Fs.exists(path)? })? { io(try { std.sys.Fs.write_durable(path, [], .Stable)? })? }
     // A copy that was never finished.
     try { std.sys.Fs.remove("$path.new")? } catch { _ => () }
@@ -884,7 +935,7 @@ fn open_files(path: str) -> std.sync.Shared<std.sync.Mutex<Files>> needs { std.s
     // Without this, a power cut could take away the whole log.
     folder_is_safe(path)?
     let log = std.os.into_raw(open_file(path, .ReadWrite)?)
-    std.sync.Shared.new_mutex<Files>(Files { log })
+    Files { log }
 }
 
 fn close_files(files: std.sync.Shared<std.sync.Mutex<Files>>) needs { std.sys.Fs } {

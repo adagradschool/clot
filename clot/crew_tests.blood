@@ -6,13 +6,14 @@ namespace clot
 service Runs { fn due() -> u64 fails { LogError } }
 layer InPlace: Runs needs { Store, Workflows } { fn due() -> u64 fails { LogError } { run_due()? } }
 
-/// Which workflows the worker still has. A new worker has none.
-service Kept { fn has(who: u64) -> bool; fn set(who: u64, yes: bool); fn clear() }
+/// Which workflows the worker still has, and at which desk. A new worker has none.
+service Kept { fn has(who: u64) -> bool; fn set(who: u64, yes: bool); fn clear(); fn desk(who: u64) -> u64 }
 layer Memory: Kept {
     let k: std.sync.Shared<std.sync.Mutex<std.Set<u64>>> = std.sync.Shared.new_mutex<std.Set<u64>>(std.Set.new())
     fn has(who: u64) -> bool { std.sync.Shared.with_mutex(k) { mut s => s.contains(who) } }
     fn set(who: u64, _yes: bool) { std.sync.Shared.with_mutex(k) { mut s => { let _ = s.insert(who) } } }
     fn clear() { std.sync.Shared.with_mutex(k) { mut s => s = std.Set.new() } }
+    fn desk(who: u64) -> u64 { who }
 }
 
 /// Hands out a few workflows at once, like the crew does. A worker may die before, during or after
@@ -23,7 +24,7 @@ layer Apart(one_in: u64): Runs needs { Store, Seat, Workflows, Dice, Kept } {
         // The real crew does this first. Then a worker may carry on with what it has.
         if Dice.roll(2) == 0 { Store.save()? }
         let trays: Vec<std.bytes.Bytes> = Vec.new()
-        for j in jobs { trays.push(Store.hand_out(j.who, j.who, Kept.has(j.who))); Kept.set(j.who, true) }
+        for j in jobs { trays.push(Store.hand_out(j.who, Kept.desk(j.who), Kept.has(j.who))); Kept.set(j.who, true) }
         // While they're away, the engine goes on: it may well flush, or hear from someone.
         if Dice.roll(2) == 0 { Store.save()? }
         let dead = false

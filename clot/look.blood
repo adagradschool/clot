@@ -176,7 +176,7 @@ fn look_alive(l: Log, f: Filter, from: u64, to: u64, mut found: Vec<(u64, Listed
     let looked = 0u64
     for who in 0..l.state.places.len() {
         let place = l.state.places[who]
-        if place < from || place >= to || has_ended(l.state, who) { continue }
+        if place < from || place >= to || has_ended(l.state, who) || is_abroad(l.state, who) { continue }
         looked += 1
         let w = about_workflow(l.state, who)
         if fits_filter(f, w) { found.push((place, w)) }
@@ -267,7 +267,7 @@ fn about_parked(item: Found) -> Listed fails { Unreadable } {
             .At { ns } => { if started { return w }; now = ns }
             .Start { key, kind, .. } => { w.key = key.clone(); w.kind = kind.clone(); w.began_ns = now; started = true }
             .Pause { on, .. } => w.paused = on
-            .Pool { .. } => ()
+            .Pool { .. } | .Guest { .. } => ()
             .Pin { version, .. } => { w.version = version.clone(); return w }
             _ => if started { return w }
         }
@@ -333,7 +333,7 @@ fn tell_story(s: State, who: u64, now: i64) -> Story {
             let f = if e.state == .Failed { read_failure(e.answer) } else { Failure { reason: e.answer.clone() } }
             t.steps.push(Told { lane, step: i + 1, what: plainly(e.what), state: e.state, answer: f.reason, data: f.data, tries: e.tries, at_ns: e.at_ns, until_ns })
             if i + 1 < w.lanes[lane].history.len() || w.lanes[lane].lost { continue }
-            if e.state == .Asked || until_ns > now { t.waits_for.push(plainly(e.what)) }
+            if e.state == .Asked || e.state == .Posted || until_ns > now { t.waits_for.push(plainly(e.what)) }
         }
     }
     for m in w.inbox { t.unread.push((m.name.clone(), m.payload.clone(), m.bad)) }
@@ -393,7 +393,7 @@ fn cannot_keep(s: State, id: str, steps: u64) -> Option<str> {
             let e = s.all[0].lanes[lane].history[i]
             let where_ = if lane == 0 { "step ${i + 1}" } else { "step ${i + 1} of branch $lane" }
             match e.state {
-                .Begun | .Asked | .Waiting => return .Some("$where_ hadn't ended")
+                .Begun | .Asked | .Waiting | .Posted => return .Some("$where_ hadn't ended")
                 .Cancelled => return .Some("it was cancelled at $where_")
                 _ => ()
             }

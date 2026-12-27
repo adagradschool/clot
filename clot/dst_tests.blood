@@ -26,9 +26,12 @@ enum Op {
     Count
     /// Three calls at once. The first and last charge and may be repeated. The second emails.
     Calls
+    /// How another program ended, once it has. Only one that comes before it, so nobody waits in a circle.
+    Ask { of: u64 }
 }
 
-fn random_op(programs: u64) -> Op needs { Dice } {
+fn random_op(programs: u64, i: u64, several: bool) -> Op needs { Dice } {
+    if several && i > 0 && Dice.roll(8) == 0 { return .Ask { of: Dice.roll(i) } }
     match Dice.roll(16) {
         0 | 1 => .Charge
         2 => .Email
@@ -73,11 +76,15 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
             .Calls => {
                 three_calls("$id.$n", trace)?
             }
+            .Ask { of } => match Workers.result("p$of")? { .Done { result } => told_hash(result), .Failed { .. } => "nobody", _ => "nonsense" }
         }
         trace = "$trace$saw;"
     }
     trace
 }
+
+/// Short, and without what separates the steps.
+fn told_hash(result: str) -> str { "told ${std.hash.xxh64(std.bytes.of_str(result), 0)}" }
 
 /// The answer has to be to this call, and not to another one.
 fn one_call(label: str, note: str, i: u64) -> str needs { Web, Journal } fails { Stop, Interrupted, Failure } {
@@ -161,8 +168,21 @@ struct Facts {
     visits: Vec<Visits> = Vec.new()
     /// What was still in the inboxes of workflows that ended, and the same for a frame that may be saved.
     dropped: Vec<str> = Vec.new()
-    maybe: Vec<str> = Vec.new()
-    maybe_frame: u64 = 0
+    maybe: Vec<Maybe> = Vec.filled<Maybe>(8, Maybe {})
+    /// Signals on their way to another engine, by who sent them and under which number.
+    posted: std.Map<str, str> = std.Map.new()
+    /// See `mail_tests.blood`.
+    standing: Option<str> = .None
+    left: Vec<(str, str)> = Vec.new()
+}
+
+struct Maybe { frame: u64 = 0, letters: Vec<str> = Vec.new() }
+
+/// Whether this engine is the one to ask about a workflow.
+shareable service Where { fn has(id: str) -> bool; fn me() -> u64 }
+layer Everywhere: Where {
+    fn has(_id: str) -> bool { true }
+    fn me() -> u64 { 0 }
 }
 
 /// How often someone was let in, and how often they may have been.
@@ -170,8 +190,13 @@ struct Facts {
 
 shareable service Outside {
     fn visit_facts(x: u64) -> Visits
-    fn may_drop(frame: u64, letters: Vec<str>)
-    fn has_frames(frames: u64)
+    fn may_drop(me: u64, frame: u64, letters: Vec<str>)
+    fn has_frames(me: u64, frames: u64)
+    fn note_errand(name: str, payload: str)
+    fn errand(name: str) -> Option<str>
+    fn standing() -> Option<str>
+    fn stand(at: str)
+    fn leave(left: Vec<(str, str)>)
     fn set_visits(x: u64, v: Visits)
     fn charge(key: str, note: str, at: i64)
     fn email(text: str)
@@ -193,8 +218,13 @@ fn new_facts(programs: Vec<Vec<Op>>) -> std.sync.Shared<std.sync.Mutex<Facts>> {
 
 layer Recorder(programs: Vec<Vec<Op>>): Outside {
     let f: std.sync.Shared<std.sync.Mutex<Facts>> = new_facts(programs)
-    fn may_drop(frame: u64, letters: Vec<str>) { std.sync.Shared.with_mutex(f) { mut s => s.maybe = letters.clone(); s.maybe_frame = frame } }
-    fn has_frames(frames: u64) { std.sync.Shared.with_mutex(f) { mut s => { if s.maybe_frame <= frames { for m in s.maybe { s.dropped.push(m.clone()) } }; s.maybe = Vec.new() } } }
+    fn may_drop(me: u64, frame: u64, letters: Vec<str>) { std.sync.Shared.with_mutex(f) { mut s => s.maybe[me] = Maybe { frame, letters: letters.clone() } } }
+    fn has_frames(me: u64, frames: u64) { std.sync.Shared.with_mutex(f) { mut s => { if s.maybe[me].frame <= frames { for m in s.maybe[me].letters { s.dropped.push(m.clone()) } }; s.maybe[me] = Maybe {} } } }
+    fn note_errand(name: str, payload: str) { std.sync.Shared.with_mutex(f) { mut s => { let _ = s.posted.replace(name.clone(), payload.clone()) } } }
+    fn standing() -> Option<str> { std.sync.Shared.with_mutex(f) { mut s => s.standing.clone() } }
+    fn stand(at: str) { std.sync.Shared.with_mutex(f) { mut s => s.standing = .Some(at.clone()) } }
+    fn leave(left: Vec<(str, str)>) { std.sync.Shared.with_mutex(f) { mut s => s.left = left.clone() } }
+    fn errand(name: str) -> Option<str> { std.sync.Shared.with_mutex(f) { mut s => match s.posted.get_cloned(name) { .Some("") => .None, m => m } } }
     fn visit_facts(x: u64) -> Visits { std.sync.Shared.with_mutex(f) { mut s => s.visits[x] } }
     fn set_visits(x: u64, v: Visits) { std.sync.Shared.with_mutex(f) { mut s => s.visits[x] = v } }
     fn charge(key: str, note: str, at: i64) { std.sync.Shared.with_mutex(f) { mut s => s.notes.push((key.clone(), note.clone())); if !s.charged_at.contains(key) { let _ = s.charged_at.insert(key.clone(), at) } } }
@@ -221,7 +251,7 @@ layer Recorder(programs: Vec<Vec<Op>>): Outside {
 
 /// The outside services. While one is busy, messages may arrive from elsewhere, so signals land
 /// in the middle of a run as well as between runs.
-layer BusyShop: Shop needs { Outside, Now, Dice, Store } {
+layer BusyShop: Shop needs { Outside, Now, Dice, Store, Where } {
     fn charge(key: str, note: str) -> str { interrupt(); Outside.charge(key, note, Now.ns()); interrupt(); "txn" }
     fn email(text: str) { interrupt(); Outside.email(text); interrupt() }
     fn pack(key: str) { }
@@ -234,13 +264,14 @@ layer BusyShop: Shop needs { Outside, Now, Dice, Store } {
     }
 }
 
-fn interrupt() needs { Outside, Dice, Store } {
+fn interrupt() needs { Outside, Dice, Store, Where } {
     if Dice.roll(4) == 0 { try { send_message()? } catch { _ => () } }
 }
 
-fn send_message() needs { Outside, Dice, Store } fails { LogError } {
+fn send_message() needs { Outside, Dice, Store, Where } fails { LogError } {
     let message = Outside.new_message()
     let to = "p${Dice.roll(4)}"
+    if !Where.has(to) { return }
     if (if Dice.roll(4) == 0 { reject(to, "msg", "no-$message")? } else { signal(to, "msg", message)? }) { Outside.accept(message) }
 }
 
@@ -255,17 +286,26 @@ layer Programs: Workflows needs { Outside, DurableShop, Web, Timers, Signals, Wo
 
 /// Calls on their way. They're outside, so they survive the engine: it may be dead by the time one
 /// gets through, and then nobody hears the answer.
-struct Parcel { call: Call, orphan: bool = false }
+struct Parcel { call: Call, orphan: bool = false, me: u64 }
 shareable service Van { fn add(c: Call); fn unload() -> Vec<Parcel>; fn put_back(p: Parcel) }
-layer Road: Van {
+layer Road: Van needs { Where } {
     let v: std.sync.Shared<std.sync.Mutex<Vec<Parcel>>> = std.sync.Shared.new_mutex<Vec<Parcel>>(Vec.new())
-    fn add(c: Call) { std.sync.Shared.with_mutex(v) { mut s => s.push(Parcel { call: c.clone() }) } }
-    fn unload() -> Vec<Parcel> { std.sync.Shared.with_mutex(v) { mut s => std.mem.replace<Vec<Parcel>>(mut s, Vec.new()) } }
+    fn add(c: Call) { std.sync.Shared.with_mutex(v) { mut s => s.push(Parcel { call: c.clone(), me: Where.me() }) } }
+    fn unload() -> Vec<Parcel> {
+        let me = Where.me()
+        std.sync.Shared.with_mutex(v) { mut s => {
+            let mine: Vec<Parcel> = Vec.new()
+            let others: Vec<Parcel> = Vec.new()
+            for p in std.mem.replace<Vec<Parcel>>(mut s, Vec.new()) { if p.me == me { mine.push(p.clone()) } else { others.push(p.clone()) } }
+            s = others
+            mine
+        } }
+    }
     fn put_back(p: Parcel) { std.sync.Shared.with_mutex(v) { mut s => s.push(p.clone()) } }
 }
 
 /// The engine that sent these is gone.
-fn orphan_all() needs { Van, Dice } { for p in Van.unload() { if Dice.roll(3) > 0 { Van.put_back(Parcel { call: p.call, orphan: true }) } } }
+fn orphan_all() needs { Van, Dice } { for p in Van.unload() { if Dice.roll(3) > 0 { Van.put_back(Parcel { call: p.call, orphan: true, me: p.me }) } } }
 
 fn get_through(c: Call) needs { Outside, Calendar } {
     let .Some(r) = read_request(c.request) else { Outside.complain("a call lost its request"); return }
@@ -304,17 +344,20 @@ fn drive() -> u64 needs { Store, Van, Outside, Dice, Calendar } fails { LogError
 
 fn all_idle() needs { Runs, Store, Van, Outside, Dice, Calendar } fails { LogError } { while Runs.due()? + drive()? > 0 { } }
 
-fn start_programs(count: u64) needs { Outside, Store } fails { LogError } {
+fn start_programs(count: u64, several: bool) needs { Outside, Store, Where } fails { LogError } {
     for i in 0..count {
+        if !Where.has("p$i") { continue }
         let known = Outside.facts().started[i]
-        let new = start("p$i", "program", "p$i")?
+        // Half of them have a key, which may well belong to another engine.
+        let new = start_with_key("p$i", if several && i % 2 == 1 { "solo$i" } else { "" }, "program", "p$i")?
         if known && new { Outside.complain("p$i was accepted, then lost") }
         Outside.accept_start(i)
     }
 }
 
-fn observe(count: u64) needs { Outside, Store } fails { LogError } {
+fn observe(count: u64) needs { Outside, Store, Where } fails { LogError } {
     for i in 0..count {
+        if !Where.has("p$i") { continue }
         match status("p$i")? {
             .Some(.Done { result }) => Outside.saw_result("p$i", result)
             .Some(.Failed { reason }) => Outside.complain("p$i failed: $reason")
@@ -325,25 +368,25 @@ fn observe(count: u64) needs { Outside, Store } fails { LogError } {
 }
 
 /// Notes which letters nobody will read any more, because the workflow ended.
-layer Watched: Paper needs { Paper, Outside } {
-    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+layer Watched: Paper needs { Paper, Outside, Where } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<State>>> = std.sync.Shared.new_mutex<Vec<State>>(Vec.new())
     fn load() -> Log fails { LogError } {
         let l = Paper.load()?
-        Outside.has_frames(l.frames)
-        std.sync.Shared.with_mutex(state) { mut s => s = l.state.clone() }
+        Outside.has_frames(Where.me(), l.frames)
+        std.sync.Shared.with_mutex(state) { mut s => { while s.len() <= Where.me() { s.push(State {}) }; s[Where.me()] = l.state.clone() } }
         move l
     }
     fn add(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError } {
-        Outside.may_drop(number, std.sync.Shared.with_mutex(state) { mut s => letters_dropped(mut s, records.view_of()) })
+        Outside.may_drop(Where.me(), number, std.sync.Shared.with_mutex(state) { mut s => letters_dropped(mut s[Where.me()], records.view_of()) })
         let end = Paper.add(number, at, records, boxes)?
-        Outside.has_frames(number)
+        Outside.has_frames(Where.me(), number)
         end
     }
     fn confirm(certain: bool) fails { LogError } { Paper.confirm(certain)? }
     fn add_later(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError } {
-        Outside.may_drop(number, std.sync.Shared.with_mutex(state) { mut s => letters_dropped(mut s, records.view_of()) })
+        Outside.may_drop(Where.me(), number, std.sync.Shared.with_mutex(state) { mut s => letters_dropped(mut s[Where.me()], records.view_of()) })
         let end = Paper.add_later(number, at, records, boxes)?
-        Outside.has_frames(number)
+        Outside.has_frames(Where.me(), number)
         end
     }
     fn landed(wait: bool) -> u64 fails { LogError } { Paper.landed(wait)? }
@@ -360,14 +403,33 @@ layer Watched: Paper needs { Paper, Outside } {
     fn end_copy() -> Option<u64> fails { LogError } { Paper.end_copy()? }
 }
 
-fn letters_dropped(mut s: State, records: [u8]) -> Vec<str> {
+fn letters_dropped(mut s: State, records: [u8]) -> Vec<str> needs { Outside } {
     let out: Vec<str> = Vec.new()
     let r = std.bytes.Reader.new(records)
+    // A signal that came by mail, and that nobody has got yet.
+    let came: Option<str> = .None
     while !r.is_empty() {
         let record = try { decode(mut r)? } catch { _ => return out }
+        match record {
+            .Post { to, number, errand } => match try read_errand(errand) {
+                .Ok(.Signal { payload, .. }) => {
+                    Outside.note_errand("${s.me}>$to:$number", payload)
+                    if came == .Some(payload.clone()) { came = .None }
+                }
+                // A crash may have undone what had this number before.
+                _ => Outside.note_errand("${s.me}>$to:$number", "")
+            }
+            .Got { from, number } => {
+                if came is .Some(m) { out.push(m.clone()) }
+                came = Outside.errand("$from>${s.me}:$number")
+            }
+            .Signal { payload, .. } => if came == .Some(payload.clone()) { came = .None }
+            _ => ()
+        }
         if record is .Close { who, until_ns, .. } && until_ns != 0 { for m in s.all[who].inbox { out.push(m.payload.clone()) } }
         apply(mut s, record)
     }
+    if came is .Some(m) { out.push(m.clone()) }
     out
 }
 
@@ -411,22 +473,22 @@ fn process(count: u64, calm: bool) -> bool needs { std.sys.Fs, Van, Outside, Dic
     // Half the time in workers, which sometimes die.
     let apart = Dice.roll(2) == 0
     orphan_all()
-    provide { FileLog("/db/clot.log", options) } { watched(count, calm, apart, options)? }
+    provide { FileLog("/db/clot.log", options), Everywhere } { watched(count, calm, apart, options)? }
 }
 
-fn watched(count: u64, calm: bool, apart: bool, options: Options) -> bool needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+fn watched(count: u64, calm: bool, apart: bool, options: Options) -> bool needs { std.sys.Fs, Paper, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Watched } { engine(count, calm, apart, options)? }
 }
 
-fn engine(count: u64, calm: bool, apart: bool, options: Options) -> bool needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+fn engine(count: u64, calm: bool, apart: bool, options: Options) -> bool needs { std.sys.Fs, Paper, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Ledger(options) } {
         if apart { provide { WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
         else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } { one_life(count, calm)? } }
     }
 }
 
-fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
-    start_programs(count)?
+fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
+    start_programs(count, false)?
     if calm {
         for i in 0..count { let _ = resume("p$i")? }
         // Nothing breaks any more: everything has to finish, going only by `next_wake`.
@@ -439,37 +501,39 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
         }
         return false
     }
-    for _ in 0..(1 + Dice.roll(12)) {
-        match Dice.roll(9) {
-            8 => for i in 0..count { match Dice.roll(4) { 0 => { let _ = pause("p$i")? }, 1 => { let _ = resume("p$i")? }, _ => () } }
-            7 => { let _ = limit(["program", "child", "count", "visit"][Dice.roll(4)], if Dice.roll(3) == 0 { .None } else { .Some(1 + Dice.roll(2)) })? }
-            5 => visit(Dice.roll(ROOMS))?
-            6 => { Store.save()?; Store.save()? }
-            4 => { let _ = drive()? }
-            0 => Calendar.pass(Dice.roll(60).to_i64() * HOUR)
-            1 => send_message()?
-            2 => observe(count)?
-            _ => { let _ = Runs.due()? }
-        }
-    }
+    for _ in 0..(1 + Dice.roll(12)) { do_anything(count)? }
     // Half of them get to say what nobody has started on.
     if Dice.roll(2) == 0 { Store.part()? }
     false
 }
 
+fn do_anything(count: u64) needs { Store, Runs, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
+    match Dice.roll(9) {
+        8 => for i in 0..count { match Dice.roll(4) { 0 => { let _ = pause("p$i")? }, 1 => { let _ = resume("p$i")? }, _ => () } }
+        7 => { let _ = limit(["program", "child", "count", "visit"][Dice.roll(4)], if Dice.roll(3) == 0 { .None } else { .Some(1 + Dice.roll(2)) })? }
+        5 => { let x = Dice.roll(ROOMS); if Where.has("v$x") { visit(x)? } }
+        6 => { Store.save()?; Store.save()? }
+        4 => { let _ = drive()? }
+        0 => Calendar.pass(Dice.roll(60).to_i64() * HOUR)
+        1 => send_message()?
+        2 => observe(count)?
+        _ => { let _ = Runs.due()? }
+    }
+}
+
 /// Runs until there's nothing to do, then says how far everything has got.
 fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
     orphan_all()
-    provide { FileLog("/db/clot.log", Options { keep: ALWAYS }) } { watched_progress(count, letters)? }
+    provide { FileLog("/db/clot.log", Options { keep: ALWAYS }), Everywhere } { watched_progress(count, letters)? }
 }
 
-fn watched_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+fn watched_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Watched } { engine_progress(count, letters)? }
 }
 
-fn engine_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+fn engine_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Ledger(Options { keep: ALWAYS, round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
-        start_programs(count)?
+        start_programs(count, false)?
         for i in 0..count { let _ = resume("p$i")? }
         all_idle()?
         for _ in 0..letters { send_message()? }
@@ -630,6 +694,7 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
                     let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1)
                 }
                 .Send { .. } => if what == "sent" { sent.push("$id.$n") }
+                .Ask { of } => if what != "nobody" && what != told_hash(f.results.get_cloned("p$of") ?? "") { return .Some("$id.$n asked about p$of and was $what") }
             }
         }
     }
@@ -645,11 +710,11 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
     .None
 }
 
-fn random_programs(count: u64) -> Vec<Vec<Op>> needs { Dice } {
+fn random_programs(count: u64, several: bool) -> Vec<Vec<Op>> needs { Dice } {
     let all: Vec<Vec<Op>> = Vec.new()
-    for _ in 0..count {
+    for i in 0..count {
         let ops: Vec<Op> = Vec.new()
-        for _ in 0..(1 + Dice.roll(8)) { ops.push(random_op(count)) }
+        for _ in 0..(1 + Dice.roll(8)) { ops.push(random_op(count, i, several)) }
         all.push(move ops)
     }
     all
@@ -658,9 +723,9 @@ fn random_programs(count: u64) -> Vec<Vec<Op>> needs { Dice } {
 struct Outcome { facts: Facts, problem: Option<str> }
 
 fn play(seed: u64) -> Outcome fails { std.sys.IoError, LogError } {
-    provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime, Road } {
+    provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime, Everywhere, Road } {
         let count = 1 + Dice.roll(4)
-        let programs = random_programs(count)
+        let programs = random_programs(count, false)
         provide { Recorder(programs) } {
             simulate(count)?
             let facts = Outside.facts()

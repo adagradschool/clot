@@ -132,18 +132,23 @@ fn ask(mut d: Desk, a: Ask) fails { Stop } {
 }
 
 fn desk_send(mut d: Desk, to: str, name: str, payload: str) -> bool fails { Stop, Failure } {
-    if !advance(mut d.log, "send $to $name $payload")? { ask(mut d, .Send { lane: d.log.run.lane, step: d.log.run.step, to: to.clone(), name: name.clone(), payload: payload.clone() })? }
+    let what = "send $to $name $payload"
+    if !advance(mut d.log, what)? { ask(mut d, .Send { lane: d.log.run.lane, step: d.log.run.step, to: to.clone(), name: name.clone(), payload: payload.clone() })? }
+    hear_first(mut d.log)?
     answer(d.log) == "sent"
 }
 fn desk_call(mut d: Desk, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } {
     if !advance(mut d.log, "call $id $kind")? { ask(mut d, .Call { lane: d.log.run.lane, step: d.log.run.step, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, pool: pool.clone() })? }
 }
 fn desk_cancel(mut d: Desk, id: str) -> bool fails { Stop, Failure } {
-    if !advance(mut d.log, "cancel $id")? { ask(mut d, .Cancel { lane: d.log.run.lane, step: d.log.run.step, id: id.clone() })? }
+    let what = "cancel $id"
+    if !advance(mut d.log, what)? { ask(mut d, .Cancel { lane: d.log.run.lane, step: d.log.run.step, id: id.clone() })? }
+    hear_first(mut d.log)?
     answer(d.log) == "sent"
 }
 fn desk_result(mut d: Desk, id: str) -> Status fails { Stop, Failure } {
     if !advance(mut d.log, "result $id")? { ask(mut d, .Result { lane: d.log.run.lane, step: d.log.run.step, id: id.clone(), cancelled: is_cancelled(d.log) })? }
+    if state(d.log) == .Posted { rest_until<()>(mut d.log, "result $id", FOREVER)? }
     how_it_ended(answer(d.log))
 }
 
@@ -162,6 +167,7 @@ fn desk_outside(mut d: Desk, what: str, request: str, limit_ns: i64, retry: Retr
             }
             // The engine knows whether it's on its way.
             .Asked | .Begun => ()
+            .Posted => halt<()>(mut d.log, .Diverged { step: d.log.run.step })?
         }
     }
     ask(mut d, .Outside { lane: d.log.run.lane, step: d.log.run.step, what: what.clone(), request: request.clone(), limit_ns, retry, backoff })?
@@ -277,11 +283,15 @@ fn admit(s: State, who: u64, r: Record) -> Option<Record> {
     }
     let gives_in = real is .Set { state: .Cancelled, .. }
     if gives_in && !s.all[who].cancelled { return .None }
+    // Only the engine asks others.
+    if real is .Set { state: .Posted, .. } { return .None }
     if step <= s.all[who].lanes[lane].history.len() {
         let before = s.all[who].lanes[lane].history[step - 1].state
         // A sleep is written down as done when it begins.
         let woken = gives_in && before == .Done && what.starts_with("sleep ")
-        if (before != .Begun && before != .Waiting && !woken) || s.all[who].lanes[lane].history[step - 1].what != what { return .None }
+        // One that waits for a result from another engine.
+        let stops = gives_in && before == .Posted && what.starts_with("result ")
+        if (before != .Begun && before != .Waiting && !woken && !stops) || s.all[who].lanes[lane].history[step - 1].what != what { return .None }
     }
     .Some(real)
 }

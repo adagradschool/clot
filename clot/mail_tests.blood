@@ -1,0 +1,317 @@
+/// Several engines at once, each with a log of its own. One seed picks everything: what they do, which of them crashes when,
+/// what gets lost between them, comes twice, or late, and when the power goes.
+///
+/// There's one engine, which plays them all in turns: `Store.swap` and `Desks` change which one it is.
+///
+///     blood test 'clot.several engines lose nothing' --seeds 0:1000
+namespace clot
+
+struct Letterbox { from: u64, to: u64, mail: Mail }
+
+/// Between the engines. What's on its way survives them.
+shareable service Wire { fn add(from: u64, to: u64, m: Mail); fn all() -> Vec<Letterbox>; fn put_back(l: Letterbox) }
+layer Post: Wire {
+    let v: std.sync.Shared<std.sync.Mutex<Vec<Letterbox>>> = std.sync.Shared.new_mutex<Vec<Letterbox>>(Vec.new())
+    fn add(from: u64, to: u64, m: Mail) { std.sync.Shared.with_mutex(v) { mut s => s.push(Letterbox { from, to, mail: m.clone() }) } }
+    fn all() -> Vec<Letterbox> { std.sync.Shared.with_mutex(v) { mut s => std.mem.replace<Vec<Letterbox>>(mut s, Vec.new()) } }
+    fn put_back(l: Letterbox) { std.sync.Shared.with_mutex(v) { mut s => s.push(l.clone()) } }
+}
+
+enum Bid {
+    /// Something random.
+    Anything
+    /// Everything there is to do right now, and all the mail.
+    Everything
+    SendAgain
+    NextWake
+    Resume
+    Observe
+    Letters
+    Value { key: str }
+}
+
+enum Report { Did { count: u64 }, Wakes { at_ns: i64 }, Has { letters: Vec<(str, str)> }, Broke { why: str } }
+
+struct Seats { of: u64, count: u64 }
+
+fn trade(me: u64, calm: bool) -> u64 needs { Store, Wire, Dice } fails { LogError } {
+    let n = 0u64
+    // Only what's saved goes out.
+    if calm { Store.save()? }
+    for (to, m) in Store.take_mail() { Wire.add(me, to, m); n += 1 }
+    let all = Wire.all()
+    while all.len() > 0 {
+        let l = try { if calm { all.remove(0)? } else { all.swap_remove(Dice.roll(all.len()))? } } catch { _ => return n }
+        if l.to != me { Wire.put_back(l); continue }
+        if !calm {
+            match Dice.roll(8) { 0 => continue, 1 | 2 => { Wire.put_back(l); continue }, 3 => Wire.put_back(l), _ => () }
+        }
+        Store.bring_mail(l.from, l.mail)
+        n += 1
+    }
+    if calm || Dice.roll(2) == 0 { Store.save()? } else if Dice.roll(2) == 0 { let _ = Store.save_later()?; if Dice.roll(2) == 0 { let _ = Store.landed(false)? } }
+    n
+}
+
+fn obey(me: u64, o: Bid, s: Seats) -> Report needs { Store, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } fails { LogError } {
+    match o {
+        .Anything => {
+            match Dice.roll(18) { 0 | 1 | 2 | 3 | 4 | 5 => { let _ = trade(me, false)? }, 6 => { let to = Dice.roll(s.of); Store.send_again(to) }, _ => do_anything(s.count)? }
+            .Did { count: 0 }
+        }
+        .Everything => {
+            let n = 0u64
+            while true { let more = Runs.due()? + drive()? + trade(me, true)?; if more == 0 { return .Did { count: n } }; n += more }
+            .Did { count: n }
+        }
+        .SendAgain => { for to in 0..s.of { Store.send_again(to) }; .Did { count: 0 } }
+        .NextWake => .Wakes { at_ns: next_wake() ?? FOREVER }
+        .Resume => { start_programs(s.count, true)?; for i in 0..s.count { if Where.has("p$i") { let _ = resume("p$i")? } }; .Did { count: 0 } }
+        .Observe => { observe(s.count)?; .Did { count: 0 } }
+        .Letters => .Has { letters: Store.unread() }
+        .Value { key } => .Did { count: std.num.parse_u64(Store.value(key, "n") ?? "0") ?? 0 }
+    }
+}
+
+/// Whose turn it is. At first nobody's: `of`.
+shareable service Turn { fn give(me: u64) }
+fn new_count(n: u64) -> std.sync.Shared<std.sync.Mutex<u64>> { std.sync.Shared.new_mutex<u64>(n) }
+
+layer Floor(of: u64): Where, Turn {
+    let on: std.sync.Shared<std.sync.Mutex<u64>> = new_count(of)
+    fn me() -> u64 { std.sync.Shared.with_mutex(on) { mut n => n } }
+    fn has(id: str) -> bool { home_of(id, of) == std.sync.Shared.with_mutex(on) { mut n => n } }
+    fn give(me: u64) { std.sync.Shared.with_mutex(on) { mut n => n = me } }
+}
+
+struct Drawer { files: Files = Files { log: -1 }, cabinet: Cabinet = Cabinet { folder: "" }, open: bool = false }
+
+fn new_drawers(n: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Drawer>>> { std.sync.Shared.new_mutex<Vec<Drawer>>(Vec.filled<Drawer>(n + 1, Drawer {})) }
+
+/// Everyone's log. It's `FileLog`, once for each, and before the first one is there it's empty.
+service Desks { fn open(me: u64) fails { LogError }; fn shut(me: u64) }
+layer Drawers(of: u64, options: Options): Paper, Desks needs { std.sys.Fs, Where } {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<Drawer>>> = new_drawers(of)
+    fn open(me: u64) fails { LogError } {
+        let files = find_files("/db/$me.log")?
+        std.sync.Shared.with_mutex(all) { mut a => a[me] = Drawer { files, cabinet: Cabinet { folder: "/db/$me.log.results" }, open: true } }
+    }
+    fn shut(me: u64) { std.sync.Shared.with_mutex(all) { mut a => {
+        if a[me].open {
+            close_file(std.os.from_raw(a[me].files.log))
+            if a[me].files.copy is .Some(raw) { close_file(std.os.from_raw(raw)) }
+            put_away(mut a[me].cabinet)
+        }
+        a[me] = Drawer {}
+    } } }
+    fn load() -> Log fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => if a[Where.me()].open { load(mut a[Where.me()].files)? } else { empty_log() } } }
+    fn add(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => add_frame_to(mut a[Where.me()].files, number, at, records)? } }
+    fn add_later(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } {
+        std.sync.Shared.with_mutex(all) { mut a => { let end = add_frame_to(mut a[Where.me()].files, number, at, records)?; a[Where.me()].files.later += 1; end } }
+    }
+    fn landed(_wait: bool) -> u64 fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => a[Where.me()].files.later } }
+    fn is_big() -> bool { std.sync.Shared.with_mutex(all) { mut a => { let f = a[Where.me()].files.clone(); f.end > options.compact_over && f.end / 2 >= f.base } } }
+    fn begin_copy(end: u64) -> bool { std.sync.Shared.with_mutex(all) { mut a => begin_copy(mut a[Where.me()].files, "/db/${Where.me()}.log", end) } }
+    fn add_copy(records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> bool { std.sync.Shared.with_mutex(all) { mut a => add_copy(mut a[Where.me()].files, "/db/${Where.me()}.log", records.view_of()) } }
+    fn end_copy() -> Option<u64> fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => end_copy(mut a[Where.me()].files, "/db/${Where.me()}.log", options.compact_bytes)? } }
+    fn box_new() -> bool { std.sync.Shared.with_mutex(all) { mut a => box_new(mut a[Where.me()].cabinet) } }
+    fn box_add(bytes: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(all) { mut a => box_add(mut a[Where.me()].cabinet, bytes.view_of()) } }
+    fn box_done(id: u64, _size: u64) -> bool { std.sync.Shared.with_mutex(all) { mut a => box_done(mut a[Where.me()].cabinet, id) } }
+    fn box_ready(_id: u64) -> bool { true }
+    fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => box_read(a[Where.me()].cabinet, id, at, size)? } }
+    fn box_drop(id: u64) { std.sync.Shared.with_mutex(all) { mut a => box_drop(a[Where.me()].cabinet, id) } }
+    fn box_only(ids: Vec<u64>) { std.sync.Shared.with_mutex(all) { mut a => box_only(a[Where.me()].cabinet, ids) } }
+    fn confirm(_certain: bool) fails { LogError } { }
+}
+
+/// What the workers of each engine remember.
+layer Memories: Kept needs { Where } {
+    let k: std.sync.Shared<std.sync.Mutex<std.Set<u64>>> = std.sync.Shared.new_mutex<std.Set<u64>>(std.Set.new())
+    fn has(who: u64) -> bool { let at = (Where.me() << 48) | who; std.sync.Shared.with_mutex(k) { mut s => s.contains(at) } }
+    fn set(who: u64, _yes: bool) { let at = (Where.me() << 48) | who; std.sync.Shared.with_mutex(k) { mut s => { let _ = s.insert(at) } } }
+    fn clear() { std.sync.Shared.with_mutex(k) { mut s => s = std.Set.new() } }
+    fn desk(who: u64) -> u64 { who * 8 + Where.me() }
+}
+
+/// Everyone who isn't on stage, as they left it.
+struct Cast { of: u64, count: u64, now: u64, up: Vec<bool>, logs: Vec<Log>, options: Options }
+
+fn enter(mut c: Cast, me: u64) needs { Store, Turn } {
+    if c.now == me { return }
+    let mine = std.mem.replace<Log>(mut c.logs[me], empty_log())
+    c.logs[c.now] = Store.swap(move mine)
+    c.now = me
+    Turn.give(me)
+}
+
+fn crash(mut c: Cast, me: u64) needs { Store, Turn, Desks } {
+    enter(mut c, me)
+    let _ = Store.swap(empty_log())
+    Desks.shut(me)
+    c.up[me] = false
+}
+
+/// A worker's desk says what time it is, too. An engine that starts isn't at one.
+layer OwnTime: Now needs { Calendar } { fn ns() -> i64 { Calendar.today() } }
+
+/// Like a process that starts. If that fails, it isn't there.
+fn begin_engine(mut c: Cast, me: u64) -> Option<str> needs { Store, Turn, Desks, Paper, Kept, Van, Where, Outside, Dice, Now, Calendar } {
+    enter(mut c, me)
+    Kept.clear()
+    orphan_all()
+    let options = c.options.clone()
+    options.part = Part { me, of: c.of }
+    try {
+        Desks.open(me)?
+        let l = provide { OwnTime } { open_engine(options)? }
+        let _ = Store.swap(move l)
+        c.up[me] = true
+        start_programs(c.count, true)?
+        .None
+    } catch { e => { crash(mut c, me); .Some("$e") } }
+}
+
+fn tell(mut c: Cast, me: u64, b: Bid) -> Report needs { Store, Turn, Desks, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
+    if !c.up[me] { return .Broke { why: "it isn't there" } }
+    enter(mut c, me)
+    try { obey(me, b, Seats { of: c.of, count: c.count })? } catch { e => { crash(mut c, me); .Broke { why: "$e" } } }
+}
+
+fn be_rough(mut c: Cast, steps: u64) needs { Store, Turn, Desks, Paper, Kept, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
+    for _ in 0..steps {
+        let i = Dice.roll(c.of)
+        if !c.up[i] { if begin_engine(mut c, i) is .Some(_) { Outside.count(false) }; continue }
+        // Now and then one crashes. The disk still has whatever it was given.
+        if Dice.roll(25) == 0 { crash(mut c, i); continue }
+        if tell(mut c, i, .Anything) is .Broke { .. } { Outside.count(false) }
+    }
+}
+
+/// Everyone gets the same order, one after the other. Gives what they counted, all together.
+fn tell_all(mut c: Cast, o: Bid) -> u64 needs { Store, Turn, Desks, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
+    let n = 0u64
+    for h in 0..c.of { match tell(mut c, h, o) { .Did { count } => n += count, .Broke { why } => Outside.complain("can't recover: $why"), _ => () } }
+    n
+}
+
+fn settle_all(mut c: Cast) needs { Store, Turn, Desks, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } { for _ in 0..1000u64 { if tell_all(mut c, .Everything) == 0 { return } }; Outside.complain("they never stop") }
+
+/// How far everything has got.
+fn sum_up(mut c: Cast) -> str needs { Store, Turn, Desks, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
+    let n = 0u64
+    for h in 0..c.of { if tell(mut c, h, .Letters) is .Has { letters } { n += letters.len() } }
+    let f = Outside.facts()
+    "$n unread, ${f.charged_at.len()} charges, ${f.results.len()} finished"
+}
+
+/// Nothing breaks any more.
+fn see_out(mut c: Cast) -> bool needs { Store, Turn, Desks, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
+    for _ in 0..500u64 {
+        settle_all(mut c)
+        let next = FOREVER
+        for h in 0..c.of { if tell(mut c, h, .NextWake) is .Wakes { at_ns } { next = std.num.min(next, at_ns) } }
+        if next == FOREVER { let _ = tell_all(mut c, .Observe); return true }
+        Calendar.set(next)
+    }
+    false
+}
+
+fn simulate_several(s: Seats) needs { std.sim.Disk, std.sys.Fs, Wire, Outside, Dice, Now, Calendar } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/db")?
+    for life in 0..(2 + Dice.roll(6)) {
+        let reach = 15 * (life + 1) * s.of
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: odds(4, reach), space: 0
+            read_eio_at: odds(4, reach), short_write_at: odds(6, reach)
+            drop_dirty_on_sync_eio: Dice.roll(2) == 0, subsector_tear: Dice.roll(2) == 0
+        })
+        let _ = std.sim.Disk.run(.Cut { at: odds(2, 40 * s.of), before: Dice.roll(2) == 0 })?
+        at_table(5 + Dice.roll(20 * s.of), s)
+        let cut = if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { hit } else { false }
+        if cut || Dice.roll(3) == 0 {
+            Outside.count(true)
+            let _ = std.sim.Disk.run(.CutCrash { seed: Dice.roll(1000000) })?
+        }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+    // Everyone comes back, and then again. A restart looks at everything anew. If that gets anything done, someone was left waiting.
+    at_table(0, s)
+    at_table(0, s)
+}
+
+/// Everyone starts anew. Without `steps`, nothing goes wrong.
+fn at_table(steps: u64, s: Seats) needs { std.sys.Fs, Wire, Outside, Dice, Now, Calendar } {
+    let options = if steps == 0 { Options { keep: ALWAYS } } else { rough_options() }
+    try { with_stage(steps, s, options)? } catch { e => Outside.complain("can't even begin: $e") }
+}
+
+fn with_stage(steps: u64, s: Seats, options: Options) needs { std.sys.Fs, Wire, Outside, Dice, Now, Calendar } fails { LogError } {
+    provide { Floor(s.of) } { provide { Road, Drawers(s.of, options), Memories } { provide { Watched } { with_store(steps, s, options)? } } }
+}
+
+fn with_store(steps: u64, s: Seats, options: Options) needs { std.sys.Fs, Turn, Desks, Paper, Kept, Van, Wire, Where, Outside, Dice, Now, Calendar } fails { LogError } {
+    provide { Ledger(options) } {
+        if steps > 0 && Dice.roll(2) == 0 { provide { WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Apart(12) } { perform(steps, s, options) } }
+        else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } { perform(steps, s, options) } }
+    }
+}
+
+fn perform(steps: u64, s: Seats, options: Options) needs { Store, Turn, Desks, Paper, Kept, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
+    let c = Cast { of: s.of, count: s.count, now: s.of, up: Vec.filled<bool>(s.of, false), logs: Vec.new(), options: options.clone() }
+    for _ in 0..(s.of + 1) { c.logs.push(empty_log()) }
+    if steps > 0 { be_rough(mut c, steps) } else {
+        for i in 0..s.of { if begin_engine(mut c, i) is .Some(why) { Outside.complain("can't recover: $why") } }
+        be_calm(mut c)
+    }
+    for i in 0..s.of { crash(mut c, i) }
+}
+
+/// Nothing breaks any more. The first time, everything goes as far as it can right now. The second time, that's how far it still
+/// is, and then it all has to finish.
+fn be_calm(mut c: Cast) needs { Store, Turn, Desks, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
+    let _ = tell_all(mut c, .Resume)
+    let _ = tell_all(mut c, .SendAgain)
+    settle_all(mut c)
+    let _ = tell_all(mut c, .Observe)
+    let now = sum_up(mut c)
+    let before = Outside.standing()
+    if before is .None { Outside.stand(now); return }
+    if before is .Some(b) && b != now { Outside.complain("restarting changed $b to $now") }
+    if !see_out(mut c) { Outside.complain("never finished") }
+    let left = what_is_left(mut c)
+    Outside.leave(left)
+}
+
+fn what_is_left(mut c: Cast) -> Vec<(str, str)> needs { Store, Turn, Desks, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
+    for x in 0..ROOMS {
+        let v = Outside.visit_facts(x)
+        let .Did { count: came } = tell(mut c, home_of_key("room$x", c.of), .Value { key: "room$x" }) else { continue }
+        if came < v.accepted || came > v.tried { Outside.complain("v$x came $came times, but was let in ${v.accepted} times and tried ${v.tried}") }
+    }
+    let left: Vec<(str, str)> = Vec.new()
+    for h in 0..c.of { if tell(mut c, h, .Letters) is .Has { letters } { for m in letters { left.push(m.clone()) } } }
+    for m in Outside.facts().dropped { left.push(("", m.clone())) }
+    left
+}
+
+fn play_several(seed: u64) -> Outcome fails { std.sys.IoError } {
+    provide { Seeded(seed), std.sim.SimDisk, std.sys.SimFs, TestTime, Post } {
+        let s = Seats { of: 2 + Dice.roll(3), count: 1 + Dice.roll(4) }
+        let programs = random_programs(s.count, true)
+        provide { Recorder(programs) } {
+            simulate_several(s)?
+            let facts = Outside.facts()
+            let problem = broken(facts, facts.left)
+            Outcome { facts, problem }
+        }
+    }
+}
+
+test "several engines lose nothing" (seed: u64) {
+    {
+        let o = play_several(seed)?
+        if o.problem is .Some(p) { let _ = dbg("seed $seed, ${o.facts.crashes} power cuts, ${o.facts.errors} errors: $p") }
+        assert o.problem is .None
+    }
+}

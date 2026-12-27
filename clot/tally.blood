@@ -52,7 +52,10 @@ fn take_note(mut t: Tally, s: State, r: Record, now: i64) {
         .Send { .. } => { t.steps += 1; t.signals += 1 }
         .Signal { .. } => t.signals += 1
         .Again { .. } => t.retries += 1
+        // Where its placeholder is, it's counted already.
+        .Guest { who, .. } => { let k = kind_at(mut t, s.all[who].kind); t.kinds[k].started -= 1 }
         .Close { who, status, .. } => {
+            if s.all[who].guest is .Some(_) { return }
             let k = kind_at(mut t, s.all[who].kind)
             match status {
                 .Done { .. } => t.kinds[k].done += 1

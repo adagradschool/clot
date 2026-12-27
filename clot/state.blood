@@ -19,6 +19,8 @@ pub enum Step {
     Cancelled
     /// From here on it runs changed code. If the code doesn't ask any more, this is skipped.
     Patched
+    /// Another engine was asked. The answer is the errand's ticket: see `mail.blood`.
+    Posted
 }
 
 /// Every way the state can change. `who` and `to` are positions in `State.all`. A position is used
@@ -102,6 +104,22 @@ enum Record {
     Limit { pool: str, most: u64 }
     /// A workflow that has ended, like `Past`, with everything that's known about it. Only `Past` is in older logs.
     Recall { id: str, past: Past }
+    /// The rest is about other engines: see `mail.blood`. This is engine `me` of so many.
+    Split { me: u64, of: u64 }
+    /// Only in a rewritten log: what was settled with another engine by then.
+    Route { with: u64, cleared: u64, got: u64 }
+    /// An errand for another engine.
+    Post { to: u64, number: u64, errand: std.bytes.Bytes }
+    /// One from there. What it does comes next.
+    Got { from: u64, number: u64 }
+    /// The other engine has all up to this one.
+    Cleared { to: u64, number: u64 }
+    /// It's only a placeholder: the real one runs there.
+    Away { who: u64, to: u64, key: str, ticket: u64 }
+    /// It's the real one for a placeholder elsewhere.
+    Guest { who: u64, asker: Asker }
+    /// Another engine wants to hear how it ends.
+    Watched { who: u64, asker: Asker }
 }
 
 struct Entry {
@@ -187,6 +205,10 @@ struct Workflow {
     ran: bool = false
     /// Its turn, or 0 if it doesn't want to go on.
     asked: u64 = 0
+    /// See `mail.blood`.
+    abroad: Option<Abroad> = .None
+    guest: Option<Asker> = .None
+    far: Vec<Asker> = Vec.new()
 }
 
 /// What's left of a workflow that has ended. `mark` stands for what it was started with. `story` is empty, or the
@@ -250,6 +272,12 @@ struct State {
     turns: u64 = 0
     /// How many frames the rewritten log that this began with stands for.
     stands_for: Option<u64> = .None
+    /// Which engine this is, of how many, and what it has to do with each.
+    me: u64 = 0
+    of: u64 = 1
+    routes: Vec<Route> = Vec.new()
+    /// Who waits for the answer to an errand.
+    errands: std.Map<u64, Target> = std.Map.new()
 }
 
 /// A position that nobody has.
@@ -305,7 +333,7 @@ fn first_in_line(s: State, who: u64) -> bool {
 
 /// Whether it may run if it has something to do. One that's paused right before an effect that can't be repeated still
 /// does that. Otherwise a crash would leave it in doubt, although nobody even tried.
-fn may_go(s: State, who: u64) -> bool { is_running(s, who) && has_turn(s, who) && (!s.all[who].paused || is_about_to(s, who)) }
+fn may_go(s: State, who: u64) -> bool { is_running(s, who) && s.all[who].abroad is .None && has_turn(s, who) && (!s.all[who].paused || is_about_to(s, who)) }
 
 fn is_about_to(s: State, who: u64) -> bool {
     for lane in s.all[who].lanes { if lane.history.len() > 0 { let e = lane.history[lane.history.len() - 1]; if e.fresh && e.state == .Begun && !lane.lost { return true } } }
@@ -340,11 +368,14 @@ fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: 
     let entry = Entry { what: what.clone(), answer: answer.clone(), state, at_ns: s.clock }
     if step <= s.all[who].lanes[lane].history.len() {
         entry.tries = s.all[who].lanes[lane].history[step - 1].tries
+        let old = s.all[who].lanes[lane].history[step - 1]
+        if old.state == .Posted { let _ = s.errands.remove(ticket_of(old)) }
         s.all[who].lanes[lane].history[step - 1] = move entry
     } else {
         s.all[who].lanes[lane].history.push(move entry)
     }
     s.all[who].lanes[lane].last = s.count
+    if state == .Posted { expect_answer(mut s, std.num.parse_u64(answer) ?? 0, Target { who, lane, step }) }
 }
 
 fn key_of(mut s: State, name: str) -> u64 {
@@ -404,7 +435,7 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     // A finished one never does. So only its result matters, and enough to tell whether someone starts
     // the same one again.
     let id = s.all[who].id.clone()
-    let key = if s.all[who].key is .Some(k) { s.keys[k].name.clone() } else { "" }
+    let key = key_name(s, who)
     // Logs that were rewritten by an earlier version only have the inner half of the mark.
     let mark = if s.all[who].kind == "" { std.hash.xxh64(std.bytes.of_str("${s.all[who].input} $key"), 0) } else { mark_of(key, s.all[who].kind, s.all[who].input) }
     let _ = s.by_id.remove(id)
@@ -423,6 +454,7 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     if old.held is .Some(g) { s.gates.all[g].outside -= 1; drop_gate(mut s, g) }
     for w in old.watchers { if s.all[w.who].born == w.born { wake(mut s, w.who) } }
     unpin(mut s, old)
+    drop_tickets(mut s, old)
     if old.key is .Some(k) { leave_key(mut s, k, who) }
 }
 
@@ -473,7 +505,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Away { who, .. } | .Guest { who, .. } | .Watched { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -582,6 +614,19 @@ fn apply(mut s: State, r: Record) {
             s.all[who].changed = true
             wake(mut s, who)
         }
+        .Split { me, of } => split_state(mut s, me, of)
+        .Route { with, cleared, got } => s.routes[with] = Route { last: cleared, cleared, got }
+        .Post { to, number, errand } => { s.routes[to].last = number; s.routes[to].out.push_back(errand.clone()) }
+        .Got { from, number } => s.routes[from].got = number
+        .Cleared { to, number } => while s.routes[to].cleared < number { s.routes[to].cleared += 1; let _ = s.routes[to].out.pop_front() }
+        .Away { who, to, key, ticket } => {
+            s.all[who].abroad = .Some(Abroad { to, key: key.clone(), ticket })
+            expect_answer(mut s, ticket, Target { who, lane: 0, step: 0 })
+            step_out(mut s, who)
+            s.all[who].queued = false
+        }
+        .Guest { who, asker } => s.all[who].guest = .Some(asker)
+        .Watched { who, asker } => s.all[who].far.push(asker)
     }
 }
 
@@ -630,6 +675,13 @@ fn fits(s: State, r: Record) -> bool {
         .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0
         .Keep { .. } | .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Edit { .. } => true
         .Seal => s.sealed.len() == 0
+        .Split { me, of } => s.of == 1 && s.by_id.len() == 0 && me < of && of > 1 && of <= MOST_ENGINES
+        .Route { with, .. } => is_other(s, with) && s.routes[with].last == 0 && s.routes[with].got == 0
+        .Post { to, number, .. } => is_other(s, to) && number == s.routes[to].last + 1
+        .Got { from, number } => is_other(s, from) && number == s.routes[from].got + 1
+        .Cleared { to, number } => is_other(s, to) && number > s.routes[to].cleared && number <= s.routes[to].last
+        .Away { who, to, .. } => is_there(s, who) && is_other(s, to) && s.all[who].abroad is .None && s.all[who].key is .None
+        .Guest { who, .. } | .Watched { who, .. } => is_there(s, who)
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)
         .Park { note } => find_park(s, note.id) is .None && note.count <= MOST_ITEMS

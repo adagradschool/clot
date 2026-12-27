@@ -269,6 +269,7 @@ fn move_version(mut l: Log, from: str, to: str) -> Option<str> {
 fn move_one(mut l: Log, id: str, to: str) -> Option<str> needs { Paper } {
     if !is_known_version(l, to) { return .Some("no worker has version $to") }
     let who = fetch(mut l, id) ?? return .Some("it isn't running any more")
+    if l.state.all[who].abroad is .Some(a) { send_errand(mut l, a.to, .Move { id: id.clone(), to: to.clone() }); return .None }
     commit(mut l, .Pin { who, version: to.clone(), back: false })
     .None
 }

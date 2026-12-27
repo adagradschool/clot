@@ -265,7 +265,7 @@ fn write_story(t: clot.Story) -> str {
 fn name_of_state(s: clot.Told) -> str {
     match s.state {
         .Begun => if s.until_ns != 0 { "waiting" } else { "begun" }
-        .Done => "done", .Lost => "unsure", .Asked => "calling", .Waiting => "retrying", .Failed => "failed", .Cancelled => "cancelled", .Patched => "patched"
+        .Done => "done", .Lost => "unsure", .Asked => "calling", .Waiting => "retrying", .Failed => "failed", .Cancelled => "cancelled", .Patched => "patched", .Posted => "asked"
     }
 }
 

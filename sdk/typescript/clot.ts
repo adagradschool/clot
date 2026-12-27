@@ -108,7 +108,7 @@ const CANCELLED = "cancelled";
 const FOREVER = 2n ** 63n - 1n;
 const NOWHERE = 0xffffffff;
 const HAS_DATA = "\u0001";
-const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7 } as const;
+const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7, Posted: 8 } as const;
 const How = { Suspended: 0, Saving: 1, Diverged: 2, Ended: 3 } as const;
 
 type Stop = { how: number; detail: bigint };
@@ -343,6 +343,7 @@ export class Context {
       const text = asText(payload);
       const what = `send ${to} ${name} ${text}`.toWellFormed();
       if (!this.#advance(what)) this.#ask(1, to, w => w.text(name).text(text));
+      this.#hearFirst();
       return this.#entry().answer === "sent";
     });
   }
@@ -366,6 +367,7 @@ export class Context {
   cancel(id: string): Promise<boolean> {
     return this.#enter(() => {
       if (!this.#advance(`cancel ${id}`)) this.#ask(6, id, () => {});
+      this.#hearFirst();
       return this.#entry().answer === "sent";
     });
   }
@@ -655,6 +657,11 @@ export class Context {
     this.#halt(How.Suspended, until);
   }
 
+  /** Another engine was asked, and hasn't answered yet. Being cancelled changes nothing about that. */
+  #hearFirst() {
+    if (this.#entry().state === Step.Posted) this.#halt(How.Suspended, FOREVER);
+  }
+
   #entry(): Entry {
     return this.#desk.lanes[this.#lane].history[this.#step - 1];
   }
@@ -696,6 +703,7 @@ export class Context {
 
   #result(id: string): Result {
     if (!this.#advance(`result ${id}`)) this.#ask(this.#cancelled() ? 7 : 3, id, () => {});
+    if (this.#entry().state === Step.Posted) this.#rest(FOREVER);
     const got = this.#entry().answer;
     if (got[0] === "+") return { failed: false, text: got.slice(1) };
     const why = toFailure(got[0] === "-" ? got.slice(1) : "no such workflow");

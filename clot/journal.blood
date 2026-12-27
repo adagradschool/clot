@@ -210,7 +210,7 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
             settle(mut l)?
             .None
         }
-        .Asked => halt<Option<str>>(mut l, .Diverged { step: l.run.step })?
+        .Asked | .Posted => halt<Option<str>>(mut l, .Diverged { step: l.run.step })?
         .Begun => {
             settle(mut l)?
             if retry == .Safe || l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh {
@@ -266,14 +266,28 @@ fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails {
 fn send(mut l: Log, to: str, name: str, payload: str) -> bool needs { Paper } fails { Stop, Failure } {
     let what = "send $to $name $payload"
     if !advance(mut l, what)? {
-        if running(mut l, to) is .Some(target) {
+        if where_is(mut l, to, false) is .Some(e) {
+            let asker = asker_for(l.state, e)
+            ask_there(mut l, what, e, asker, .Signal { asker, id: to.clone(), name: name.clone(), payload: payload.clone(), bad: false })
+        } else if running(mut l, to) is .Some(target) && abroad_at(l.state, target) is .Some(e) {
+            set(mut l, what, "sent", .Done)
+            send_errand(mut l, e, .Signal { asker: NOBODY, id: to.clone(), name: name.clone(), payload: payload.clone(), bad: false })
+        } else if running(mut l, to) is .Some(target) {
             commit(mut l, .Send { who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: target, name: name.clone(), payload: payload.clone() })
         } else {
             set(mut l, what, "gone", .Done)
         }
     }
+    hear_first(mut l)?
     answer(l) == "sent"
 }
+
+/// The state of the current step, if it's written down.
+fn state_of_step(l: Log) -> Option<Step> { if l.run.step <= l.state.all[l.run.who].lanes[l.run.lane].history.len() { .Some(state(l)) } else { .None } }
+
+/// Waits for what another engine says, if this step asked one. On this engine it would have been told at once. So if it's
+/// cancelled, it isn't told here: it might take that for a no.
+fn hear_first(mut l: Log) fails { Stop } { if state(l) == .Posted { halt<()>(mut l, .Suspended { until_ns: FOREVER })? } }
 
 /// The position of `id`, if it's running.
 fn running(mut l: Log, id: str) -> Option<u64> needs { Paper } {
@@ -288,6 +302,12 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: 
         // This workflow may ask how it ended for as long as it runs. A box doesn't wait for that.
         if !l.state.past.contains(id) { commit(mut l, .Recall { id: id.clone(), past: p }) }
         set(mut l, what, "", .Done)
+    } else if away_for(l.state, key) is .Some(e) {
+        let to = free_place(mut l)
+        let version = if at_ns == 0 && l.state.all[l.run.who].version is .Some(v) { l.state.versions[v].name.clone() } else { "" }
+        commit(mut l, .Call { who: l.run.who, lane: l.run.lane, step: l.run.step, what, to, id: id.clone(), key: "", kind: kind.clone(), input: input.clone(), at_ns: 0 })
+        if pool != "" { commit(mut l, .Pool { who: to, pool: pool.clone() }) }
+        send_abroad(mut l, to, e, id, key, kind, input, at_ns, version, pool)
     } else {
         fetch_key(mut l, key)
         let to = free_place(mut l)
@@ -302,11 +322,15 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: 
 fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failure } {
     let what = "cancel $id"
     if !advance(mut l, what)? {
-        if running(mut l, id) is .Some(target) {
+        if where_is(mut l, id, false) is .Some(e) {
+            let asker = asker_for(l.state, e)
+            ask_there(mut l, what, e, asker, .Cancel { asker, id: id.clone() })
+        } else if running(mut l, id) is .Some(target) {
             set(mut l, what, "sent", .Done)
             cancel_one(mut l, target)
         } else { set(mut l, what, "gone", .Done) }
     }
+    hear_first(mut l)?
     answer(l) == "sent"
 }
 
@@ -317,6 +341,13 @@ fn cancel_child(mut l: Log, who: u64, other: u64) {
 
 /// One that has surely never run just ends. Any other is told.
 fn cancel_one(mut l: Log, who: u64) {
+    if abroad_at(l.state, who) is .Some(e) {
+        if l.state.all[who].cancelled { return }
+        commit(mut l, .Cancel { who })
+        let id = l.state.all[who].id.clone()
+        send_errand(mut l, e, .Cancel { asker: NOBODY, id })
+        return
+    }
     if has_turn(l.state, who) && (l.state.all[who].ran || l.state.all[who].held is .None && !l.state.all[who].paused) { if !l.state.all[who].cancelled { commit(mut l, .Cancel { who }) } }
     else { close(mut l, who, .Failed { reason: CANCELLED }) }
 }
@@ -325,7 +356,11 @@ fn cancel_one(mut l: Log, who: u64) {
 fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure } {
     let what = "result $id"
     if !advance(mut l, what)? {
-        if fetch(mut l, id) is .Some(other) {
+        if where_is(mut l, id, false) is .Some(e) {
+            if is_cancelled(l) { give_in<()>(mut l, what)? }
+            let asker = asker_for(l.state, e)
+            ask_there(mut l, what, e, asker, .Watch { asker, id: id.clone() })
+        } else if fetch(mut l, id) is .Some(other) {
             // Not written down: a run after a restart comes back here and watches again.
             let who = l.run.who
             if is_cancelled(l) {
@@ -337,12 +372,12 @@ fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure }
             l.state.all[who].watching = true
             halt<()>(mut l, .Suspended { until_ns: FOREVER })?
         }
-        match status_of(mut l, id) ?? Status.Running {
-            .Done { result } => set(mut l, what, "+$result", .Done)
-            .Failed { reason, data } => set(mut l, what, "-${write_failure(Failure { reason, data })}", .Done)
-            _ => set(mut l, what, "?", .Done)
+        if state_of_step(l) != .Some(.Posted) {
+            let how = write_ending(status_of(mut l, id) ?? Status.Running)
+            set(mut l, what, how, .Done)
         }
     }
+    if state(l) == .Posted { rest_until<()>(mut l, what, FOREVER)? }
     how_it_ended(answer(l))
 }
 

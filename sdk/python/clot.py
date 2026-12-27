@@ -38,7 +38,7 @@ __all__ = ["serve", "connect", "lend", "on_lambda", "on_request", "Failure", "Ca
 
 FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
-_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED, _PATCHED = range(8)
+_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED, _PATCHED, _POSTED = range(9)
 _SUSPENDED, _SAVING, _DIVERGED, _ENDED = range(4)
 
 
@@ -290,6 +290,7 @@ class Context:
         what = f"send {to} {name} {payload}"
         if not self._advance(what):
             self._ask(1, to, _text(name) + _text(payload))
+        self._hear_first()
         return self._entry().answer == "sent"
 
     def start(self, name, kind, input="", *, key="", after=0, pool=""):
@@ -307,12 +308,15 @@ class Context:
         """Cancels another workflow, as `Client.cancel` does. `False` if it isn't running."""
         if not self._advance(f"cancel {id}"):
             self._ask(6, id, b"")
+        self._hear_first()
         return self._entry().answer == "sent"
 
     def result(self, id):
         """Waits for a workflow to end."""
         if not self._advance(f"result {id}"):
             self._ask(7 if self._cancelled() else 3, id, b"")
+        if self._entry().state == _POSTED:
+            self._rest(FOREVER)
         got = self._entry().answer
         if got.startswith("+"):
             return Result(False, got[1:])
@@ -514,6 +518,11 @@ class Context:
         self._set(what, "cancelled", _CANCELLED)
         self._knows = True
         raise Cancelled()
+
+    def _hear_first(self):
+        """Another engine was asked, and hasn't answered yet. Being cancelled changes nothing about that."""
+        if self._entry().state == _POSTED:
+            self._halt(_SUSPENDED, FOREVER)
 
     def _rest(self, until):
         """Has nothing to do before then."""

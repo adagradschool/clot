@@ -5,6 +5,11 @@
 /// everything would be somewhere else.
 namespace clot
 
+/// More threads than any machine has.
+const MOST_ENGINES: u64 = 4096
+
+fn is_other(s: State, engine: u64) -> bool { engine < s.of && engine != s.me }
+
 /// The engine that has the workflow `id`.
 pub fn home_of(id: str, engines: u64) -> u64 { if engines == 1 { 0 } else { std.hash.xxh64(std.bytes.of_str(id.split("/")[0]), 1) % engines } }
 

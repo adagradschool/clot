@@ -131,9 +131,9 @@ fn values_of(s: State, name: str) -> str {
 }
 
 test "a rewritten log says what the whole one says" (seed: u64) {
-    provide { Seeded(seed), TestTime, Road, std.sys.MemFs } {
+    provide { Seeded(seed), TestTime, Everywhere, Road, std.sys.MemFs } {
         let count = 1 + Dice.roll(4)
-        let programs = random_programs(count)
+        let programs = random_programs(count, false)
         let options = rough_options()
         provide { Recorder(programs), TwoLogs, Ledger(options), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
             for _ in 0..4u64 {

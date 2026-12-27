@@ -60,7 +60,7 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 45 | remove a value | entry, name: text | | yes |
 | 46 | remove all values | entry | | yes |
 
-States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched.
+States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched, 8 another engine was asked.
 
 Applying a record, for both sides:
 
@@ -98,6 +98,10 @@ Before each comparison, skip any steps in the history that are *patched* (7): th
 | cancel another | `cancel ID` | ask 6. Then the answer is `sent` or `gone` |
 | another's result | `result ID` | ask 3, or 7 if it's cancelled and doesn't know. Then it's `+` and the result, `-` and why it failed, or `?` |
 | a call | `fetch METHOD URL` | ask 4 |
+
+**Another engine was asked** (8). An engine can be one of several, each with its own workflows. After an ask 1, 6 or 3 about a workflow of
+another one, the step is there with this state, and its answer is nothing a worker needs. Stop as *suspended* until `FOREVER`, for signals
+and cancels even if this workflow is cancelled: they're on their way. When the answer is there, it's done as usual.
 
 **An effect** is what the worker does itself:
 
