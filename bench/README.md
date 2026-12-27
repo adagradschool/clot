@@ -183,14 +183,14 @@ engine, the average of two runs:
   without keys, and 141,000, 135,000 and 137,000 with them. That was one run each.
 - The last column counts pairs, so it's twice as many workflows.
 
-With TypeScript, 2 Node.js processes and the load generator on the same 4 cores, one run each:
+With TypeScript, 2 Node.js processes and the load generator on the same 4 cores. Two runs where there's a range, otherwise one:
 
 | | Engines | Half done within | 99% within | Cores for Clot |
 |---|---|---|---|---|
-| 10 steps, 8,000 a second | 1 | 3.0 ms | 7.9 ms | 0.61 |
-| | 2 | 4.7 ms | 13.2 ms | 0.92 |
-| 10 steps, 13,000 a second | 1 | 6.5 ms | 22.8 ms | 0.65 |
-| | 2 | 10.5 ms | 31.2 ms | 0.98 |
+| 10 steps, 8,000 a second | 1 | 2.9–3.0 ms | 7.5–7.9 ms | 0.6 |
+| | 2 | 4.1–4.7 ms | 8.8–13.2 ms | 0.9–1.0 |
+| 10 steps, 13,000 a second | 1 | 5.8–6.5 ms | 22.8–25.5 ms | 0.6 |
+| | 2 | 7.7–10.5 ms | 26.0–31.2 ms | 1.0 |
 | | 3 | 16.2 ms | 46.9 ms | 1.07 |
 | Keyed counters, 14,000 a second | 1 | 0.7 ms | 3.4 ms | 0.56 |
 | | 2 | 1.0 ms | 3.8 ms | 0.95 |

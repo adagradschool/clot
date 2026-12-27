@@ -7,7 +7,7 @@ another. Each payment counts up its key's number. So every key has to end with a
 may see the same number as another. The last thing it does is list everything, and compare what the engines say together
 with what was started. Half of the workers are started by the server, and half connect.
 """
-import collections, os, random, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, collections, os, random, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "sdk", "python"))
@@ -93,6 +93,12 @@ def visit(t):
     except Exception as e: wrong.append(repr(e))
 
 
+def stop_all():
+    for p in [server, *workers]: p.kill(); p.wait()
+
+
+# Whatever goes wrong in here, nothing stays behind.
+atexit.register(stop_all)
 began, killed = time.time(), 0
 threads = [threading.Thread(target=visit, args=(t,)) for t in range(16)]
 for t in threads: t.start()
