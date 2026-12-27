@@ -103,7 +103,7 @@ def ask(i, method, path, wait=1.0, why=None):
         r = c.getresponse()
         return r.status, r.read().decode()
     except (OSError, http.client.HTTPException) as e:
-        if why is not None: why.append(f"{stage}: {type(e).__name__}")
+        if why is not None: why.append(f"{stage}: {type(e).__name__} {e.errno if isinstance(e, OSError) and e.errno else ''}".strip())
         return 0, ""
     finally: c.close()
 

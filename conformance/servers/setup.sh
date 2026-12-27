@@ -17,6 +17,8 @@ N=node-v22.24.0-linux-x64; cd /root && curl -fsSLO https://nodejs.org/dist/v22.2
 export PATH=/root/tc:/root/$N/bin:$PATH
 cd $C && blood pkg fetch && blood build server.main --release -o /root/clot-server || fail "building clot"
 git clone -q --depth 1 https://github.com/restatedev/durable-execution-benchmark bench/.work/upstream && (cd bench/.work/upstream/restate && npm ci --silent && npx tsc --noEmitOnError) || fail "the benchmark's steps"
+# The checks open thousands of connections a second, and each keeps its port for a minute.
+sysctl -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535"
 tell "ready, $(nproc) cores, clot $(sha256sum /root/clot-server | cut -c1-12)"; chmod 644 $R/*
 # Each phase starts where the one before ended.
 python3 conformance/servers/drive.py /root/clot-server $R "$@" > /root/drive.log 2>&1
