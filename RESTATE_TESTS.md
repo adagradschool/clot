@@ -26,7 +26,7 @@ Counted per test in the original (`@Test`, not per parameter).
 | RunRetry | 3 | 3 | |
 | RunFlush | 1 | 0 | doesn't apply: it wants a run to stop until an effect is saved. Clot runs on, and holds back what others can see |
 | Cancellation, KillInvocation | 3 | 3 | |
-| Preemption, ServiceToServiceScopeConcurrency | 4 | 0 | concurrency limits |
+| Preemption, ServiceToServiceScopeConcurrency | 4 | 4 | |
 | GetStateWithProjection, Custom, ProxyRequestSigning | 4 | 0 | about Restate's SDKs and HTTP protocol, so not planned |
 | Ingress | 2 | 0 | an HTTP API (raw bodies, headers) |
 
@@ -41,7 +41,7 @@ Counted per test in the original (`@Test`, not per parameter).
 | StatePatchingTest | 1 | 0 | editing values from outside |
 | UpgradeTest | 2 | 2 | clot has to be told which version is current. Restate takes the latest |
 | BackwardCompatibilityTest, ForwardCompatibilityTest | 16 | 0 | a log format that has shipped |
-| ConcurrencyLimitTest, PreemptionTest, ScopeIsolationTest | 3 | 0 | concurrency limits and scopes |
+| ConcurrencyLimitTest, PreemptionTest, ScopeIsolationTest | 3 | 2 | doesn't apply: in Restate the same id can be used once in every scope. In clot an id is one workflow, whatever its pool |
 | AwakeableLeaderTransferTest | 1 | 0 | replication |
 | InvokerMemoryTest | 5 | 0 | memory limits |
 | KafkaTest, OpenAPITest, TracingTest | 7 | 0 | Kafka, OpenAPI, tracing |

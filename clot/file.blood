@@ -325,6 +325,16 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             b.push_byte(40)
             b.push_u64_le(who)
         }
+        .Pool { who, pool } => {
+            b.push_byte(42)
+            b.push_u64_le(who)
+            put_text(mut b, pool)
+        }
+        .Limit { pool, most } => {
+            b.push_byte(43)
+            put_text(mut b, pool)
+            b.push_u64_le(most)
+        }
         .Recall { id, past } => {
             b.push_byte(41)
             put_text(mut b, id)
@@ -457,6 +467,14 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
         }
         39 => .At { ns: get_u64(mut r)?.to_i64() }
         40 => .Tell { who: get_u64(mut r)? }
+        42 => {
+            let who = get_u64(mut r)?
+            .Pool { who, pool: get_text(mut r)? }
+        }
+        43 => {
+            let pool = get_text(mut r)?
+            .Limit { pool, most: get_u64(mut r)? }
+        }
         41 => {
             let id = get_text(mut r)?
             .Recall { id, past: get_past(mut r, false)? }

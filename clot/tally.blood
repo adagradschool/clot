@@ -132,5 +132,14 @@ fn metrics_of(l: Log) -> str {
     gauge(mut b, "clot_results_on_disk", "The same, only on disk. Some may be forgotten already.", packed)
     gauge(mut b, "clot_files_bytes", "How big the files next to the log are.", bytes)
     gauge(mut b, "clot_calls_waiting", "Slow calls that wait for their turn.", l.calls.len())
+    let limits = list_limits(l.state)
+    if limits.len() > 0 {
+        head(mut b, "clot_limit", "gauge", "How many workflows of a pool may run at once.")
+        for x in limits { line(mut b, "clot_limit", label("pool", x.pool), "${x.most}") }
+        head(mut b, "clot_limit_running", "gauge", "How many do.")
+        for x in limits { line(mut b, "clot_limit_running", label("pool", x.pool), "${x.running}") }
+        head(mut b, "clot_limit_waiting", "gauge", "How many could go on, but for the limit.")
+        for x in limits { line(mut b, "clot_limit_waiting", label("pool", x.pool), "${x.waiting}") }
+    }
     b.to_str() ?? ""
 }

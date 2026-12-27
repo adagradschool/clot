@@ -51,7 +51,7 @@ fn idle_apart() needs { Store, Seat, Workflows, Dice } fails { LogError } { prov
 test "a worker can't change anyone else's history" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         let l = Log {}
-        for id in ["mine", "yours"] { let _ = add(mut l, id, "", "order", "tea", 0, -1, 0) }
+        for id in ["mine", "yours"] { let _ = add(mut l, id, "", "order", "tea", 0, -1, 0, "") }
         let set = Record.Set { who: 0, lane: 0, step: 1, what: "charge", answer: "1", state: .Done }
         // `0` is what a worker calls its own. The engine turns that into the real number.
         assert admit(l.state, 1, set) is .Some(.Set { who: 1, .. })

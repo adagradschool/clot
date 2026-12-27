@@ -87,6 +87,10 @@ enum Record {
     At { ns: i64 }
     /// Its `Close` comes next, and its history is kept with its result.
     Tell { who: u64 }
+    /// It isn't in the pool that's named after its kind.
+    Pool { who: u64, pool: str }
+    /// See `limit.blood`.
+    Limit { pool: str, most: u64 }
     /// A workflow that has ended, like `Past`, with everything that's known about it. Only `Past` is in older logs.
     Recall { id: str, past: Past }
 }
@@ -162,6 +166,17 @@ struct Workflow {
     began_ns: i64 = 0
     /// Its history will be kept.
     told: bool = false
+    /// See `limit.blood`. Empty if it's named after the kind.
+    pool: str = ""
+    /// The gates it got through, and the one it stands at.
+    inside: Vec<u64> = Vec.new()
+    held: Option<u64> = .None
+    /// The gate that just called it.
+    called: Option<u64> = .None
+    /// It may have run. After a restart, nobody knows about those that did nothing worth writing down.
+    ran: bool = false
+    /// Its turn, or 0 if it doesn't want to go on.
+    asked: u64 = 0
 }
 
 /// What's left of a workflow that has ended. `mark` stands for what it was started with. `story` is empty, or the
@@ -215,6 +230,7 @@ struct State {
     sealed_places: Vec<u64> = Vec.new()
     /// What time it is, as far as the log says.
     clock: i64 = 0
+    gates: Gates = Gates {}
     /// The last turn that anyone got.
     turns: u64 = 0
     /// How many frames the rewritten log that this began with stands for.
@@ -374,6 +390,9 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     s.all[who].id = id
     s.all[who].born = old.born
     s.all[who].away = old.away
+    // Its worker may still be busy.
+    s.all[who].inside = old.inside.clone()
+    if old.held is .Some(g) { s.gates.all[g].outside -= 1; drop_gate(mut s, g) }
     for w in old.watchers { if s.all[w.who].born == w.born { wake(mut s, w.who) } }
     unpin(mut s, old)
     if old.key is .Some(k) { leave_key(mut s, k, who) }
@@ -425,7 +444,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -441,6 +460,8 @@ fn apply(mut s: State, r: Record) {
         .Recall { id, past } => remember(mut s, id, past)
         .At { ns } => s.clock = ns
         .Tell { who } => s.all[who].told = true
+        .Pool { who, pool } => s.all[who].pool = pool.clone()
+        .Limit { pool, most } => set_limit(mut s, pool, most)
         .Seal => {
             s.sealed = std.mem.replace<std.Map<str, Past>>(mut s.past, std.Map.new())
             s.sealed_places = std.mem.replace<Vec<u64>>(mut s.past_places, Vec.new())
@@ -559,9 +580,9 @@ fn fits(s: State, r: Record) -> bool {
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
-        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Hold { who, .. } | .Pin { who, .. } => is_there(s, who)
+        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Hold { who, .. } | .Pin { who, .. } | .Pool { who, .. } => is_there(s, who)
         .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0
-        .Keep { .. } | .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } => true
+        .Keep { .. } | .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } => true
         .Seal => s.sealed.len() == 0
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)

@@ -115,6 +115,23 @@ already on its way may still happen, and a child goes on unless you cancel it. I
 `start_after(wait, id, key, kind, input)` starts a workflow that begins after `wait`, and `Workers.start_after` does the same in a workflow. It gets in
 line for its key when it's due, so it doesn't hold up the others until then.
 
+## Limiting how many run at once
+
+```ts
+await client.limit("payment", 10);            // at most 10 payments at once
+await client.limit("payment/*", 2);           // and at most 2 for each shop
+await client.start("p-1", "payment", order, { pool: "payment/acme" });
+await client.limits();                        // [{ pool: "payment", most: 10, running: 7, waiting: 0 }, …]
+```
+
+- **Every workflow is in a pool:** the one it was started with, or else the one named after its kind. A workflow in `payment/acme` counts for `payment` too. `payment/*` is a limit for each pool right below `payment`, on its own; one that has a limit of its own doesn't follow it.
+- **A workflow counts while a worker has it or a `fetch` of its own is under way.** While it waits for anything else (a timer, a signal, another workflow, the next try) it makes room, and gets in line again afterwards. So workflows in the same pool can wait for each other without blocking for ever, but there can be more than 10 *unfinished* payments. For one at a time from beginning to end, use a `key`.
+- **Those that have begun go before those that haven't.** Otherwise whoever came first goes first.
+- **Limits are in the log**, so set them once. They can change at any time. Lowering one doesn't stop anyone who's running. `undefined` takes it away, and 0 holds everyone back.
+- **`history` says `doing: "limited"`** and which pool it's `behind`. `clot_limit_waiting` in `/metrics` says how many that are.
+- After a crash or when another machine takes over, workers and calls of the old engine may still be busy for a moment. The new one can't know about them, so there can be more than the limit until they're done.
+- **Those that wait for room stay in memory.**
+
 ## How long workflows are remembered
 
 Once a workflow has ended, its history is dropped, and its result is kept for 24 hours. Until then, starting it again does nothing and gives the same result. After that nobody remembers it, and **starting it again runs it again**.
@@ -281,7 +298,7 @@ It can be killed at any time. Start it again with the same log, and everything c
 
 | Request | |
 |---|---|
-| `PUT /workflows/ID?kind=KIND&key=KEY&after=SECONDS&keep=SECONDS` | Start a workflow. The body is its input, as it is. Only `kind` is required |
+| `PUT /workflows/ID?kind=KIND&key=KEY&after=SECONDS&keep=SECONDS&pool=POOL` | Start a workflow. The body is its input, as it is. Only `kind` is required |
 | `GET /workflows/ID` | `{"id":…,"status":…}`: `running`, `done` with a `result`, or `failed` or `stuck` with a `reason` |
 | `POST /workflows/ID/signals/NAME` | Send it a signal. The body is what's in it |
 | `POST /workflows/ID/rejections/NAME` | Tell it that a signal won't come. The body says why |
@@ -296,6 +313,8 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `GET /versions` | Every version with workers or unfinished workflows, how many of each, and which is current |
 | `POST /versions/VERSION/promote` | New workflows get this version |
 | `POST /versions/VERSION/move?to=OTHER` | Workers with `OTHER` run what began on `VERSION` |
+| `PUT /limits?pool=POOL&most=N` | At most `N` of this [pool](#limiting-how-many-run-at-once) run at once. `DELETE /limits?pool=POOL` takes that away |
+| `GET /limits` | All limits, how many run, and how many wait |
 | `GET /keys/KEY/NAME` | A value that the workflows of a key keep |
 
 The first two take `wait=SECONDS`, up to 60, to answer as soon as it ended. Both SDKs have a client:
@@ -338,6 +357,7 @@ await client.restart("order-1", "order-1b", { steps: 1 });    // once the bug is
 | `clot_workflows_stuck_total` | Goes up when a workflow needs someone to look at it |
 | `clot_workflows_ready` | Keeps growing when there are too few workers |
 | `clot_workflow_seconds`, `clot_workflows_ended_total` | How long each kind of workflow takes, and how many fail |
+| `clot_limit`, `clot_limit_running`, `clot_limit_waiting` | For each [limit](#limiting-how-many-run-at-once): how many may run, do, and would like to |
 | `clot_flush_seconds`, `clot_round_seconds` | A slow disk, or an engine that's too busy |
 | `clot_leader`, `clot_member_behind`, `clot_member_silent_seconds` | In a cluster: whether anyone leads, and whether the others keep up. Ask every machine, because each one answers for itself |
 
@@ -432,6 +452,7 @@ python3 conformance/results_check.py ./clot-server                     # results
 python3 conformance/park_check.py ./clot-server                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
 python3 conformance/rolling_check.py ./clot-server                     # one new version after the other, with `kill -9`. Also with CLUSTER=3
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
+python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
 python3 conformance/upgrade_check.py OLD_SERVER ./clot-server          # going on where an older version of clot stopped
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
@@ -457,6 +478,5 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Next, towards what Restate can do
 
-1. Concurrency limits
-2. Workers that only have some of the workflows, and serverless ones that the engine calls
-3. Clusters: replacing a machine, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)
+1. Workers that only have some of the workflows, and serverless ones that the engine calls
+2. Clusters: replacing a machine, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)

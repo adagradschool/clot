@@ -168,7 +168,7 @@ fn place(orders: Vec<Wish>) needs { Bank, Store, Calendar } fails { LogError } {
     for o in orders {
         let at = Calendar.today()
         // Nobody knows about the first try if it failed, so a later one may count from later.
-        let fresh = Store.start_at("s$i", o.key, "saga", o.ops, later(at, hours(o.after)), -1)
+        let fresh = Store.start_at("s$i", o.key, "saga", o.ops, later(at, hours(o.after)), -1, "")
         Store.save()?
         if fresh && o.after > 0 { Bank.is_due("s$i", at + o.after * HOUR) }
         i += 1

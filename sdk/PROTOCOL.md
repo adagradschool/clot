@@ -84,7 +84,7 @@ Before each comparison, skip any steps in the history that are *patched* (7): th
 | set a value | `put NAME VALUE` | 10 |
 | split | `split COUNT` | 8 |
 | signal another | `send TO NAME PAYLOAD` | ask 1. Then the answer is `sent` or `gone` |
-| start another | `call ID KIND` | ask 2, or 5 to have it begin later |
+| start another | `call ID KIND` | ask 2, or 5 to have it begin later, or 8 in another pool |
 | cancel another | `cancel ID` | ask 6. Then the answer is `sent` or `gone` |
 | another's result | `result ID` | ask 3, or 7 if it's cancelled and doesn't know. Then it's `+` and the result, `-` and why it failed, or `?` |
 | a call | `fetch METHOD URL` | ask 4 |
@@ -148,6 +148,7 @@ An ask is a tag, an entry and what follows. In the entry, what the step is calle
 | 1 | who to signal | name, payload: texts |
 | 2 | id | key, kind, input: texts |
 | 5 | id | key, kind, input: texts, when it begins: `u64` |
+| 8 | id | key, kind, input: texts, when it begins or 0: `u64`, pool: text |
 | 6 | id | |
 | 3 | id | |
 | 7 | id | The engine doesn't wait: without a result, the step is cancelled |

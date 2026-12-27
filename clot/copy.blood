@@ -31,13 +31,14 @@ fn new_copy(s: State, frames: u64) -> Copying {
     for p in s.parks { parks.push(p.note.id) }
     let out = std.bytes.Bytes.new()
     for r in tell_versions(s) { encode(mut out, r) }
+    for r in tell_limits(s) { encode(mut out, r) }
     Copying { out: move out, all: s.all.len(), done: Vec.filled<bool>(s.all.len(), false), keys: s.keys.len(), keys_done: Vec.filled<bool>(s.keys.len(), false), sealed: s.sealed.len(), past: s.past.len(), parks, frames, clock: s.clock }
 }
 
 /// Call this before `r` changes anything.
 fn before_change(mut c: Copying, s: State, r: Record) {
     match r {
-        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } => copy_workflow(mut c, s, who)
+        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } => copy_workflow(mut c, s, who)
         .Signal { to, .. } => copy_workflow(mut c, s, to)
         .Send { who, to, .. } | .Call { who, to, .. } => { copy_workflow(mut c, s, who); copy_workflow(mut c, s, to) }
         .Put { who, .. } => {
@@ -58,7 +59,7 @@ fn before_change(mut c: Copying, s: State, r: Record) {
         // Results never change. None goes into a box, and no box is dropped, until the copy is done.
         .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Seal | .Box { .. } | .Emptied | .Unbox { .. } | .Park { .. } | .There { .. } => ()
         // The copy begins with these.
-        .Parked { .. } | .Current { .. } | .Reroute { .. } => ()
+        .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } => ()
     }
 }
 
@@ -78,6 +79,7 @@ fn tell_workflow(s: State, who: u64) -> Vec<Record> {
     let in_line = w.due_ns == 0 && w.key is .Some(_)
     out.push(.At { ns: w.began_ns })
     out.push(.Start { who, id: w.id.clone(), key, kind: w.kind.clone(), input: w.input.clone(), at_ns: if in_line { 1 } else { w.due_ns } })
+    if w.pool != "" { out.push(.Pool { who, pool: w.pool.clone() }) }
     if w.version is .Some(v) { out.push(.Pin { who, version: s.versions[v].name.clone(), back: false }) }
     if in_line { out.push(.Lined { who, turn: w.turn }) }
     if w.keep_ns >= 0 { out.push(.Hold { who, keep_ns: w.keep_ns }) }

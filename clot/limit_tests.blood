@@ -1,0 +1,341 @@
+/// At most so many at once.
+namespace clot
+
+layer Askers: Workflows needs { Web, Timers, Signals, Workers, Journal } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "naps" => { let _ = Web.fetch(Request { url: "one" }, .Safe)?; Timers.sleep(hours(1))?; let _ = Web.fetch(Request { url: "two" }, .Safe)?; "ok" }
+            "steps" => { let _ = Journal.record("a", "")?; let _ = Journal.record("b", "")?; let _ = Web.fetch(Request { url: "x" }, .Safe)?; "ok" }
+            "waits" => Signals.wait("go")?
+            "parent" => { let kid = Workers.start_in("a", hours(0), "kid", "", if input == "deep" { "parent" } else { "asks" }, "")?; Workers.answer(kid)? }
+            "fan" => { for i in 0..4u64 { let _ = Workers.start_in("scope/key", hours(0), "$i", "", "asks", "")? }; "ok" }
+            _ => { let _ = Web.fetch(Request { url: "x" }, .Safe)?; "ok" }
+        }
+    }
+}
+
+fn answer_all(calls: Vec<Call>) needs { Store } { for c in calls { Store.call_done(c, got("y")) } }
+fn info_of(pool: str) -> LimitInfo needs { Store } { for x in limits() { if x.pool == pool { return x.clone() } }; LimitInfo { pool: "?", most: 0, running: 0, waiting: 0 } }
+fn tale(id: str) -> Story needs { Store } { Store.inspect(id) ?? Story { about: Listed { id: "?", status: .Running, kind: "", key: "", version: "", began_ns: 0, ended_ns: 0, wakes_ns: 0 } } }
+
+test "ConcurrencyLimitTest: concurrencyLimitIsRespected" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        assert limit("scope", .Some(2))? == .None
+        for i in 0..4u64 { assert start_in("scope", "w$i", "", "asks", "")? }
+        assert start("other", "asks", "")?
+        run_until_idle()?
+        let calls = Store.take_calls(10)?
+        assert calls.len() == 3
+        assert info_of("scope") == LimitInfo { pool: "scope", most: 2, running: 2, waiting: 2 }
+        assert tale("w2").doing == .Limited && tale("w2").behind == "scope" && tale("w2").pool == "scope"
+        assert next_wake() == .None
+        // One ends, and the next one goes on.
+        for i in 0..2u64 {
+            Store.call_done(calls[i], got("y"))
+            run_until_idle()?
+            assert Store.take_calls(10)?.len() == 1
+            assert status("w$i")? == .Some(.Done { result: "ok" })
+        }
+        assert info_of("scope") == LimitInfo { pool: "scope", most: 2, running: 2, waiting: 0 }
+    } }
+}
+
+test "ServiceToServiceScopeConcurrency: scopeAndLimitKeyArePropagatedOnServiceToServiceCalls" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("scope/key", .Some(2))?
+        let _ = start("f", "fan", "")?
+        run_until_idle()?
+        let done = 0u64
+        for _ in 0..2u64 {
+            let calls = Store.take_calls(10)?
+            assert calls.len() == 2 && info_of("scope/key").running == 2
+            done += calls.len()
+            answer_all(calls)
+            run_until_idle()?
+        }
+        assert done == 4 && info_of("scope/key").running == 0
+        for i in 0..4u64 { assert status("f/$i")? == .Some(.Done { result: "ok" }) }
+    } }
+}
+
+test "PreemptionTest: with room for one, whoever waits for a call or a signal makes room" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("a", .Some(1))?
+        // Three deep, all in one pool.
+        let _ = start_in("a", "p", "", "parent", "deep")?
+        let _ = start_in("a", "s", "", "waits", "")?
+        run_until_idle()?
+        let calls = Store.take_calls(10)?
+        assert calls.len() == 1 && info_of("a").running == 1
+        let _ = signal("s", "go", "went")?
+        run_until_idle()?
+        // One whose call is under way isn't interrupted.
+        assert status("s")? == .Some(.Running) && info_of("a") == LimitInfo { pool: "a", most: 1, running: 1, waiting: 1 }
+        answer_all(calls)
+        run_until_idle()?
+        assert status("s")? == .Some(.Done { result: "went" }) && status("p")? == .Some(.Done { result: "ok" })
+    } }
+}
+
+test "a limit for each pool below, one above them all, and one for a kind" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("pay/*", .Some(1))?
+        let _ = limit("pay", .Some(3))?
+        let _ = limit("asks", .Some(1))?
+        for shop in ["x", "y", "z", "big"] { for i in 0..2u64 { let _ = start_in("pay/$shop", "$shop$i", "", "asks", "")? } }
+        for i in 0..2u64 { let _ = start("k$i", "asks", "")? }
+        let _ = limit("pay/big", .Some(2))?
+        run_until_idle()?
+        let calls = Store.take_calls(20)?
+        let who: Vec<str> = Vec.new()
+        for c in calls { who.push(c.key.split("#")[0].clone()) }
+        who.sort()
+        assert who == ["k0", "x0", "y0", "z0"].to_vec()
+        assert info_of("pay/*") == LimitInfo { pool: "pay/*", most: 1, running: 3, waiting: 2 }
+        // The last ones don't even get as far as their own pool.
+        assert info_of("pay") == LimitInfo { pool: "pay", most: 3, running: 3, waiting: 3 }
+        // Taking it away lets everyone go, except where there's another one.
+        let _ = limit("pay", .None)?
+        run_until_idle()?
+        assert Store.take_calls(20)?.len() == 2 && info_of("pay/big").running == 2
+        let _ = limit("pay/*", .None)?
+        run_until_idle()?
+        assert Store.take_calls(20)?.len() == 3 && info_of("asks").waiting == 1
+    } }
+}
+
+test "0 holds everyone back, and it's still there after a restart and a rewrite" {
+    let options = Options { compact_over: 0 }
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", options), Ledger(options), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+            let _ = limit("a", .Some(0))?
+            let _ = limit("b/*", .Some(7))?
+            let _ = limit("b/*", .None)?
+            let _ = start_in("a", "w", "", "waits", "")?
+            let _ = start_in("a", "gone", "", "waits", "")?
+            run_until_idle()?
+            assert cancel("gone")? && status("gone")? == .Some(.Failed { reason: CANCELLED })
+            assert info_of("a").waiting == 1
+            let _ = signal("w", "go", "now")?
+        }
+        for _ in 0..3u64 {
+            provide { FileLog("/l", options), Ledger(options), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+                run_until_idle()?
+                for _ in 0..9u64 { Store.save()? }
+                assert limits() == [LimitInfo { pool: "a", most: 0, running: 0, waiting: 1 }].to_vec()
+                assert status("w")? == .Some(.Running) && tale("w").pool == "a"
+            }
+        }
+        provide { FileLog("/l", options), Ledger(options), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+            let _ = limit("a", .Some(1))?
+            run_until_idle()?
+            assert status("w")? == .Some(.Done { result: "now" })
+        }
+    }
+}
+
+test "those that have begun go first, then whoever came first" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+        let _ = limit("naps", .Some(1))?
+        let _ = start("n0", "naps", "")?
+        run_until_idle()?
+        answer_all(Store.take_calls(9)?)
+        run_until_idle()?
+        for i in 1..4u64 { let _ = start("n$i", "naps", "")? }
+        run_until_idle()?
+        // It has n1's call now, and n0 wakes up.
+        let first = Store.take_calls(9)?
+        assert first.len() == 1 && first[0].key.starts_with("n1#")
+        Calendar.pass(HOUR)
+        run_until_idle()?
+        answer_all(first)
+        run_until_idle()?
+        let next = Store.take_calls(9)?
+        assert next.len() == 1 && next[0].key.starts_with("n0#")
+        answer_all(next)
+        run_until_idle()?
+        assert Store.take_calls(9)?[0].key.starts_with("n2#")
+    } }
+}
+
+test "bad names are turned away" {
+    for (name, ok, okay) in [("a", true, true), ("a/b", true, true), ("a/*", false, true), ("*", false, true), ("", false, false), ("a//b", false, false), ("/a", false, false), ("a/", false, false), ("a*", false, false), ("*/b", false, false), ("a/b/c/d/e/f/g/h/i", false, false)] {
+        assert bad_pool(name, false) is .None == ok
+        assert bad_pool(name, true) is .None == okay
+    }
+}
+
+// ---- Anything, in any order
+
+const POOLS: [str; 7] = ["a", "a/x", "a/y", "a/x/1", "b", "asks", "naps"]
+const RULES: [str; 7] = ["a", "a/*", "a/x", "a/x/*", "b", "asks", "naps"]
+
+/// What should be true, worked out from the calls that are under way and nothing else. `room` is the limit, or more
+/// if more were running when it got lower.
+struct Judge { out: Vec<Call> = Vec.new(), most: Vec<Option<u64>> = Vec.new(), room: std.Map<str, u64> = std.Map.new(), begun: u64 = 0 }
+
+fn pool_by_id(id: str) -> str { id.split(":")[1].replace("-", "/") }
+
+/// The limit that counts for a pool.
+fn limit_for(j: Judge, pool: str) -> Option<u64> {
+    let parts = pool.split("/")
+    let above = ""
+    for i in 0..parts.len() - 1 { above = "$above${parts[i]}/" }
+    for i in 0..RULES.len() { if RULES[i] == pool { if j.most[i] is .Some(m) { return .Some(m) } } }
+    for i in 0..RULES.len() { if RULES[i] == "$above*" { return j.most[i] } }
+    .None
+}
+
+fn is_below(pool: str, top: str) -> bool { pool == top || pool.starts_with("$top/") }
+
+fn count_out(j: Judge, top: str) -> u64 { let n = 0u64; for c in j.out { if is_below(pool_by_id(c.key.split("#")[0].clone()), top) { n += 1 } }; n }
+
+fn new_rules(mut j: Judge) {
+    j.room = std.Map.new()
+    for top in ["a", "a/x", "a/y", "a/x/1", "b", "asks", "naps"] { if limit_for(j, top) is .Some(m) { let _ = j.room.insert(top.clone(), std.num.max(m, count_out(j, top))) } }
+}
+
+/// Takes every call there is, and checks that nobody has too many.
+fn judge(mut j: Judge) needs { Store } fails { LogError } {
+    for c in Store.take_calls(1000)? { j.out.push(c.clone()) }
+    for top in POOLS {
+        let Some(m) = limit_for(j, top) else { continue }
+        let n = count_out(j, top)
+        let room = j.room.get_cloned(top) ?? m
+        assert n <= room
+        let _ = j.room.insert(top.clone(), std.num.max(m, std.num.min(room, n)))
+    }
+}
+
+
+/// Nobody stands in line for nothing.
+fn check_lines(j: Judge, ids: Vec<str>) needs { Store } {
+    for id in ids {
+        let Some(t) = Store.inspect(id) else { continue }
+        assert t.doing != .Ready
+        if t.doing != .Limited { continue }
+        assert is_below(pool_by_id(id), t.behind)
+        let most = limit_for(j, t.behind) ?? 1000000
+        assert count_out(j, t.behind) >= most
+    }
+}
+
+test "whatever happens, never more than the limit, and nobody waits for nothing" (seed: u64) {
+    provide { std.sys.MemFs, TestTime, Seeded(seed) } {
+        let j = Judge { most: Vec.filled<Option<u64>>(RULES.len(), .None) }
+        let ids: Vec<str> = Vec.new()
+        for life in 0..3u64 {
+            let options = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), park_over: if Dice.roll(2) == 0 { 0 } else { 4194304 }, park_after: std.time.Duration { ns: HOUR / 2 }, round: 1 + Dice.roll(6) }
+            // Nobody knows about the calls from before.
+            j.out.clear()
+            new_rules(mut j)
+            provide { FileLog("/l", options), Ledger(options), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+                for _ in 0..(10 + Dice.roll(40)) {
+                    match Dice.roll(9) {
+                        0 | 1 | 2 => {
+                            let kind = ["asks", "naps", "steps", "waits"][Dice.roll(4)]
+                            let pool = if kind == "asks" || kind == "naps" { POOLS[Dice.roll(5)] } else { ["a", "a/x", "b"][Dice.roll(3)] }
+                            let own = (kind == "asks" || kind == "naps") && Dice.roll(3) == 0
+                            let id = "${ids.len()}:${if own { kind } else { pool.replace("/", "-") }}"
+                            let _ = Store.start_at(id, if Dice.roll(4) == 0 { "key" } else { "" }, kind, "", 0, -1, if own { "" } else { pool })
+                            ids.push(id)
+                        }
+                        3 | 4 | 5 => for _ in 0..Dice.roll(4) { if j.out.len() > 0 {
+                            let c = j.out.swap_remove(Dice.roll(j.out.len()))?
+                            if Dice.roll(9) == 0 { Store.call_lost(c, Dice.roll(2) == 0) } else { Store.call_done(c, got("y")) }
+                        } }
+                        6 => {
+                            let i = Dice.roll(RULES.len())
+                            j.most[i] = if Dice.roll(4) == 0 { .None } else { .Some(Dice.roll(4)) }
+                            assert limit(RULES[i], j.most[i])? == .None
+                            new_rules(mut j)
+                        }
+                        7 => Calendar.pass(Dice.roll(3).to_i64() * HOUR)
+                        _ => if ids.len() > 0 {
+                            let id = ids[Dice.roll(ids.len())].clone()
+                            match Dice.roll(3) {
+                                0 => { if kill(id)? { j.out.retain({ c => c.key.split("#")[0] != id }) } }
+                                1 => { let _ = cancel(id)? }
+                                _ => { let _ = signal(id, "go", "x")? }
+                            }
+                        }
+                    }
+                    run_until_idle()?
+                    judge(mut j)?
+                    check_lines(j, ids)
+                }
+            }
+        }
+        // With a little room, everyone gets there.
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers } {
+            for i in 0..RULES.len() { if j.most[i] is .Some(m) { let _ = limit(RULES[i], .Some(std.num.max(m, 1)))? } }
+            for _ in 0..400u64 {
+                for id in ids { let _ = signal(id, "go", "x")? }
+                run_until_idle()?
+                answer_all(Store.take_calls(1000)?)
+                Calendar.pass(HOUR)
+            }
+            for id in ids { assert !(status(id)? is .Some(.Running)) }
+        }
+    }
+}
+
+test "whoever waits for a version that nobody has is in nobody's way" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/l", Options {}), Ledger(Options {}) } {
+        let _ = limit("a", .Some(1))?
+        Store.meet("v1", false)
+        for id in ["old", "busy"] { let _ = start_in("a", id, "", "waits", "")?; work_with(["v1"])? }
+        // One runs. The other one, from the same version, gets in line behind it.
+        let _ = signal("busy", "go", "")?
+        let jobs = Store.take_for(rooms_of(["v1"]))
+        assert jobs.len() == 1 && info_of("a").running == 1
+        let reply = run_as(jobs[0].who, "v1")
+        let _ = signal("old", "go", "")?
+        assert Store.take_for(rooms_of(["v1"])).len() == 0 && info_of("a").waiting == 1
+        // Then only the next version is there.
+        Store.meet("v2", false)
+        are_here(["v2"])
+        assert promote_version("v2")? is .None
+        let _ = start_in("a", "new", "", "waits", "")?
+        let _ = signal("new", "go", "")?
+        assert Store.take_for(rooms_of(["v2"])).len() == 0
+        Store.hand_in(jobs[0].who, reply.view_of())
+        work_with(["v2"])?
+        assert has_said("busy")? == "v1" && has_said("new")? == "v2" && has_said("old")? == "running"
+        assert info_of("a").running == 0
+        work_with(["v1"])?
+        assert has_said("old")? == "v1"
+        // One that got its version, but then its worker left.
+        let _ = start_in("a", "p", "", "x", "")?
+        are_here(["v2"])
+        Store.save()?
+        let _ = start_in("a", "q", "", "waits", "")?
+        assert move_workflow("q", "v1")? is .None
+        work_with(["v2"])?
+        assert has_said("p")? == "v2" && info_of("a").running == 0
+    }
+}
+
+test "a worker that dies, or gives its job back, makes room" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/l", Options {}), Ledger(Options {}) } {
+        let _ = limit("a", .Some(1))?
+        for id in ["w0", "w1"] { let _ = start_in("a", id, "", "x", "")? }
+        let first = Store.take_ready(9)
+        assert first.len() == 1 && Store.take_ready(9).len() == 0
+        let _ = Store.hand_out(first[0].who, NOWHERE, false)
+        Store.give_back(first[0].who)
+        // It keeps its turn.
+        let again = Store.take_ready(9)
+        assert again.len() == 1 && again[0].who == first[0].who
+        let _ = Store.hand_out(again[0].who, NOWHERE, false)
+        // It's killed while a worker has it: that worker is still busy with it.
+        assert kill("w0")?
+        assert Store.take_ready(9).len() == 0 && info_of("a").running == 1
+        Store.lost(again[0].who, "gone", 1)
+        let next = Store.take_ready(9)
+        assert next.len() == 1 && info_of("a") == LimitInfo { pool: "a", most: 1, running: 1, waiting: 0 }
+        let _ = Store.hand_out(next[0].who, NOWHERE, false)
+        Store.lost(next[0].who, "gone", 1)
+        assert has_said("w1")? == "stuck: gone" && info_of("a").running == 0
+    }
+}

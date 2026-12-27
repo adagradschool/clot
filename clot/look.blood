@@ -45,7 +45,7 @@ pub struct Page { pub all: Vec<Listed>, pub next: Option<u64> }
 pub struct Told { pub lane: u64, pub step: u64, pub what: str, pub state: Step, pub answer: str, pub tries: u64, pub at_ns: i64, pub until_ns: i64 }
 
 /// What a workflow is doing.
-@derive(Copy, Eq, Show) pub enum Doing { Nothing, Working, Ready, Waiting, Later, InLine }
+@derive(Copy, Eq, Show) pub enum Doing { Nothing, Working, Ready, Waiting, Later, InLine, Limited }
 
 pub struct Story {
     pub about: Listed
@@ -59,7 +59,8 @@ pub struct Story {
     pub doing: Doing = .Nothing
     /// What it waits for: steps, and workflows as `result ID`.
     pub waits_for: Vec<str> = Vec.new()
-    /// Who has its key now, if it's in line for that.
+    pub pool: str = ""
+    /// Who has its key now, if it's in line for that. Or the pool that has no room for it.
     pub behind: str = ""
 }
 
@@ -294,8 +295,9 @@ fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
         let w = l.state.all[who]
         // Nobody writes down that it waits for another one. But the other one knows.
         if w.watching { for other in l.state.all { if other.watchers.contains(Watcher { who, born: w.born }) { t.waits_for.push("result ${other.id}") } } }
-        t.doing = if w.status is .Stuck { .. } { .Nothing } else if w.away || l.in_run && l.run.who == who { .Working } else if w.due_ns != 0 { .Later } else if !has_turn(l.state, who) { .InLine } else if w.queued { .Ready } else { .Waiting }
+        t.doing = if w.status is .Stuck { .. } { .Nothing } else if w.away || l.in_run && l.run.who == who { .Working } else if w.due_ns != 0 { .Later } else if !has_turn(l.state, who) { .InLine } else if w.held is .Some(_) { .Limited } else if w.queued { .Ready } else { .Waiting }
         if t.doing == .InLine && w.key is .Some(k) && next_in_line(l.state, k) is .Some(first) { t.behind = l.state.all[first].id.clone() }
+        if w.held is .Some(g) { t.behind = l.state.gates.all[g].name.clone() }
         return .Some(t)
     }
     if find_parked(mut l, "w$id") is .Some(f) {
@@ -319,7 +321,7 @@ fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
 
 fn tell_story(s: State, who: u64, now: i64) -> Story {
     let w = s.all[who]
-    let t = Story { about: about_workflow(s, who), told: true, input: w.input.clone(), cancelled: w.cancelled }
+    let t = Story { about: about_workflow(s, who), told: true, pool: w.pool.clone(), input: w.input.clone(), cancelled: w.cancelled }
     for lane in 0..w.lanes.len() {
         for i in 0..w.lanes[lane].history.len() {
             let e = w.lanes[lane].history[i]
@@ -367,7 +369,7 @@ fn restart(mut l: Log, id: str, new: str, steps: u64) -> Option<str> needs { Pap
     s.all[0].lanes[0].history.truncate(steps)
     let kept: Vec<Record> = Vec.new()
     write_lanes(s, 0, 0, .Some(0), mut kept)
-    let _ = add(mut l, new, p.about.key, kind, input, 0, -1, l.now)
+    let _ = add(mut l, new, p.about.key, kind, input, 0, -1, l.now, s.all[0].pool)
     let .Some(who) = l.state.by_id.get_cloned(new) else { return .Some("it can't start") }
     for r in kept { commit_as_is(mut l, at_place(r, who)) }
     .None

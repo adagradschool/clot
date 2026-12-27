@@ -6,7 +6,7 @@ namespace clot
 /// What only the engine can answer, because it's about another workflow.
 enum Ask {
     Send { lane: u64, step: u64, to: str, name: str, payload: str }
-    Call { lane: u64, step: u64, id: str, key: str, kind: str, input: str, at_ns: i64 }
+    Call { lane: u64, step: u64, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str }
     /// `cancelled` if it shouldn't wait for it.
     Result { lane: u64, step: u64, id: str, cancelled: bool }
     Cancel { lane: u64, step: u64, id: str }
@@ -133,8 +133,8 @@ fn desk_send(mut d: Desk, to: str, name: str, payload: str) -> bool fails { Stop
     if !advance(mut d.log, "send $to $name $payload")? { ask(mut d, .Send { lane: d.log.run.lane, step: d.log.run.step, to: to.clone(), name: name.clone(), payload: payload.clone() })? }
     answer(d.log) == "sent"
 }
-fn desk_call(mut d: Desk, id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure } {
-    if !advance(mut d.log, "call $id $kind")? { ask(mut d, .Call { lane: d.log.run.lane, step: d.log.run.step, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })? }
+fn desk_call(mut d: Desk, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } {
+    if !advance(mut d.log, "call $id $kind")? { ask(mut d, .Call { lane: d.log.run.lane, step: d.log.run.step, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, pool: pool.clone() })? }
 }
 fn desk_cancel(mut d: Desk, id: str) -> bool fails { Stop, Failure } {
     if !advance(mut d.log, "cancel $id")? { ask(mut d, .Cancel { lane: d.log.run.lane, step: d.log.run.step, id: id.clone() })? }
@@ -184,7 +184,7 @@ pub layer WorkerDesk: Journal, Seat, Now {
     fn suspend(until_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => suspend(mut o.desks[o.now_at].log, until_ns)? } }
     fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => wait(mut o.desks[o.now_at].log, name, timeout_ns, o.desks[o.now_at].now)? } }
     fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_send(mut o.desks[o.now_at], to, name, payload)? } }
-    fn call(id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_call(mut o.desks[o.now_at], id, key, kind, input, at_ns)? } }
+    fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_call(mut o.desks[o.now_at], id, key, kind, input, at_ns, pool)? } }
     fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_cancel(mut o.desks[o.now_at], id)? } }
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_result(mut o.desks[o.now_at], id)? } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => get(mut o.desks[o.now_at].log, name)? } }
@@ -225,12 +225,13 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
     for a in d.asks {
         match a {
             .Send { lane, step, to, name, payload } => { put_entry(mut b, 1, 0, lane, step, to); put_text(mut b, name); put_text(mut b, payload) }
-            .Call { lane, step, id, key, kind, input, at_ns } => {
-                put_entry(mut b, if at_ns == 0 { 2 } else { 5 }, 0, lane, step, id)
+            .Call { lane, step, id, key, kind, input, at_ns, pool } => {
+                put_entry(mut b, if pool != "" { 8 } else if at_ns == 0 { 2 } else { 5 }, 0, lane, step, id)
                 put_text(mut b, key)
                 put_text(mut b, kind)
                 put_text(mut b, input)
-                if at_ns != 0 { b.push_u64_le(at_ns.to_u64()) }
+                if at_ns != 0 || pool != "" { b.push_u64_le(at_ns.to_u64()) }
+                if pool != "" { put_text(mut b, pool) }
             }
             .Result { lane, step, id, cancelled } => put_entry(mut b, if cancelled { 7 } else { 3 }, 0, lane, step, id)
             .Cancel { lane, step, id } => put_entry(mut b, 6, 0, lane, step, id)
@@ -296,11 +297,14 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         let id = get_text(mut r)?
         match tag {
             1 => { let name = get_text(mut r)?; asks.push(.Send { lane, step, to: id, name, payload: get_text(mut r)? }) }
-            2 | 5 => {
+            2 | 5 | 8 => {
                 let key = get_text(mut r)?
                 let kind = get_text(mut r)?
                 let input = get_text(mut r)?
-                asks.push(.Call { lane, step, id, key, kind, input, at_ns: if tag == 5 { get_u64(mut r)?.to_i64() } else { 0 } })
+                let at_ns = if tag != 2 { get_u64(mut r)?.to_i64() } else { 0 }
+                let pool = if tag == 8 { get_text(mut r)? } else { "" }
+                if tag == 8 && bad_pool(pool, false) is .Some(_) { fail Unreadable {} }
+                asks.push(.Call { lane, step, id, key, kind, input, at_ns, pool })
             }
             3 | 7 => asks.push(.Result { lane, step, id, cancelled: tag == 7 })
             6 => asks.push(.Cancel { lane, step, id })
@@ -350,7 +354,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         try {
             match a {
                 .Send { to, name, payload, .. } => { let _ = send(mut l, to, name, payload)? }
-                .Call { id, key, kind, input, at_ns, .. } => call(mut l, id, key, kind, input, at_ns)?
+                .Call { id, key, kind, input, at_ns, pool, .. } => call(mut l, id, key, kind, input, at_ns, pool)?
                 .Cancel { id, .. } => { let _ = cancel_step(mut l, id)? }
                 .Result { id, .. } => { let _ = result(mut l, id)? }
                 // The worker already saw that it's due.

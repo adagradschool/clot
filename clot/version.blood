@@ -69,7 +69,7 @@ fn get_ready(mut s: State, who: u64, first: bool) {
 fn next_ready(mut s: State, line: Option<u64>) -> Option<u64> {
     while true {
         let next = if line is .Some(v) { s.versions[v].ready.pop_front() ?? return .None } else { s.ready.pop_front() ?? return .None }
-        if !s.all[next].queued || line_of(s, next) != line { continue }
+        if !s.all[next].queued || s.all[next].held is .Some(_) || line_of(s, next) != line { continue }
         s.all[next].queued = false
         if is_running(s, next) && has_turn(s, next) { return .Some(next) }
     }
@@ -83,7 +83,7 @@ fn pin(mut s: State, who: u64, name: str, back: bool) {
     s.all[who].version = .Some(v)
     s.versions[v].here += 1
     if back && s.versions[v].parked > 0 { s.versions[v].parked -= 1 }
-    if s.all[who].queued { get_ready(mut s, who, false) }
+    if s.all[who].queued && s.all[who].held is .None { get_ready(mut s, who, false) }
 }
 
 /// Whoever ends or goes to disk isn't one of its version's in memory any more.
@@ -154,6 +154,9 @@ fn pin_some(mut l: Log, most: u64) {
     let v = version_of(mut l.state, now)
     while l.state.versions[v].ready.len() < most {
         let who = next_ready(mut l.state, .None) ?? return
+        // Those that have to stand in line can still get a newer one.
+        if !get_in(mut l.state, who) { continue }
+        l.state.gates.early.push(who)
         commit(mut l, .Pin { who, version: now.clone(), back: false })
         wake(mut l.state, who)
     }
@@ -163,6 +166,9 @@ fn pin_some(mut l: Log, most: u64) {
 fn take_for(mut l: Log, now: i64, rooms: Vec<Room>, most: u64) -> Vec<Job> needs { Paper } {
     l.takes_all = false
     l.rooms = rooms.clone()
+    let here: Vec<str> = Vec.new()
+    for r in rooms { if r.workers > 0 { here.push(r.version.clone()) } }
+    l.state.gates.here = .Some(move here)
     wake_all_due(mut l, now, most)
     let jobs: Vec<Job> = Vec.new()
     for r in rooms {
@@ -172,15 +178,22 @@ fn take_for(mut l: Log, now: i64, rooms: Vec<Room>, most: u64) -> Vec<Job> needs
         if r.version == "" && current(l.state) == "" { lines.push(.None) }
         for line in lines { left -= take_jobs(mut l.state, line, r.version, left, mut jobs) }
     }
+    give_up_early(mut l.state)
     jobs
 }
 
 fn take_jobs(mut s: State, line: Option<u64>, version: str, most: u64, mut jobs: Vec<Job>) -> u64 {
     let n = 0u64
-    while n < most {
-        let Some(who) = next_ready(mut s, line) else { break }
+    // A lot of them may only get in line, and that takes time too.
+    let looked = 0u64
+    while n < most && looked < 4 * std.num.min(most, 1000000) + 1000 {
+        call_in(mut s)
+        let Some(who) = next_ready(mut s, line) else { if s.gates.open.len() == 0 { break }; continue }
+        looked += 1
+        if !get_in(mut s, who) { continue }
         s.all[who].wake_ns = 0
         s.all[who].watching = false
+        s.all[who].ran = true
         jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone(), version: version.clone() })
         n += 1
     }

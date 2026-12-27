@@ -57,7 +57,7 @@ pub service Journal {
     /// Signals another workflow, exactly once. `false` if it isn't running.
     fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure }
     /// Starts another workflow, exactly once. `key` is `""` for none. `at_ns` is 0 for now.
-    fn call(id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure }
+    fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure }
     /// Cancels another workflow. `false` if it isn't running.
     fn cancel(id: str) -> bool fails { Stop, Failure }
     /// Waits until the workflow `id` ends.
@@ -277,7 +277,7 @@ fn running(mut l: Log, id: str) -> Option<u64> needs { Paper } {
     if is_running(l.state, who) { .Some(who) } else { .None }
 }
 
-fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) needs { Paper } fails { Stop, Failure } {
+fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) needs { Paper } fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { return }
     if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
@@ -286,10 +286,12 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) needs 
         set(mut l, what, "", .Done)
     } else {
         fetch_key(mut l, key)
+        let to = free_place(mut l)
         commit(mut l, .Call {
-            who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: free_place(mut l)
+            who: l.run.who, lane: l.run.lane, step: l.run.step, what, to
             id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns
         })
+        if pool != "" { commit(mut l, .Pool { who: to, pool: pool.clone() }) }
     }
 }
 
@@ -311,7 +313,7 @@ fn cancel_child(mut l: Log, who: u64, other: u64) {
 
 /// One that has surely never run just ends. Any other is told.
 fn cancel_one(mut l: Log, who: u64) {
-    if has_turn(l.state, who) { if !l.state.all[who].cancelled { commit(mut l, .Cancel { who }) } }
+    if has_turn(l.state, who) && (l.state.all[who].ran || l.state.all[who].held is .None) { if !l.state.all[who].cancelled { commit(mut l, .Cancel { who }) } }
     else { close(mut l, who, .Failed { reason: CANCELLED }) }
 }
 

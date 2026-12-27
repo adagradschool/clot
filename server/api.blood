@@ -15,12 +15,15 @@
 ///     POST /versions/V/promote            new workflows get this version
 ///     POST /versions/V/move?to=W          workers with W run what began on V
 ///     GET  /keys/KEY/NAME                 a value of a key
+///     GET  /limits                        how many workflows of which pool may run at once, and how many do
+///     PUT  /limits?pool=P&most=N          at most N from now on. DELETE takes the limit away
 ///     GET  /metrics                       numbers for Prometheus and the like
 ///     GET  /health
 ///
 /// The first two take `wait=SECONDS`, to answer once it ended, or after that time. With `after=SECONDS`,
 /// the first one only begins after that time. With `keep=SECONDS`, its result is kept that long once it
-/// has ended. After that, nobody remembers it, and starting it again runs it again.
+/// has ended. After that, nobody remembers it, and starting it again runs it again. With `pool=P`, limits for that
+/// pool count for it, and not those for its kind.
 namespace server
 
 pub enum Plan {
@@ -57,6 +60,7 @@ pub layer Api: Front needs { clot.Store, clot.Now } {
                 if clot.Store.value(p[1], p[2]) is .Some(value) { .Text { body: value } } else { refuse(404, "there's no such value") }
             }
             "versions" if p.len() == 1 || p.len() == 3 => versions(a)
+            "limits" if p.len() == 1 => limits(a)
             "metrics" if p.len() == 1 => if a.method == "GET" { .Text { body: clot.Store.metrics() } } else { refuse(405, "only GET works here") }
             "health" if p.len() == 1 => .Json { status: 200, body: "{\"ok\":true}" }
             _ => refuse(404, "there's nothing here")
@@ -97,6 +101,24 @@ fn versions(a: Ask) -> Plan needs { clot.Store } {
         "promote" => done(clot.Store.promote(a.path[1]))
         "move" => done(clot.Store.move_all(a.path[1], a.param("to") ?? return refuse(400, "say which version should run them, with ?to=")))
         _ => refuse(404, "there's nothing here")
+    }
+}
+
+fn limits(a: Ask) -> Plan needs { clot.Store } {
+    let pool = a.param("pool") ?? ""
+    match a.method {
+        "GET" => {
+            let all = ""
+            for x in clot.Store.limits() { all = "$all${if all == "" { "" } else { "," }}{\"pool\":${quoted(x.pool)},\"most\":${x.most},\"running\":${x.running},\"waiting\":${x.waiting}}" }
+            .Json { status: 200, body: "{\"limits\":[$all]}" }
+        }
+        "PUT" => {
+            let most = count_of(a, "most", clot.MOST_LIMIT + 1) ?? return refuse(400, "most has to be a number")
+            if most > clot.MOST_LIMIT { return refuse(400, "say how many may run at once, with ?most=, up to ${clot.MOST_LIMIT}") }
+            if clot.Store.limit(pool, .Some(most)) is .Some(why) { refuse(400, why) } else { done(.None) }
+        }
+        "DELETE" => if clot.Store.limit(pool, .None) is .Some(why) { refuse(400, why) } else { done(.None) }
+        _ => refuse(405, "only GET, PUT and DELETE work here")
     }
 }
 
@@ -158,7 +180,9 @@ fn write_story(t: clot.Story) -> str {
         .Waiting => write_text(mut b, "doing", "waiting")
         .Later => write_text(mut b, "doing", "later")
         .InLine => write_text(mut b, "doing", "in line")
+        .Limited => write_text(mut b, "doing", "limited")
     }
+    write_text(mut b, "pool", t.pool)
     write_text(mut b, "behind", t.behind)
     if t.waits_for.len() > 0 {
         b.push_str(",\"waits_for\":[")
@@ -211,7 +235,9 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
                 if kind == "" { return refuse(400, "say which kind of workflow, with ?kind=") }
                 let keep = length_of(a, "keep", -1) ?? return refuse(400, "keep has to be a number of seconds")
                 let after = length_of(a, "after", 0) ?? return refuse(400, "after has to be a number of seconds")
-                let new = clot.Store.start_at(id, key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns }, keep.ns)
+                let pool = a.param("pool") ?? ""
+                if pool != "" { if clot.bad_pool(pool, false) is .Some(why) { return refuse(400, why) } }
+                let new = clot.Store.start_at(id, key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns }, keep.ns, pool)
                 if !new && !clot.Store.is_same(id, key, kind, a.body) { return refuse(409, "there's another workflow with this id") }
                 .Follow { id: id.clone(), status: if new { 201 } else { 200 }, wait_ns, plain: false }
             }

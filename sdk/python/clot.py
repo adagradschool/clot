@@ -262,13 +262,15 @@ class Context:
             self._ask(1, to, _text(name) + _text(payload))
         return self._entry().answer == "sent"
 
-    def start(self, name, kind, input="", *, key="", after=0):
+    def start(self, name, kind, input="", *, key="", after=0, pool=""):
         """Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time.
-        With `after`, it only begins after that many seconds."""
+        With `after`, it only begins after that many seconds. With `pool`, limits for that pool count for it,
+        and not those for its kind."""
         id = f"{self.id}/{name}"
         if not self._advance(f"call {id} {kind}"):
-            when = _struct.pack("<Q", self._desk.now + _ns(after)) if after > 0 else b""
-            self._ask(5 if when else 2, id, _text(key) + _text(kind) + _text(_as_text(input)) + when)
+            when = _struct.pack("<Q", self._desk.now + _ns(after) if after > 0 else 0) if after > 0 or pool else b""
+            self._ask(8 if pool else 5 if when else 2, id,
+                      _text(key) + _text(kind) + _text(_as_text(input)) + when + (_text(pool) if pool else b""))
         return id
 
     def cancel(self, id):
@@ -1016,13 +1018,14 @@ class Client:
         self._where, self._patience, self._mine = _Where(url), patience, _threading.local()
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-    def start(self, id, kind, input="", *, key="", after=0, keep=None):
+    def start(self, id, kind, input="", *, key="", after=0, keep=None, pool=""):
         """Starts a workflow. `False` if it was there already, so it's safe to repeat. If there's a different
         one with this id, that's `Refused`. One with a `key` waits until those before it with that key ended.
         With `after`, it only begins after that many seconds, rounded up. With `keep`, its result is remembered
         for that many seconds once it has ended, instead of a day or whatever the server was told. After that,
-        starting it again runs it again."""
-        query = {"kind": kind, **({"key": key} if key else {}), **({"after": str(-int(-after // 1))} if after > 0 else {}),
+        starting it again runs it again. With `pool`, limits for that pool count for it, and not those for
+        its kind."""
+        query = {"kind": kind, **({"key": key} if key else {}), **({"pool": pool} if pool else {}), **({"after": str(-int(-after // 1))} if after > 0 else {}),
                  **({} if keep is None else {"keep": str(-int(-max(keep, 0) // 1))})}
         return self._call("PUT", ["workflows", id], query, _as_text(input))[0] == 201
 
@@ -1110,6 +1113,18 @@ class Client:
     def move(self, id, to):
         """The same for one workflow. If it was stuck, `retry` it afterwards."""
         self._call("POST", ["workflows", id, "move"], {"to": to}, "")
+
+    def limit(self, pool, most):
+        """From now on, at most `most` workflows of this pool run at once. A workflow is in the pool it was
+        started with, or else in the one named after its kind. One in `payment/acme` counts for `payment` too,
+        and a limit for `payment/*` is for each of the pools right below. Only those that a worker has or whose
+        `fetch` is under way count: one that waits makes room. `None` takes the limit away, and 0 holds them
+        all back."""
+        self._call("DELETE" if most is None else "PUT", ["limits"], {"pool": pool, **({} if most is None else {"most": str(most)})}, "")
+
+    def limits(self):
+        """Every limit: `{"pool": ..., "most": ..., "running": ..., "waiting": ...}`."""
+        return _json.loads(self._call("GET", ["limits"], {}, "")[1])["limits"]
 
     def value(self, key, name):
         """A value that the workflows with this key keep, or `None`."""

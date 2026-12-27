@@ -329,13 +329,15 @@ export class Context {
   }
 
   /** Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time.
-   * With `after`, it only begins after that many milliseconds. */
-  start(name: string, kind: string, input: unknown = "", { key = "", after = 0 } = {}): Promise<string> {
+   * With `after`, it only begins after that many milliseconds. With `pool`, limits for that pool count for it,
+   * and not those for its kind. */
+  start(name: string, kind: string, input: unknown = "", { key = "", after = 0, pool = "" } = {}): Promise<string> {
     return this.#enter(() => {
       const id = `${this.id}/${name}`.toWellFormed();
-      if (!this.#advance(`call ${id} ${kind}`.toWellFormed())) this.#ask(after > 0 ? 5 : 2, id, w => {
+      if (!this.#advance(`call ${id} ${kind}`.toWellFormed())) this.#ask(pool ? 8 : after > 0 ? 5 : 2, id, w => {
         w.text(key).text(kind).text(asText(input));
-        if (after > 0) w.u64(this.#desk.now + toNanos(after));
+        if (after > 0 || pool) w.u64(after > 0 ? this.#desk.now + toNanos(after) : 0n);
+        if (pool) w.text(pool);
       });
       return id;
     });
@@ -1268,6 +1270,9 @@ export type Status =
  * for workers without a version. If other workers run its workflows, `runs_on` says which. */
 export type Version = { version: string; current: boolean; workers: number; unfinished?: number; ready?: number; runs_on?: string };
 
+/** How many of a pool may run at once, how many do, and how many could go on but for this. */
+export type Limit = { pool: string; most: number; running: number; waiting: number };
+
 export interface ClientOptions {
   token?: string;
   /** If the server can't be reached, how long to keep trying, in milliseconds. */
@@ -1303,8 +1308,9 @@ export type Step = {
 };
 
 export type History = Listed & {
-  /** `behind` is who has its key, if it's in line for that. */
-  doing?: "working" | "ready" | "waiting" | "later" | "in line";
+  /** `behind` is who has its key, if it's in line for that, or the pool that has no room for it. */
+  doing?: "working" | "ready" | "waiting" | "later" | "in line" | "limited";
+  pool?: string;
   behind?: string;
   waits_for?: string[];
   cancelled?: boolean;
@@ -1329,10 +1335,11 @@ export class Client {
    * with this id, that's `Refused`. One with a `key` waits until those before it with that key ended.
    * With `after`, it only begins after that many milliseconds, rounded up to a second. With `keep`, its result
    * is remembered for that many milliseconds once it has ended, instead of a day or whatever the server was
-   * told. After that, starting it again runs it again. */
-  async start(id: string, kind: string, input: unknown = "", { key = "", after = 0, keep = undefined as number | undefined } = {}): Promise<boolean> {
+   * told. After that, starting it again runs it again. With `pool`, limits for that pool count for it, and not
+   * those for its kind. */
+  async start(id: string, kind: string, input: unknown = "", { key = "", after = 0, keep = undefined as number | undefined, pool = "" } = {}): Promise<boolean> {
     const query = {
-      kind, ...(key && { key }), ...(after > 0 && { after: `${Math.ceil(after / 1000)}` }),
+      kind, ...(key && { key }), ...(pool && { pool }), ...(after > 0 && { after: `${Math.ceil(after / 1000)}` }),
       ...(keep !== undefined && { keep: `${Math.ceil(Math.max(keep, 0) / 1000)}` }),
     };
     return (await this.#call("PUT", ["workflows", id], query, asText(input))).status === 201;
@@ -1429,6 +1436,18 @@ export class Client {
   /** The same for one workflow. If it was stuck, `retry` it afterwards. */
   async move(id: string, to: string): Promise<void> {
     await this.#call("POST", ["workflows", id, "move"], { to });
+  }
+
+  /** From now on, at most `most` workflows of this pool run at once. A workflow is in the pool it was started with,
+   * or else in the one named after its kind. One in `payment/acme` counts for `payment` too, and a limit for
+   * `payment/*` is for each of the pools right below. Only those that a worker has or whose `fetch` is under way
+   * count: one that waits makes room. `undefined` takes the limit away, and 0 holds them all back. */
+  async limit(pool: string, most: number | undefined): Promise<void> {
+    await this.#call(most === undefined ? "DELETE" : "PUT", ["limits"], { pool, ...(most !== undefined && { most: `${most}` }) });
+  }
+
+  async limits(): Promise<Limit[]> {
+    return JSON.parse((await this.#call("GET", ["limits"], {})).text).limits;
   }
 
   /** A value that the workflows with this key keep. */

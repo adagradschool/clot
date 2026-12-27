@@ -37,6 +37,8 @@ pub service Workers {
     fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
     /// The same, but it only begins after `wait`.
     fn start_after(wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
+    /// The same, in another pool than the one of its kind. See `limit`.
+    fn start_in(pool: str, wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
     /// Cancels one. `false` if it isn't running. See `cancel`.
     fn cancel(id: str) -> bool fails { Stop, Failure }
     /// Waits for one to end.
@@ -47,12 +49,17 @@ pub service Workers {
 pub layer DurableWorkers: Workers needs { Journal, Now } {
     fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
         let id = "${Journal.id()}/$name"
-        Journal.call(id, key, kind, input, 0)?
+        Journal.call(id, key, kind, input, 0, "")?
         id
     }
     fn start_after(wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
         let id = "${Journal.id()}/$name"
-        Journal.call(id, key, kind, input, later(Now.ns(), wait))?
+        Journal.call(id, key, kind, input, later(Now.ns(), wait), "")?
+        id
+    }
+    fn start_in(pool: str, wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
+        let id = "${Journal.id()}/$name"
+        Journal.call(id, key, kind, input, if wait.ns > 0 { later(Now.ns(), wait) } else { 0 }, pool)?
         id
     }
     fn cancel(id: str) -> bool fails { Stop, Failure } { Journal.cancel(id)? }
@@ -168,7 +175,7 @@ pub struct Job { who: u64, kind: str, input: str, version: str = "" }
 pub service Store {
     fn start(id: str, key: str, kind: str, input: str) -> bool
     /// `at_ns` is 0 for now. `keep_ns` is how long to keep the result, or less than 0 for as long as usual.
-    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64) -> bool
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str) -> bool
     fn cancel_one(id: str) -> bool
     fn kill_one(id: str) -> bool
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool
@@ -228,6 +235,9 @@ pub service Store {
     fn restart(id: str, new: str, steps: u64) -> Option<str>
     /// See `tally.blood`.
     fn metrics() -> str
+    /// Gives what's wrong, if anything is.
+    fn limit(pool: str, most: Option<u64>) -> Option<str>
+    fn limits() -> Vec<LimitInfo>
 }
 
 pub struct Options {
@@ -285,7 +295,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         std.sync.Shared.with_mutex(log) { mut l => wait(mut l, name, timeout_ns, now)? }
     }
     fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => send(mut l, to, name, payload)? } }
-    fn call(id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input, at_ns)? } }
+    fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input, at_ns, pool)? } }
     fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => cancel_step(mut l, id)? } }
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
@@ -300,8 +310,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
     fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
 
-    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, 0, -1, now) } }
-    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, at_ns, keep_ns, now) } }
+    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, 0, -1, now, "") } }
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, at_ns, keep_ns, now, pool) } }
     fn cancel_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; cancel_by_id(mut l, id) } } }
     fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; kill_by_id(mut l, id) } } }
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
@@ -319,14 +329,14 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_for(mut l, now, rooms, options.round) } }
     }
-    fn has_more() -> bool { std.sync.Shared.with_mutex(log) { mut l => waiting_here(l) > 0 } }
+    fn has_more() -> bool { std.sync.Shared.with_mutex(log) { mut l => { call_in(mut l.state); waiting_here(l) > 0 } } }
     fn meet(version: str, own: bool) { std.sync.Shared.with_mutex(log) { mut l => meet(mut l, version, own) } }
     fn versions() -> Vec<VersionInfo> { std.sync.Shared.with_mutex(log) { mut l => list_versions(l) } }
     fn promote(version: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => promote(mut l, version) } }
     fn move_all(from: str, to: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_version(mut l, from, to) } }
     fn move_one(id: str, to: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_one(mut l, id, to) } }
     fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { l.run = Run { who }; l.in_run = true } } }
-    fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.in_run = false; leave(mut l, ended) } } }
+    fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.in_run = false; leave(mut l, ended); settle_pool(mut l, l.run.who) } } }
     fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => confirm(mut l, certain)? } }
     fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); timed_save(mut l)? } }
         // What waits for a round shouldn't wait for this every time.
@@ -341,21 +351,28 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; pack_job(mut l, who, now, place, has_it) } }
     }
-    fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply) } } }
-    fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => lost(mut l, who, why, most) } }
-    fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who) } } }
+    fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply); settle_pool(mut l, who) } } }
+    fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => { lost(mut l, who, why, most); settle_pool(mut l, who) } } }
+    fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who); settle_pool(mut l, who) } } }
     fn take_calls(most: u64) -> Vec<Call> fails { LogError } {
         std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { timed_save(mut l)? }; calls } }
     }
     fn calls_waiting() -> u64 { std.sync.Shared.with_mutex(log) { mut l => l.calls.len() } }
     fn call_done(c: Call, answer: str) {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => call_done(mut l, c, answer, now) }
+        std.sync.Shared.with_mutex(log) { mut l => { call_done(mut l, c, answer, now); settle_pool(mut l, c.who) } }
     }
-    fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => call_lost(mut l, c, began) } }
+    fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => { call_lost(mut l, c, began); settle_pool(mut l, c.who) } } }
     fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(mut l) } }
     fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
     fn list(f: Filter, from: u64, most: u64) -> Page fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; list_page(mut l, f, from, most)? } } }
+    fn limit(pool: str, most: Option<u64>) -> Option<str> {
+        if bad_pool(pool, true) is .Some(why) { return .Some(why) }
+        let most = most ?? NO_LIMIT
+        std.sync.Shared.with_mutex(log) { mut l => if (l.state.gates.limits.get_cloned(pool) ?? NO_LIMIT) != most { commit(mut l, .Limit { pool: pool.clone(), most }) } }
+        .None
+    }
+    fn limits() -> Vec<LimitInfo> { std.sync.Shared.with_mutex(log) { mut l => list_limits(l.state) } }
     fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut l => metrics_of(l) } }
     fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_of(mut l, id) } } }
     fn restart(id: str, new: str, steps: u64) -> Option<str> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; restart(mut l, id, new, steps) } } }
@@ -398,7 +415,7 @@ fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper
 /// After loading: which positions are free, and since when what isn't dated has ended.
 fn settle_in(mut l: Log) {
     clean_lists(mut l.state)
-    for who in 0..l.state.all.len() { if has_ended(l.state, who) { l.free.push(who) } }
+    for who in 0..l.state.all.len() { if has_ended(l.state, who) { l.free.push(who) } else { l.state.all[who].ran = true } }
     let undated: Vec<str> = Vec.new()
     for i in 0..l.state.past.len() { if std.Map.values_view(l.state.past)[i].until_ns == 0 { undated.push(std.Map.keys_view(l.state.past)[i].clone()) } }
     for id in undated { if l.state.past.get_cloned(id) is .Some(p) { p.until_ns = std.num.max(later(l.now, l.keep), 1); remember(mut l.state, id, p) } }
@@ -424,13 +441,14 @@ fn find_past(mut l: Log, id: str) -> Option<Past> needs { Paper } {
     .None
 }
 
-fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64) -> bool needs { Paper } {
+fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64, pool: str) -> bool needs { Paper } {
     l.now = now
     if is_known(mut l, id) { return false }
     fetch_key(mut l, key)
     let who = free_place(mut l)
     commit(mut l, .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })
     if keep_ns >= 0 { commit(mut l, .Hold { who, keep_ns }) }
+    if pool != "" { commit(mut l, .Pool { who, pool: pool.clone() }) }
     true
 }
 
@@ -612,6 +630,7 @@ fn is_same(mut l: Log, id: str, key: str, kind: str, input: str) -> bool needs {
 
 /// Drops alarms that no longer matter, then says when the next one is.
 fn next_alarm(mut l: Log) -> Option<i64> {
+    call_in(mut l.state)
     if waiting_here(l) > 0 { return .Some(0) }
     let least = first_alarm(mut l.state) ?? FOREVER
     for g in l.garages { least = std.num.min(least, g.soonest) }
@@ -630,6 +649,8 @@ fn first_alarm(mut s: State) -> Option<i64> {
 fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> needs { Paper } {
     l.takes_all = true
     wake_all_due(mut l, now, most)
+    l.state.gates.here = .None
+    l.state.gates.early.clear()
     let jobs: Vec<Job> = Vec.new()
     let _ = take_jobs(mut l.state, .None, "", most, mut jobs)
     for v in 0..l.state.versions.len() { let _ = take_jobs(mut l.state, .Some(v), l.state.versions[v].name.clone(), most - jobs.len(), mut jobs) }
@@ -668,6 +689,7 @@ fn close(mut l: Log, who: u64, status: Status) {
     if ends && keeps_history(l, who, status) { commit(mut l, .Tell { who }) }
     commit(mut l, .Close { who, status: status.clone(), until_ns })
     if ends { l.leaving.push(who) }
+    settle_pool(mut l, who)
     if l.report { l.finished.push((l.state.all[who].id.clone(), status.clone())) }
 }
 
@@ -753,14 +775,14 @@ pub fn start_with_key(id: str, key: str, kind: str, input: str) -> bool needs { 
 /// Starts a workflow that only begins after `wait`. `key` is `""` for none. It gets in line for its
 /// key when it's due.
 pub fn start_after(wait: std.time.Duration, id: str, key: str, kind: str, input: str) -> bool needs { Store, Now } fails { LogError } {
-    let new = Store.start_at(id, key, kind, input, later(Now.ns(), wait), -1)
+    let new = Store.start_at(id, key, kind, input, later(Now.ns(), wait), -1, "")
     Store.save()?
     new
 }
 
 /// Starts a workflow and says how long to remember it once it has ended, instead of `Options.keep`.
 pub fn start_kept(keep: std.time.Duration, id: str, key: str, kind: str, input: str) -> bool needs { Store } fails { LogError } {
-    let new = Store.start_at(id, key, kind, input, 0, std.num.max(keep.ns, 0))
+    let new = Store.start_at(id, key, kind, input, 0, std.num.max(keep.ns, 0), "")
     Store.save()?
     new
 }
@@ -860,4 +882,4 @@ pub fn run_due() -> u64 needs { Store, Workflows } fails { LogError } {
 }
 
 /// Runs rounds until every workflow is finished or waiting.
-pub fn run_until_idle() needs { Store, Workflows } fails { LogError } { while run_due()? > 0 { } }
+pub fn run_until_idle() needs { Store, Workflows } fails { LogError } { while run_due()? > 0 || Store.has_more() { } }

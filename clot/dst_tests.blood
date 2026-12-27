@@ -387,7 +387,7 @@ fn visit(x: u64) needs { Outside, Store, Dice, Calendar } fails { LogError } {
     v.tried += 1
     v.unsure = true
     Outside.set_visits(x, v)
-    let new = Store.start_at("v$x", "room$x", "visit", "", if Dice.roll(3) == 0 { now + HOUR } else { 0 }, keep)
+    let new = Store.start_at("v$x", "room$x", "visit", "", if Dice.roll(3) == 0 { now + HOUR } else { 0 }, keep, "")
     Store.save()?
     if new && !earlier && now < v.until { Outside.complain("v$x was let in again too early") }
     if new { v.accepted += 1; v.until = now + keep; v.unsure = false } else if !earlier { v.tried -= 1; v.unsure = false } else { v.tried -= 1 }
@@ -432,7 +432,8 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
         return false
     }
     for _ in 0..(1 + Dice.roll(12)) {
-        match Dice.roll(7) {
+        match Dice.roll(8) {
+            7 => { let _ = limit(["program", "child", "count", "visit"][Dice.roll(4)], if Dice.roll(3) == 0 { .None } else { .Some(1 + Dice.roll(2)) })? }
             5 => visit(Dice.roll(ROOMS))?
             6 => { Store.save()?; Store.save()? }
             4 => { let _ = drive()? }
@@ -679,7 +680,7 @@ test "the simulation is rough enough to mean something" {
         let not = 0u64
         let booked = 0u64
         let gave_up = 0u64
-        for seed in 1000..1040u64 {
+        for seed in 1000..1120u64 {
             let f = play(seed)?.facts
             crashes += f.crashes
             errors += f.errors
@@ -695,7 +696,7 @@ test "the simulation is rough enough to mean something" {
                 counts += r.split("count ").len() - 1
             }
         }
-        let _ = dbg("40 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent, $booked booked, $gave_up gave up")
+        let _ = dbg("120 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent, $booked booked, $gave_up gave up")
         assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10 && got > 10 && not > 0 && booked > 5 && gave_up > 5
     }
 }

@@ -1,0 +1,266 @@
+/// At most so many workflows at once.
+///
+/// Every workflow is in a pool: the one it was started with, or else the one named after its kind. A pool with a
+/// `/` in its name is part of a bigger one, so `payment/acme` counts for `payment` too. A limit is for
+/// one pool, or with `payment/*` for each of the pools right below `payment`, on its own.
+///
+/// A workflow counts as long as a worker runs it or a call of its own is under way. While it waits for
+/// anything else, it makes room for others. So nobody who needs a workflow in the same pool can wait for ever,
+/// and one that sleeps for a month isn't in anybody's way. Whoever can't go on stands in line, those that have
+/// begun before those that haven't.
+///
+/// Only the limits are in the log. Who runs right now isn't, because after a crash nobody does.
+namespace clot
+
+/// Someone in line. The least goes first.
+@derive(Copy, Eq, Ord) struct Standing { begun: u64, turn: u64, who: u64 }
+
+/// A pool that has a limit, and workflows.
+struct Gate {
+    name: str
+    /// Which limit it is.
+    rule: str
+    most: u64
+    /// How many run, and how many stand in line.
+    inside: u64 = 0
+    outside: u64 = 0
+    /// Some may have left meanwhile.
+    line: std.BinaryHeap<std.Reverse<Standing>> = std.BinaryHeap.new()
+}
+
+struct Gates {
+    limits: std.Map<str, u64> = std.Map.new()
+    all: Vec<Gate> = Vec.new()
+    by_name: std.Map<str, u64> = std.Map.new()
+    free: Vec<u64> = Vec.new()
+    /// Those where someone in line may be able to go on.
+    open: Vec<u64> = Vec.new()
+    turns: u64 = 0
+    /// Which versions have workers, or `.None` if anyone can run anything.
+    here: Option<Vec<str>> = .None
+    /// Those that got in although no worker has them right now.
+    early: Vec<u64> = Vec.new()
+}
+
+/// In place of how many: there's no limit.
+const NO_LIMIT: u64 = std.u64.MAX
+pub const MOST_LIMIT: u64 = 1000000000
+
+fn pool_of(w: Workflow) -> str { if w.pool == "" { w.kind.clone() } else { w.pool.clone() } }
+
+/// The limit for a pool, if it has one of its own or the one above it has one for each.
+fn rule_for(s: State, pool: str) -> Option<str> {
+    if s.gates.limits.contains(pool) { return .Some(pool.clone()) }
+    let b = std.bytes.of_str(pool)
+    let end = b.len()
+    while end > 0 && b[end - 1] != 47 { end -= 1 }
+    let each = "${pool[0..end]}*"
+    if s.gates.limits.contains(each) { .Some(each) } else { .None }
+}
+
+fn gate_of(mut s: State, name: str) -> Option<u64> {
+    if s.gates.by_name.get_cloned(name) is .Some(g) { return .Some(g) }
+    let rule = rule_for(s, name) ?? return .None
+    let gate = Gate { name: name.clone(), most: s.gates.limits.get_cloned(rule) ?? NO_LIMIT, rule }
+    let g = s.gates.free.pop() ?? s.gates.all.len()
+    if g == s.gates.all.len() { s.gates.all.push(move gate) } else { s.gates.all[g] = move gate }
+    let _ = s.gates.by_name.insert(name.clone(), g)
+    .Some(g)
+}
+
+/// Every gate that a workflow has to get through.
+fn gates_for(mut s: State, who: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let pool = pool_of(s.all[who])
+    let b = std.bytes.of_str(pool)
+    for i in 1..b.len() + 1 { if i == b.len() || b[i] == 47 { if gate_of(mut s, pool[0..i].clone()) is .Some(g) { out.push(g) } } }
+    out
+}
+
+fn standing_of(s: State, who: u64) -> Standing {
+    let begun = false
+    for lane in s.all[who].lanes { if lane.history.len() > 0 { begun = true } }
+    Standing { begun: if begun { 0 } else { 1 }, turn: s.all[who].asked, who }
+}
+
+/// The first one in line, after dropping those that aren't there any more.
+fn first_at(mut s: State, g: u64) -> Option<Standing> {
+    while s.gates.all[g].line.peek_cloned() is .Some(top) {
+        if stands_at(s, g, top.value) { return .Some(top.value) }
+        let _ = s.gates.all[g].line.pop()
+    }
+    .None
+}
+
+fn stands_at(s: State, g: u64, p: Standing) -> bool { s.all[p.who].held == .Some(g) && s.all[p.who].asked == p.turn }
+
+/// Lets a workflow that has something to do go on, or puts it in line.
+fn get_in(mut s: State, who: u64) -> bool {
+    if s.gates.limits.len() == 0 || s.all[who].inside.len() > 0 { return true }
+    let its = gates_for(mut s, who)
+    if its.len() == 0 { return true }
+    if s.all[who].asked == 0 { s.gates.turns += 1; s.all[who].asked = s.gates.turns }
+    let me = standing_of(s, who)
+    let called = s.all[who].called
+    s.all[who].called = .None
+    for g in its {
+        // Nobody goes past those in line, unless it was just called from there.
+        let ahead = if called == .Some(g) { false } else if first_at(mut s, g) is .Some(p) { p < me } else { false }
+        if s.gates.all[g].inside < s.gates.all[g].most && !ahead { continue }
+        s.all[who].queued = true
+        s.all[who].held = .Some(g)
+        s.gates.all[g].line.push(std.Reverse { value: me })
+        s.gates.all[g].outside += 1
+        for x in its { try_gate(mut s, x) }
+        return false
+    }
+    for g in its { s.gates.all[g].inside += 1 }
+    s.all[who].inside = move its
+    true
+}
+
+fn try_gate(mut s: State, g: u64) { if s.gates.all[g].outside > 0 && s.gates.all[g].inside < s.gates.all[g].most { s.gates.open.push(g) } }
+
+/// It makes room for others.
+fn get_out(mut s: State, who: u64) {
+    for g in std.mem.replace<Vec<u64>>(mut s.all[who].inside, Vec.new()) {
+        s.gates.all[g].inside -= 1
+        try_gate(mut s, g)
+        drop_gate(mut s, g)
+    }
+}
+
+/// With nobody there, a gate is only a name.
+fn drop_gate(mut s: State, g: u64) {
+    if s.gates.all[g].inside > 0 || s.gates.all[g].outside > 0 { return }
+    let name = s.gates.all[g].name.clone()
+    if s.gates.by_name.get_cloned(name) != .Some(g) { return }
+    let _ = s.gates.by_name.remove(name)
+    s.gates.all[g] = Gate { name: "", rule: "", most: 0 }
+    s.gates.free.push(g)
+}
+
+/// Whether anyone who's here could run it.
+fn has_runner(s: State, who: u64) -> bool {
+    let .Some(here) = s.gates.here else { return true }
+    here.contains(if line_of(s, who) is .Some(v) { s.versions[v].name.clone() } else { current(s) })
+}
+
+/// Calls as many as there's room for from every line that has moved.
+fn call_in(mut s: State) {
+    while s.gates.open.len() > 0 {
+        let g = s.gates.open.pop() ?? break
+        let room = s.gates.all[g].most - std.num.min(s.gates.all[g].most, s.gates.all[g].inside)
+        while room > 0 {
+            let .Some(p) = first_at(mut s, g) else { break }
+            let _ = s.gates.all[g].line.pop()
+            step_out(mut s, p.who)
+            s.all[p.who].queued = false
+            if !is_running(s, p.who) || !has_turn(s, p.who) { continue }
+            s.all[p.who].called = .Some(g)
+            get_ready(mut s, p.who, false)
+            // If nobody can run it, it's in nobody's way either.
+            if has_runner(s, p.who) { room -= 1 }
+        }
+        drop_gate(mut s, g)
+    }
+}
+
+/// It doesn't stand in line any more.
+fn step_out(mut s: State, who: u64) {
+    if std.mem.replace<Option<u64>>(mut s.all[who].held, .None) is .Some(g) { s.gates.all[g].outside -= 1; drop_gate(mut s, g) }
+}
+
+/// Whether a call of its own is under way, or waits for the courier.
+fn is_calling(s: State, who: u64) -> bool {
+    for lane in s.all[who].lanes { if !lane.lost && lane.history.len() > 0 && lane.history[lane.history.len() - 1].out { return true } }
+    false
+}
+
+/// Call this whenever a run or a call has ended.
+fn settle_pool(mut l: Log, who: u64) {
+    if l.state.all[who].inside.len() == 0 || l.state.all[who].away || l.in_run && l.run.who == who || is_calling(l.state, who) { return }
+    // It carries on right after the flush, so it keeps its place.
+    if l.state.all[who].queued && is_running(l.state, who) { l.state.gates.early.push(who); return }
+    get_out(mut l.state, who)
+    l.state.all[who].asked = 0
+}
+
+/// Those that got in but have no worker, maybe because there's none for them. They keep their turn.
+fn give_up_early(mut s: State) {
+    for who in std.mem.replace<Vec<u64>>(mut s.gates.early, Vec.new()) { if s.all[who].queued && !s.all[who].away && s.all[who].held is .None { get_out(mut s, who) } }
+}
+
+/// After a limit has changed: everyone who runs counts again, and everyone in line tries again.
+fn regate(mut s: State) {
+    let waiting: Vec<(Standing, u64)> = Vec.new()
+    for g in 0..s.gates.all.len() {
+        while s.gates.all[g].line.pop() is .Some(top) { if stands_at(s, g, top.value) { waiting.push((top.value, g)); s.all[top.value.who].held = .None } }
+    }
+    s.gates.all = Vec.new()
+    s.gates.by_name = std.Map.new()
+    s.gates.free = Vec.new()
+    s.gates.open = Vec.new()
+    for who in 0..s.all.len() {
+        s.all[who].called = .None
+        let runs = s.all[who].inside.len() > 0 || s.all[who].away || is_calling(s, who)
+        s.all[who].inside = Vec.new()
+        if !runs || s.all[who].kind == "" { continue }
+        let its = gates_for(mut s, who)
+        for g in its { s.gates.all[g].inside += 1 }
+        s.all[who].inside = move its
+    }
+    waiting.sort()
+    for (p, _) in waiting { s.all[p.who].queued = false; if is_running(s, p.who) && has_turn(s, p.who) { get_ready(mut s, p.who, false) } }
+}
+
+fn set_limit(mut s: State, pool: str, most: u64) {
+    if most == NO_LIMIT { let _ = s.gates.limits.remove(pool) } else { let _ = s.gates.limits.insert(pool.clone(), most) }
+    regate(mut s)
+}
+
+fn tell_limits(s: State) -> Vec<Record> {
+    let out: Vec<Record> = Vec.new()
+    for i in 0..s.gates.limits.len() { out.push(.Limit { pool: std.Map.keys_view(s.gates.limits)[i].clone(), most: std.Map.values_view(s.gates.limits)[i] }) }
+    move out
+}
+
+/// A limit, and how many run and wait because of it. For `payment/*`, that's in all of those pools together.
+@derive(Eq, Show)
+pub struct LimitInfo { pub pool: str, pub most: u64, pub running: u64, pub waiting: u64 }
+
+fn list_limits(s: State) -> Vec<LimitInfo> {
+    let out: Vec<LimitInfo> = Vec.new()
+    for i in 0..s.gates.limits.len() {
+        let info = LimitInfo { pool: std.Map.keys_view(s.gates.limits)[i].clone(), most: std.Map.values_view(s.gates.limits)[i], running: 0, waiting: 0 }
+        for g in s.gates.all { if g.rule == info.pool { info.running += g.inside; info.waiting += g.outside } }
+        out.push(info)
+    }
+    out
+}
+
+/// What's wrong with the name of a pool, if anything is. Only a limit can end with `/*`.
+pub fn bad_pool(name: str, for_limit: bool) -> Option<str> {
+    if name == "" || name.len() > 300 { return .Some("a pool needs a name of up to 300 bytes") }
+    let parts = name.split("/")
+    if parts.len() > 8 { return .Some("a pool can have 8 parts at most") }
+    for i in 0..parts.len() {
+        if parts[i] == "" { return .Some("part of the pool's name is empty") }
+        if parts[i].contains("*") && !(for_limit && parts[i] == "*" && i + 1 == parts.len()) { return .Some("* can only be the last part, and only for a limit") }
+    }
+    .None
+}
+
+/// From now on, at most `most` workflows of this pool run at once, or with `/*` at the end, of each pool right
+/// below. `.None` for as many as want to, and 0 to hold them all back. More may be running
+/// already: those aren't stopped. It's in the log, so it stays.
+pub fn limit(pool: str, most: Option<u64>) -> Option<str> needs { Store } fails { LogError } { let wrong = Store.limit(pool, most); Store.save()?; wrong }
+
+pub fn limits() -> Vec<LimitInfo> needs { Store } { Store.limits() }
+
+/// Starts a workflow in a pool.
+pub fn start_in(pool: str, id: str, key: str, kind: str, input: str) -> bool needs { Store } fails { LogError } {
+    let new = Store.start_at(id, key, kind, input, 0, -1, pool)
+    Store.save()?
+    new
+}
