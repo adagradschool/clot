@@ -7,7 +7,7 @@ PAGE=$1; shift; R=/root/www/$PAGE; mkdir -p $R; chmod 755 /root; C=$(cd "$(dirna
 tell() { echo "$(date -u +%T) setup: $*" >> $R/results.txt; }
 fail() { tell "FAILED at $1"; tail -c 3000 /root/setup.log > $R/setup.txt; chmod 644 $R/*; exit 1; }
 chmod 600 /root/id
-apt-get update -q && apt-get install -yq caddy build-essential || fail packages
+apt-get update -q && apt-get install -yq caddy clang lld || fail packages
 IP=$(curl -s http://169.254.169.254/hetzner/v1/metadata/public-ipv4)
 printf '%s.sslip.io {\n  root * /root/www\n  file_server\n}\n' "${IP//./-}" > /etc/caddy/Caddyfile; systemctl restart caddy
 curl -fsSLo /root/blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz || fail "the compiler's download"
