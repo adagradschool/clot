@@ -37,18 +37,30 @@ They were picked with W1b. 1 and 6 partitions, and the default, were slower ther
 
 ### Ten minutes, and the same rate for both
 
-W1b, 10 steps in a row:
+W1b, 10 steps in a row, all on the same day, with results and waiting workflows on disk:
 
 | | Rate | Half within | 99% within | Slowest | Cores |
 |---|---|---|---|---|---|
-| Clot, 10 minutes | 6,000 a second | 8.1 ms | 23 ms | 86 ms | 1.3 |
+| Clot, 10 minutes | 6,000 a second | 3.2 ms | 10.5 ms | 411 ms | 1.2 |
+| Restate, 10 minutes | 540 a second | 34 ms | 167 ms | 611 ms | 2.3 |
+| Clot, 1 minute | 500 a second | 2.1 ms | 3.5 ms | 9 ms | 0.3 |
+| Restate, 1 minute | 500 a second | 25 ms | 60 ms | 151 ms | 2.2 |
+
+For these, the load generator's own memory management runs less often (`GOGC=1000`), for both systems, because its pauses were counted as
+theirs. Something held clot up for 0.4 s once in those ten minutes. We don't know what.
+
+Earlier runs, without that setting:
+
+| | Rate | Half within | 99% within | Slowest | Cores |
+|---|---|---|---|---|---|
+| Clot, 10 minutes, everything in memory | 6,000 a second | 8.1 ms | 23 ms | 86 ms | 1.3 |
 | Clot, 10 minutes, keeping results for a minute | 6,000 a second | 4.3 ms | 23 ms | 86 ms | 1.0 |
 | Clot, 10 minutes, results on disk for 24 hours | 6,000 a second | 10.8 ms | 46 ms | 186 ms | 1.5 |
 | Restate, 10 minutes | 540 a second | 36 ms | 117 ms | 307 ms | 2.4 |
 | Clot, 1 minute | 500 a second | 3.4 ms | 6.6 ms | 23 ms | 0.5 |
 | Restate, 1 minute | 500 a second | 32 ms | 95 ms | 170 ms | 2.3 |
 
-Neither fell behind. In the first of these, clot couldn't forget a workflow yet: after 3.6 million of them it used 1.6 GB of memory and
+Neither fell behind. In the first of the earlier ones, clot couldn't forget a workflow yet: after 3.6 million of them it used 1.6 GB of memory and
 6 GB of disk, and both were still growing. Restate's memory levelled off at about 2.5 GB.
 
 The second is newer. With `KEEP_SECONDS=60`, clot's memory levelled off at 133 MB and its log stayed under 135 MB, while the log was
