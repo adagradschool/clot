@@ -281,8 +281,9 @@ const clot = new Client([...]);
 
 - **One machine leads and does the work.** The others keep the log, and send whoever asks them on to the leader. `GET /health` says who that is.
 - **Nothing is answered before two of three have it on disk**, and before the leader has made sure that it still leads.
-- **When the leader dies, another one takes over**, [in under a second here](bench/README.md#when-the-leader-dies). It reads the log and carries on, like after a restart, so a long log makes that slower. Clients and workers find it by themselves.
+- **When the leader dies, another one takes over**, [in under a second here](bench/README.md#when-the-leader-dies). It reads the log and carries on, like after a restart, so the more there is to remember, the longer that takes. Clients and workers find it by themselves.
 - **Without a majority everything stops**, and goes on when it's back. Five machines survive two failures, and seven survive three.
+- **The log is rewritten here too.** The copy goes into the log like anything else, so every machine gets it the same way. One that was away for longer than the log goes back starts over from the copy. There's no need for shared storage.
 - **`--first-time` is only for a machine that never was in the cluster.** Without it, a machine whose log is missing refuses to start. If it started with an empty one, it could forget what it had promised, and that can lose data. There's no way to replace a machine yet.
 - **A `never` step may still be happening when its workflow hears `Interrupted`.** On one machine, the program that did it is dead by then. In a cluster, the old leader's workers may only be cut off.
 - **What the machines tell each other isn't encrypted.** The secret keeps strangers out, but not from listening. Use a private network.
@@ -344,6 +345,7 @@ python3 conformance/sdk_check.py python                         # mistakes in wo
 python3 conformance/api_check.py ./clot-server bun python              # clients and workflows over HTTP, with `kill -9`
 python3 conformance/cluster_check.py ./clot-server typescript python 5000 60   # three machines: kills, freezes and cut links
 python3 conformance/forget_check.py ./clot-server                      # results kept for 3 seconds, with `kill -9`
+CLUSTER=3 python3 conformance/forget_check.py ./clot-server            # and with machines that are away for long
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
 ```
 
@@ -362,14 +364,12 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 - The engine is one thread, also in a [cluster](#running-a-cluster): more machines make it safer, not faster. A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
 - All that runs, and every result that's still remembered, is in memory.
-- In a cluster, the log never shrinks.
 - Changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
 
 ## Next, towards what Restate can do
 
-1. Shrinking the log in a cluster, and starting a finished workflow over
-2. Code versions
+1. Code versions, and starting a finished workflow over
 3. Workers that only have some of the workflows, and serverless ones that the engine calls
 4. Concurrency limits
 5. Listing and inspecting workflows

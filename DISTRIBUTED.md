@@ -119,10 +119,32 @@ saved something, that already proves it.
 5. ~~A real network, then real `kill -9` and cut links on 3 processes~~ Done, on one computer. The engine on top of the
    simulated cluster isn't
 6. Fencing numbers for effects
-7. Shrinking the log: a new machine, or one that was away for long, then needs a snapshot
+7. ~~Shrinking the log, and helping a machine that was away for longer than it goes back~~ Done, see [below](#dropping-the-start-of-the-log)
 8. Partitions and messages between them
 9. Adding and replacing machines
 10. Restate's F2 and S3 tests
+
+## Dropping the start of the log
+
+Most systems keep a snapshot next to the log, and need a second way to send it to a machine that's behind.
+Restate puts it in shared storage like S3. Here **the snapshot is in the log**:
+
+1. The leader's engine picks a moment, and copies everything it still needs as it was then, a piece at a time.
+   Each piece is an entry like any other, and ordinary frames go in between.
+2. The last piece says: once I'm committed, nothing up to that moment is needed. Each machine then drops it,
+   when it likes.
+3. A machine that needs something from before that is told where the log starts now. It throws away what it
+   has and goes on from there, with ordinary messages.
+
+**Why that's safe.** Someone who starts over is missing the copy until it has caught up, and mustn't lead before.
+It can't: nobody drops anything until the last piece is committed, so most of the machines have the whole copy.
+A machine without it has a log that's behind theirs, and loses every election. That's Raft's own rule, with nothing added.
+
+**On disk**, what's still needed is carried over to a new file, a piece per flush, and that one then takes the
+place of the old one in one step. If there's no room for it, the old one stays, and it tries again after a minute.
+
+**A copy that was never finished means nothing.** The next leader ignores the pieces, and makes its own when the log
+has grown enough. It never makes one before it starts to work, so that taking over stays quick.
 
 ## Telling damage from a write that was cut off
 

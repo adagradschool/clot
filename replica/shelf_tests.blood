@@ -66,11 +66,12 @@ test "a crash takes nothing that was flushed, and brings nothing back" (seed: u6
                     next_batch(mut shelf)
                     continue
                 }
-                _ => { next += 1; .Put { index: len + 1, slot: Slot { term: 1 + g.below(9), prev_term: g.below(9), flushed: g.below(9), data: next, size: g.below(99) } } }
+                _ => { next += 1; .Put { index: len + 1, slot: Slot { term: 1 + g.below(9), prev_term: g.below(9), flushed: g.below(9), data: next, size: g.below(99), drops: if g.below(4) == 0 { g.below(99) } else { 0 } } } }
             }
             match w {
                 .Vote { term, vote } => { votes.push((term, vote)); voted = true }
                 .Mark { at } => { marks.push((at.term, at.index)); marked = true }
+                .Reset { .. } => ()
                 .Cut { len: to } => { for i in to..slots.len() { note(mut slots[i], .None) }; len = to }
                 .Put { index, slot } => {
                     if slots.len() < index { slots.push(Maybe { now: .None }) }
@@ -152,4 +153,90 @@ test "an entry with an impossible number is no entry" {
     sum.push_u32_le(std.hash.crc32c(file.view_of()[good + 12..file.len()]))
     for i in 0..4u64 { file.set(good + 8 + i, sum.view_of()[i]) }
     assert terms(read_file(file).0) == [1, 1, 1, 1, 1]
+}
+
+/// Everything a flush covers, for a file whose start is dropped up to `base`. `new` is the file that's being made.
+fn flush_file(mut file: std.bytes.Bytes, mut new: std.bytes.Bytes, mut shelf: Shelf, base: Spot, mut ops: Vec<Op>) -> bool {
+    let moved = finish_batch(mut shelf, base, mut ops)
+    next_batch(mut shelf)
+    for o in ops {
+        match o {
+            .Carry { from, to, at } => { if at == SLOTS { new.clear() }; new.resize(at, 0); new.push_bytes(file.view_of()[from..to]) }
+            .Switch { from, to, at, head } => {
+                new.resize(at, 0)
+                new.push_bytes(file.view_of()[from..to])
+                for i in 0..SLOTS { new.set(i, head.view_of()[i]) }
+                file.clear()
+                file.push_bytes(new.view_of())
+            }
+            _ => do_op(mut file, o, 0, std.u64.MAX)
+        }
+    }
+    ops.clear()
+    moved is .Some(_)
+}
+
+test "what was carried over and then replaced is carried over again" {
+    for cut in 1..6u64 {
+        for size in [10u64, 40, 75] {
+            for wait in 0..5u64 {
+                let file = std.bytes.Bytes.new()
+                let new = std.bytes.Bytes.new()
+                let (_, shelf) = read_file(file)
+                put_all(mut file, mut shelf, 1, 1, 40)
+                shelf.piece = 100
+                let ops: Vec<Op> = Vec.new()
+                let base = Spot { term: 1, index: 1 }
+                for _ in 0..wait { let _ = flush_file(mut file, mut new, mut shelf, base, mut ops) }
+                // Someone else has other ones.
+                put_all(mut file, mut shelf, cut + 1, 2, size)
+                for _ in 0..20u64 { if wants_move(shelf, base) { let _ = flush_file(mut file, mut new, mut shelf, base, mut ops) } }
+                let (disk, _) = read_file(file)
+                assert disk.base == base && disk.slots.len() == 4
+                for i in 2..6u64 {
+                    let .Some(s) = disk.slots[i - 2].clone() else { assert false; return }
+                    assert s.term == if i > cut { 2 } else { 1 }
+                }
+            }
+        }
+    }
+}
+
+test "an entry from before the start of the log is no entry" {
+    let file = std.bytes.Bytes.new()
+    let (_, shelf) = read_file(file)
+    let ops: Vec<Op> = Vec.new()
+    let base = Spot { term: 1, index: 3 }
+    let _ = arrange(mut shelf, .Reset { base }, mut ops, { _ => std.bytes.Bytes.new() })
+    let new = std.bytes.Bytes.new()
+    assert flush_file(mut file, mut new, mut shelf, base, mut ops)
+    put_all(mut file, mut shelf, 4, 1, 40)
+    let good = file.len()
+    // The file ends with some of an older one.
+    let old = std.bytes.Bytes.new()
+    let (_, first) = read_file(old)
+    put_all(mut old, mut first, 1, 1, 40)
+    file.push_bytes(old.view_of()[SLOTS..first.ends[1]])
+    assert file.len() > good
+    let (disk, _) = read_file(file)
+    assert disk.base == base && terms(disk) == [1, 1]
+}
+
+test "the start of one entry in front of the rest of another makes neither" {
+    for old in [0u64, 9] {
+        for from in 1..5u64 {
+            let file = std.bytes.Bytes.new()
+            let (_, shelf) = read_file(file)
+            // The second only differs from the first in what kind it is, and in what it says.
+            for drops in [old, 9 - old] {
+                let slot = Slot { term: 1, prev_term: 0, flushed: 0, data: 7, size: 40, drops }
+                let ops: Vec<Op> = Vec.new()
+                let _ = arrange(mut shelf, .Put { index: 1, slot }, mut ops, { _ => text_of(slot) })
+                for o in ops { do_op(mut file, o, if drops == old { 0 } else { from }, std.u64.MAX) }
+            }
+            let (disk, _) = read_file(file)
+            // Only the fourth byte says which kind it is.
+            if from < 4 { assert disk.slots.len() == 1 && disk.slots[0] is .Some(s) && s.drops == 9 - old } else { assert disk.slots.len() == 0 }
+        }
+    }
 }

@@ -12,8 +12,8 @@ fn some_message(mut g: std.rand.Rng) -> Message {
         4 => .Answer { ok: yes, upto: g.below(1 << 50), round: g.below(1 << 50) }
         _ => {
             let entries: Vec<Entry> = Vec.new()
-            for _ in 0..g.below(5) { let data = g.below(4); entries.push(Entry { term: 1 + g.below(9), data, size: data * 3 }) }
-            .Append { prev: spot, entries, commit: g.below(1 << 50), round: g.below(1 << 50) }
+            for _ in 0..g.below(5) { let data = g.below(4); entries.push(Entry { term: 1 + g.below(9), data, size: data * 3, drops: g.below(9) }) }
+            .Append { prev: spot, entries, commit: g.below(1 << 50), round: g.below(1 << 50), first: yes }
         }
     }
     Message { from: 1 + g.below(3), to: 1 + g.below(3), term: g.below(1 << 50), body }

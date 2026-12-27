@@ -9,18 +9,24 @@
 (*   - An answer that says "I have 5" also says "I have 4", so only the highest counts.         *)
 (*   - A vote that was sent can be counted at any time. Losing it is never counting it.         *)
 (*                                                                                              *)
+(* A copy of everything before it is an entry like any other, in one piece. Once it's committed,  *)
+(* machines drop what it stands for. `log` still has that, so that TLC can compare, but `start`  *)
+(* says how much of it the machine really lost.                                                 *)
+(*                                                                                              *)
 (* Left out: timers, the question before an election, stepping down, reads, and the notes about *)
 (* flushes. The simulator covers those. Here a machine whose disk was damaged always knows how  *)
 (* far it had vouched, which node.blood has to work out from the disk.                          *)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
 CONSTANTS Machines, MaxTerm, MaxLog, MaxCrashes, MaxDamage,
+          Copies,       \* whether the start of the log is ever dropped
           Flaw          \* "none", or a mistake that TLC should catch
 Nobody == "nobody"
 ASSUME Flaw \in {"none", "votes twice", "votes for a shorter log", "sends before flushing",
                  "counts its own unflushed copy", "commits an older term's entry",
                  "forgets what it vouched for", "leads while damaged", "trusts its unchecked tail",
-                 "ignores the chain", "asks before flushing"}
+                 "ignores the chain", "asks before flushing",
+                 "drops before the copy is committed", "goes on before it has started over"}
 
 VARIABLES
   term, vote, role, log,            \* in memory
@@ -32,6 +38,8 @@ VARIABLES
   offered, told,                    \* by term: the leader's log, and what it said is committed
   have,                             \* by term and machine: how far it has the leader's log, flushed
   crashes, damage,
+  start, sureStart,                 \* how much of the start of the log is gone, in memory and on disk
+  copies,                           \* the <<index, term>> of every entry that's a copy
   committed,                        \* every <<index, term>> that was ever committed
   leaders                           \* every <<term, machine>> that won
 
@@ -41,7 +49,8 @@ helds  == <<heldVote, heldHave>>
 net    == <<asked, given, offered, told, have>>
 limits == <<crashes, damage>>
 seen   == <<committed, leaders>>
-vars   == <<memory, disk, helds, net, limits, seen>>
+starts == <<start, sureStart, copies>>
+vars   == <<memory, disk, helds, net, limits, seen, starts>>
 Terms  == 1..MaxTerm
 
 Max(a, b) == IF a > b THEN a ELSE b
@@ -67,16 +76,23 @@ Init ==
   /\ offered = [t \in Terms |-> <<>>]  /\ told = [t \in Terms |-> 0]
   /\ have = [t \in Terms |-> [m \in Machines |-> 0]]
   /\ crashes = 0 /\ damage = 0 /\ committed = {} /\ leaders = {}
+  /\ start = [m \in Machines |-> 0] /\ sureStart = [m \in Machines |-> 0] /\ copies = {}
 
 Flushed(m) == sureTerm[m] = term[m] /\ sureVote[m] = vote[m] /\ sureLog[m] = log[m]
+
+\* It threw its log away for the leader's, and the file that says so isn't in place yet.
+StartingOver(m) == IF start[m] = 0 THEN FALSE
+                   ELSE IF Len(sureLog[m]) < start[m] THEN TRUE ELSE sureLog[m][start[m]] # log[m][start[m]]
 
 \* Sends what was waiting for it. A flush that nobody waits for is left out: it only makes writes
 \* sure to survive a power cut, and they may survive one anyway.
 Flush(m) ==
-  /\ heldVote[m] \/ heldHave[m] > 0 \/ (role[m] = "leader" /\ ~Flushed(m))
+  /\ heldVote[m] \/ heldHave[m] > 0 \/ StartingOver(m) \/ start[m] # sureStart[m] \/ (role[m] = "leader" /\ ~Flushed(m))
   /\ sureTerm' = [sureTerm EXCEPT ![m] = term[m]]
   /\ sureVote' = [sureVote EXCEPT ![m] = vote[m]]
-  /\ sureLog'  = [sureLog EXCEPT ![m] = log[m]]
+  \* What's added too early goes to the old file, and is gone with it.
+  /\ sureLog'  = [sureLog EXCEPT ![m] = IF StartingOver(m) THEN SubSeq(log[m], 1, start[m]) ELSE log[m]]
+  /\ sureStart' = [sureStart EXCEPT ![m] = start[m]] /\ UNCHANGED <<start, copies>>
   /\ given' = IF heldVote[m] THEN given \cup {[term |-> term[m], from |-> m, to |-> vote[m]]} ELSE given
   /\ have' = IF heldHave[m] > 0 THEN [have EXCEPT ![term[m]][m] = Max(@, heldHave[m])] ELSE have
   /\ asked' = IF heldVote[m] /\ vote[m] = m THEN asked \cup {[term |-> term[m], from |-> m, last |-> Spot(log[m])]} ELSE asked
@@ -99,7 +115,7 @@ Survivors(old, new) ==
                  IN  [i \in 1..k |-> slot(f, i)[1]]
   IN { read(f) : f \in [1..top -> {"old", "new", "torn"}] }
 
-Restart(m, t, v, l, p) ==
+Restart(m, t, v, l, p, s) ==
   /\ term' = [term EXCEPT ![m] = Max(t, TermAt(l, Len(l)))]
   /\ vote' = [vote EXCEPT ![m] = IF TermAt(l, Len(l)) > t THEN Nobody ELSE v]
   /\ log' = [log EXCEPT ![m] = l]
@@ -108,22 +124,27 @@ Restart(m, t, v, l, p) ==
   /\ heldVote' = [heldVote EXCEPT ![m] = FALSE] /\ heldHave' = [heldHave EXCEPT ![m] = 0]
   /\ sureTerm' = [sureTerm EXCEPT ![m] = t] /\ sureVote' = [sureVote EXCEPT ![m] = v]
   /\ sureLog' = [sureLog EXCEPT ![m] = l]
-  /\ UNCHANGED <<net, seen>>
+  /\ start' = [start EXCEPT ![m] = s] /\ sureStart' = [sureStart EXCEPT ![m] = s]
+  /\ UNCHANGED <<net, seen, copies>>
 
 PowerCut(m) ==
   /\ crashes < MaxCrashes /\ crashes' = crashes + 1 /\ UNCHANGED damage
-  /\ \E l \in Survivors(sureLog[m], log[m]),
-       tv \in {<<sureTerm[m], sureVote[m]>>, <<term[m], vote[m]>>} :
-       Restart(m, tv[1], tv[2], l, promised[m])
+  /\ \E tv \in {<<sureTerm[m], sureVote[m]>>, <<term[m], vote[m]>>} :
+       \* The new file takes the place of the old one in one step, after everything else.
+       \/ start[m] # sureStart[m] /\ Restart(m, term[m], vote[m], log[m], promised[m], start[m])
+       \/ \E l \in IF ~StartingOver(m) THEN Survivors(sureLog[m], log[m])
+                  ELSE {sureLog[m]} :
+            Restart(m, tv[1], tv[2], l, promised[m], sureStart[m])
 
 \* One entry that was flushed can't be read any more, so neither can what follows. The rest of the
 \* disk shows how far the log went.
 Rot(m) ==
   /\ damage < MaxDamage /\ damage' = damage + 1 /\ UNCHANGED crashes
   /\ \A n \in Machines : ~Damaged(n)
-  /\ \E k \in 1..Len(sureLog[m]) :
+  /\ \E k \in sureStart[m] + 1..Len(sureLog[m]) :
        Restart(m, sureTerm[m], sureVote[m], SubSeq(sureLog[m], 1, k - 1),
-               IF Before(promised[m], Spot(sureLog[m])) THEN Spot(sureLog[m]) ELSE promised[m])
+               IF Before(promised[m], Spot(sureLog[m])) THEN Spot(sureLog[m]) ELSE promised[m],
+               sureStart[m])
 
 \* A newer term in any message ends whatever a machine was doing. That isn't a step of its own: it's
 \* part of the first thing the machine does in that term.
@@ -140,7 +161,7 @@ Stand(m, t) ==
   \* it stood, stand again in the same term with a shorter log, and win with the votes it got before.
   /\ asked' = IF Flaw = "asks before flushing" THEN asked \cup {[term |-> t, from |-> m, last |-> Spot(log[m])]} ELSE asked
   /\ heldVote' = [heldVote EXCEPT ![m] = TRUE]
-  /\ UNCHANGED <<log, promised, disk, given, offered, told, have, limits, seen>>
+  /\ UNCHANGED <<log, promised, disk, given, offered, told, have, limits, seen, starts>>
 
 Vote(m, a) ==
   /\ a.term >= term[m] /\ a.from # m
@@ -151,7 +172,7 @@ Vote(m, a) ==
   /\ IF Flaw = "sends before flushing"
      THEN given' = given \cup {[term |-> a.term, from |-> m, to |-> a.from]} /\ UNCHANGED heldVote
      ELSE heldVote' = [heldVote EXCEPT ![m] = TRUE] /\ UNCHANGED given
-  /\ UNCHANGED <<log, promised, disk, asked, offered, told, have, limits, seen>>
+  /\ UNCHANGED <<log, promised, disk, asked, offered, told, have, limits, seen, starts>>
 
 Put(m, l) == log' = [log EXCEPT ![m] = l] /\ offered' = [offered EXCEPT ![term[m]] = l]
 
@@ -160,15 +181,42 @@ Win(m) ==
   /\ role' = [role EXCEPT ![m] = "leader"]
   /\ leaders' = leaders \cup {<<term[m], m>>}
   /\ Put(m, Append(log[m], term[m]))
-  /\ UNCHANGED <<term, vote, promised, disk, helds, asked, given, told, have, limits, committed>>
+  /\ UNCHANGED <<term, vote, promised, disk, helds, asked, given, told, have, limits, committed, starts>>
 
 Propose(m) ==
   /\ role[m] = "leader" /\ Len(log[m]) < MaxLog
   /\ Put(m, Append(log[m], term[m]))
-  /\ UNCHANGED <<term, vote, role, promised, disk, helds, asked, given, told, have, limits, seen>>
+  /\ copies' \in {copies} \cup IF Copies /\ log[m] # <<>> THEN {copies \cup {<<Len(log[m]) + 1, term[m]>>}} ELSE {}
+  /\ UNCHANGED <<term, vote, role, promised, disk, helds, asked, given, told, have, limits, seen, start, sureStart>>
+
+\* A copy at `c[1]` stands for everything before that. This machine doesn't have to have it on disk, only what
+\* it drops. It may know that the copy is committed later than it is, but never sooner.
+Drop(m) ==
+  /\ \E c \in copies :
+       /\ c \in committed \/ Flaw = "drops before the copy is committed"
+       /\ c[1] <= Len(log[m]) /\ log[m][c[1]] = c[2] /\ c[1] - 1 > start[m]
+       /\ c[1] - 1 <= Len(sureLog[m]) /\ SubSeq(sureLog[m], 1, c[1] - 1) = SubSeq(log[m], 1, c[1] - 1)
+       /\ start' = [start EXCEPT ![m] = c[1] - 1]
+  /\ UNCHANGED <<memory, disk, helds, net, limits, seen, sureStart, copies>>
+
+\* The leader of `t` says that its log starts after `from`, and this one doesn't have what comes before.
+StartOver(m, t, from) ==
+  /\ t >= term[m] /\ (t > term[m] \/ role[m] # "leader") /\ ~StartingOver(m)
+  /\ \E c \in copies : c[1] = from + 1 /\ (c \in committed \/ Flaw = "drops before the copy is committed")
+                       /\ Len(offered[t]) >= c[1] /\ offered[t][c[1]] = c[2]
+  /\ from >= start[m] /\ (IF from > Len(log[m]) THEN TRUE ELSE TermAt(log[m], from) # TermAt(offered[t], from))
+  /\ log' = [log EXCEPT ![m] = SubSeq(offered[t], 1, from)]
+  /\ start' = [start EXCEPT ![m] = from]
+  /\ term' = [term EXCEPT ![m] = t]
+  /\ vote' = [vote EXCEPT ![m] = IF t > term[m] THEN Nobody ELSE @]
+  /\ heldVote' = [heldVote EXCEPT ![m] = IF t > term[m] THEN FALSE ELSE @]
+  /\ heldHave' = [heldHave EXCEPT ![m] = 0]
+  /\ role' = [role EXCEPT ![m] = "follower"]
+  /\ UNCHANGED <<promised, disk, net, limits, seen, sureStart, copies>>
 
 \* Receives the piece of the leader's log after `from`, up to `upto`, and how much is committed.
 Take(m, t, from, upto) ==
+  /\ ~StartingOver(m) \/ Flaw = "goes on before it has started over"
   /\ t >= term[m] /\ (t > term[m] \/ role[m] # "leader")
   /\ LET lead == offered[t] IN
      /\ lead # <<>> /\ upto <= Len(lead)
@@ -187,7 +235,7 @@ Take(m, t, from, upto) ==
      THEN have' = [have EXCEPT ![t][m] = Max(@, upto)] /\ heldHave' = [heldHave EXCEPT ![m] = before]
      ELSE heldHave' = [heldHave EXCEPT ![m] = Max(before, upto)] /\ UNCHANGED have
   /\ role' = [role EXCEPT ![m] = "follower"]
-  /\ UNCHANGED <<promised, disk, asked, given, offered, told, limits, leaders>>
+  /\ UNCHANGED <<promised, disk, asked, given, offered, told, limits, leaders, starts>>
 
 \* How much of the leader's own log is flushed.
 Own(m) == IF Flaw = "counts its own unflushed copy" THEN Len(log[m])
@@ -201,10 +249,11 @@ Commit(m) ==
        /\ log[m][k] = term[m] \/ Flaw = "commits an older term's entry"
        /\ told' = [told EXCEPT ![term[m]] = k]
        /\ committed' = committed \cup { <<i, log[m][i]>> : i \in 1..k }
-  /\ UNCHANGED <<term, vote, role, log, promised, disk, helds, asked, given, offered, have, limits, leaders>>
+  /\ UNCHANGED <<term, vote, role, log, promised, disk, helds, asked, given, offered, have, limits, leaders, starts>>
 
 Next == \E m \in Machines :
-  \/ Flush(m) \/ PowerCut(m) \/ Rot(m) \/ Win(m) \/ Propose(m) \/ Commit(m)
+  \/ Flush(m) \/ PowerCut(m) \/ Rot(m) \/ Win(m) \/ Propose(m) \/ Commit(m) \/ Drop(m)
+  \/ Copies /\ \E t \in Terms, from \in 1..MaxLog : StartOver(m, t, from)
   \/ \E t \in Terms : Stand(m, t)
   \/ \E a \in asked : Vote(m, a)
   \/ \E t \in Terms, from, upto \in 0..MaxLog : from <= upto /\ Take(m, t, from, upto)
@@ -219,5 +268,9 @@ OneHistory        == \A a, b \in committed : a[1] = b[1] => a[2] = b[2]
 NewestLeaderHasAll ==
   \A m \in Machines : (role[m] = "leader" /\ \A l \in leaders : l[1] <= term[m])
      => \A c \in committed : c[1] <= Len(log[m]) /\ log[m][c[1]] = c[2]
+\* Whoever leads can tell the engine everything: what's gone from its log is in a copy that it has.
+LeaderHasWholeCopy ==
+  \A m \in Machines : (role[m] = "leader" /\ start[m] > 0)
+     => \E c \in copies : c[1] = start[m] + 1 /\ Len(log[m]) >= c[1] /\ log[m][c[1]] = c[2]
 Same == Permutations(Machines)
 =============================================================================

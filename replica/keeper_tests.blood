@@ -12,14 +12,14 @@ layer ByHand: Office, Hand {
     fn lead() -> Lead { Lead {} }
     fn take_orders() -> Vec<Order> { Vec.new() }
     fn answer(move a: Answer) {
-        let what = match a { .Yes => "yes", .Replaced => "replaced", .Contents { entries, .. } => "${entries.len()} entries" }
+        let what = match a { .Yes { .. } => "yes", .Replaced => "replaced", .Contents { entries, .. } => "${entries.len()} entries" }
         std.sync.Shared.with_mutex(s) { mut n => n.answers.push(what.clone()) }
     }
     fn announce(_l: Lead) { }
     fn write(move _j: Job) { std.sync.Shared.with_mutex(s) { mut n => n.asked += 1 } }
-    fn written() -> (u64, Option<std.sys.IoError>) { std.sync.Shared.with_mutex(s) { mut n => (n.done, Option<std.sys.IoError>.None) } }
+    fn written() -> Written { std.sync.Shared.with_mutex(s) { mut n => Written { jobs: n.done } } }
     fn next_job() -> Option<Job> { .None }
-    fn did_write(_failed: Option<std.sys.IoError>) { }
+    fn did_write(_r: Outcome) { }
     fn close() { }
 }
 
@@ -40,12 +40,12 @@ fn new_keeper() -> Keeper {
 fn sent(mut k: Keeper) -> Vec<Message> { std.mem.replace<Vec<Message>>(mut k.node.send, Vec.new()) }
 
 /// What the keeper does after everything that happens.
-fn go_on(mut k: Keeper) needs { Office } fails { KeeperError } { arrange_all(mut k); start_flush(mut k); end_flush(mut k)?; report(mut k) }
+fn go_on(mut k: Keeper) needs { Office, std.sys.Fs } fails { KeeperError } { arrange_all(mut k); start_flush(mut k); end_flush(mut k)?; report(mut k) }
 
-fn flush(mut k: Keeper) needs { Office, Hand } fails { KeeperError } { for _ in 0..3u64 { go_on(mut k)?; if k.node.flushing != 0 { Hand.finish_writes(1) }; go_on(mut k)? } }
+fn flush(mut k: Keeper) needs { Office, Hand, std.sys.Fs } fails { KeeperError } { for _ in 0..3u64 { go_on(mut k)?; if k.busy { Hand.finish_writes(1) }; go_on(mut k)? } }
 
 /// Machine 2 agrees to everything.
-fn win(mut k: Keeper) needs { Office, Hand } fails { KeeperError } {
+fn win(mut k: Keeper) needs { Office, Hand, std.sys.Fs } fails { KeeperError } {
     let from = k.node.term
     for _ in 0..4000u64 {
         if k.node.role == .Leader && k.node.term > from { return }
@@ -61,7 +61,7 @@ fn win(mut k: Keeper) needs { Office, Hand } fails { KeeperError } {
 }
 
 test "a vote is only given once it's on disk" {
-    provide { ByHand } {
+    provide { std.sys.MemFs, ByHand } {
         let k = new_keeper()
         receive(mut k.node, Message { from: 2, to: 1, term: 1, body: .AskVote { last: Spot { term: 0, index: 0 } } })
         for _ in 0..3u64 { go_on(mut k)? }
@@ -77,13 +77,13 @@ test "a vote is only given once it's on disk" {
 test "only the engine of this very term may add, and hears yes when two machines have it" {
     provide { std.sys.MemFs, ByHand } {
         let fd = open_shelf(first_of_three())?
-        let done = try only_this_term(fd)
+        let done = try only_this_term()
         std.sys.Fs.close(move fd)?
         let _ = done?
     }
 }
 
-fn only_this_term(fd: std.os.Fd) needs { Office, Hand, std.sys.Fs } fails { KeeperError } {
+fn only_this_term() needs { Office, Hand, std.sys.Fs } fails { KeeperError } {
     {
         let k = new_keeper()
         win(mut k)?
@@ -92,9 +92,9 @@ fn only_this_term(fd: std.os.Fd) needs { Office, Hand, std.sys.Fs } fails { Keep
         let _ = Hand.answers()
         let had = k.node.log.len()
         // It led before, lost the lead, and has it again. The engine from back then hasn't noticed.
-        take_order(mut k, fd, .Add { term: term - 1, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("old")) })?
+        take_order(mut k, .Add { term: term - 1, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("old")) })?
         assert Hand.answers() == ["replaced"] && k.node.log.len() == had
-        take_order(mut k, fd, .Add { term, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("new")) })?
+        take_order(mut k, .Add { term, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("new")) })?
         flush(mut k)?
         assert Hand.answers().len() == 0 && k.node.log.len() == had + 1
         // A follower without what was before says nothing about this one.
@@ -105,4 +105,91 @@ fn only_this_term(fd: std.os.Fd) needs { Office, Hand, std.sys.Fs } fails { Keep
         flush(mut k)?
         assert Hand.answers() == ["yes"]
     }
+}
+
+fn one_file(path: str, raw: i32) -> std.sync.Shared<std.sync.Mutex<Shelves>> { std.sync.Shared.new_mutex<Shelves>(Shelves { path: path.clone(), now: raw }) }
+
+/// Does every job right away.
+layer AtOnce(path: str, raw: i32): Office, Hand needs { std.sys.Fs } {
+    let s: std.sync.Shared<std.sync.Mutex<Shelves>> = one_file(path, raw)
+    let w: std.sync.Shared<std.sync.Mutex<Written>> = std.sync.Shared.new_mutex<Written>(Written {})
+    fn answers() -> Vec<str> { Vec.new() }
+    fn finish_writes(_n: u64) { }
+    fn ask(move _o: Order) -> Answer { .Replaced }
+    fn lead() -> Lead { Lead {} }
+    fn take_orders() -> Vec<Order> { Vec.new() }
+    fn answer(move _a: Answer) { }
+    fn announce(_l: Lead) { }
+    fn write(move j: Job) {
+        let r = std.sync.Shared.with_mutex(s) { mut s => try { do_all(mut s, j.ops)? } catch { e => Outcome { failed: .Some(e.clone()) } } }
+        std.sync.Shared.with_mutex(w) { mut w => { w.jobs += 1; w.last = r.clone() } }
+    }
+    fn written() -> Written { std.sync.Shared.with_mutex(w) { mut w => w.clone() } }
+    fn next_job() -> Option<Job> { .None }
+    fn did_write(_r: Outcome) { }
+    fn close() { }
+}
+
+fn check_all(k: Keeper, said: std.Map<u64, str>) needs { std.sys.Fs } fails { KeeperError } {
+    for i in k.node.base.index..end(k.node) {
+        let e = entry(k.node, i + 1)
+        if e.data != 0 { assert std.Map.get_cloned(said, i + 1) == .Some(std.text.from_utf8(std.slice.to_vec(contents(k, e.data)?.view_of())) catch { _ => "" }) }
+    }
+}
+
+/// The start of the log is dropped again and again, and nothing is ever read from memory.
+fn keep_dropping(g: std.rand.Rng, raw: i32, full: bool) -> Keeper needs { Office, Hand, std.sys.Fs } fails { KeeperError } {
+    let g = g.clone()
+    let k = new_keeper()
+    k.raw = raw
+    k.shelf.piece = 20 + g.below(200)
+    win(mut k)?
+    let term = k.node.term
+    let said: std.Map<u64, str> = std.Map.new()
+    let dropped = false
+    for turn in 0..60u64 {
+        let text = "entry $turn ${"x".repeat(g.below(90))}"
+        let b = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+        let drops = if g.below(6) == 0 { std.num.min(k.node.commit, k.node.base.index + 1 + g.below(9)) } else { 0 }
+        if drops > 0 { dropped = true }
+        // The writer may be busy with another file while this is added.
+        if g.below(2) == 0 { arrange_all(mut k); start_flush(mut k) }
+        take_order(mut k, .Slip { term, contents: move b, drops })?
+        let _ = said.insert(end(k.node), text)
+        for _ in 0..g.below(3) { go_on(mut k)? }
+        // What isn't on disk yet has to stay in memory.
+        flush(mut k)?
+        if g.below(3) > 0 { receive(mut k.node, Message { from: 2, to: 1, term, body: .Answer { ok: true, upto: end(k.node), round: 1 } }) }
+        if full && turn == 40 { try { std.sys.Fs.remove("/k.log.new")? } catch { _ => () }; k.now += 60001 }
+        flush(mut k)?
+        k.cache.clear()
+        k.cached = 0
+        check_all(k, said)?
+        if full && turn < 40 { assert k.shelf.base.index == 0 }
+    }
+    let rounds = 0u64
+    while wants_move(k.shelf, k.node.base) && rounds < 2000 { rounds += 1; k.now += 1000; flush(mut k)? }
+    assert k.shelf.base == k.node.base
+    assert k.node.base.index > 0 || !dropped
+    // A restart finds the same.
+    let found = read_shelf(with_file<Result<Vec<u8>, std.sys.IoError>>(k.raw) { fd => try { std.sys.Fs.read_exact_at(fd, 0, std.sys.Fs.size(fd)?)? } }.unwrap_or(Vec.new()).view_of())
+    assert found.disk.base == k.node.base && found.disk.slots.len() == k.node.log.len() && found.disk.term == term
+    assert found.shelf.ends == k.shelf.ends
+    move k
+}
+
+test "after the start of the log is dropped, everything else is still found" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let g = std.rand.seeded(seed)
+        // Something is in the way of the new file at first, like a full disk would be.
+        let full = seed % 3 == 0
+        if full { std.sys.Fs.create_dir("/k.log.new")? }
+        let raw = std.os.into_raw(open_shelf(first_of_three())?)
+        let last = with_writer(g, raw, full)?
+        std.sys.Fs.close(std.os.from_raw(last))?
+    }
+}
+
+fn with_writer(g: std.rand.Rng, raw: i32, full: bool) -> i32 needs { std.sys.Fs } fails { KeeperError } {
+    provide { AtOnce("/k.log", raw) } { keep_dropping(g, raw, full)?.raw }
 }

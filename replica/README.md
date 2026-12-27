@@ -57,6 +57,7 @@ Worlds that TLC has gone through completely, without finding a mistake:
 | 3 | 1 | 0 | 0 | 224,936 |
 | 2 | 1 | 1 | 1 | 300,976 |
 | 2 | 2 | 1 | 0 | 5,536,846 |
+| 2 | 2 | 0 | 0, with the start of the log dropped | 697,716 |
 
 Not finished: `2 2 0 1` was stopped after 25 minutes and 6.4 million states, with no mistake found and 553,000 states
 to go.
@@ -91,6 +92,16 @@ Once it cut the power in the middle of flushes more often, the simulator found o
 - The test of the file alone then found the same thing by another way: entries that had been cut off could still be there after a
   power cut, next to half of the new ones, and they say how far the disk was good too. So the cut now has a flush of its own, before
   the first new entry is written. Both only happen when a new leader has something replaced that was already on disk.
+
+Then came [dropping the start of the log](../DISTRIBUTED.md#dropping-the-start-of-the-log). TLC also checks that whoever leads has
+the whole copy, and finds it broken when machines drop too early (`COPIES=TRUE`). 33 more mistakes were planted. Eight got past the tests at first. Now
+32 are caught, and the last one changes nothing. What was found before anyone used it:
+
+- When an entry replaces an older one, a write that's cut off can leave the first bytes of the old one in front of the new one. They say
+  whether the entry drops anything, and the checksum didn't cover them. So an ordinary entry could turn into one that drops
+  part of the log. It took the test of the file alone 12,000 seeds to find that.
+- With a full disk, making the new file and putting it in place could be one step. That can't be taken back, so the machine stopped
+  instead of going on with the old file.
 
 `conformance/cluster_check.py` runs three real processes and kills, freezes and isolates them. It also stops only the keeper's
 thread, so that the engine goes on without knowing that it was replaced: that's how it finds a leader that gives old answers.

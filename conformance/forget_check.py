@@ -3,7 +3,10 @@
     python3 forget_check.py CLOT_SERVER [WORKFLOWS] [KILLS] [SEED]
 
 Results are kept for 3 seconds. Every workflow adds 1 to one of 20 counters. In the end the counters have to say
-exactly how many there were. The log is rewritten again and again while that goes on."""
+exactly how many there were. The log is rewritten again and again while that goes on.
+
+With CLUSTER=3, that's three machines, and now and then one of them is away for so long that the others have
+dropped what it needs next."""
 import os, random, signal, socket, subprocess, sys, tempfile, threading, time
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
@@ -21,16 +24,25 @@ server, total, kills, seed = sys.argv[1], *(int(a) for a in (sys.argv[2:] + ["30
 rng = random.Random(seed)
 folder = tempfile.mkdtemp()
 log = os.path.join(folder, "forget.log")
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
-def boot():
-    return subprocess.Popen([server, "--log", log, "--listen", f"127.0.0.1:{port}", "--workers", "2", "--keep", "1h", "--keep", "count=3s", "--",
-                             sys.executable, os.path.abspath(__file__), "work"], stderr=subprocess.DEVNULL)
-child = boot()
+size = int(os.environ.get("CLUSTER", "1"))
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+ports = [port() for _ in range(size)]
+urls = [f"http://127.0.0.1:{p}" for p in ports]
+members = ",".join(f"127.0.0.1:{port()}={u}" for u in urls)
+env = os.environ | {"CLOT_SECRET": "a secret for the test", "CLOT_TOKEN": "a token for the test"}
+logs = [log if size == 1 else f"{log}{i}" for i in range(size)]
+said = open(os.path.join(folder, "said"), "w")
+def boot(i, first=False):
+    return subprocess.Popen([server, "--log", logs[i], "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--keep", "1h", "--keep", "count=3s",
+                             *(["--members", members, "--member", str(i + 1)] if size > 1 else []), *(["--first-time"] if first and size > 1 else []), "--",
+                             sys.executable, os.path.abspath(__file__), "work"], stderr=said, env=env)
+children = [boot(i, True) for i in range(size)]
 wrong, done, lock = [], [0], threading.Lock()
 # So many that it can't be anything else: whoever is let in twice would be counted twice.
 def client(mine):
-    c = clot.Client(f"http://127.0.0.1:{port}")
+    c = clot.Client(urls, token=env["CLOT_TOKEN"])
     for i in mine:
         while True:
             try:
@@ -42,18 +54,30 @@ def client(mine):
         with lock: done[0] += 1
 threads = [threading.Thread(target=client, args=(range(t, total, 16),)) for t in range(16)]
 for t in threads: t.start()
-biggest = killed = 0
-rewritten, last = 0, 0
+biggest = killed = absent = 0
+rewritten, last = 0, [0] * size
+inodes = [None] * size
+back = {}
 begun = time.time()
 while any(t.is_alive() for t in threads):
     time.sleep(0.02)
-    try: size = os.path.getsize(log)
-    except OSError: continue
-    if size < last: rewritten += 1
-    last, biggest = size, max(biggest, size)
-    if killed < kills and done[0] > total * (killed + rng.random()) / kills:
-        child.send_signal(signal.SIGKILL); child.wait(); child = boot(); killed += 1
-c = clot.Client(f"http://127.0.0.1:{port}")
+    for i in range(size):
+        if i in back:
+            if time.time() > back[i]: children[i] = boot(i); del back[i]
+            continue
+        if children[i].poll() is not None: raise SystemExit(f"a machine ended by itself: {open(said.name).read()[-600:]}")
+        try: s = os.stat(logs[i])
+        except OSError: continue
+        if inodes[i] not in (None, s.st_ino): rewritten += 1
+        inodes[i], biggest = s.st_ino, max(biggest, s.st_size)
+    if killed < kills and not back and done[0] > total * (killed + rng.random()) / kills:
+        i = rng.randrange(size)
+        children[i].send_signal(signal.SIGKILL); children[i].wait(); killed += 1
+        away = 0
+        if size > 1 and rng.random() < 0.5: away = rng.uniform(2, 5); absent += 1
+        back[i] = time.time() + away
+for i in back: children[i] = boot(i)
+c = clot.Client(urls, token=env["CLOT_TOKEN"])
 def patiently(f):
     for _ in range(500):
         try: return f()
@@ -67,8 +91,11 @@ while True:
 time.sleep(4)
 if sum(counts) != total: wrong.append(f"{total} workflows, but the counters say {sum(counts)}")
 if patiently(lambda: c.status(f"w{total - 1}")) is not None: wrong.append("the last one is still remembered")
-memory = next(int(l.split()[1]) for l in open(f"/proc/{child.pid}/status") if l.startswith("VmRSS")) // 1024
-child.kill(); child.wait()
-print("wrong: " + "; ".join(wrong[:5]) if wrong else "ok", f"- {total} workflows in {time.time() - begun:.0f} s, {killed} kills, rewritten at least {rewritten} times, "
+memory = max(next(int(l.split()[1]) for l in open(f"/proc/{x.pid}/status") if l.startswith("VmRSS")) // 1024 for x in children)
+for x in children: x.kill(); x.wait()
+if size > 1:
+    left = [os.path.getsize(l) for l in logs]
+    if max(left) > 3 * min(left) + 3e6: wrong.append(f"one log is much longer: {left}")
+print("wrong: " + "; ".join(wrong[:5]) if wrong else "ok", f"- {total} workflows in {time.time() - begun:.0f} s, {killed} kills{f", {absent} of them away for long" if size > 1 else ""}, rewritten at least {rewritten} times, "
       f"log at most {biggest / 1e6:.1f} MB, {memory} MB of memory in the end")
 sys.exit(bool(wrong))

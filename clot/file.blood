@@ -397,6 +397,15 @@ pub fn add_frame(mut l: Log, records: [u8]) -> bool {
     true
 }
 
+/// Adds a part of a copy to a new log. The frames that come after the moment it's of have to wait until it's whole.
+pub fn add_part(mut l: Log, records: [u8]) -> bool {
+    if !replay(mut l.state, records) { return false }
+    if l.state.stands_for is .Some(n) { l.frames = n }
+    l.saved = l.state.count
+    true
+}
+pub fn is_whole(l: Log) -> bool { l.state.stands_for is .Some(_) }
+
 /// Everything about an open log except where it's kept.
 pub struct Log {
     state: State = State {}

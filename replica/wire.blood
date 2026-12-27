@@ -21,8 +21,9 @@ pub fn put_message(mut out: std.bytes.Bytes, m: Message, look: |u64| -> std.byte
         .WouldVote { yes } => { b.push_byte(2); b.push_byte(if yes { 1 } else { 0 }) }
         .AskVote { last: at } => { b.push_byte(3); put_spot(mut b, at) }
         .GiveVote { yes } => { b.push_byte(4); b.push_byte(if yes { 1 } else { 0 }) }
-        .Append { prev, entries, commit, round } => {
+        .Append { prev, entries, commit, round, first } => {
             b.push_byte(5)
+            b.push_byte(if first { 1 } else { 0 })
             put_spot(mut b, prev)
             b.push_u64_le(commit)
             b.push_u64_le(round)
@@ -30,6 +31,7 @@ pub fn put_message(mut out: std.bytes.Bytes, m: Message, look: |u64| -> std.byte
             for e in entries {
                 let what = look(e.data)
                 b.push_u64_le(e.term)
+                b.push_u64_le(e.drops)
                 b.push_u32_le(what.len().to_u32())
                 b.push_bytes(what.view_of())
             }
@@ -79,18 +81,20 @@ fn read_message(bytes: [u8], sum: u32, keep: |std.bytes.Bytes| -> u64) -> Messag
         3 => .AskVote { last: spot_of(mut r)? }
         4 => .GiveVote { yes: u8_of(mut r)? == 1 }
         5 => {
+            let first = u8_of(mut r)? == 1
             let prev = spot_of(mut r)?
             let commit = u64_of(mut r)?
             let round = u64_of(mut r)?
             let entries: Vec<Entry> = Vec.new()
             for _ in 0..u32_of(mut r)? {
                 let of = u64_of(mut r)?
+                let drops = u64_of(mut r)?
                 let size = u32_of(mut r)?
                 let .Some(what) = r.take(size) else { fail Garbled {} }
                 let data = if size == 0 { 0 } else { let b = std.bytes.Bytes.new(); b.push_bytes(what); keep(b) }
-                entries.push(Entry { term: of, data, size })
+                entries.push(Entry { term: of, data, size, drops })
             }
-            .Append { prev, entries, commit, round }
+            .Append { prev, entries, commit, round, first }
         }
         6 => { let ok = u8_of(mut r)? == 1; let upto = u64_of(mut r)?; .Answer { ok, upto, round: u64_of(mut r)? } }
         _ => fail Garbled {}

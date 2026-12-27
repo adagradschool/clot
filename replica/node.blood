@@ -22,7 +22,11 @@ pub fn before(a: Spot, b: Spot) -> bool { a.term < b.term || (a.term == b.term &
 
 /// `data` stands for what's in it. Only whoever does the I/O knows what that is, and may use other
 /// numbers on each machine. 0 is an entry with nothing in it. `size` is in bytes.
-@derive(Copy, Eq, Show) pub struct Entry { pub term: u64, pub data: u64, pub size: u64 = 0 }
+///
+/// Once an entry is committed, nothing up to `drops` is needed any more. That's how the log stays short:
+/// a leader puts a copy of all that still matters into the log, in entries like any other, and the
+/// last of those says so. Each machine then drops what the copy stands for, when it likes.
+@derive(Copy, Eq, Show) pub struct Entry { pub term: u64, pub data: u64, pub size: u64 = 0, pub drops: u64 = 0 }
 
 /// An entry as it is on disk.
 @derive(Copy, Eq, Show)
@@ -36,6 +40,7 @@ pub struct Slot {
     pub flushed: u64
     pub data: u64
     pub size: u64 = 0
+    pub drops: u64 = 0
 }
 
 @derive(Show)
@@ -46,10 +51,15 @@ pub enum Write {
     Vote { term: u64, vote: u64 }
     /// Everything up to here has been flushed.
     Mark { at: Spot }
+    /// The log is empty now, and starts after `base`. Either all of this happens or nothing. If it does, so
+    /// has every write before it.
+    Reset { base: Spot }
 }
 
 /// What a node finds when it starts. `.None` is a slot that can't be read.
 pub struct Disk {
+    /// The first slot is the one after this.
+    pub base: Spot = Spot {}
     pub slots: Vec<Option<Slot>> = Vec.new()
     pub term: u64 = 0
     pub vote: u64 = 0
@@ -64,7 +74,8 @@ pub enum Body {
     WouldVote { yes: bool }
     AskVote { last: Spot }
     GiveVote { yes: bool }
-    Append { prev: Spot, entries: Vec<Entry>, commit: u64, round: u64 }
+    /// With `first`, the leader has dropped everything up to `prev`, because the log after it stands for that too.
+    Append { prev: Spot, entries: Vec<Entry>, commit: u64, round: u64, first: bool }
     /// `upto` is how far the log matches the leader's, or where to try next if it doesn't.
     Answer { ok: bool, upto: u64, round: u64 }
 }
@@ -86,8 +97,12 @@ pub struct Node {
     pub term: u64 = 0
     pub vote: u64 = 0
     pub leader: u64 = 0
+    /// The log starts after this. What came before was committed, and has been dropped.
+    pub base: Spot = Spot {}
     pub log: Vec<Entry> = Vec.new()
     pub commit: u64 = 0
+    /// Something that was committed says that nothing up to here is needed.
+    unneeded: u64 = 0
     /// The furthest place this node may have vouched for. After damage that's past the end of its
     /// log. It still votes by it, but it can't lead until the log is repaired.
     pub promised: Spot = Spot {}
@@ -127,11 +142,17 @@ pub struct Node {
 }
 
 pub fn last(n: Node) -> Spot {
-    let len = n.log.len()
-    Spot { term: term_at(n, len), index: len }
+    let at = end(n)
+    Spot { term: term_at(n, at), index: at }
 }
 
-fn term_at(n: Node, index: u64) -> u64 { if index == 0 { 0 } else { n.log[index - 1].term } }
+/// Where the log ends.
+pub fn end(n: Node) -> u64 { n.base.index + n.log.len() }
+
+/// Only for what's after `base`.
+pub fn entry(n: Node, index: u64) -> Entry { n.log[index - n.base.index - 1] }
+
+fn term_at(n: Node, index: u64) -> u64 { if index == n.base.index { n.base.term } else { entry(n, index).term } }
 
 /// Whether it leads and knows everything that was committed before. A new leader has it all, but only
 /// knows that it's committed once something of its own is.
@@ -171,27 +192,28 @@ fn post(mut n: Node, to: u64, term: u64, body: Body) {
 
 /// Starts from what's on disk, after a crash or for the first time.
 pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
-    let n = Node { me, count, now, dice: seed, term: disk.term, vote: disk.vote, mark: disk.mark }
-    let known = 0u64
-    let prev_term = 0u64
+    let n = Node { me, count, now, dice: seed, term: disk.term, vote: disk.vote, mark: disk.mark, base: disk.base, commit: disk.base.index }
+    let base = disk.base.index
+    let known = base
+    let prev_term = disk.base.term
     for s in disk.slots {
         let .Some(slot) = s else { break }
         if slot.prev_term != prev_term { break }
         prev_term = slot.term
         known = std.num.max(known, slot.flushed)
-        n.log.push(Entry { term: slot.term, data: slot.data, size: slot.size })
+        n.log.push(Entry { term: slot.term, data: slot.data, size: slot.size, drops: slot.drops })
     }
-    let len = n.log.len()
-    if disk.mark.index > 0 && disk.mark.index <= len && term_at(n, disk.mark.index) == disk.mark.term { known = std.num.max(known, disk.mark.index) }
+    let len = end(n)
+    if disk.mark.index > base && disk.mark.index <= len && term_at(n, disk.mark.index) == disk.mark.term { known = std.num.max(known, disk.mark.index) }
 
     // A gap that had been flushed before means damage, and then everything after it may have been
     // vouched for. If not, a power cut broke off a write, and nobody relied on it.
     let furthest = Spot {}
     let damaged = disk.mark.index > len
-    for i in len..disk.slots.len() {
+    for i in n.log.len()..disk.slots.len() {
         if disk.slots[i] is .Some(slot) {
             if slot.flushed > len { damaged = true }
-            let at = Spot { term: slot.term, index: i + 1 }
+            let at = Spot { term: slot.term, index: base + i + 1 }
             if before(furthest, at) { furthest = at }
         }
     }
@@ -207,7 +229,7 @@ pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
     n.durable = known
     n.flushing_to = known
     write(mut n, .Vote { term: n.term, vote: n.vote })
-    for i in known..len { if disk.slots[i] is .Some(slot) { write(mut n, .Put { index: i + 1, slot: slot.clone() }) } }
+    for i in known..len { if disk.slots[i - base] is .Some(slot) { write(mut n, .Put { index: i + 1, slot: slot.clone() }) } }
     // What's past a gap is the only sign of damage, so it stays until it's repaired.
     if !is_damaged(n) {
         write(mut n, .Cut { len })
@@ -225,8 +247,8 @@ pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
 }
 
 fn put(mut n: Node, index: u64) {
-    let e = n.log[index - 1]
-    write(mut n, .Put { index, slot: Slot { term: e.term, prev_term: term_at(n, index - 1), flushed: n.durable, data: e.data, size: e.size } })
+    let e = entry(n, index)
+    write(mut n, .Put { index, slot: Slot { term: e.term, prev_term: term_at(n, index - 1), flushed: n.durable, data: e.data, size: e.size, drops: e.drops } })
 }
 
 /// Call this when the writes in `writes` have been handed to the disk. `true` if a flush should
@@ -234,7 +256,7 @@ fn put(mut n: Node, index: u64) {
 pub fn begin_flush(mut n: Node) -> bool {
     if n.flushing > 0 || n.safe >= n.written { return false }
     n.flushing = n.written
-    n.flushing_to = n.log.len()
+    n.flushing_to = end(n)
     true
 }
 
@@ -249,6 +271,7 @@ pub fn flushed(mut n: Node) {
     }
     n.held = later
     if n.role == .Leader { count_up(mut n) }
+    drop_unneeded(mut n)
 }
 
 pub fn tick(mut n: Node, now: u64) {
@@ -329,16 +352,16 @@ fn lead(mut n: Node) {
     n.heard_from = zeros(n.count)
     n.round_of = zeros(n.count)
     for p in 1..n.count + 1 {
-        n.next[p] = n.log.len() + 1
+        n.next[p] = end(n) + 1
         n.heard_from[p] = n.now
     }
     // Entries from earlier terms only count as committed once one from this term is.
-    add(mut n, 0, 0)
+    add(mut n, 0, 0, 0)
 }
 
-fn add(mut n: Node, data: u64, size: u64) {
-    n.log.push(Entry { term: n.term, data, size })
-    put(mut n, n.log.len())
+fn add(mut n: Node, data: u64, size: u64, drops: u64) {
+    n.log.push(Entry { term: n.term, data, size, drops })
+    put(mut n, end(n))
     beat(mut n)
 }
 
@@ -349,28 +372,29 @@ fn beat(mut n: Node) {
 }
 
 fn append_to(mut n: Node, p: u64) {
-    let from = n.next[p]
+    // What's dropped can't be sent any more. What's left stands for that too.
+    let from = std.num.max(n.next[p], n.base.index + 1)
     let entries: Vec<Entry> = Vec.new()
     let bytes = 0u64
-    for i in from..std.num.min(n.log.len(), from + MOST_ENTRIES - 1) + 1 {
-        bytes += n.log[i - 1].size
+    for i in from..std.num.min(end(n), from + MOST_ENTRIES - 1) + 1 {
+        bytes += entry(n, i).size
         if bytes > MOST_BYTES && i > from { break }
-        entries.push(n.log[i - 1])
+        entries.push(entry(n, i))
     }
     // Don't send them again until it says that it missed them.
     n.next[p] = from + entries.len()
-    let body = Body.Append { prev: Spot { term: term_at(n, from - 1), index: from - 1 }, entries, commit: n.commit, round: n.round }
+    let body = Body.Append { prev: Spot { term: term_at(n, from - 1), index: from - 1 }, entries, commit: n.commit, round: n.round, first: from == n.base.index + 1 && n.base.index > 0 }
     // Not held back: the others can flush it at the same time. This node's own copy only counts
     // once it's flushed here.
     n.send.push(Message { from: n.me, to: p, term: n.term, body })
 }
 
 /// Adds to the log. Gives its position, or `.None` if this node isn't the leader. It's only sure
-/// once `commit` has reached it and the entry there is still from this term.
-pub fn propose(mut n: Node, data: u64, size: u64) -> Option<u64> {
+/// once `commit` has reached it and the entry there is still from this term. See `Entry` for `drops`.
+pub fn propose(mut n: Node, data: u64, size: u64, drops: u64) -> Option<u64> {
     if n.role != .Leader { return .None }
-    add(mut n, data, size)
-    .Some(n.log.len())
+    add(mut n, data, size, drops)
+    .Some(end(n))
 }
 
 /// Asks how far the log is surely committed. The answer comes in `answered` once a majority has
@@ -394,15 +418,34 @@ fn confirm_reads(mut n: Node) {
     n.reads = waiting
 }
 
+/// Everything up to `to` is committed.
+fn commit_to(mut n: Node, to: u64) {
+    for i in n.commit..to { n.unneeded = std.num.max(n.unneeded, entry(n, i + 1).drops) }
+    n.commit = to
+    drop_unneeded(mut n)
+}
+
+/// Not before it's flushed here too: until then, this machine may still have to write it again.
+fn drop_unneeded(mut n: Node) {
+    if n.unneeded <= n.base.index || n.unneeded > n.durable { return }
+    let base = Spot { term: term_at(n, n.unneeded), index: n.unneeded }
+    let rest: Vec<Entry> = Vec.new()
+    for i in base.index..end(n) { rest.push(entry(n, i + 1)) }
+    n.base = base
+    n.log = rest
+}
+
 fn count_up(mut n: Node) {
     n.matched[n.me] = n.durable
+    let most = n.commit
     for p in 1..n.count + 1 {
         let to = n.matched[p]
-        if to <= n.commit || term_at(n, to) != n.term { continue }
+        if to <= most || term_at(n, to) != n.term { continue }
         let have = 0u64
         for q in 1..n.count + 1 { if n.matched[q] >= to { have += 1 } }
-        if have >= majority(n) { n.commit = to }
+        if have >= majority(n) { most = to }
     }
+    if most > n.commit { commit_to(mut n, most) }
 }
 
 pub fn receive(mut n: Node, m: Message) {
@@ -438,12 +481,12 @@ pub fn receive(mut n: Node, m: Message) {
             n.votes[m.from] = true
             if has_majority(n) { lead(mut n) }
         }
-        .Append { prev, entries, commit, round } => {
+        .Append { prev, entries, commit, round, first } => {
             // The newer term in the answer tells an old leader that it has been replaced.
             if old { post(mut n, m.from, n.term, .Answer { ok: false, upto: 0, round }); return }
             n.heard = n.now
             follow(mut n, m.from)
-            take(mut n, m.from, prev, entries, commit, round)
+            take(mut n, m.from, prev, entries, commit, round, first)
         }
         .Answer { ok, upto, round } => if !old && n.role == .Leader {
             n.heard_from[m.from] = n.now
@@ -452,9 +495,9 @@ pub fn receive(mut n: Node, m: Message) {
                 n.matched[m.from] = std.num.max(n.matched[m.from], upto)
                 n.next[m.from] = std.num.max(n.next[m.from], n.matched[m.from] + 1)
                 count_up(mut n)
-                if n.next[m.from] <= n.log.len() { append_to(mut n, m.from) }
+                if n.next[m.from] <= end(n) { append_to(mut n, m.from) }
             } else {
-                n.next[m.from] = std.num.min(upto, n.log.len()) + 1
+                n.next[m.from] = std.num.min(upto, end(n)) + 1
                 append_to(mut n, m.from)
             }
             confirm_reads(mut n)
@@ -464,16 +507,20 @@ pub fn receive(mut n: Node, m: Message) {
 }
 
 /// A follower's side of `Append`.
-fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, round: u64) {
+fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, round: u64, first: bool) {
     if n.safe < n.repair_after { return }
-    if prev.index > n.log.len() || term_at(n, prev.index) != prev.term {
-        post(mut n, leader, n.term, .Answer { ok: false, upto: std.num.min(n.log.len(), prev.index - 1), round })
+    if prev.index >= n.base.index && (prev.index > end(n) || term_at(n, prev.index) != prev.term) {
+        if prev.index <= n.commit { n.broken = .Some("told that ${prev.index} is something else, but it's committed"); return }
+        if first { start_over(mut n, prev); return }
+        post(mut n, leader, n.term, .Answer { ok: false, upto: std.num.min(end(n), prev.index - 1), round })
         return
     }
     let at = prev.index
     for e in entries {
         at += 1
-        if at <= n.log.len() {
+        // It was committed, so the leader has the same there.
+        if at <= n.base.index { continue }
+        if at <= end(n) {
             if term_at(n, at) == e.term { continue }
             if at <= n.commit { n.broken = .Some("told to replace entry $at, which is committed"); return }
             // The note says that what's replaced here was safe. If it still said so after a power cut in the
@@ -488,14 +535,35 @@ fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, 
         n.log.push(e)
         put(mut n, at)
     }
-    n.commit = std.num.max(n.commit, std.num.min(commit, at))
+    at = std.num.max(at, n.base.index)
+    let sure = std.num.min(commit, at)
+    if sure > n.commit { commit_to(mut n, sure) }
     post(mut n, leader, n.term, .Answer { ok: true, upto: at, round })
+}
+
+/// This log ends before the leader's starts, or went another way. What the leader has from `base` on stands for
+/// everything before it too, and all of that was committed. So whatever is here isn't needed.
+///
+/// The log is missing something until it reaches the entry that said to drop up to `base`. But that was
+/// committed before anyone dropped anything, so a machine that doesn't have it can't become the leader.
+fn start_over(mut n: Node, base: Spot) {
+    if !is_damaged(n) { lower_note_to(mut n, base) }
+    n.log.clear()
+    n.base = base
+    n.commit = base.index
+    n.unneeded = 0
+    n.durable = base.index
+    n.flushing_to = base.index
+    write(mut n, .Reset { base })
+    // The leader asks again.
+    n.repair_after = n.written
 }
 
 /// Only for a node that has everything it vouched for. Then what's past `len` was never committed, because the
 /// leader, which has all that was, says so. A damaged one may have vouched for more than it knows.
-fn lower_note(mut n: Node, len: u64) {
-    let at = Spot { term: term_at(n, len), index: len }
+fn lower_note(mut n: Node, len: u64) { lower_note_to(mut n, Spot { term: term_at(n, len), index: len }) }
+
+fn lower_note_to(mut n: Node, at: Spot) {
     n.mark = at
     n.promised = at
     write(mut n, .Mark { at })
@@ -503,7 +571,7 @@ fn lower_note(mut n: Node, len: u64) {
 }
 
 fn cut(mut n: Node, len: u64) {
-    while n.log.len() > len { let _ = try n.log.pop() }
+    while end(n) > len { let _ = try n.log.pop() }
     n.durable = std.num.min(n.durable, len)
     n.flushing_to = std.num.min(n.flushing_to, len)
     write(mut n, .Cut { len })

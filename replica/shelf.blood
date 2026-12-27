@@ -1,14 +1,21 @@
 /// The log and the notes on disk, in one file, so that one flush covers both.
 ///
-///     vote A | vote B | mark A | mark B        512 bytes each
-///     slot 1 | slot 2 | ...                    from byte 4096
+///     vote A | vote B | mark A | mark B | base | base        512 bytes each
+///     slot | slot | ...                                      from byte 4096
 ///
-///     a vote or a mark:   magic u32 | crc32c u32 | number u64 | two u64s
-///     a slot:             magic u32 | length u32 | crc32c u32 | index u64 | term u64 | prev_term u64 | flushed u64 | contents
+///     a note:   magic u32 | crc32c u32 | number u64 | two u64s
+///     a slot:   magic u32 | length u32 | crc32c u32 | index u64 | term u64 | prev_term u64 | flushed u64 | contents
+///
+/// A slot that says what can be dropped has another magic, and the contents start with that. Its checksum is
+/// turned around, because a write that was cut off can leave the magic of one slot in front of another.
 ///
 /// Votes and marks are written in two places in turn, so that a power cut in the middle leaves the last one.
 /// That only works if the last one is surely on disk. So everything that one flush covers goes to the same
 /// place, and after a start the newest ones are written again, as they are, before anything else is.
+///
+/// The first slot is the one after `base`. To drop the start of the log, what comes after it is carried over
+/// to a new file, a piece at a time while everything goes on. In the end that one takes the place of the old
+/// one, all at once. The base is never changed in place, and there are two in case one gets damaged.
 ///
 /// This only knows where everything goes. `Op`s say what to write, and someone else does it.
 namespace replica
@@ -18,12 +25,24 @@ const SLOT_MAGIC: u32 = 0x534C4F43
 const NOTE: u64 = 512
 const SLOTS: u64 = 4096
 const SLOT_HEAD: u64 = 44
+const DROP_MAGIC: u32 = 0x444C4F43
+/// How much is carried over at a time. The next flush waits for it.
+const PIECE: u64 = 1048576
 
-pub enum Op { Write { at: u64, bytes: std.bytes.Bytes }, Truncate { len: u64 } }
+pub enum Op {
+    Write { at: u64, bytes: std.bytes.Bytes }
+    Truncate { len: u64 }
+    /// Copies those bytes to `at` in the new file. If that's where the slots start, it's a new one.
+    Carry { from: u64, to: u64, at: u64 }
+    /// The same with the last ones, and then the new file takes the place of the old one. That's always the
+    /// last thing a flush covers, and it comes with one.
+    Switch { from: u64, to: u64, at: u64, head: std.bytes.Bytes }
+}
 
 @derive(Copy) pub struct Place { pub at: u64, pub size: u64, pub sum: u32 }
 
 pub struct Shelf {
+    base: Spot = Spot {}
     /// Where each slot ends.
     ends: Vec<u64> = Vec.new()
     /// How long the file is, as far as we've asked for.
@@ -33,6 +52,77 @@ pub struct Shelf {
     /// The next flush already covers one.
     voted: bool = false
     marked: bool = false
+    /// What the newest ones say.
+    vote: Spot = Spot {}
+    mark: Spot = Spot {}
+    /// The log starts over after `base`, with nothing in it.
+    fresh: bool = false
+    /// The new file: what comes before its first slot, where that is in this one, and how far it got.
+    moving: Option<Spot> = .None
+    from: u64 = 0
+    carried: u64 = 0
+    made: bool = false
+    piece: u64 = PIECE
+}
+
+/// Whether there's anything to do for the next flush besides what was arranged.
+pub fn wants_move(s: Shelf, base: Spot) -> bool { s.fresh || base.index > s.base.index }
+
+/// Call this after everything that a flush covers is arranged. `base` is what the node says. If it gives
+/// something, the file is another one afterwards: what was at `from` or behind it moved to the front by `by`.
+pub fn finish_batch(mut s: Shelf, base: Spot, mut ops: Vec<Op>) -> Option<Moved> {
+    if s.fresh {
+        s.fresh = false
+        s.moving = .None
+        ops.push(.Switch { from: 0, to: 0, at: SLOTS, head: put_head(s) })
+        return .Some(Moved { from: std.u64.MAX, by: 0 })
+    }
+    if s.moving is .None {
+        if base.index <= s.base.index { return .None }
+        s.moving = .Some(base)
+        s.from = s.ends[base.index - s.base.index - 1]
+        s.carried = s.from
+        s.made = false
+    }
+    let .Some(goal) = s.moving.clone() else { return .None }
+    let last = if s.ends.len() == 0 { SLOTS } else { s.ends[s.ends.len() - 1] }
+    let at = SLOTS + s.carried - s.from
+    // Making the new file is a step of its own, however little there is to carry. It's the one that fails if there's
+    // no room, and then the old file is still good.
+    if !s.made || last - s.carried > s.piece {
+        let to = std.num.min(s.carried + s.piece, last)
+        ops.push(.Carry { from: s.carried, to, at })
+        s.carried = to
+        s.made = true
+        return .None
+    }
+    let by = s.from - SLOTS
+    let ends: Vec<u64> = Vec.new()
+    for i in goal.index - s.base.index..s.ends.len() { ends.push(s.ends[i] - by) }
+    s.ends = ends
+    s.length = last - by
+    s.base = goal
+    s.moving = .None
+    ops.push(.Switch { from: s.carried, to: last, at, head: put_head(s) })
+    .Some(Moved { from: s.from, by })
+}
+
+@derive(Copy, Show) pub struct Moved { pub from: u64, pub by: u64 }
+
+/// It didn't work, for now.
+pub fn give_up_moving(mut s: Shelf) { s.moving = .None }
+
+fn lay(mut b: std.bytes.Bytes, at: u64, note: std.bytes.Bytes) { let v = note.view_of(); for i in 0..v.len { b.set(at + i, v[i]) } }
+
+/// The start of a file that begins after `base`.
+fn put_head(s: Shelf) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.resize(SLOTS, 0)
+    if s.votes > 0 { lay(mut b, (s.votes % 2) * NOTE, put_note(s.votes, s.vote.term, s.vote.index)) }
+    if s.marks > 0 { lay(mut b, (2 + s.marks % 2) * NOTE, put_note(s.marks, s.mark.term, s.mark.index)) }
+    lay(mut b, 4 * NOTE, put_note(1, s.base.term, s.base.index))
+    lay(mut b, 5 * NOTE, put_note(1, s.base.term, s.base.index))
+    move b
 }
 
 /// Call this between the last write that a flush covers and the first that it doesn't. Those have to stay off
@@ -42,6 +132,8 @@ pub fn next_batch(mut s: Shelf) { s.voted = false; s.marked = false }
 pub struct Found { pub disk: Disk, pub shelf: Shelf, pub places: std.Map<u64, Place>, pub next: u64
     /// Do and flush these before anything else. They change nothing, so nothing can go wrong with them.
     pub again: Vec<Op>
+    /// Nobody can tell any more where this log starts. So nobody knows what this machine had vouched for.
+    pub lost: bool = false
 }
 
 fn put_note(number: u64, a: u64, b: u64) -> std.bytes.Bytes {
@@ -74,17 +166,28 @@ fn newest(bytes: [u8], first: u64) -> (u64, u64, u64) {
     if x > y { a } else { b }
 }
 
-@derive(Copy) struct SlotAt { index: u64, term: u64, prev_term: u64, flushed: u64, size: u64 }
+@derive(Copy) struct SlotAt { index: u64, term: u64, prev_term: u64, flushed: u64, size: u64, drops: u64, head: u64 }
+
+fn slot_sum(magic: u32, body: [u8]) -> u32 { std.hash.crc32c(body) ^ if magic == DROP_MAGIC { std.u32.MAX } else { 0 } }
 
 fn slot_at(bytes: [u8], at: u64) -> Option<SlotAt> {
     if at + SLOT_HEAD > bytes.len { return .None }
     let r = std.bytes.Reader.new(bytes[at..at + SLOT_HEAD])
-    if (r.u32_le() ?? 0) != SLOT_MAGIC { return .None }
+    let magic = r.u32_le() ?? 0
+    if magic != SLOT_MAGIC && magic != DROP_MAGIC { return .None }
     let size = (r.u32_le() ?? 0).to_u64()
     let sum = r.u32_le() ?? 0
     if at + SLOT_HEAD + size > bytes.len { return .None }
-    if std.hash.crc32c(bytes[at + 12..at + SLOT_HEAD + size]) != sum { return .None }
-    .Some(SlotAt { index: r.u64_le() ?? 0, term: r.u64_le() ?? 0, prev_term: r.u64_le() ?? 0, flushed: r.u64_le() ?? 0, size })
+    if slot_sum(magic, bytes[at + 12..at + SLOT_HEAD + size]) != sum { return .None }
+    let s = SlotAt { index: r.u64_le() ?? 0, term: r.u64_le() ?? 0, prev_term: r.u64_le() ?? 0, flushed: r.u64_le() ?? 0, size, drops: 0, head: SLOT_HEAD }
+    if magic == DROP_MAGIC {
+        if size < 8 { return .None }
+        let more = std.bytes.Reader.new(bytes[at + SLOT_HEAD..at + SLOT_HEAD + 8])
+        s.drops = more.u64_le() ?? 0
+        s.head += 8
+        s.size -= 8
+    }
+    .Some(s)
 }
 
 /// Makes sense of the file. Whatever can't be read is `.None`, and what comes after that is looked
@@ -92,7 +195,11 @@ fn slot_at(bytes: [u8], at: u64) -> Option<SlotAt> {
 pub fn read_shelf(bytes: [u8]) -> Found {
     let (votes, term, vote) = newest(bytes, 0)
     let (marks, mark_term, mark_index) = newest(bytes, 2)
-    let f = Found { disk: Disk { term, vote, mark: Spot { term: mark_term, index: mark_index } }, shelf: Shelf { length: bytes.len, votes, marks }, places: std.Map.new(), next: 1, again: Vec.new() }
+    let mark = Spot { term: mark_term, index: mark_index }
+    let (bases, base_term, base_index) = newest(bytes, 4)
+    let base = Spot { term: base_term, index: base_index }
+    let f = Found { disk: Disk { base, term, vote, mark }, shelf: Shelf { base, length: bytes.len, votes, marks, vote: Spot { term, index: vote }, mark }, places: std.Map.new(), next: 1, again: Vec.new() }
+    if bases == 0 { for i in 4 * NOTE..std.num.min(6 * NOTE, bytes.len) { if bytes[i] != 0 { f.lost = true } } }
     if votes > 0 { f.again.push(.Write { at: (votes % 2) * NOTE, bytes: put_note(votes, term, vote) }) }
     if marks > 0 { f.again.push(.Write { at: (2 + marks % 2) * NOTE, bytes: put_note(marks, mark_term, mark_index) }) }
     let at = SLOTS
@@ -101,16 +208,17 @@ pub fn read_shelf(bytes: [u8]) -> Found {
     let end = SLOTS
     while at < bytes.len {
         let .Some(s) = slot_at(bytes, at) else { whole = false; at += 1; continue }
-        // No file of this length has that many.
-        if s.index > bytes.len / SLOT_HEAD { whole = false; at += 1; continue }
+        // No file of this length has that many. And what comes before the start isn't there.
+        if s.index <= base.index || s.index - base.index > bytes.len / SLOT_HEAD { whole = false; at += 1; continue }
         // An old one, from before the log was cut and written again. The next one can only be right
         // behind the last. If that's not where this is, it's old too.
-        if s.index <= f.disk.slots.len() || s.index == f.disk.slots.len() + 1 && at != end { whole = false; at += 1; continue }
-        while f.disk.slots.len() + 1 < s.index { f.disk.slots.push(.None); whole = false }
+        let nth = s.index - base.index
+        if nth <= f.disk.slots.len() || nth == f.disk.slots.len() + 1 && at != end { whole = false; at += 1; continue }
+        while f.disk.slots.len() + 1 < nth { f.disk.slots.push(.None); whole = false }
         let data = if s.size == 0 { 0 } else { f.next }
-        if s.size > 0 { let _ = f.places.insert(data, Place { at: at + SLOT_HEAD, size: s.size, sum: std.hash.crc32c(bytes[at + SLOT_HEAD..at + SLOT_HEAD + s.size]) }); f.next += 1 }
-        f.disk.slots.push(.Some(Slot { term: s.term, prev_term: s.prev_term, flushed: s.flushed, data, size: s.size }))
-        at += SLOT_HEAD + s.size
+        if s.size > 0 { let _ = f.places.insert(data, Place { at: at + s.head, size: s.size, sum: std.hash.crc32c(bytes[at + s.head..at + s.head + s.size]) }); f.next += 1 }
+        f.disk.slots.push(.Some(Slot { term: s.term, prev_term: s.prev_term, flushed: s.flushed, data, size: s.size, drops: s.drops }))
+        at += s.head + s.size
         end = at
         // Only these are where they'd be written again.
         if whole { f.shelf.ends.push(at) }
@@ -123,41 +231,54 @@ pub fn arrange(mut s: Shelf, w: Write, mut ops: Vec<Op>, look: |u64| -> std.byte
     match w {
         .Vote { term, vote } => {
             if !s.voted { s.votes += 1; s.voted = true }
+            s.vote = Spot { term, index: vote }
             ops.push(.Write { at: (s.votes % 2) * NOTE, bytes: put_note(s.votes, term, vote) })
             .None
         }
         .Mark { at } => {
             if !s.marked { s.marks += 1; s.marked = true }
+            s.mark = at
             ops.push(.Write { at: (2 + s.marks % 2) * NOTE, bytes: put_note(s.marks, at.term, at.index) })
             .None
         }
         .Cut { len } => {
-            while s.ends.len() > len { let _ = try s.ends.pop() }
-            let end = if len == 0 { SLOTS } else { s.ends[len - 1] }
+            let end = cut_to(mut s, len)
             // Also what's past the end of a log that has nothing wrong with it.
             if s.length > end { ops.push(.Truncate { len: end }); s.length = end }
             .None
         }
         .Put { index, slot } => {
-            let at = if index == 1 { SLOTS } else { s.ends[index - 2] }
+            let at = cut_to(mut s, index - 1)
             let what = look(slot.data)
             let body = std.bytes.Bytes.new()
             body.push_u64_le(index)
             body.push_u64_le(slot.term)
             body.push_u64_le(slot.prev_term)
             body.push_u64_le(slot.flushed)
+            if slot.drops != 0 { body.push_u64_le(slot.drops) }
             body.push_bytes(what.view_of())
             let out = std.bytes.Bytes.new()
-            out.push_u32_le(SLOT_MAGIC)
-            out.push_u32_le(what.len().to_u32())
-            out.push_u32_le(std.hash.crc32c(body.view_of()))
+            let more = if slot.drops != 0 { 8u64 } else { 0 }
+            let magic = if slot.drops != 0 { DROP_MAGIC } else { SLOT_MAGIC }
+            out.push_u32_le(magic)
+            out.push_u32_le((what.len() + more).to_u32())
+            out.push_u32_le(slot_sum(magic, body.view_of()))
             out.push_bytes(body.view_of())
             let end = at + out.len()
-            while s.ends.len() >= index { let _ = try s.ends.pop() }
             s.ends.push(end)
             s.length = std.num.max(s.length, end)
             ops.push(.Write { at, bytes: move out })
-            .Some((slot.data, Place { at: at + SLOT_HEAD, size: what.len(), sum: std.hash.crc32c(what.view_of()) }))
+            .Some((slot.data, Place { at: at + SLOT_HEAD + more, size: what.len(), sum: std.hash.crc32c(what.view_of()) }))
         }
+        .Reset { base } => { s.base = base; s.ends.clear(); s.length = SLOTS; s.fresh = true; .None }
     }
+}
+
+/// Forgets where everything after `len` was, and gives where that starts. If some of it had been carried
+/// over already, that has to be done again.
+fn cut_to(mut s: Shelf, len: u64) -> u64 {
+    while s.base.index + s.ends.len() > len { let _ = try s.ends.pop() }
+    let end = if s.ends.len() == 0 { SLOTS } else { s.ends[s.ends.len() - 1] }
+    if end < s.carried { s.moving = .None }
+    end
 }
