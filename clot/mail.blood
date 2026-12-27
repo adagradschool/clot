@@ -281,7 +281,7 @@ fn run_errand(mut l: Log, move e: Errand) needs { Paper } {
         .Kill { id } => { let _ = kill_by_id(mut l, id) }
         .Pause { id, on } => { let _ = pause_by_id(mut l, id, on) }
         .Retry { id } => { let _ = unstick(mut l, id) }
-        .Move { id, to } => { let _ = move_one(mut l, id, to) }
+        .Move { id, to } => { let _ = move_to(mut l, id, to) }
         .Promote { version } => if l.state.current != .Some(version.clone()) { commit(mut l, .Current { version, command: false }) }
         .MoveAll { from, to } => {
             let a = version_of(mut l.state, from)

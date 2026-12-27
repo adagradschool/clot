@@ -168,7 +168,7 @@ struct Facts {
     visits: Vec<Visits> = Vec.new()
     /// What was still in the inboxes of workflows that ended, and the same for a frame that may be saved.
     dropped: Vec<str> = Vec.new()
-    maybe: Vec<Maybe> = Vec.filled<Maybe>(8, Maybe {})
+    maybe: Vec<Vec<Maybe>> = Vec.filled<Vec<Maybe>>(8, Vec.new())
     /// Signals on their way to another engine, by who sent them and under which number.
     posted: std.Map<str, str> = std.Map.new()
     /// See `mail_tests.blood`.
@@ -218,8 +218,8 @@ fn new_facts(programs: Vec<Vec<Op>>) -> std.sync.Shared<std.sync.Mutex<Facts>> {
 
 layer Recorder(programs: Vec<Vec<Op>>): Outside {
     let f: std.sync.Shared<std.sync.Mutex<Facts>> = new_facts(programs)
-    fn may_drop(me: u64, frame: u64, letters: Vec<str>) { std.sync.Shared.with_mutex(f) { mut s => s.maybe[me] = Maybe { frame, letters: letters.clone() } } }
-    fn has_frames(me: u64, frames: u64) { std.sync.Shared.with_mutex(f) { mut s => { if s.maybe[me].frame <= frames { for m in s.maybe[me].letters { s.dropped.push(m.clone()) } }; s.maybe[me] = Maybe {} } } }
+    fn may_drop(me: u64, frame: u64, letters: Vec<str>) { std.sync.Shared.with_mutex(f) { mut s => s.maybe[me].push(Maybe { frame, letters: letters.clone() }) } }
+    fn has_frames(me: u64, frames: u64) { std.sync.Shared.with_mutex(f) { mut s => { for x in s.maybe[me] { if x.frame <= frames { for m in x.letters { s.dropped.push(m.clone()) } } }; s.maybe[me] = Vec.new() } } }
     fn note_errand(name: str, payload: str) { std.sync.Shared.with_mutex(f) { mut s => { let _ = s.posted.replace(name.clone(), payload.clone()) } } }
     fn standing() -> Option<str> { std.sync.Shared.with_mutex(f) { mut s => s.standing.clone() } }
     fn stand(at: str) { std.sync.Shared.with_mutex(f) { mut s => s.standing = .Some(at.clone()) } }
@@ -385,9 +385,8 @@ layer Watched: Paper needs { Paper, Outside, Where } {
     fn confirm(certain: bool) fails { LogError } { Paper.confirm(certain)? }
     fn add_later(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError } {
         Outside.may_drop(Where.me(), number, std.sync.Shared.with_mutex(state) { mut s => letters_dropped(mut s[Where.me()], records.view_of()) })
-        let end = Paper.add_later(number, at, records, boxes)?
-        Outside.has_frames(Where.me(), number)
-        end
+        // It may not be there yet. The next save that's waited for tells, or a restart.
+        Paper.add_later(number, at, records, boxes)?
     }
     fn landed(wait: bool) -> u64 fails { LogError } { Paper.landed(wait)? }
     fn is_big() -> bool { Paper.is_big() }

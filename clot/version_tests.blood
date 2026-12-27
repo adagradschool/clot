@@ -27,6 +27,11 @@ layer Walks(version: str): Workflows needs { WhoRan, Journal, Timers, Signals, W
                 let next = Workers.start_after(hours(1), "next", "", "waits", "")?
                 return "$version, ${Workers.answer(kid)?}, ${Workers.answer(next)?}"
             }
+            // With a key, so it may belong to another engine.
+            "keyed" => { let kid = Workers.start("kid", input, "waits", "")?; return "$version, ${Workers.answer(kid)?}" }
+            "asks" => { let r = Workers.result(input)?; let _ = Journal.record("$version heard", "$r")? }
+            "tells" => { let sent = Signals.send(input, "go", "")?; let _ = Journal.record("$version told", "$sent")?; return if sent { "sent" } else { "gone" } }
+            "stops" => return if Workers.cancel(input)? { "sent" } else { "gone" }
             "chain" => if input != "" { let _ = Workers.start("next", "", "chain", input[1..input.len()].clone())? }
             _ => ()
         }

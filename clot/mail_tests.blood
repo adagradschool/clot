@@ -84,17 +84,26 @@ layer Floor(of: u64): Where, Turn {
     fn give(me: u64) { std.sync.Shared.with_mutex(on) { mut n => n = me } }
 }
 
-struct Drawer { files: Files = Files { log: -1 }, cabinet: Cabinet = Cabinet { folder: "" }, open: bool = false }
+struct Drawer { files: Files = Files { log: -1 }, cabinet: Cabinet = Cabinet { folder: "" }, open: bool = false, slow: bool = false, late: Vec<(u64, u64, std.bytes.Bytes)> = Vec.new() }
 
 fn new_drawers(n: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Drawer>>> { std.sync.Shared.new_mutex<Vec<Drawer>>(Vec.filled<Drawer>(n + 1, Drawer {})) }
 
+/// Writes what was to be saved later, or only some of it. A crash before that loses it.
+fn catch_up(mut d: Drawer, all: bool) needs { std.sys.Fs, Dice } fails { LogError } {
+    while d.late.len() > 0 && (all || Dice.roll(2) == 0) {
+        let (number, at, records) = try { d.late.remove(0)? } catch { _ => return }
+        let _ = add_frame_to(mut d.files, number, at, records)?
+        d.files.later += 1
+    }
+}
+
 /// Everyone's log. It's `FileLog`, once for each, and before the first one is there it's empty.
 service Desks { fn open(me: u64) fails { LogError }; fn shut(me: u64) }
-layer Drawers(of: u64, options: Options): Paper, Desks needs { std.sys.Fs, Where } {
+layer Drawers(of: u64, options: Options): Paper, Desks needs { std.sys.Fs, Where, Dice } {
     let all: std.sync.Shared<std.sync.Mutex<Vec<Drawer>>> = new_drawers(of)
     fn open(me: u64) fails { LogError } {
         let files = find_files("/db/$me.log")?
-        std.sync.Shared.with_mutex(all) { mut a => a[me] = Drawer { files, cabinet: Cabinet { folder: "/db/$me.log.results" }, open: true } }
+        std.sync.Shared.with_mutex(all) { mut a => a[me] = Drawer { files, cabinet: Cabinet { folder: "/db/$me.log.results" }, open: true, slow: Dice.roll(2) == 0 } }
     }
     fn shut(me: u64) { std.sync.Shared.with_mutex(all) { mut a => {
         if a[me].open {
@@ -105,15 +114,23 @@ layer Drawers(of: u64, options: Options): Paper, Desks needs { std.sys.Fs, Where
         a[me] = Drawer {}
     } } }
     fn load() -> Log fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => if a[Where.me()].open { load(mut a[Where.me()].files)? } else { empty_log() } } }
-    fn add(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => add_frame_to(mut a[Where.me()].files, number, at, records)? } }
+    fn add(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => { catch_up(mut a[Where.me()], true)?; add_frame_to(mut a[Where.me()].files, number, at, records)? } } }
     fn add_later(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } {
-        std.sync.Shared.with_mutex(all) { mut a => { let end = add_frame_to(mut a[Where.me()].files, number, at, records)?; a[Where.me()].files.later += 1; end } }
+        std.sync.Shared.with_mutex(all) { mut a => {
+            let me = Where.me()
+            if a[me].slow {
+                a[me].late.push((number, at, records.clone()))
+                let out = std.bytes.Bytes.new()
+                frame(mut out, MAGIC, number, records.view_of())
+                at + out.len()
+            } else { let end = add_frame_to(mut a[me].files, number, at, records)?; a[me].files.later += 1; end }
+        } }
     }
-    fn landed(_wait: bool) -> u64 fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => a[Where.me()].files.later } }
-    fn is_big() -> bool { std.sync.Shared.with_mutex(all) { mut a => { let f = a[Where.me()].files.clone(); f.end > options.compact_over && f.end / 2 >= f.base } } }
+    fn landed(wait: bool) -> u64 fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => { catch_up(mut a[Where.me()], wait)?; a[Where.me()].files.later } } }
+    fn is_big() -> bool { std.sync.Shared.with_mutex(all) { mut a => { let f = a[Where.me()].files.clone(); a[Where.me()].late.len() == 0 && f.end > options.compact_over && f.end / 2 >= f.base } } }
     fn begin_copy(end: u64) -> bool { std.sync.Shared.with_mutex(all) { mut a => begin_copy(mut a[Where.me()].files, "/db/${Where.me()}.log", end) } }
     fn add_copy(records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> bool { std.sync.Shared.with_mutex(all) { mut a => add_copy(mut a[Where.me()].files, "/db/${Where.me()}.log", records.view_of()) } }
-    fn end_copy() -> Option<u64> fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => end_copy(mut a[Where.me()].files, "/db/${Where.me()}.log", options.compact_bytes)? } }
+    fn end_copy() -> Option<u64> fails { LogError } { std.sync.Shared.with_mutex(all) { mut a => if a[Where.me()].late.len() > 0 { .None } else { end_copy(mut a[Where.me()].files, "/db/${Where.me()}.log", options.compact_bytes)? } } }
     fn box_new() -> bool { std.sync.Shared.with_mutex(all) { mut a => box_new(mut a[Where.me()].cabinet) } }
     fn box_add(bytes: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(all) { mut a => box_add(mut a[Where.me()].cabinet, bytes.view_of()) } }
     fn box_done(id: u64, _size: u64) -> bool { std.sync.Shared.with_mutex(all) { mut a => box_done(mut a[Where.me()].cabinet, id) } }

@@ -1,0 +1,244 @@
+/// One engine asks another. `mail_tests.blood` does this at random.
+namespace clot
+
+/// An id or a key that belongs to this engine.
+fn id_at(name: str, engine: u64, of: u64) -> str { for i in 0..1000u64 { if home_of("$name$i", of) == engine { return "$name$i" } }; "" }
+fn key_at(engine: u64, of: u64) -> str { for i in 0..1000u64 { if home_of_key("k$i", of) == engine { return "k$i" } }; "" }
+
+/// They're all there, and nothing goes wrong.
+fn all_there(of: u64, options: Options) -> Cast needs { std.sys.Fs, Store, Turn, Desks, Paper, Now, Calendar } fails { LogError } {
+    Calendar.pass(HOUR)
+    let _ = try std.sys.Fs.make_dir_all("/db")
+    let c = Cast { of, count: 0, now: of, up: Vec.filled<bool>(of, true), logs: Vec.new(), options: options.clone() }
+    for _ in 0..(of + 1) { c.logs.push(empty_log()) }
+    for i in 0..of { come_back(mut c, i)? }
+    move c
+}
+
+fn come_back(mut c: Cast, i: u64) needs { Store, Turn, Desks, Paper, Now } fails { LogError } {
+    enter(mut c, i)
+    Desks.shut(i)
+    let options = c.options.clone()
+    options.part = Part { me: i, of: c.of }
+    Desks.open(i)?
+    let _ = Store.swap(open_engine(options)?)
+    for k in 0..c.of { Store.send_again(k) }
+}
+
+/// Workers with these versions do all there is to do, and everyone hears what's for them.
+fn go_on(mut c: Cast, names: [str]) needs { Store, Turn, WhoRan } fails { LogError } {
+    for _ in 0..100u64 {
+        let all: Vec<Letterbox> = Vec.new()
+        for i in 0..c.of {
+            enter(mut c, i)
+            for n in names { Store.meet(n, false) }
+            work_with(names)?
+            for (to, m) in Store.take_mail() { all.push(Letterbox { from: i, to, mail: m.clone() }) }
+        }
+        if all.len() == 0 { return }
+        for l in all { enter(mut c, l.to); Store.bring_mail(l.from, l.mail); Store.save()? }
+    }
+    assert false
+}
+
+test "a workflow whose key is elsewhere runs there, and its id is still here" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options { history: .All })?
+        let (id, key) = (id_at("a", 0, 2), key_at(1, 2))
+        enter(mut c, 0)
+        assert start_with_key(id, key, "waits", "")?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert !start_with_key(id, key, "waits", "")? && has_said(id)? == "running"
+        assert Store.is_same(id, key, "waits", "") && !Store.is_same(id, "", "waits", "")
+        // Whoever wants to know more has to ask there.
+        assert Store.whereabouts(id) == .Some(1)
+        enter(mut c, 1)
+        assert Store.whereabouts(id) is .None
+        let .Some(t) = Store.inspect(id) else { assert false; return }
+        assert t.steps.len() > 0
+        // The signal comes to where the id is, and so does the result.
+        enter(mut c, 0)
+        assert signal(id, "go", "")?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(id)? == "v1" && Store.whereabouts(id) is .None && !signal(id, "go", "")?
+        let .Some(all) = Store.inspect(id) else { assert false; return }
+        assert all.steps.len() == 3
+        // Nothing is left of it there.
+        enter(mut c, 1)
+        assert status(id)? is .None && Store.counts() == (0, 0)
+    } } }
+}
+
+test "a workflow with its key elsewhere can be paused, cancelled and killed from here" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        let key = key_at(1, 2)
+        enter(mut c, 0)
+        let ids = [id_at("a", 0, 2), id_at("b", 0, 2), id_at("c", 0, 2)]
+        for i in 0..3u64 { let _ = start_with_key(ids[i], if i == 0 { key } else { "" }, "waits", "")? }
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert pause(ids[0])? && signal(ids[0], "go", "")?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(ids[0])? == "running" && resume(ids[0])?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(ids[0])? == "v1"
+        // One that waits behind another one, and both are killed. The first has a child.
+        let (first, second, third) = (id_at("d", 0, 2), id_at("e", 0, 2), id_at("f", 0, 2))
+        assert start_with_key(first, key, "parent", "")? && start_with_key(second, key, "waits", "")? && start_with_key(third, key, "waits", "")?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert kill(first)? && kill(second)?
+        // It has only ended once the other engine says so.
+        assert has_said(first)? == "running"
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(first)? == "failed: killed" && has_said(second)? == "failed: killed" && has_said(third)? == "running"
+        assert cancel(third)?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(third)? == "failed: cancelled" && !cancel(third)? && !kill(third)?
+        enter(mut c, 1)
+        // Nobody was waiting for the second child of the first one, so that still goes on.
+        assert Store.counts() == (1, 0)
+    } } }
+}
+
+test "a child may have its key elsewhere, and be anywhere from there on" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(3) } { provide { Drawers(3, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(3, Options {})?
+        let id = id_at("a", 0, 3)
+        enter(mut c, 0)
+        let _ = start_with_key(id, key_at(1, 3), "keyed", key_at(2, 3))?
+        go_on(mut c, ["v1"])?
+        // Its parent runs at 1, it runs at 2, and whoever asks at 0 finds it.
+        enter(mut c, 2)
+        assert has_said("$id/kid")? == "running"
+        enter(mut c, 0)
+        let _ = start(id_at("t", 0, 3), "tells", "$id/kid")?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(id_at("t", 0, 3))? == "sent" && has_said(id)? == "v1, v1"
+        for i in 0..3u64 { enter(mut c, i); assert Store.unread().len() == 0 }
+    } } }
+}
+
+test "asking about a workflow elsewhere: there, gone, ended, or never there" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options { history: .All })?
+        let there = id_at("a", 1, 2)
+        enter(mut c, 1)
+        let _ = start(there, "waits", "")?
+        enter(mut c, 0)
+        let (asks, tells, late, stops, nobody) = (id_at("asks", 0, 2), id_at("tells", 0, 2), id_at("late", 0, 2), id_at("stops", 0, 2), id_at("nobody", 0, 2))
+        let _ = start(asks, "asks", there)?
+        let _ = start(nobody, "asks", id_at("x", 1, 2))?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(asks)? == "running" && has_said(nobody)? == "v1"
+        let _ = start(tells, "tells", there)?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(tells)? == "sent" && has_said(asks)? == "v1"
+        let .Some(t) = Store.inspect(asks) else { assert false; return }
+        let heard = false
+        for s in t.steps { if s.what == "v1 heard" && s.answer == "Status.Done { result: v1 }" { heard = true } }
+        assert heard
+        // It has ended.
+        let _ = start(late, "asks", there)?
+        let _ = start(stops, "stops", there)?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(late)? == "v1" && has_said(stops)? == "gone"
+    } } }
+}
+
+test "one that gets stuck elsewhere is stuck here, and can be tried again or moved to another version" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        let (a, b, key) = (id_at("a", 0, 2), id_at("b", 0, 2), key_at(1, 2))
+        enter(mut c, 0)
+        let _ = start_with_key(a, key, "waits", "")?
+        go_on(mut c, ["v1"])?
+        // This version does other steps. The other engine hasn't heard of it.
+        enter(mut c, 0)
+        are_here(["v1", "v2"])
+        assert move_workflow(a, "v2")? is .None && signal(a, "go", "")?
+        go_on(mut c, ["v2"])?
+        enter(mut c, 0)
+        let .Some(.Stuck { reason }) = status(a)? else { assert false; return }
+        assert reason == "the code changed at step 1"
+        assert move_workflow(a, "v1")? is .None && retry(a)?
+        go_on(mut c, ["v1", "v2"])?
+        enter(mut c, 0)
+        assert has_said(a)? == "v1"
+        // Everyone hears about a new version.
+        for i in 0..2u64 { enter(mut c, i); assert promote_version("v2")? is .None }
+        enter(mut c, 0)
+        let _ = start_with_key(b, key, "", "")?
+        go_on(mut c, ["v1", "v2"])?
+        enter(mut c, 0)
+        assert has_said(b)? == "v2"
+    } } }
+}
+
+test "engines that lost something, or that are more or fewer than they were, stop" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        enter(mut c, 1)
+        let _ = start(id_at("a", 1, 2), "waits", "")?
+        std.sys.Fs.write("/db/0.old", std.sys.Fs.read("/db/0.log")?)?
+        enter(mut c, 0)
+        let _ = start(id_at("t", 0, 2), "tells", id_at("a", 1, 2))?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert (try { open_engine(Options { part: Part { me: 0, of: 3 } })? }) is .Err(.Engines { of: 2 })
+        assert (try { open_engine(Options { part: Part { me: 1, of: 2 } })? }) is .Err(.Engines { of: 2 })
+        assert (try { open_engine(Options {})? }) is .Err(.Engines { of: 2 })
+        // Someone put back an old copy of the log.
+        std.sys.Fs.write("/db/0.log", std.sys.Fs.read("/db/0.old")?)?
+        come_back(mut c, 0)?
+        let _ = start(id_at("u", 0, 2), "tells", id_at("a", 1, 2))?
+        assert (try { go_on(mut c, ["v1"])? }) is .Err(.Lost { engine: 1 })
+        // It doesn't know what it once sent, or what it once got.
+        for m in [Mail { first: 1, errands: Vec.new(), got: 9, had: 0 }, Mail { first: 1, errands: Vec.new(), got: 0, had: 9 }] {
+            come_back(mut c, 0)?
+            Store.bring_mail(1, m)
+            assert (try { Store.save()? }) is .Err(.Lost { engine: 1 })
+        }
+    } } }
+}
+
+test "a restart asks again, and the log is rewritten with everything that's on its way" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { let options = Options { compact_over: 0 }; provide { Drawers(2, options) } { provide { Ledger(options) } {
+        let c = all_there(2, options)?
+        let (id, there) = (id_at("a", 0, 2), id_at("b", 1, 2))
+        enter(mut c, 1)
+        let _ = start(there, "waits", "")?
+        enter(mut c, 0)
+        let _ = start_with_key(id, key_at(1, 2), "waits", "")?
+        let _ = start(id_at("t", 0, 2), "tells", there)?
+        Store.meet("v1", false)
+        work_with(["v1"])?
+        // It goes out, and gets lost. Then this one restarts, more than once.
+        assert Store.take_mail().len() == 1 && Store.take_mail().len() == 0
+        // After a while it's sent again, all of it.
+        Store.send_again(1)
+        let again = Store.take_mail()
+        assert again.len() == 1 && again[0].1.first == 1 && again[0].1.errands.len() == 2
+        for _ in 0..3u64 { come_back(mut c, 0)?; for _ in 0..50u64 { Store.save()? } }
+        go_on(mut c, ["v1"])?
+        for _ in 0..3u64 { come_back(mut c, 1)?; for _ in 0..50u64 { Store.save()? } }
+        enter(mut c, 0)
+        assert has_said(id_at("t", 0, 2))? == "sent" && has_said(id)? == "running" && signal(id, "go", "")?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(id)? == "v1"
+        enter(mut c, 1)
+        assert has_said(there)? == "v1"
+    } } }
+}

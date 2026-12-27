@@ -267,7 +267,11 @@ fn move_version(mut l: Log, from: str, to: str) -> Option<str> {
 }
 
 fn move_one(mut l: Log, id: str, to: str) -> Option<str> needs { Paper } {
-    if !is_known_version(l, to) { return .Some("no worker has version $to") }
+    if !is_known_version(l, to) { .Some("no worker has version $to") } else { move_to(mut l, id, to) }
+}
+
+/// Someone already made sure that the version is there. An engine that was asked by another one may not have seen it yet.
+fn move_to(mut l: Log, id: str, to: str) -> Option<str> needs { Paper } {
     let who = fetch(mut l, id) ?? return .Some("it isn't running any more")
     if l.state.all[who].abroad is .Some(a) { send_errand(mut l, a.to, .Move { id: id.clone(), to: to.clone() }); return .None }
     commit(mut l, .Pin { who, version: to.clone(), back: false })
