@@ -1,0 +1,170 @@
+/// Changing who is in the cluster, a step at a time. What happens when everything goes wrong at once is in `cluster_tests`.
+namespace replica
+
+fn agree(mut n: Node, p: u64, who: u64, meant: u64) {
+    save(mut n)
+    receive(mut n, Message { from: p, to: n.me, term: n.term, who, meant, body: .Answer { ok: true, upto: end(n), round: n.round } })
+}
+
+/// Machine 1 of three leads, and 2 and 3 have everything.
+fn one_leads() -> Node {
+    let v = three()
+    elect(mut v, 1, 2)
+    let n = v[1].clone()
+    for p in 2..4u64 { agree(mut n, p, 0, 0) }
+    n
+}
+
+fn who_counts(n: Node) -> Vec<bool> { let v: Vec<bool> = Vec.new(); for s in n.seats { v.push(s.votes) }; v }
+
+test "a machine is replaced in two steps, and each has to be certain" {
+    let n = one_leads()
+    assert replace(mut n, 3, 77) && n.seats[2] == Seat { who: 77, votes: false }
+    // Not certain yet, so nothing else can change. And the new one isn't let in.
+    assert !replace(mut n, 2, 88)
+    n.matched[3] = end(n)
+    tick(mut n, n.now + 1)
+    assert who_counts(n) == [true, true, false]
+    n.matched[3] = 0
+    agree(mut n, 2, 0, 0)
+    assert n.commit == end(n)
+    // It's certain. But 1 and 2 have to stay, or there'd be no majority left.
+    assert !replace(mut n, 2, 88)
+    tick(mut n, n.now + 1)
+    assert who_counts(n) == [true, true, false]
+    agree(mut n, 3, 77, 0)
+    tick(mut n, n.now + 1)
+    assert who_counts(n) == [true, true, true] && n.seats[2].who == 77
+    // That one is a change too.
+    assert !replace(mut n, 2, 88)
+    agree(mut n, 3, 77, 0)
+    assert replace(mut n, 2, 88)
+}
+
+test "who can't be replaced" {
+    let n = one_leads()
+    for (p, who) in [(1u64, 77u64), (0u64, 77u64), (4u64, 77u64), (2u64, 0u64)] { assert !replace(mut n, p, who) }
+    follow(mut n, 0)
+    assert !replace(mut n, 2, 77)
+}
+
+/// It could have a change in its log that was never committed, and another leader may have made a different one since.
+/// That's the mistake in the first version of Raft's one-at-a-time changes.
+test "a new leader changes nothing before it has committed something" {
+    let v = three()
+    elect(mut v, 1, 2)
+    assert !replace(mut v[1], 3, 77)
+    agree(mut v[1], 2, 0, 0)
+    assert replace(mut v[1], 3, 77)
+}
+
+test "a new one says nothing that counts until it's let in" {
+    let n = one_leads()
+    assert replace(mut n, 3, 77)
+    agree(mut n, 2, 0, 0)
+    let _ = propose(mut n, 5, 1, 0)
+    let sure = n.commit
+    agree(mut n, 3, 77, 0)
+    assert n.matched[3] == end(n) && n.commit == sure
+    // Not even that this one still leads.
+    assert ask_read(mut n, 9)
+    agree(mut n, 3, 77, 0)
+    assert n.answered.len() == 0
+    agree(mut n, 2, 0, 0)
+    assert n.answered.len() == 1 && n.commit > sure
+    // It doesn't keep a leader in place either.
+    n.heard_from[2] = 0
+    n.now += PATIENCE
+    n.heard_from[3] = n.now
+    tick(mut n, n.now)
+    assert n.role == .Follower
+}
+
+test "what the old one had isn't what the new one has" {
+    let n = one_leads()
+    let _ = ask_read(mut n, 9)
+    agree(mut n, 2, 0, 0)
+    n.answered.clear()
+    agree(mut n, 3, 0, 0)
+    assert n.matched[3] > 0 && n.round_of[3] > 0
+    assert replace(mut n, 3, 77) && n.matched[3] == 0 && n.round_of[3] == 0
+    // The old one doesn't know yet, or the answer took long. Or it's an answer that was meant for the leader before.
+    agree(mut n, 3, 0, 0)
+    agree(mut n, 3, 77, 5)
+    assert n.matched[3] == 0
+}
+
+fn stands(mut n: Node) -> bool {
+    n.now += 10000
+    tick(mut n, n.now)
+    n.role == .Asking
+}
+
+fn told(mut n: Node, prev: Spot, entries: Vec<Entry>, commit: u64, first: bool) {
+    for i in 0..3u64 { receive(mut n, Message { from: 2, to: n.me, term: n.term, body: .Append { prev, entries: entries.clone(), commit, round: i, first } }); save(mut n) }
+}
+
+fn seats_of(a: u64, b: u64, c: u64, third: bool) -> Vec<Seat> { let v: Vec<Seat> = Vec.new(); v.push(Seat { who: a }); v.push(Seat { who: b }); v.push(Seat { who: c, votes: third }); v }
+
+test "only whoever has a seat, and counts, stands for election" {
+    let n = open(3, 3, Disk { who: 77, term: 1 }, 0, 7)
+    assert !stands(mut n) && !is_member(n)
+    told(mut n, Spot {}, [Entry { term: 1, data: 0, seats: seats_of(0, 0, 0, true) }].to_vec(), 0, false)
+    assert !stands(mut n)
+    told(mut n, Spot { term: 1, index: 1 }, [Entry { term: 1, data: 0, seats: seats_of(0, 0, 77, false) }].to_vec(), 0, false)
+    assert is_member(n) && !stands(mut n)
+    told(mut n, Spot { term: 1, index: 2 }, [Entry { term: 1, data: 0, seats: seats_of(0, 0, 77, true) }].to_vec(), 0, false)
+    assert stands(mut n)
+}
+
+test "a change that's taken back doesn't count any more" {
+    let n = open(1, 3, Disk { term: 1 }, 0, 7)
+    told(mut n, Spot {}, [Entry { term: 1, data: 0, seats: seats_of(0, 0, 0, true) }, Entry { term: 1, data: 0, seats: seats_of(0, 0, 77, false) }].to_vec(), 0, false)
+    assert n.seats[2].who == 77
+    n.term = 2
+    told(mut n, Spot { term: 1, index: 1 }, [Entry { term: 2, data: 5 }].to_vec(), 0, false)
+    assert n.seats[2].who == 0 && n.seats_at == 1
+}
+
+/// Say it was away while another machine was replaced. Together with that one, which doesn't know either, it could
+/// have elected itself.
+test "after starting over, it doesn't know who is in the cluster until it's told" {
+    let n = open(1, 3, Disk { term: 2 }, 0, 7)
+    told(mut n, Spot { term: 2, index: 10 }, Vec.new(), 10, true)
+    assert n.base.index == 10 && n.seats.len() == 0 && !stands(mut n)
+    let disk = Disk { base: n.base, term: n.term, astray: true }
+    let again = open(1, 3, disk, 0, 7)
+    assert again.seats.len() == 0 && !stands(mut again)
+    told(mut again, Spot { term: 2, index: 10 }, [Entry { term: 2, data: 0, seats: seats_of(0, 77, 0, true) }].to_vec(), 10, false)
+    assert again.seats[1].who == 77 && stands(mut again)
+}
+
+test "the disk knows whose it is, and that it's astray" {
+    let shelf = read_shelf(new_shelf(77).view_of())
+    assert shelf.disk.who == 77 && !shelf.disk.astray && !shelf.lost
+    let ops: Vec<Op> = Vec.new()
+    let s = shelf.shelf.clone()
+    let _ = arrange(mut s, .Reset { base: Spot { term: 2, index: 10 } }, mut ops, { _ => std.bytes.Bytes.new() })
+    let _ = finish_batch(mut s, Spot { term: 2, index: 10 }, mut ops)
+    let .Switch { head, .. } = ops.pop()? else { assert false; return }
+    let after = read_shelf(head.view_of()).disk
+    assert after.who == 77 && after.astray && after.base == Spot { term: 2, index: 10 }
+    // One of the two notes about it is enough. If both are damaged, it can't pretend to be one that was always there.
+    for i in 6..8u64 { head.set(i * NOTE + 20, 99) }
+    assert read_shelf(head.view_of()).lost
+}
+
+/// Whoever starts over from a copy, or has dropped what's before it, finds in it who is in the cluster.
+test "every new leader and every copy says who is in the cluster" {
+    let n = one_leads()
+    assert entry(n, 1).seats.len() == 3
+    let upto = end(n)
+    let _ = propose(mut n, 5, 1, upto)
+    assert n.log[n.log.len() - 2].seats.len() == 3 && n.seats_at > upto
+    agree(mut n, 2, 0, 0)
+    assert n.base.index == upto && n.seats.len() == 3
+    // It's said already, so not again.
+    let had = end(n)
+    let _ = propose(mut n, 5, 1, upto)
+    assert end(n) == had + 1
+}

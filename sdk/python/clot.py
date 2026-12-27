@@ -1206,7 +1206,8 @@ class Client:
 
     def _call(self, method, path, query, body, *fine):
         target = "".join("/" + _urls.quote(p, safe="") for p in path) + ("?" + _urls.urlencode(query) if query else "")
-        where, end, pause, sent_on = self._where, _time.monotonic() + self._patience, 0.05, 0
+        # What it asked the server to wait for doesn't count, or one lost answer would use up all the patience.
+        where, end, pause, sent_on = self._where, _time.monotonic() + self._patience + float(query.get("wait", 0)), 0.05, 0
         while True:
             # Another thread may move it meanwhile.
             here = where.at

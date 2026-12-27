@@ -144,4 +144,22 @@ takes longer the more there is to remember:
 | Results kept for 10 seconds | 82 MB | 0.4–1.3 s |
 
 That's four kills each, with little else going on. When a machine loses power or its network, nobody hears that
-its connections are gone, so that can take longer than here.
+its connections are gone. That's in the next part.
+
+## With a network in between
+
+`conformance/network_check.py` gives each of three machines its own network stack, and passes on every packet between them itself, late or not at all. It's
+still one computer, so this shows what distance and loss do, not what a real network can carry.
+
+| Delay of each packet | A new client connects, and its request is saved (typical) |
+|---|---|
+| 0.2–0.3 ms, like in one building | 3 ms |
+| 1–2 ms, like across a city | 12 ms |
+| 15–18 ms, like across a country | 103 ms |
+| 1–2 ms, and 1 to 5% of packets lost | 12–13 ms |
+
+That's three round trips: one to connect, one for the request, and one from the leader to the others. For a step inside a workflow it's only the last one.
+
+- **The leader's network goes away:** another one works after 0.2 to 0.4 s, with 1–2 ms of delay.
+- **It comes back:** after 4 s or 25 s, the machine that was cut off has everything again within about a second.
+- **Loss alone never changed the leader.**

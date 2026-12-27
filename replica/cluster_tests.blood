@@ -36,7 +36,7 @@ fn read_file(file: std.bytes.Bytes) -> (Disk, Shelf) {
             if places.get_cloned(slot.data) is .Some(p) {
                 let r = std.bytes.Reader.new(file.view_of()[p.at..p.at + p.size])
                 let data = r.u64_le() ?? 0
-                disk.slots[i] = .Some(Slot { term: slot.term, prev_term: slot.prev_term, flushed: slot.flushed, data, size: r.u64_le() ?? 0, drops: slot.drops })
+                disk.slots[i] = .Some(Slot { term: slot.term, prev_term: slot.prev_term, flushed: slot.flushed, data, size: r.u64_le() ?? 0, drops: slot.drops, seats: slot.seats.clone() })
             }
         }
     }
@@ -112,13 +112,16 @@ fn do_write(mut d: Disk, w: Write, torn: bool) {
         // These two are small and written in two places in turn, so they never tear.
         .Vote { term, vote } => { d.term = term; d.vote = vote }
         .Mark { at } => d.mark = at
-        .Reset { base } => { d.base = base; d.slots = Vec.new() }
+        .Reset { base } => { d.base = base; d.slots = Vec.new(); d.astray = true }
     }
 }
 
-struct Flight { at: u64, message: Message }
+/// Between machines. The message only knows seats.
+struct Flight { at: u64, from: u64, to: u64, message: Message }
 struct Flush { covers: u64, at: u64, fails: bool, due: bool }
 struct Machine {
+    /// Which seat it was made for.
+    place: u64 = 0
     up: bool = false
     node: Node = Node { me: 0, count: 1 }
     disk: SimDisk = SimDisk {}
@@ -136,7 +139,7 @@ struct Machine {
     checked: u64 = 0
 }
 
-@derive(Copy, Eq, Show) enum Trouble { Usual, OneGone, BadDisk }
+@derive(Copy, Eq, Show) enum Trouble { Usual, OneGone, BadDisk, Swaps }
 
 struct Waiting { machine: u64, term: u64, index: u64, data: u64 }
 struct Asked { id: u64, floor: u64 }
@@ -146,13 +149,17 @@ struct Asked { id: u64, floor: u64 }
 struct Counts {
     commits: u64 = 0, acked: u64 = 0, reads: u64 = 0, elections: u64 = 0, crashes: u64 = 0, power_cuts: u64 = 0, blackouts: u64 = 0
     failed_flushes: u64 = 0, damaged: u64 = 0, found_damage: u64 = 0, repaired: u64 = 0, links_cut: u64 = 0, freezes: u64 = 0, truncated: u64 = 0, torn: u64 = 0
-    copies: u64 = 0, resets: u64 = 0, carries: u64 = 0, swaps: u64 = 0, undone: u64 = 0
+    copies: u64 = 0, resets: u64 = 0, carries: u64 = 0, swaps: u64 = 0, undone: u64 = 0, replaced: u64 = 0, admitted: u64 = 0, impostors: u64 = 0
 }
 
 struct World {
     rng: std.rand.Rng
     now: u64 = 0
     machines: Vec<Machine> = Vec.new()
+    /// How many seats there are. Machines that came later are at the end.
+    count: u64
+    /// The last machine that came to take a seat.
+    newcomer: u64 = 0
     /// `blocked[from * 8 + to]`: that direction is cut.
     blocked: Vec<bool> = Vec.new()
     flights: Vec<Flight> = Vec.new()
@@ -179,10 +186,10 @@ fn complain(mut w: World, what: str) { if w.problem is .None { w.problem = .Some
 fn chance(mut w: World, one_in: u64) -> bool { w.rng.below(one_in) == 0 }
 
 fn new_world(seed: u64, count: u64) -> World {
-    let w = World { rng: std.rand.seeded(seed) }
+    let w = World { rng: std.rand.seeded(seed), count }
     for _ in 0..64u64 { w.blocked.push(false) }
     for _ in 0..count + 1 { w.machines.push(Machine {}) }
-    for i in 1..count + 1 { w.machines[i].speed = 90 + w.rng.below(21); w.machines[i].disk.real = seed % 2 == 1; start(mut w, i) }
+    for i in 1..count + 1 { w.machines[i].speed = 90 + w.rng.below(21); w.machines[i].place = i; w.machines[i].disk.real = seed % 2 == 1; start(mut w, i) }
     w
 }
 
@@ -196,7 +203,7 @@ fn start(mut w: World, i: u64) {
     }
     // The next flush also covers what the last program left unflushed.
     for k in 0..w.machines[i].disk.open.len() { w.machines[i].disk.open[k].number = 0 }
-    let n = open(i, w.machines.len() - 1, on_disk(w.machines[i].disk, false), local_time(w, i), w.rng.below(1 << 60))
+    let n = open(w.machines[i].place, w.count, on_disk(w.machines[i].disk, false), local_time(w, i), w.rng.below(1 << 60))
     if w.machines[i].disk.real {
         let found = read_shelf(w.machines[i].disk.seen_file.view_of())
         for o in found.again { do_op(mut w.machines[i].disk.sure_file, o, 0, std.u64.MAX) }
@@ -268,12 +275,15 @@ fn finish_flush(mut w: World, i: u64, f: Flush) {
     } else if w.machines[i].up && f.due { flushed(mut w.machines[i].node) }
 }
 
-fn pass_on(mut w: World, m: Message) {
-    if w.blocked[m.from * 8 + m.to] { return }
+/// Whoever thinks that it's theirs gets it, right or wrong.
+fn pass_on(mut w: World, from: u64, m: Message) { for to in 1..w.machines.len() { if to != from && w.machines[to].place == m.to { pass_to(mut w, from, to, m) } } }
+
+fn pass_to(mut w: World, from: u64, to: u64, m: Message) {
+    if w.blocked[from * 8 + to] || w.machines[to].gone { return }
     let copies = if w.calm { 1u64 } else if chance(mut w, 20) { 0 } else if chance(mut w, 30) { 2 } else { 1 }
     for _ in 0..copies {
         let delay = 1 + w.rng.below(8) + if !w.calm && chance(mut w, 40) { w.rng.below(800) } else { 0 }
-        w.flights.push(Flight { at: w.now + delay, message: m.clone() })
+        w.flights.push(Flight { at: w.now + delay, from, to, message: m.clone() })
     }
 }
 
@@ -338,7 +348,7 @@ fn settle(mut w: World, i: u64) {
         let odds = if last_swap(w.machines[i].disk) is .Some(_) { 6 } else { 70 }
         if !w.calm && chance(mut w, odds) { w.machines[i].fuse = w.now + 1 + w.rng.below(took); w.machines[i].only_program = chance(mut w, 3) }
     }
-    for m in sends { pass_on(mut w, m) }
+    for m in sends { pass_on(mut w, i, m) }
     if broken is .Some(b) { complain(mut w, "machine $i: $b") }
     check_claims(mut w, i)
     for r in answers {
@@ -397,9 +407,26 @@ fn check_claims(mut w: World, i: u64) {
         k += 1
         if k <= w.truth.len() {
             if w.truth[k - 1] != e { complain(mut w, "machine $i committed $e at $k, but it was ${w.truth[k - 1]}"); return }
-        } else { w.truth.push(e.clone()); w.counts.commits += 1 }
+        } else {
+            if e.seats.len() > 0 && k > 1 { note_seats(mut w, e.seats) }
+            w.truth.push(e.clone())
+            w.counts.commits += 1
+        }
     }
     if k > from { w.machines[i].checked = k }
+}
+
+fn note_seats(mut w: World, now: Vec<Seat>) {
+    let k = w.truth.len()
+    while k > 0 {
+        k -= 1
+        if w.truth[k].seats.len() == 0 { continue }
+        for p in 0..now.len() {
+            if now[p].who != w.truth[k].seats[p].who { w.counts.replaced += 1 }
+            else if now[p].votes && !w.truth[k].seats[p].votes { w.counts.admitted += 1 }
+        }
+        return
+    }
 }
 
 /// Clients: they add entries, and ask how far the log goes.
@@ -452,16 +479,16 @@ fn acknowledge(mut w: World) {
 
 fn step(mut w: World) {
     w.now += 1
-    let due: Vec<Message> = Vec.new()
+    let due: Vec<Flight> = Vec.new()
     let later: Vec<Flight> = Vec.new()
     for f in w.flights {
-        if f.at > w.now || w.machines[f.message.to].frozen_until > w.now { later.push(Flight { at: f.at, message: f.message.clone() }) } else { due.push(f.message.clone()) }
+        if f.at > w.now || w.machines[f.to].frozen_until > w.now { later.push(f.clone()) } else { due.push(f.clone()) }
     }
     w.flights = later
-    for m in due {
-        if w.blocked[m.from * 8 + m.to] { continue }
-        if w.machines[m.to].up { receive(mut w.machines[m.to].node, m) } else { continue }
-        settle(mut w, m.to)
+    for f in due {
+        if w.blocked[f.from * 8 + f.to] { continue }
+        if w.machines[f.to].up { receive(mut w.machines[f.to].node, f.message) } else { continue }
+        settle(mut w, f.to)
         if w.problem is .Some(_) { return }
     }
     for i in 1..w.machines.len() {
@@ -549,6 +576,58 @@ fn trouble(mut w: World, kind: Trouble, victim: u64) {
     }
 }
 
+/// Whether everyone who has a seat counts, and that's certain.
+fn is_settled(w: World) -> bool {
+    for m in w.machines {
+        if !m.up { continue }
+        if !can_change(m.node) || m.node.term < w.top_term { continue }
+        for s in m.node.seats { if !s.votes { return false } }
+        return true
+    }
+    false
+}
+
+/// A new machine comes for the seat of an old one. That one is dead and its disk is gone, or everyone only thinks so.
+fn bring_another(mut w: World, old: u64) {
+    if w.machines.len() == 8 || w.machines[old].gone || !is_settled(w) { return }
+    // Not before the last one that came has its seat, or two disks could be gone at once.
+    if is_out(w, old) || w.newcomer != 0 && is_out(w, w.newcomer) { return }
+    let place = w.machines[old].place
+    if chance(mut w, 2) { w.counts.impostors += 1 } else { stop(mut w, old, true, 0); w.machines[old].gone = true }
+    let i = w.machines.len()
+    let real = w.rng.below(2) == 1
+    let speed = 90 + w.rng.below(21)
+    let who = 100 + i
+    let disk = SimDisk { real, sure: Disk { who }, seen: Disk { who } }
+    if real { disk.sure_file = new_shelf(who); disk.seen_file = new_shelf(who) }
+    w.machines.push(Machine { place, speed, disk: move disk })
+    w.newcomer = i
+    start(mut w, i)
+}
+
+/// Someone else has its seat now, or it never got it.
+fn is_out(w: World, i: u64) -> bool {
+    let k = w.truth.len()
+    while k > 0 {
+        k -= 1
+        if w.truth[k].seats.len() > 0 { return w.truth[k].seats[w.machines[i].place - 1].who != who_of(w, i) }
+    }
+    who_of(w, i) != 0
+}
+fn who_of(w: World, i: u64) -> u64 { if i <= w.count { 0 } else { 100 + i } }
+
+/// Whoever leads hears about it at some point.
+fn knock(mut w: World) {
+    if w.newcomer == 0 { return }
+    let who = who_of(w, w.newcomer)
+    let place = w.machines[w.newcomer].place
+    for i in 1..w.machines.len() {
+        let yes = false
+        if w.machines[i].up { yes = replace(mut w.machines[i].node, place, who) }
+        if yes { settle(mut w, i) }
+    }
+}
+
 fn heal(mut w: World) {
     w.calm = true
     for k in 0..64u64 { w.blocked[k] = false }
@@ -558,6 +637,10 @@ fn heal(mut w: World) {
 /// After the trouble ends, everything that's left has to agree and get on with it.
 fn recover(mut w: World) {
     heal(mut w)
+    // Whoever is still in the way of a new machine gets turned off. If it leads, that's the only way.
+    if w.newcomer != 0 && is_out(w, w.newcomer) {
+        for i in 1..w.newcomer { if w.machines[i].place == w.machines[w.newcomer].place && !w.machines[i].gone { stop(mut w, i, false, 0); w.machines[i].gone = true } }
+    }
     let goal: Option<u64> = .None
     // A leader that's replaced may take it along, so the next one is asked again.
     let of = 0u64
@@ -565,6 +648,7 @@ fn recover(mut w: World) {
     while w.now < until && w.problem is .None {
         step(mut w)
         if w.now % 50 == 0 {
+            knock(mut w)
             for i in 1..w.machines.len() {
                 let at: Option<u64> = .None
                 if w.machines[i].up && w.machines[i].node.term > of { if is_in_charge(w.machines[i].node) { at = propose(mut w.machines[i].node, 1 << 40, 1, 0) } }
@@ -572,8 +656,8 @@ fn recover(mut w: World) {
             }
         }
         if goal is .Some(g) {
-            let all = true
-            for i in 1..w.machines.len() { if !w.machines[i].gone { if w.machines[i].up { if w.machines[i].node.commit < g || is_damaged(w.machines[i].node) || w.machines[i].disk.real && wants_move(w.machines[i].disk.shelf, w.machines[i].node.base) { all = false } } else { all = false } } }
+            let all = w.newcomer == 0 || is_settled(w) && !is_out(w, w.newcomer)
+            for i in 1..w.machines.len() { if !w.machines[i].gone && !is_out(w, i) { if w.machines[i].up { if w.machines[i].node.commit < g || is_damaged(w.machines[i].node) || w.machines[i].disk.real && wants_move(w.machines[i].disk.shelf, w.machines[i].node.base) { all = false } } else { all = false } } }
             if all { return }
         }
     }
@@ -585,19 +669,21 @@ fn recover(mut w: World) {
 fn describe(m: Machine) -> str {
     if m.gone { return "gone" }
     let n = m.node
-    "${n.role} in term ${n.term}, voted ${n.vote}, last ${last(n)}, vouched for ${n.promised}, committed ${n.commit}, flushed ${n.durable}, mark ${on_disk(m.disk, true).mark}, ${n.safe}/${n.written} writes"
+    "seat ${m.place}, ${n.who}: ${n.role} in term ${n.term}, voted ${n.vote}, last ${last(n)}, vouched for ${n.promised}, committed ${n.commit}, flushed ${n.durable}, mark ${on_disk(m.disk, true).mark}, ${n.safe}/${n.written} writes, seats ${n.seats} from ${n.seats_at}"
 }
 
 fn play(seed: u64) -> World {
     let w = new_world(seed, if seed % 5 == 4 { 5 } else { 3 })
-    let kind = match w.rng.below(4) { 0 => Trouble.OneGone, 1 | 2 => Trouble.BadDisk, _ => Trouble.Usual }
+    let kind = match w.rng.below(6) { 0 => Trouble.OneGone, 1 | 2 => Trouble.BadDisk, 3 => Trouble.Usual, _ => Trouble.Swaps }
     let victim = anyone(mut w)
     w.calmness = match w.rng.below(3) { 0 => 12, 1 => 40, _ => 100 }
     let until = 1000 + w.rng.below(3000)
     while w.now < until && w.problem is .None {
         trouble(mut w, kind, victim)
+        if kind == .Swaps && w.now > 300 && chance(mut w, 40) { let i = anyone(mut w); bring_another(mut w, i) }
         step(mut w)
         clients(mut w)
+        if chance(mut w, 30) { knock(mut w) }
     }
     if w.problem is .None { recover(mut w) }
     w
@@ -617,10 +703,12 @@ test "the simulated cluster is rough enough to mean something" {
         c.power_cuts += x.power_cuts; c.blackouts += x.blackouts; c.failed_flushes += x.failed_flushes; c.damaged += x.damaged
         c.found_damage += x.found_damage; c.links_cut += x.links_cut; c.freezes += x.freezes; c.torn += x.torn
         c.copies += x.copies; c.resets += x.resets; c.carries += x.carries; c.swaps += x.swaps; c.undone += x.undone
+        c.replaced += x.replaced; c.admitted += x.admitted; c.impostors += x.impostors
     }
-    let _ = dbg("120 seeds: ${c.commits} commits, ${c.acked} acknowledged, ${c.reads} reads, ${c.elections} leaders, ${c.crashes} crashes, ${c.power_cuts} power cuts, ${c.blackouts} blackouts, ${c.torn} torn writes, ${c.failed_flushes} failed flushes, ${c.damaged} damaged slots, ${c.found_damage} starts with damage, ${c.links_cut} links cut, ${c.freezes} freezes, ${c.copies} copies, ${c.resets} fresh starts, ${c.carries} pieces carried, ${c.swaps} new files, ${c.undone} of them undone")
+    let _ = dbg("120 seeds: ${c.commits} commits, ${c.acked} acknowledged, ${c.reads} reads, ${c.elections} leaders, ${c.crashes} crashes, ${c.power_cuts} power cuts, ${c.blackouts} blackouts, ${c.torn} torn writes, ${c.failed_flushes} failed flushes, ${c.damaged} damaged slots, ${c.found_damage} starts with damage, ${c.links_cut} links cut, ${c.freezes} freezes, ${c.copies} copies, ${c.resets} fresh starts, ${c.carries} pieces carried, ${c.swaps} new files, ${c.undone} of them undone, ${c.replaced} machines replaced, ${c.impostors} of them still running, ${c.admitted} that counted")
     assert c.acked > 1000 && c.reads > 300 && c.elections > 150 && c.blackouts > 20 && c.torn > 20 && c.failed_flushes > 10 && c.found_damage > 20
     assert c.copies > 200 && c.resets > 20 && c.carries > 200 && c.swaps > 200 && c.undone > 10
+    assert c.replaced > 30 && c.admitted > 30 && c.impostors > 10
 }
 
 /// Every way to cut the 6 directions between 3 machines, with each of them leading at the time.

@@ -80,7 +80,7 @@ test "a vote is only given once it's on disk" {
 
 test "only the engine of this very term may add, and hears yes when two machines have it" {
     provide { std.sys.MemFs, ByHand } {
-        let fd = open_shelf(first_of_three())?
+        let fd = open_shelf(first_of_three(), 0)?
         let done = try only_this_term()
         std.sys.Fs.close(move fd)?
         let _ = done?
@@ -192,7 +192,7 @@ test "after the start of the log is dropped, everything else is still found" (se
         // Something is in the way of the new file at first, like a full disk would be.
         let full = seed % 3 == 0
         if full { std.sys.Fs.create_dir("/k.log.new")? }
-        let raw = std.os.into_raw(open_shelf(first_of_three())?)
+        let raw = std.os.into_raw(open_shelf(first_of_three(), 0)?)
         let last = with_writer(g, raw, full)?
         std.sys.Fs.close(std.os.from_raw(last))?
     }
@@ -200,4 +200,51 @@ test "after the start of the log is dropped, everything else is still found" (se
 
 fn with_writer(g: std.rand.Rng, raw: i32, full: bool) -> i32 needs { std.sys.Fs } fails { KeeperError } {
     provide { AtOnce("/k.log", raw) } { keep_dropping(g, raw, full)?.raw }
+}
+
+fn hello(from: u64, who: u64, new: bool, seated: Spot) -> Hello { Hello { from, to: 1, count: 3, who, new, seated, member: Member { address: std.sys.SocketAddr.localhost(9), url: "http://x" } } }
+
+test "what a machine says first comes out as it went in" {
+    let h = hello(3, 1u64 << 63, true, Spot { term: 5, index: 6 })
+    let b = put_hello(h)
+    let g = read_hello(b.view_of())?
+    assert g.from == 3 && g.to == 1 && g.count == 3 && g.who == h.who && g.new && g.seated == h.seated && g.member.address == h.member.address && g.member.url == "http://x"
+    for i in 0..b.len() { assert (try read_hello(b.view_of()[0..i])) is .Err(_) }
+    b.push_byte(0)
+    assert (try read_hello(b.view_of())) is .Err(_)
+}
+
+test "who is told that another machine has its place" {
+    let v = three()
+    elect(mut v, 1, 2)
+    let n = v[1].clone()
+    // Before anything is certain, nobody.
+    assert !was_replaced(n, hello(3, 5, false, Spot {}))
+    agree(mut n, 2, 0, 0)
+    assert replace(mut n, 3, 77)
+    assert !was_replaced(n, hello(3, 0, false, Spot {}))
+    agree(mut n, 2, 0, 0)
+    let at = Spot { term: n.term, index: n.seats_at }
+    assert was_replaced(n, hello(3, 0, false, Spot {})) && was_replaced(n, hello(3, 5, false, Spot { term: at.term, index: at.index - 1 }))
+    // Those who have a place, and one that wants to have one.
+    assert !was_replaced(n, hello(3, 77, false, Spot {})) && !was_replaced(n, hello(2, 0, false, Spot {})) && !was_replaced(n, hello(3, 5, true, Spot {}))
+    // One that got its place later. This machine doesn't know yet, and mustn't turn it away.
+    assert !was_replaced(n, hello(3, 5, false, Spot { term: at.term, index: at.index + 1 })) && !was_replaced(n, hello(3, 5, false, Spot { term: at.term + 1, index: 1 }))
+}
+
+test "a machine that came for another is reached where it says it is, but only while it has the place" {
+    let k = new_keeper()
+    note_place(mut k, hello(3, 0, false, Spot {}))
+    assert moved_to(k, 3) is .None
+    note_place(mut k, hello(3, 77, true, Spot {}))
+    assert moved_to(k, 3) is .None && url_of(k, 3) == "http://3"
+    k.node.seats[2] = Seat { who: 77, votes: false }
+    assert url_of(k, 3) == "http://x" && address_of(k, 3) == k.options.members[2].address
+    k.lines[3].calls = 1
+    assert address_of(k, 3) == std.sys.SocketAddr.localhost(9)
+    // If it moves again, the last one counts.
+    let h = hello(3, 77, false, Spot {})
+    h.member.address = std.sys.SocketAddr.localhost(10)
+    note_place(mut k, h)
+    assert address_of(k, 3) == std.sys.SocketAddr.localhost(10) && k.known.len() == 2
 }

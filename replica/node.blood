@@ -26,10 +26,20 @@ pub fn before(a: Spot, b: Spot) -> bool { a.term < b.term || (a.term == b.term &
 /// Once an entry is committed, nothing up to `drops` is needed any more. That's how the log stays short:
 /// a leader puts a copy of all that still matters into the log, in entries like any other, and the
 /// last of those says so. Each machine then drops what the copy stands for, when it likes.
-@derive(Copy, Eq, Show) pub struct Entry { pub term: u64, pub data: u64, pub size: u64 = 0, pub drops: u64 = 0 }
+///
+/// With `seats`, it says who is in the cluster from here on.
+@derive(Eq, Show) pub struct Entry { pub term: u64, pub data: u64, pub size: u64 = 0, pub drops: u64 = 0, pub seats: Vec<Seat> = Vec.new() }
+
+/// There's always the same number of seats, and a machine that's gone for good is replaced by another one in
+/// its seat. Every machine that wasn't there from the start has a `who` that no other one ever had.
+///
+/// Who sits there changes in two steps, each an entry: first the old one goes and the new one comes, but
+/// doesn't count yet. Once it has caught up, it does. In between, one less can fail. How many it takes for a majority
+/// never changes, so any two majorities of neighbouring steps have a machine in common.
+@derive(Copy, Eq, Show) pub struct Seat { pub who: u64 = 0, pub votes: bool = true }
 
 /// An entry as it is on disk.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Slot {
     pub term: u64
     /// The term of the entry before it. A power cut can keep a later write and lose an earlier
@@ -41,6 +51,7 @@ pub struct Slot {
     pub data: u64
     pub size: u64 = 0
     pub drops: u64 = 0
+    pub seats: Vec<Seat> = Vec.new()
 }
 
 @derive(Show)
@@ -52,7 +63,7 @@ pub enum Write {
     /// Everything up to here has been flushed.
     Mark { at: Spot }
     /// The log is empty now, and starts after `base`. Either all of this happens or nothing. If it does, so
-    /// has every write before it.
+    /// has every write before it. From then on, the disk is `astray` until the log says who is in the cluster.
     Reset { base: Spot }
 }
 
@@ -64,6 +75,9 @@ pub struct Disk {
     pub term: u64 = 0
     pub vote: u64 = 0
     pub mark: Spot = Spot {}
+    pub who: u64 = 0
+    /// What was dropped may have said who is in the cluster.
+    pub astray: bool = false
 }
 
 @derive(Show)
@@ -80,7 +94,9 @@ pub enum Body {
     Answer { ok: bool, upto: u64, round: u64 }
 }
 
-@derive(Show) pub struct Message { pub from: u64, pub to: u64, pub term: u64, pub body: Body }
+/// `from` and `to` are seats. `who` is the machine that sent it, and an answer is only `meant` for the one that asked.
+/// A machine that was replaced and doesn't know it yet may hear what's said to the new one. A vote for that one isn't its own.
+@derive(Show) pub struct Message { pub from: u64, pub to: u64, pub term: u64, pub body: Body, pub who: u64 = 0, pub meant: u64 = 0 }
 
 @derive(Copy, Eq, Show) pub enum Role { Follower, Asking, Candidate, Leader }
 
@@ -89,10 +105,17 @@ pub enum Body {
 
 struct Held { after: u64, message: Message }
 
-/// Nodes are numbered from 1. 0 means nobody.
+/// Seats are numbered from 1. 0 means nobody.
 pub struct Node {
     pub me: u64
     pub count: u64
+    pub who: u64 = 0
+    /// Who is in the cluster, and which entry said so, committed or not. Empty if this node doesn't know, and
+    /// then it can't lead: whoever does tells it.
+    pub seats: Vec<Seat> = Vec.new()
+    pub seats_at: u64 = 0
+    /// If no entry says it.
+    first_seats: Vec<Seat> = Vec.new()
     pub role: Role = .Follower
     pub term: u64 = 0
     pub vote: u64 = 0
@@ -152,9 +175,31 @@ pub fn last(n: Node) -> Spot {
 pub fn end(n: Node) -> u64 { n.base.index + n.log.len() }
 
 /// Only for what's after `base`.
-pub fn entry(n: Node, index: u64) -> Entry { n.log[index - n.base.index - 1] }
+pub fn entry(n: Node, index: u64) -> Entry { n.log[index - n.base.index - 1].clone() }
 
-fn term_at(n: Node, index: u64) -> u64 { if index == n.base.index { n.base.term } else { entry(n, index).term } }
+fn term_at(n: Node, index: u64) -> u64 { if index == n.base.index { n.base.term } else { n.log[index - n.base.index - 1].term } }
+
+/// Whether what a machine says counts for a majority.
+fn counts(n: Node, p: u64) -> bool { p <= n.seats.len() && n.seats[p - 1].votes }
+
+/// Two machines can think that the same seat is theirs. Only one of them is right.
+fn is_seated(n: Node, p: u64, who: u64) -> bool { p > 0 && p <= n.seats.len() && n.seats[p - 1].who == who }
+
+pub fn is_member(n: Node) -> bool { is_seated(n, n.me, n.who) }
+
+/// The entry that says who's in the cluster, if it's certain and still there.
+fn sure_seats(n: Node) -> Option<Spot> { if n.seats_at > n.base.index && n.seats_at <= n.commit { .Some(Spot { term: term_at(n, n.seats_at), index: n.seats_at }) } else { .None } }
+
+/// The last entry that says it counts, even if it isn't committed.
+fn look_for_seats(mut n: Node) {
+    let i = n.log.len()
+    while i > 0 {
+        if n.log[i - 1].seats.len() > 0 { n.seats = n.log[i - 1].seats.clone(); n.seats_at = n.base.index + i; return }
+        i -= 1
+    }
+    n.seats = n.first_seats.clone()
+    n.seats_at = 0
+}
 
 /// Whether it leads and knows everything that was committed before. A new leader has it all, but only
 /// knows that it's committed once something of its own is.
@@ -187,14 +232,16 @@ fn write(mut n: Node, w: Write) {
 }
 
 /// Sends once everything written so far is on disk, because the message may depend on it.
-fn post(mut n: Node, to: u64, term: u64, body: Body) {
-    let message = Message { from: n.me, to, term, body: body.clone() }
+fn post(mut n: Node, to: u64, meant: u64, term: u64, body: Body) {
+    let message = Message { from: n.me, to, term, body: body.clone(), who: n.who, meant }
     if n.safe >= n.written { n.send.push(move message) } else { n.held.push(Held { after: n.written, message: move message }) }
 }
 
 /// Starts from what's on disk, after a crash or for the first time.
 pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
-    let n = Node { me, count, now, dice: seed, term: disk.term, vote: disk.vote, mark: disk.mark, base: disk.base, commit: disk.base.index }
+    let n = Node { me, count, who: disk.who, now, dice: seed, term: disk.term, vote: disk.vote, mark: disk.mark, base: disk.base, commit: disk.base.index }
+    // Whoever came later has to be told who else is there.
+    if disk.who == 0 && !disk.astray { for _ in 0..count { n.first_seats.push(Seat {}) } }
     let base = disk.base.index
     let known = base
     let prev_term = disk.base.term
@@ -203,8 +250,9 @@ pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
         if slot.prev_term != prev_term { break }
         prev_term = slot.term
         known = std.num.max(known, slot.flushed)
-        n.log.push(Entry { term: slot.term, data: slot.data, size: slot.size, drops: slot.drops })
+        n.log.push(Entry { term: slot.term, data: slot.data, size: slot.size, drops: slot.drops, seats: slot.seats.clone() })
     }
+    look_for_seats(mut n)
     let len = end(n)
     if disk.mark.index > base && disk.mark.index <= len && term_at(n, disk.mark.index) == disk.mark.term { known = std.num.max(known, disk.mark.index) }
 
@@ -250,7 +298,7 @@ pub fn open(me: u64, count: u64, disk: Disk, now: u64, seed: u64) -> Node {
 
 fn put(mut n: Node, index: u64) {
     let e = entry(n, index)
-    write(mut n, .Put { index, slot: Slot { term: e.term, prev_term: term_at(n, index - 1), flushed: n.durable, data: e.data, size: e.size, drops: e.drops } })
+    write(mut n, .Put { index, slot: Slot { term: e.term, prev_term: term_at(n, index - 1), flushed: n.durable, data: e.data, size: e.size, drops: e.drops, seats: e.seats.clone() } })
 }
 
 /// Call this when the writes in `writes` have been handed to the disk. `true` if a flush should
@@ -280,8 +328,11 @@ pub fn tick(mut n: Node, now: u64) {
     n.now = now
     if n.role == .Leader {
         let near = 1u64
-        for p in 1..n.count + 1 { if p != n.me && now - n.heard_from[p] < PATIENCE { near += 1 } }
-        if near < majority(n) { follow(mut n, 0) } else if now - n.last_beat >= BEAT { beat(mut n) }
+        for p in 1..n.count + 1 { if p != n.me && counts(n, p) && now - n.heard_from[p] < PATIENCE { near += 1 } }
+        if near < majority(n) { follow(mut n, 0) } else {
+            admit(mut n)
+            if now - n.last_beat >= BEAT { beat(mut n) }
+        }
     } else if now >= n.deadline { ask_first(mut n) }
     // A note about the last flush. It tells a later start whether a bad last slot was damaged or
     // just never finished, and nothing has to wait for it.
@@ -322,18 +373,18 @@ fn no_votes(mut n: Node) {
 
 fn has_majority(n: Node) -> bool {
     let yes = 0u64
-    for v in n.votes { if v { yes += 1 } }
+    for p in 1..n.votes.len() { if n.votes[p] && counts(n, p) { yes += 1 } }
     yes >= majority(n)
 }
 
 fn ask_first(mut n: Node) {
     wait_again(mut n)
-    if is_damaged(n) { return }
+    if is_damaged(n) || !is_member(n) || !counts(n, n.me) { return }
     n.role = .Asking
     n.leader = 0
     no_votes(mut n)
     let at = last(n)
-    for p in 1..n.count + 1 { if p != n.me { post(mut n, p, n.term + 1, .AskFirst { last: at }) } }
+    for p in 1..n.count + 1 { if p != n.me { post(mut n, p, 0, n.term + 1, .AskFirst { last: at }) } }
     if has_majority(n) { ask_vote(mut n) }
 }
 
@@ -345,7 +396,7 @@ fn ask_vote(mut n: Node) {
     no_votes(mut n)
     wait_again(mut n)
     let at = last(n)
-    for p in 1..n.count + 1 { if p != n.me { post(mut n, p, n.term, .AskVote { last: at }) } }
+    for p in 1..n.count + 1 { if p != n.me { post(mut n, p, 0, n.term, .AskVote { last: at }) } }
     if has_majority(n) { lead(mut n) }
 }
 
@@ -361,14 +412,59 @@ fn lead(mut n: Node) {
         n.next[p] = end(n) + 1
         n.heard_from[p] = n.now
     }
-    // Entries from earlier terms only count as committed once one from this term is.
-    add(mut n, 0, 0, 0)
+    // Entries from earlier terms only count as committed once one from this term is. It's also for those
+    // who have dropped the one that said who is in the cluster.
+    let seats = n.seats.clone()
+    seat(mut n, seats)
 }
 
-fn add(mut n: Node, data: u64, size: u64, drops: u64) {
-    n.log.push(Entry { term: n.term, data, size, drops })
+fn add(mut n: Node, e: Entry) {
+    n.log.push(e.clone())
     put(mut n, end(n))
     beat(mut n)
+}
+
+fn seat(mut n: Node, seats: Vec<Seat>) {
+    for p in 1..n.count + 1 {
+        if is_seated(n, p, seats[p - 1].who) { continue }
+        n.next[p] = end(n) + 2
+        n.matched[p] = 0
+        n.round_of[p] = 0
+        n.heard_from[p] = n.now
+    }
+    n.seats = seats.clone()
+    n.seats_at = end(n) + 1
+    add(mut n, Entry { term: n.term, data: 0, seats: seats.clone() })
+}
+
+/// Until the last change is certain, there can't be another one. And a new leader may have one that was never
+/// committed, which it only finds out by committing something itself.
+fn can_change(n: Node) -> bool { is_in_charge(n) && n.seats_at <= n.commit }
+
+/// Gives seat `p` to machine `who`. It counts as soon as it has caught up. `false` if that's not possible now.
+///
+/// Only do this if the one that has the seat is gone: from here on, it's out.
+pub fn replace(mut n: Node, p: u64, who: u64) -> bool {
+    if !can_change(n) || p == n.me || p == 0 || p > n.count || who == 0 || is_seated(n, p, who) { return false }
+    let seats = n.seats.clone()
+    seats[p - 1] = Seat { who, votes: false }
+    let left = 0u64
+    for s in seats { if s.votes { left += 1 } }
+    if left < majority(n) { return false }
+    seat(mut n, seats)
+    true
+}
+
+/// How close to the end a new machine has to be. It isn't about safety: if it had to wait for more, so would everyone.
+const NEARLY: u64 = 64
+
+fn admit(mut n: Node) {
+    for p in 1..n.count + 1 {
+        if counts(n, p) || !can_change(n) || n.matched[p] < n.seats_at || n.matched[p] + NEARLY < n.commit { continue }
+        let seats = n.seats.clone()
+        seats[p - 1] = Seat { who: seats[p - 1].who, votes: true }
+        seat(mut n, seats)
+    }
 }
 
 fn beat(mut n: Node) {
@@ -383,7 +479,7 @@ fn append_to(mut n: Node, p: u64) {
     let entries: Vec<Entry> = Vec.new()
     let bytes = 0u64
     for i in from..std.num.min(end(n), from + MOST_ENTRIES - 1) + 1 {
-        bytes += entry(n, i).size
+        bytes += n.log[i - n.base.index - 1].size
         if bytes > MOST_BYTES && i > from { break }
         entries.push(entry(n, i))
     }
@@ -392,14 +488,16 @@ fn append_to(mut n: Node, p: u64) {
     let body = Body.Append { prev: Spot { term: term_at(n, from - 1), index: from - 1 }, entries, commit: n.commit, round: n.round, first: from == n.base.index + 1 && n.base.index > 0 }
     // Not held back: the others can flush it at the same time. This node's own copy only counts
     // once it's flushed here.
-    n.send.push(Message { from: n.me, to: p, term: n.term, body })
+    n.send.push(Message { from: n.me, to: p, term: n.term, body, who: n.who })
 }
 
 /// Adds to the log. Gives its position, or `.None` if this node isn't the leader. It's only sure
 /// once `commit` has reached it and the entry there is still from this term. See `Entry` for `drops`.
 pub fn propose(mut n: Node, data: u64, size: u64, drops: u64) -> Option<u64> {
     if n.role != .Leader { return .None }
-    add(mut n, data, size, drops)
+    // Something after that has to say who is in the cluster.
+    if drops > 0 && n.seats_at <= drops { let seats = n.seats.clone(); seat(mut n, seats) }
+    add(mut n, Entry { term: n.term, data, size, drops })
     .Some(end(n))
 }
 
@@ -418,7 +516,7 @@ fn confirm_reads(mut n: Node) {
     let waiting: Vec<Read> = Vec.new()
     for r in n.reads {
         let near = 1u64
-        for p in 1..n.count + 1 { if p != n.me && n.round_of[p] >= r.round { near += 1 } }
+        for p in 1..n.count + 1 { if p != n.me && counts(n, p) && n.round_of[p] >= r.round { near += 1 } }
         if near >= majority(n) { n.answered.push(r) } else { waiting.push(r) }
     }
     n.reads = waiting
@@ -426,7 +524,7 @@ fn confirm_reads(mut n: Node) {
 
 /// Everything up to `to` is committed.
 fn commit_to(mut n: Node, to: u64) {
-    for i in n.commit..to { n.unneeded = std.num.max(n.unneeded, entry(n, i + 1).drops) }
+    for i in n.commit..to { n.unneeded = std.num.max(n.unneeded, n.log[i - n.base.index].drops) }
     n.commit = to
     drop_unneeded(mut n)
 }
@@ -448,18 +546,21 @@ fn count_up(mut n: Node) {
         let to = n.matched[p]
         if to <= most || term_at(n, to) != n.term { continue }
         let have = 0u64
-        for q in 1..n.count + 1 { if n.matched[q] >= to { have += 1 } }
+        for q in 1..n.count + 1 { if counts(n, q) && n.matched[q] >= to { have += 1 } }
         if have >= majority(n) { most = to }
     }
     if most > n.commit { commit_to(mut n, most) }
 }
 
 pub fn receive(mut n: Node, m: Message) {
+    // What anyone asks is looked at: this node may not have heard yet that they're in the cluster. But an answer only
+    // counts if it's from the machine that was meant.
+    if !(m.body is .AskFirst { .. } || m.body is .AskVote { .. } || m.body is .Append { .. }) && !(is_seated(n, m.from, m.who) && m.meant == n.who) { return }
     match m.body {
         .AskFirst { last: at } => {
             let free = n.role != .Leader && (n.leader == 0 || n.now - n.heard >= PATIENCE)
             let yes = m.term > n.term && free && !before(at, vouched(n))
-            post(mut n, m.from, if yes { m.term } else { n.term }, .WouldVote { yes })
+            post(mut n, m.from, m.who, if yes { m.term } else { n.term }, .WouldVote { yes })
             return
         }
         .WouldVote { yes } if yes => {
@@ -481,7 +582,7 @@ pub fn receive(mut n: Node, m: Message) {
                 write(mut n, .Vote { term: n.term, vote: n.vote })
                 wait_again(mut n)
             }
-            post(mut n, m.from, n.term, .GiveVote { yes })
+            post(mut n, m.from, m.who, n.term, .GiveVote { yes })
         }
         .GiveVote { yes } => if yes && !old && n.role == .Candidate {
             n.votes[m.from] = true
@@ -489,10 +590,10 @@ pub fn receive(mut n: Node, m: Message) {
         }
         .Append { prev, entries, commit, round, first } => {
             // The newer term in the answer tells an old leader that it has been replaced.
-            if old { post(mut n, m.from, n.term, .Answer { ok: false, upto: 0, round }); return }
+            if old { post(mut n, m.from, m.who, n.term, .Answer { ok: false, upto: 0, round }); return }
             n.heard = n.now
             follow(mut n, m.from)
-            take(mut n, m.from, prev, entries, commit, round, first)
+            take(mut n, m.from, m.who, prev, entries, commit, round, first)
         }
         .Answer { ok, upto, round } => if !old && n.role == .Leader {
             n.heard_from[m.from] = n.now
@@ -513,12 +614,12 @@ pub fn receive(mut n: Node, m: Message) {
 }
 
 /// A follower's side of `Append`.
-fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, round: u64, first: bool) {
+fn take(mut n: Node, leader: u64, who: u64, prev: Spot, entries: Vec<Entry>, commit: u64, round: u64, first: bool) {
     if n.safe < n.repair_after { return }
     if prev.index >= n.base.index && (prev.index > end(n) || term_at(n, prev.index) != prev.term) {
         if prev.index <= n.commit { n.broken = .Some("told that ${prev.index} is something else, but it's committed"); return }
         if first { start_over(mut n, prev); return }
-        post(mut n, leader, n.term, .Answer { ok: false, upto: agrees_to(n, prev), round })
+        post(mut n, leader, who, n.term, .Answer { ok: false, upto: agrees_to(n, prev), round })
         return
     }
     let at = prev.index
@@ -538,13 +639,14 @@ fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, 
             cut(mut n, at - 1)
             if was_safe && !is_damaged(n) { n.repair_after = n.written; return }
         }
-        n.log.push(e)
+        n.log.push(e.clone())
+        if e.seats.len() > 0 { n.seats = e.seats.clone(); n.seats_at = at }
         put(mut n, at)
     }
     at = std.num.max(at, n.base.index)
     let sure = std.num.min(commit, at)
     if sure > n.commit { commit_to(mut n, sure) }
-    post(mut n, leader, n.term, .Answer { ok: true, upto: at, round })
+    post(mut n, leader, who, n.term, .Answer { ok: true, upto: at, round })
 }
 
 /// Where the leader should go on from. If the entry there is from another term, so may be all others from that
@@ -567,6 +669,10 @@ fn start_over(mut n: Node, base: Spot) {
     n.log.clear()
     n.replacing = false
     n.base = base
+    // What it drops may be older than the last change, and whoever was in the cluster then may not be now.
+    n.first_seats = Vec.new()
+    n.seats = Vec.new()
+    n.seats_at = 0
     n.commit = base.index
     n.unneeded = 0
     n.durable = base.index
@@ -592,5 +698,6 @@ fn cut(mut n: Node, len: u64) {
     while end(n) > len { let _ = try n.log.pop() }
     n.durable = std.num.min(n.durable, len)
     n.flushing_to = std.num.min(n.flushing_to, len)
+    if n.seats_at > len { look_for_seats(mut n) }
     write(mut n, .Cut { len })
 }

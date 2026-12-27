@@ -24,16 +24,19 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --members LIST       all of them, the same everywhere: PEER=URL,PEER=URL,...
                          PEER is where the others reach it, like 10.0.0.1:7979, and URL is
                          where clients and workers do, like http://10.0.0.1:7878
-    --first-time         start without a log. Only for a machine that's new to the cluster
+    --first-time         start without a log. Only for the first machines of a new cluster
+    --replace            the same, for a machine that comes for one that's gone for good, or that has
+                         lost its log. It has the same --member as that one
     --allow-http         let `fetch` use http://, which isn't secret
     --allow-private      let `fetch` reach addresses inside your network
 
 If CLOT_TOKEN is set, clients have to send it. Listening on anything but this machine needs that.
-The machines of a cluster need the same CLOT_SECRET. What they tell each other isn't encrypted."
+The machines of a cluster need the same CLOT_SECRET. What they tell each other is encrypted with it, so it
+should be random, for example from `openssl rand -hex 32`."
 
 pub struct Usage { pub why: str }
 
-struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, private: Vec<str>, command: Vec<str> }
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, replace: bool, private: Vec<str>, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? 0
@@ -42,7 +45,7 @@ fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
 }
 
 fn understand(args: Vec<str>) -> Given fails { Usage } {
-    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, private: Vec.new(), command: Vec.new() }
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, replace: false, private: Vec.new(), command: Vec.new() }
     let i = 0u64
     while i < args.len() {
         let name = args[i].clone()
@@ -51,6 +54,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--allow-http" => { g.allow_http = true; continue }
             "--allow-private" => { g.allow_private = true; continue }
             "--first-time" => { g.first_time = true; continue }
+            "--replace" => { g.replace = true; continue }
             "--" => {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
@@ -76,7 +80,8 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
         }
     }
     if g.members.len() > 0 && (g.member == 0 || g.member > g.members.len()) { fail Usage { why: "--member has to say which of the ${g.members.len()} members this is" } }
-    if g.members.len() == 0 && (g.member != 0 || g.first_time) { fail Usage { why: "a cluster needs --members" } }
+    if g.members.len() == 0 && (g.member != 0 || g.first_time || g.replace) { fail Usage { why: "a cluster needs --members" } }
+    if g.first_time && g.replace { fail Usage { why: "a machine is either one of the first or replaces one, not both" } }
     if g.command.len() == 0 { g.workers = 0 }
     g
 }
@@ -139,7 +144,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     if g.members.len() > 0 {
         let secret = std.sys.Env.var("CLOT_SECRET") ?? ""
         if secret.len() < 16 { fail Usage { why: "a cluster needs a CLOT_SECRET of at least 16 characters, the same on every machine" } }
-        let member = replica.KeeperOptions { file: g.log.clone(), me: g.member, members: g.members.clone(), secret, first_time: g.first_time }
+        let member = replica.KeeperOptions { file: g.log.clone(), me: g.member, members: g.members.clone(), secret, first_time: g.first_time, replace: g.replace }
         join_cluster(member, options, g.keep)?
         return
     }
@@ -169,6 +174,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         replica.KeeperError.Io { error } => why_keeper(.Io { error: error.clone() })
         replica.KeeperError.NoFile => why_keeper(.NoFile)
         replica.KeeperError.InUse => why_keeper(.InUse)
+        replica.KeeperError.Replaced => why_keeper(.Replaced)
         replica.KeeperError.DiskFailed { error } => why_keeper(.DiskFailed { error: error.clone() })
         replica.KeeperError.Broken { why: what } => why_keeper(.Broken { why: what.clone() })
         clot.WorkersWontStart {} => NO_WORKERS

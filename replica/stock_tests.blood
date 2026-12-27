@@ -61,7 +61,7 @@ fn boot(mut w: Site, i: u64) needs { Rack, Office, std.sys.Fs } fails { KeeperEr
     Rack.restart(raw)
     let k = wake_up(options_of(i), raw, w.now, w.g.below(1 << 60))?
     // Something may be on its way to it, but it talks to no one yet.
-    for p in 0..4u64 { k.lines[p].fd = .Some(1); w.wires[i * 4 + p].clear() }
+    for p in 0..4u64 { k.lines[p].fd = .Some(1); k.lines[p].key = .Some(Key { k: [0u8; 32] }); w.wires[i * 4 + p].clear() }
     k.shelf.piece = 100 + w.g.below(3000)
     w.k[i] = move k
     w.up[i] = true
@@ -146,7 +146,7 @@ fn deliver(mut w: Site, from: u64, to: u64) needs { Rack, Office, std.sys.Fs } {
         let first = w.k[to].next_key
         let got = try take_message(mut w.wires[from * 4 + to]) { b => { kept.push(b.clone()); first + kept.len() - 1 } }
         match got {
-            .Ok(.Some(.Parcel { from: who, p, .. })) => hear_parcel(mut w.k[to], who, p)
+            .Ok(.Some(.Parcel { from: who, p, .. })) => hear_parcel(mut w.k[to], who, 0, p)
             .Ok(.Some(.Message { m })) => hear_message(mut w.k[to], m, move kept)
             .Ok(.None) => return
             .Err(_) => { assert false; return }
@@ -168,8 +168,8 @@ fn turn_of(mut w: Site, i: u64) needs { Rack, Office, std.sys.Fs } fails { Keepe
     stamp(mut w.k[i])?
     for p in 1..4u64 {
         if p == i { continue }
-        let out = w.k[i].lines[p].tx.view_of().to_vec()
-        w.k[i].lines[p].tx.clear()
+        let out = w.k[i].lines[p].out.view_of().to_vec()
+        w.k[i].lines[p].out.clear()
         w.wires[i * 4 + p].push_bytes(out.view_of())
     }
     assert w.k[i].node.broken is .None
@@ -195,7 +195,7 @@ fn begin(seed: u64) -> Site needs { Rack, Office, std.sys.Fs } fails { KeeperErr
         w.k.push(new_keeper())
         if i == 0 { continue }
         std.sys.Fs.make_dir_all("/m$i")?
-        std.sys.Fs.close(open_shelf(options_of(i))?)?
+        std.sys.Fs.close(open_shelf(options_of(i), 0)?)?
         boot(mut w, i)?
     }
     move w
@@ -339,11 +339,11 @@ test "whoever doesn't have a file isn't asked twice in a row, and what's left of
         k.stock.wanted.push(f)
         mind_files(mut k)?
         assert k.stock.fetching.clone() is .Some(a) && a.from == 2
-        hear_parcel(mut k, 2, .Gone { id: 77 })
+        hear_parcel(mut k, 2, 0, .Gone { id: 77 })
         assert k.stock.fetching.clone() is .Some(b) && b.from == 3
         // The writer is slow. By the time that it's done, this has been given up and started again.
-        hear_parcel(mut k, 3, .Piece { id: 77, at: 0, bytes: std.bytes.Bytes.from_vec(Vec.filled<u8>(CHUNK, 1)) })
-        for _ in 0..10u64 { if k.stock.fetching.clone() is .Some(g) { hear_parcel(mut k, g.from, .Gone { id: 77 }) } }
+        hear_parcel(mut k, 3, 0, .Piece { id: 77, at: 0, bytes: std.bytes.Bytes.from_vec(Vec.filled<u8>(CHUNK, 1)) })
+        for _ in 0..10u64 { if k.stock.fetching.clone() is .Some(g) { hear_parcel(mut k, g.from, 0, .Gone { id: 77 }) } }
         assert k.stock.fetching is .None
         k.now += 100
         k.stock.wanted.push(f)
@@ -392,11 +392,11 @@ test "a machine that hears that its file is damaged looks, and only then gets an
             let _ = k.stock.have.insert(f.id, 0)
             if leads { k.node.role = .Leader }
             // It's fine, whatever the other one says.
-            hear_parcel(mut k, 2, .Bad { id: f.id })
+            hear_parcel(mut k, 2, 0, .Bad { id: f.id })
             check_own(mut k)?
             assert k.stock.have.contains(f.id) && !k.stock.lacking && k.stock.checking is .None
             std.sys.Fs.write(path, std.bytes.of_str("what's in id"))?
-            hear_parcel(mut k, 2, .Bad { id: f.id })
+            hear_parcel(mut k, 2, 0, .Bad { id: f.id })
             assert (try check_own(mut k)) is .Err(_) == leads
             assert !k.stock.have.contains(f.id) && !std.sys.Fs.exists(path)?
             assert leads || k.stock.lacking && k.stock.wanted.contains(f)

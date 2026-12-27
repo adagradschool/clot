@@ -102,7 +102,7 @@ fn put_all(mut file: std.bytes.Bytes, mut shelf: Shelf, from: u64, term: u64, si
     let ops: Vec<Op> = Vec.new()
     for index in from..6u64 {
         let slot = Slot { term, prev_term: term, flushed: 0, data: index * 10 + term, size }
-        let _ = arrange(mut shelf, .Put { index, slot }, mut ops, { _ => text_of(slot) })
+        let _ = arrange(mut shelf, .Put { index, slot: slot.clone() }, mut ops, { _ => text_of(slot) })
     }
     for o in ops { do_op(mut file, o, 0, std.u64.MAX) }
 }
@@ -231,7 +231,7 @@ test "the start of one entry in front of the rest of another makes neither" {
             for drops in [old, 9 - old] {
                 let slot = Slot { term: 1, prev_term: 0, flushed: 0, data: 7, size: 40, drops }
                 let ops: Vec<Op> = Vec.new()
-                let _ = arrange(mut shelf, .Put { index: 1, slot }, mut ops, { _ => text_of(slot) })
+                let _ = arrange(mut shelf, .Put { index: 1, slot: slot.clone() }, mut ops, { _ => text_of(slot) })
                 for o in ops { do_op(mut file, o, if drops == old { 0 } else { from }, std.u64.MAX) }
             }
             let (disk, _) = read_file(file)

@@ -10,13 +10,13 @@ With 3 machines in 3 zones:
 
 | | Promise | Checked by |
 |---|---|---|
-| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation. Real processes are killed, but keep their disk |
+| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation, and real processes that lose their disk and are replaced |
 | 2 | Anything acknowledged survives all machines losing power at once | simulation |
 | 3 | A recorded step never runs again, and its answer never changes | real processes |
 | 4 | Two machines never both get to decide what happened | simulation, and a model of the protocol |
 | 5 | An answer to "how is my workflow doing?" is never older than one already given | simulation |
 | 6 | One damaged disk loses nothing and is repaired from the others. Damage that can't be repaired stops the machine and says so | simulation |
-| 7 | With any two machines able to talk, work goes on, whatever the third can or can't reach | simulation |
+| 7 | With any two machines able to talk, work goes on, whatever the third can or can't reach | simulation, and real network stacks |
 | 8 | After losing a zone at half load: no failed requests, and new work accepted within 15 s | Restate's F2 test, not run yet |
 | 9 | Overload ends when the load does | Restate's S3 test, not run yet |
 
@@ -116,12 +116,12 @@ saved something, that already proves it.
 2. ~~The protocol, in that simulation, with planted bugs to test the tests~~ Done
 3. ~~A TLA+ model~~ Done. Checking the real code's traces against it isn't.
 4. ~~Damaged disks, slow disks and partly broken networks~~ Done, but a slow leader doesn't hand over yet
-5. ~~A real network, then real `kill -9` and cut links on 3 processes~~ Done, on one computer. The engine on top of the
+5. ~~A real network, then real `kill -9` and cut links on 3 processes~~ Done, on one computer, with a network stack for each. The engine on top of the
    simulated cluster isn't
 6. Fencing numbers for effects
 7. ~~Shrinking the log, and helping a machine that was away for longer than it goes back~~ Done, see [below](#dropping-the-start-of-the-log)
 8. Partitions and messages between them
-9. Adding and replacing machines
+9. ~~Replacing machines~~ Done, see [below](#replacing-a-machine). Adding them isn't
 10. Restate's F2 and S3 tests
 
 ## Dropping the start of the log
@@ -145,6 +145,47 @@ place of the old one in one step. If there's no room for it, the old one stays, 
 
 **A copy that was never finished means nothing.** The next leader ignores the pieces, and makes its own when the log
 has grown enough. It never makes one before it starts to work, so that taking over stays quick.
+
+## Replacing a machine
+
+The number of places is fixed. Each has a machine in it: one of the first, or one with a random number that it made up
+when it was new. A machine with an empty disk is always someone else, because the one before it may have promised
+something that only that disk knew.
+
+Who's in which place is in the log, as an entry like any other, and counts from the moment a machine has it, committed or
+not. One place changes at a time, in two steps:
+
+1. The new machine gets the place, but doesn't count yet. The old one is out. A majority is still two of three, so now the other two have to agree on everything.
+2. Once the new one has the log, it counts.
+
+**Why that's safe.** Any majority before a step and any after it have a machine in common, so two leaders can't both
+have one. That's only true for a single step, so the next one waits until the last is committed. A leader also
+has to commit something of its own first. Raft's first version of this forgot that, and [was wrong](https://groups.google.com/g/raft-dev/c/t4xj6dJTP6E).
+Here it comes for free: every leader starts its term with an entry that says again who's in.
+
+What isn't in the Raft paper:
+
+- **An answer names the machine that it's meant for.** The old machine and the new one share a place, and messages can reach both. The
+  simulator found a replaced machine that took a vote for the new one as its own.
+- **Whoever starts over from a copy doesn't know who's in**, until the first entry after it says so. Until then it can't stand for election,
+  also after a restart. Before each copy is an entry with that.
+- **Only silence makes room.** The leader gives the place away once it hasn't heard from the old one for 10 seconds. So a new machine that's
+  started by mistake waits, and changes nothing.
+
+An old machine that comes back asks around, and hears that it's out from any machine where that's committed. That one
+might know less than the one that asks. So it says how far it knows, and is only told if the change is newer than that.
+
+## Between the machines
+
+Each machine calls each other one, and only talks on its own calls. A call starts with `Noise_NNpsk0_25519_ChaChaPoly_SHA256`: both
+show that they have the secret and make a key for this connection only. Everything after that is in encrypted records, numbered, so nothing can be
+changed, repeated or left out. The first message of a call can be recorded and played back, so it means nothing until the first record comes.
+
+There's no certificate for each machine. Whoever has the secret can be any of them.
+
+**A connection that nobody hears is given up after a second.** Whoever listens sends a byte back now and then. Without that, TCP tries again ever more seldom
+while a link is down. After it had been down for 4 seconds, it took up to 3.5 more to come back, and after a minute it could have been another one. Now it's about one
+second, however long it was down.
 
 ## Files next to the log
 

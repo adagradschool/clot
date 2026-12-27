@@ -1,12 +1,13 @@
 /// The log and the notes on disk, in one file, so that one flush covers both.
 ///
-///     vote A | vote B | mark A | mark B | base | base        512 bytes each
+///     vote A | vote B | mark A | mark B | base | base | who | who        512 bytes each
 ///     slot | slot | ...                                      from byte 4096
 ///
 ///     a note:   magic u32 | crc32c u32 | number u64 | two u64s
 ///     a slot:   magic u32 | length u32 | crc32c u32 | index u64 | term u64 | prev_term u64 | flushed u64 | contents
 ///
-/// A slot that says what can be dropped has another magic, and the contents start with that. Its checksum is
+/// A slot that says what can be dropped has another magic, and the contents start with that. So has one that says
+/// who is in the cluster: who u64 | votes u8, for each seat. Their checksums are
 /// turned around, because a write that was cut off can leave the magic of one slot in front of another.
 ///
 /// Votes and marks are written in two places in turn, so that a power cut in the middle leaves the last one.
@@ -26,6 +27,10 @@ const NOTE: u64 = 512
 const SLOTS: u64 = 4096
 const SLOT_HEAD: u64 = 44
 const DROP_MAGIC: u32 = 0x444C4F43
+const SEAT_MAGIC: u32 = 0x454C4F43
+const SEAT_SIZE: u64 = 9
+/// In a base: what was dropped may have said who is in the cluster.
+const ASTRAY: u64 = 1 << 63
 /// How much is carried over at a time, or twice what the log just grew by if that's more. The next flush waits
 /// for it.
 const PIECE: u64 = 262144
@@ -44,6 +49,8 @@ pub enum Op {
 
 pub struct Shelf {
     base: Spot = Spot {}
+    astray: bool = false
+    who: u64 = 0
     /// Where each slot ends.
     ends: Vec<u64> = Vec.new()
     /// How long the file is, as far as we've asked for.
@@ -126,10 +133,15 @@ fn put_head(s: Shelf) -> std.bytes.Bytes {
     b.resize(SLOTS, 0)
     if s.votes > 0 { lay(mut b, (s.votes % 2) * NOTE, put_note(s.votes, s.vote.term, s.vote.index)) }
     if s.marks > 0 { lay(mut b, (2 + s.marks % 2) * NOTE, put_note(s.marks, s.mark.term, s.mark.index)) }
-    lay(mut b, 4 * NOTE, put_note(1, s.base.term, s.base.index))
-    lay(mut b, 5 * NOTE, put_note(1, s.base.term, s.base.index))
+    let base = put_note(1, s.base.term | if s.astray { ASTRAY } else { 0 }, s.base.index)
+    lay(mut b, 4 * NOTE, base)
+    lay(mut b, 5 * NOTE, base)
+    if s.who != 0 { for i in 6..8u64 { lay(mut b, i * NOTE, put_note(1, s.who, 0)) } }
     move b
 }
+
+/// The whole file of a machine that has never been in a cluster, and takes the place of one that was.
+pub fn new_shelf(who: u64) -> std.bytes.Bytes { put_head(Shelf { who }) }
 
 /// Call this between the last write that a flush covers and the first that it doesn't. Those have to stay off
 /// the disk until it's done.
@@ -174,15 +186,23 @@ fn newest(bytes: [u8], first: u64) -> (u64, u64, u64) {
     if x > y { a } else { b }
 }
 
-@derive(Copy) struct SlotAt { index: u64, term: u64, prev_term: u64, flushed: u64, size: u64, drops: u64, head: u64 }
+@derive(Copy) struct SlotAt { index: u64, term: u64, prev_term: u64, flushed: u64, size: u64, drops: u64, head: u64, seats: u64 = 0 }
 
-fn slot_sum(magic: u32, body: [u8]) -> u32 { std.hash.crc32c(body) ^ if magic == DROP_MAGIC { std.u32.MAX } else { 0 } }
+fn slot_sum(magic: u32, body: [u8]) -> u32 { std.hash.crc32c(body) ^ if magic == DROP_MAGIC { std.u32.MAX } else if magic == SEAT_MAGIC { 0x55555555 } else { 0 } }
+
+fn put_seats(mut b: std.bytes.Bytes, seats: Vec<Seat>) { for s in seats { b.push_u64_le(s.who); b.push_byte(if s.votes { 1 } else { 0 }) } }
+fn seats_in(bytes: [u8]) -> Vec<Seat> {
+    let r = std.bytes.Reader.new(bytes)
+    let seats: Vec<Seat> = Vec.new()
+    while r.u64_le() is .Some(who) { seats.push(Seat { who, votes: r.u8() == .Some(1u8) }) }
+    seats
+}
 
 fn slot_at(bytes: [u8], at: u64) -> Option<SlotAt> {
     if at + SLOT_HEAD > bytes.len { return .None }
     let r = std.bytes.Reader.new(bytes[at..at + SLOT_HEAD])
     let magic = r.u32_le() ?? 0
-    if magic != SLOT_MAGIC && magic != DROP_MAGIC { return .None }
+    if magic != SLOT_MAGIC && magic != DROP_MAGIC && magic != SEAT_MAGIC { return .None }
     let size = (r.u32_le() ?? 0).to_u64()
     let sum = r.u32_le() ?? 0
     if at + SLOT_HEAD + size > bytes.len { return .None }
@@ -195,6 +215,11 @@ fn slot_at(bytes: [u8], at: u64) -> Option<SlotAt> {
         s.head += 8
         s.size -= 8
     }
+    if magic == SEAT_MAGIC {
+        s.seats = size
+        s.head += size
+        s.size = 0
+    }
     .Some(s)
 }
 
@@ -205,9 +230,12 @@ pub fn read_shelf(bytes: [u8]) -> Found {
     let (marks, mark_term, mark_index) = newest(bytes, 2)
     let mark = Spot { term: mark_term, index: mark_index }
     let (bases, base_term, base_index) = newest(bytes, 4)
-    let base = Spot { term: base_term, index: base_index }
-    let f = Found { disk: Disk { base, term, vote, mark }, shelf: Shelf { base, length: bytes.len, votes, marks, vote: Spot { term, index: vote }, mark }, places: std.Map.new(), next: 1, again: Vec.new() }
+    let astray = base_term & ASTRAY != 0
+    let base = Spot { term: base_term & (ASTRAY - 1), index: base_index }
+    let (named, who, _) = newest(bytes, 6)
+    let f = Found { disk: Disk { base, term, vote, mark, who, astray }, shelf: Shelf { base, astray, who, length: bytes.len, votes, marks, vote: Spot { term, index: vote }, mark }, places: std.Map.new(), next: 1, again: Vec.new() }
     if bases == 0 { for i in 4 * NOTE..std.num.min(6 * NOTE, bytes.len) { if bytes[i] != 0 { f.lost = true } } }
+    if named == 0 { for i in 6 * NOTE..std.num.min(8 * NOTE, bytes.len) { if bytes[i] != 0 { f.lost = true } } }
     if votes > 0 { f.again.push(.Write { at: (votes % 2) * NOTE, bytes: put_note(votes, term, vote) }) }
     if marks > 0 { f.again.push(.Write { at: (2 + marks % 2) * NOTE, bytes: put_note(marks, mark_term, mark_index) }) }
     let at = SLOTS
@@ -227,7 +255,7 @@ pub fn read_shelf(bytes: [u8]) -> Found {
         if s.size > 0 { let _ = f.places.insert(data, Place { at: at + s.head, size: s.size, sum: std.hash.crc32c(bytes[at + s.head..at + s.head + s.size]) }); f.next += 1 }
         let files = files_in(bytes[at + s.head..at + s.head + s.size]).0
         if files.len() > 0 { let _ = f.mentions.insert(data, files) }
-        f.disk.slots.push(.Some(Slot { term: s.term, prev_term: s.prev_term, flushed: s.flushed, data, size: s.size, drops: s.drops }))
+        f.disk.slots.push(.Some(Slot { term: s.term, prev_term: s.prev_term, flushed: s.flushed, data, size: s.size, drops: s.drops, seats: seats_in(bytes[at + SLOT_HEAD..at + SLOT_HEAD + s.seats]) }))
         at += s.head + s.size
         end = at
         // Only these are where they'd be written again.
@@ -266,10 +294,12 @@ pub fn arrange(mut s: Shelf, w: Write, mut ops: Vec<Op>, look: |u64| -> std.byte
             body.push_u64_le(slot.prev_term)
             body.push_u64_le(slot.flushed)
             if slot.drops != 0 { body.push_u64_le(slot.drops) }
+            put_seats(mut body, slot.seats)
             body.push_bytes(what.view_of())
             let out = std.bytes.Bytes.new()
-            let more = if slot.drops != 0 { 8u64 } else { 0 }
-            let magic = if slot.drops != 0 { DROP_MAGIC } else { SLOT_MAGIC }
+            // It never says both, and one that says who is in the cluster has no other contents.
+            let more = if slot.drops != 0 { 8u64 } else { slot.seats.len() * SEAT_SIZE }
+            let magic = if slot.drops != 0 { DROP_MAGIC } else if slot.seats.len() > 0 { SEAT_MAGIC } else { SLOT_MAGIC }
             out.push_u32_le(magic)
             out.push_u32_le((what.len() + more).to_u32())
             out.push_u32_le(slot_sum(magic, body.view_of()))
@@ -280,7 +310,7 @@ pub fn arrange(mut s: Shelf, w: Write, mut ops: Vec<Op>, look: |u64| -> std.byte
             ops.push(.Write { at, bytes: move out })
             .Some((slot.data, Place { at: at + SLOT_HEAD + more, size: what.len(), sum: std.hash.crc32c(what.view_of()) }))
         }
-        .Reset { base } => { s.base = base; s.ends.clear(); s.length = SLOTS; s.fresh = true; .None }
+        .Reset { base } => { s.base = base; s.astray = true; s.ends.clear(); s.length = SLOTS; s.fresh = true; .None }
     }
 }
 

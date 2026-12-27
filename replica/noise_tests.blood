@@ -1,0 +1,81 @@
+/// The handshake against another implementation, and against people who don't have the secret.
+namespace replica
+
+fn hex(b: std.bytes.Bytes) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let v = b.view_of()
+    for i in 0..v.len { let a = (v[i] >> 4).to_u64(); let c = (v[i] & 15).to_u64(); out = "$out${digits[a..a + 1]}${digits[c..c + 1]}" }
+    out
+}
+fn count_from(n: u8) -> [u8; 32] { let k: [u8; 32] = [0u8; 32]; for i in 0..32u64 { k[i] = n + i.to_u8() }; k }
+fn text(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(s); move b }
+
+/// What the Python package `noiseprotocol` 0.3.1 says with the same keys.
+test "it's really Noise" {
+    let a = new_shake(count_from(0), text("CLOTPEER3").view_of(), count_from(100))
+    let b = new_shake(count_from(0), text("CLOTPEER3").view_of(), count_from(200))
+    let first = call(mut a, text("who is there").view_of())
+    assert hex(first) == "7d9c24316539825c1896e57f28197746793ce60cbee3ad47da9d07b85fa55e2a6519f77c175530207b56e8c478e5dfa3fbecff31f7915308e0969a05"
+    let (said, theirs) = hear_call(mut b, first.view_of())?
+    let second = answer_call(mut b, theirs, text("only me").view_of())?
+    assert hex(second) == "4d5bab89b0733d9d8dcecf04f321c90b761b7765a6bdb2bddbfad3e7abdf1f66b86deccdd51e7efbca88e2bd9729d586ca9a36add62647"
+    assert said.view_of() == std.bytes.of_str("who is there") && hear_answer(mut a, second.view_of())?.view_of() == std.bytes.of_str("only me")
+    let (to, from) = keys_of(a)
+    let (same, back) = keys_of(b)
+    assert to.k == same.k && from.k == back.k
+    for (what, want) in [("one", "ca156ab15de5995cea7a418151582c82fe88e3"), ("two", "359de803452e85903ba983967092ed0faa753f")] {
+        let out = std.bytes.Bytes.new()
+        close(mut to, [], text(what).view_of(), mut out)
+        assert hex(out) == want
+    }
+    let out = std.bytes.Bytes.new()
+    close(mut back, [], text("back").view_of(), mut out)
+    assert hex(out) == "737026597daf9da6cbd92688bc2b10371fb5af11"
+}
+
+test "nothing works without the secret, or for another version" {
+    for (secret, about) in [(count_from(1), "CLOTPEER3"), (count_from(0), "CLOTPEER4")] {
+        let a = new_shake(count_from(0), text("CLOTPEER3").view_of(), count_from(100))
+        let b = new_shake(secret, text(about).view_of(), count_from(200))
+        assert (try hear_call(mut b, call(mut a, text("hello").view_of()).view_of())) is .Err(_)
+    }
+}
+
+test "one changed bit anywhere is noticed" {
+    let a = new_shake(count_from(0), text("x").view_of(), count_from(100))
+    let first = call(mut a, text("hello").view_of())
+    for i in 0..first.len() * 8 {
+        let bad = first.clone()
+        bad.set(i / 8, bad.view_of()[i / 8] ^ (1u8 << (i % 8).to_u8()))
+        let b = new_shake(count_from(0), text("x").view_of(), count_from(200))
+        // X25519 ignores the top bit of a key, but the hash of the conversation doesn't.
+        assert (try hear_call(mut b, bad.view_of())) is .Err(_)
+    }
+}
+
+test "records come out as they went in, once and in order" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let to = Key { k: count_from(9) }
+    let from = to
+    let sent = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..1 + rng.below(4) {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..match rng.below(4) { 0 => 0, 1 => rng.below(100), 2 => RECORD + rng.below(3) - 1, _ => rng.below(200000) } { b.push_byte(rng.below(256).to_u8()) }
+        sent.push_bytes(b.view_of())
+        put_records(mut to, b.view_of(), mut wire)
+    }
+    let old = wire.clone()
+    let have = std.bytes.Bytes.new()
+    let got = std.bytes.Bytes.new()
+    while wire.len() > 0 {
+        let n = std.num.min(wire.len(), 1 + rng.below(70000))
+        have.push_bytes(wire.view_of()[0..n])
+        wire.consume(n)
+        let _ = take_records(mut from, mut have, mut got)?
+    }
+    assert got.view_of() == sent.view_of() && have.len() == 0
+    // Someone who recorded it can't play it again.
+    assert (try take_records(mut from, mut old, mut got)) is .Err(_)
+}

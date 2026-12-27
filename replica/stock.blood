@@ -164,8 +164,8 @@ fn only_a_beat(n: Node, m: Message) -> Message {
 }
 
 fn send_parcel(mut k: Keeper, to: u64, p: Parcel) {
-    if to == 0 || to == k.options.me || k.lines[to].fd is .None || k.lines[to].tx.len() - k.lines[to].sent > BACKLOG { return }
-    seal(mut k.lines[to].tx, k.options.me, to, 0) { mut b => put_parcel(mut b, p) }
+    if to == 0 || to == k.options.me || !can_hear(k.lines[to]) { return }
+    seal(mut k.lines[to].out, k.options.me, to, k.node.who, 0, 0) { mut b => put_parcel(mut b, p) }
 }
 
 /// The engine made a file and wants to mention it. `false` if it isn't there after all.
@@ -192,13 +192,14 @@ fn is_stocked(k: Keeper, id: u64) -> bool {
     false
 }
 
-fn hear_parcel(mut k: Keeper, from: u64, p: Parcel) needs { Office, std.sys.Fs } {
+/// `who` is the machine that said it.
+fn hear_parcel(mut k: Keeper, from: u64, who: u64, p: Parcel) needs { Office, std.sys.Fs } {
     match p {
         .Offer { file } => {
             if k.stock.have.contains(file.id) { let _ = k.stock.have.insert(file.id, k.now); send_parcel(mut k, from, .Have { id: file.id }) }
             else if !k.stock.wanted.contains(file) { k.stock.wanted.push(file) }
         }
-        .Have { id } => for i in 0..k.stock.offers.len() { if k.stock.offers[i].file.id == id { k.stock.offers[i].has[from] = true } }
+        .Have { id } => if is_seated(k.node, from, who) { for i in 0..k.stock.offers.len() { if k.stock.offers[i].file.id == id { k.stock.offers[i].has[from] = true } } }
         .Want { id, at } => {
             let path = "${k.stock.folder}/$id"
             let bytes = if k.stock.have.contains(id) { let _ = k.stock.have.insert(id, k.now); read_chunk(path, at) } else { Option<std.bytes.Bytes>.None }

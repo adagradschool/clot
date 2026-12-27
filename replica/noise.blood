@@ -1,0 +1,182 @@
+/// What two machines do before they talk, so that nobody else can listen, change anything or pretend to be one of
+/// them. This is `Noise_NNpsk0_25519_ChaChaPoly_SHA256` from noiseprotocol.org, nothing of our own:
+///
+///     -> psk, e          whoever calls has the secret, and makes a key only for this connection
+///     <- e, ee           so does the other
+///
+/// The key of a connection can't be worked out from the secret later. The first message can be recorded and sent
+/// again, though. So whoever answers a call mustn't act on what's in it before the first record has come.
+///
+/// The cryptography itself is Blood's standard library, which nobody has audited yet.
+namespace replica
+
+const NAME: str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256"
+const TAG: u64 = 16
+/// The most that fits in one record.
+const RECORD: u64 = 65519
+
+/// Whatever it was, it's not from anyone who has the secret, or it was changed on the way.
+pub struct Forged {}
+
+/// One direction of a connection.
+@derive(Copy) pub struct Key { k: [u8; 32], n: u64 = 0 }
+
+@derive(Copy) struct Shake { ck: [u8; 32], h: [u8; 32], key: Key, mine: [u8; 32] }
+
+fn as_key(v: [u8]) -> [u8; 32] requires v.len >= 32 { let k: [u8; 32] = [0u8; 32]; for i in 0..32u64 { k[i] = v[i] }; k }
+
+fn nonce_of(n: u64) -> [u8; 12] {
+    let v: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 { v[4 + i] = ((n >> (8 * i)) & 255).to_u8() }
+    v
+}
+
+/// Adds to `out`. Never call it twice for the same `n`, so it counts.
+pub fn close(mut key: Key, with: [u8], plain: [u8], mut out: std.bytes.Bytes) {
+    try { std.crypto.chacha20_poly1305_seal(key.k, nonce_of(key.n), with, plain, mut out)? } catch { _ => () }
+    key.n += 1
+}
+
+pub fn disclose(mut key: Key, with: [u8], closed: [u8], mut out: std.bytes.Bytes) fails { Forged } {
+    try { std.crypto.chacha20_poly1305_open(key.k, nonce_of(key.n), with, closed, mut out)? } catch { _ => fail Forged {} }
+    key.n += 1
+}
+
+fn mix_hash(mut s: Shake, what: [u8]) {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(s.h)
+    b.push_bytes(what)
+    s.h = std.crypto.sha256(b.view_of())
+}
+
+/// The next `count` keys from the chain and something new.
+fn derive(s: Shake, what: [u8], count: u64) -> Vec<u8> {
+    let first = std.crypto.hkdf_sha256_extract(s.ck, what)
+    try { std.crypto.hkdf_sha256_expand(first, [], 32 * count)? } catch { _ => Vec.filled<u8>(32 * count, 0) }
+}
+
+fn mix_key(mut s: Shake, what: [u8]) {
+    let v = derive(s, what, 2)
+    s.ck = as_key(v[0..32])
+    s.key = Key { k: as_key(v[32..64]) }
+}
+
+/// `about` has to be the same on both sides too, but isn't secret. `mine` are 32 random bytes that nobody ever used.
+fn new_shake(secret: [u8; 32], about: [u8], mine: [u8; 32]) -> Shake {
+    let h = std.crypto.sha256(std.bytes.of_str(NAME))
+    let s = Shake { ck: h, h, key: Key { k: h }, mine }
+    mix_hash(mut s, about)
+    let v = derive(s, secret, 3)
+    s.ck = as_key(v[0..32])
+    mix_hash(mut s, v[32..64])
+    s.key = Key { k: as_key(v[64..96]) }
+    s
+}
+
+fn put_key(mut s: Shake, public: [u8]) { mix_hash(mut s, public); mix_key(mut s, public) }
+
+fn put_text(mut s: Shake, text: [u8], mut out: std.bytes.Bytes) {
+    let closed = std.bytes.Bytes.new()
+    let h = s.h
+    close(mut s.key, h, text, mut closed)
+    mix_hash(mut s, closed.view_of())
+    out.push_bytes(closed.view_of())
+}
+
+fn take_text(mut s: Shake, closed: [u8]) -> std.bytes.Bytes fails { Forged } {
+    let out = std.bytes.Bytes.new()
+    let h = s.h
+    disclose(mut s.key, h, closed, mut out)?
+    mix_hash(mut s, closed)
+    move out
+}
+
+/// Whoever makes the call: the first message, with `text` in it.
+pub fn call(mut s: Shake, text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let public = std.crypto.x25519_public(s.mine)
+    out.push_bytes(public)
+    put_key(mut s, public)
+    put_text(mut s, text, mut out)
+    move out
+}
+
+/// Whoever is called: what's in the first message, and the other's key for `answer`.
+pub fn hear_call(mut s: Shake, got: [u8]) -> (std.bytes.Bytes, [u8; 32]) fails { Forged } {
+    if got.len < 32 + TAG { fail Forged {} }
+    let theirs = as_key(got[0..32])
+    put_key(mut s, theirs)
+    (take_text(mut s, got[32..got.len])?, theirs)
+}
+
+pub fn answer_call(mut s: Shake, theirs: [u8; 32], text: [u8]) -> std.bytes.Bytes fails { Forged } {
+    let out = std.bytes.Bytes.new()
+    let public = std.crypto.x25519_public(s.mine)
+    out.push_bytes(public)
+    put_key(mut s, public)
+    mix_key(mut s, meet(s, theirs)?)
+    put_text(mut s, text, mut out)
+    move out
+}
+
+pub fn hear_answer(mut s: Shake, got: [u8]) -> std.bytes.Bytes fails { Forged } {
+    if got.len < 32 + TAG { fail Forged {} }
+    let theirs = as_key(got[0..32])
+    put_key(mut s, theirs)
+    mix_key(mut s, meet(s, theirs)?)
+    take_text(mut s, got[32..got.len])?
+}
+
+fn meet(s: Shake, theirs: [u8; 32]) -> [u8; 32] fails { Forged } { try { std.crypto.x25519_shared(s.mine, theirs)? } catch { _ => fail Forged {} } }
+
+/// After both messages: the key of whoever called, and the other's.
+pub fn keys_of(s: Shake) -> (Key, Key) {
+    let v = derive(s, [], 2)
+    (Key { k: as_key(v[0..32]) }, Key { k: as_key(v[32..64]) })
+}
+
+/// A secret that someone may have made up. Trying them all should at least take long. It's no help against a bad one.
+pub fn stretch(secret: str) -> [u8; 32] {
+    let v = try { std.crypto.pbkdf2_hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str("clot cluster"), 200000, 32)? } catch { _ => Vec.filled<u8>(32, 0) }
+    as_key(v)
+}
+
+/// On the wire, everything is in pieces: length u16 | that many bytes. This cuts `plain` up and closes each.
+pub fn put_records(mut key: Key, plain: [u8], mut out: std.bytes.Bytes) {
+    let at = 0u64
+    while true {
+        let to = std.num.min(plain.len, at + RECORD)
+        out.push_u16_le((to - at + TAG).to_u16())
+        close(mut key, [], plain[at..to], mut out)
+        at = to
+        if at >= plain.len { return }
+    }
+}
+
+/// The next piece, if all of it is there.
+pub fn take_piece(mut have: std.bytes.Bytes) -> Option<std.bytes.Bytes> {
+    if have.len() < 2 { return .None }
+    let head = std.bytes.Reader.new(have.view_of())
+    let size = (head.u16_le() ?? 0).to_u64()
+    if have.len() < 2 + size { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(have.view_of()[2..2 + size])
+    have.consume(2 + size)
+    .Some(move out)
+}
+
+/// Opens every piece that's all there. `true` if there was one.
+pub fn take_records(mut key: Key, mut have: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool fails { Forged } {
+    let at = 0u64
+    let any = false
+    while have.len() >= at + 2 {
+        let v = have.view_of()
+        let size = v[at].to_u64() + v[at + 1].to_u64() * 256
+        if v.len < at + 2 + size { break }
+        disclose(mut key, [], v[at + 2..at + 2 + size], mut out)?
+        at += 2 + size
+        any = true
+    }
+    have.consume(at)
+    any
+}

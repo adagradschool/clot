@@ -404,7 +404,7 @@ Counters start at 0 again when the engine does, or when another machine leads. A
 With three machines, clot goes on when one of them dies, and nothing it acknowledged is lost with it. Start the same program on each:
 
 ```sh
-export CLOT_SECRET=...        # 16 characters or more, the same on all of them
+export CLOT_SECRET=...        # the same on all of them, and random, like from `openssl rand -hex 32`
 export CLOT_TOKEN=...
 M=10.0.0.1:7900=http://10.0.0.1:7878,10.0.0.2:7900=http://10.0.0.2:7878,10.0.0.3:7900=http://10.0.0.3:7878
 ./clot-server --log shop.log --listen 0.0.0.0:7878 --members $M --member 1 --first-time    # 2 and 3 on the others
@@ -422,10 +422,26 @@ const clot = new Client([...]);
 - **When the leader dies, another one takes over**, [in under a second here](bench/README.md#when-the-leader-dies). It reads the log and carries on, like after a restart, so the more there is to remember, the longer that takes. Clients and workers find it by themselves.
 - **Without a majority everything stops**, and goes on when it's back. Five machines survive two failures, and seven survive three.
 - **The log is rewritten here too.** The copy goes into the log like anything else, so every machine gets it the same way. One that was away for longer than the log goes back starts over from the copy. There's no need for shared storage.
-- **`--first-time` is only for a machine that never was in the cluster.** Without it, a machine whose log is missing refuses to start. If it started with an empty one, it could forget what it had promised, and that can lose data. There's no way to replace a machine yet.
+- **`--first-time` is only for the first machines of a new cluster.** Without it, a machine whose log is missing refuses to start. If it started with an empty one, it could forget what it had promised, and that can lose data. It has to be [replaced](#replacing-a-machine) instead.
 - **A `never` step may still be happening when its workflow hears `Interrupted`.** On one machine, the program that did it is dead by then. In a cluster, the old leader's workers may only be cut off.
-- **What the machines tell each other isn't encrypted.** The secret keeps strangers out, but not from listening. Use a private network.
-- **It runs on addresses, not names**, and has only been tried with three processes on one computer. Try it with your own network before you trust it.
+- **What the machines tell each other is encrypted**, with a new key for each connection. Only a machine with the secret gets in, and whoever finds out the secret later can't read what they recorded before. This is [Noise](https://noiseprotocol.org), on Blood's own cryptography, which nobody has audited yet. What clients and workers say isn't encrypted: put a proxy with HTTPS in front.
+- **It runs on addresses, not names.** It has been tried with [real network stacks between the machines](bench/README.md#with-a-network-in-between), slow and lossy ones too, but all on one computer. Try it with your own network before you trust it.
+- **All machines need the same version of clot.** Different ones may refuse to talk to each other.
+
+### Replacing a machine
+
+If a machine is gone for good, or has lost its disk, start an empty one in its place, with `--replace` and the same `--member`:
+
+```sh
+./clot-server --log shop.log --listen 0.0.0.0:7878 --members $M --member 3 --replace
+```
+
+- It gets the place once the old one has been silent for 10 seconds, and counts once it has everything. Work goes on all the time.
+- It can have another address. Put that in its own `--members`. The others find out by themselves, but change theirs too, for when they start again.
+- `--replace` can stay there. Once the machine has a log, it does nothing.
+- **If the old one comes back**, it hears that it was replaced, and stops. It can only come back as a new one, with an empty disk.
+- Only do this one at a time, and never for a machine that will be back soon with its disk. Until the new one has everything, one more failure stops the cluster.
+- There's no way yet to make a cluster bigger or smaller.
 
 [DISTRIBUTED.md](DISTRIBUTED.md) has what it promises and why it's built like this.
 
@@ -483,6 +499,9 @@ python3 conformance/sdk_check.py python                         # mistakes in wo
 python3 conformance/api_check.py ./clot-server bun python              # clients and workflows over HTTP, with `kill -9`
 python3 conformance/cluster_check.py ./clot-server typescript python 5000 60   # three machines: kills, freezes and cut links
 python3 conformance/forget_check.py ./clot-server                      # results kept for 3 seconds, with `kill -9`
+REPLACE=1 python3 conformance/cluster_check.py ./clot-server python python 9000 75   # and lost disks, with new machines for old ones
+python3 conformance/network_check.py ./clot-server                     # three network stacks with a slow, lossy, broken network in between. Needs root
+python3 conformance/peer_check.py ./clot-server                        # strangers, recordings and nonsense between machines. Needs `pip install noiseprotocol`
 CLUSTER=3 python3 conformance/forget_check.py ./clot-server            # and with machines that are away for long
 python3 conformance/results_check.py ./clot-server                     # results on disk, with `kill -9`. With CLUSTER=3, disks damage files too
 python3 conformance/park_check.py ./clot-server                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
@@ -516,4 +535,4 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 ## Next, towards what Restate can do
 
 1. Workers that only have some of the workflows, and serverless ones that the engine calls
-2. Clusters: replacing a machine, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)
+2. Clusters: making them bigger or smaller, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)

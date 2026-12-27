@@ -1552,7 +1552,8 @@ export class Client {
     const where = this.#where;
     // A signal can't be repeated, so it doesn't risk a connection that the server may have closed.
     const once = method === "POST" && path.length === 4;
-    const end = performance.now() + this.#patience;
+    // What it asked the server to wait for doesn't count, or one lost answer would use up all the patience.
+    const end = performance.now() + this.#patience + 1000 * Number(query.wait ?? 0);
     let sentOn = 0;
     for (let pause = 50; ; pause = Math.min(pause * 2, 1000)) {
       let status: number, text: string;

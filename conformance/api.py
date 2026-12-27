@@ -44,7 +44,7 @@ def big(ctx, two):
 
 
 def client(url, count):
-    c, say, names = clot.Client(url.split(",")), threading.Lock(), iter(range(count))
+    c, say, names = clot.Client(url.split(","), token=os.environ.get("CLOT_TOKEN", "")), threading.Lock(), iter(range(count))
 
     def one(n):
         id, sent = f"w/{n} é", []

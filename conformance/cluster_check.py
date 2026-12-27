@@ -4,6 +4,8 @@
 
 The machines reach each other through relays in this program, so any direction can be cut. Meanwhile, others keep asking
 every machine about something that was just acknowledged. None may say that it doesn't know it, however long it was away.
+
+With REPLACE=1, machines also lose their disk, and new ones come for them. Sometimes the old one comes back after all.
 """
 import asyncio, collections, ctypes, os, random, shutil, signal, socket, subprocess, sys, tempfile, time
 
@@ -15,6 +17,8 @@ COUNT, SECONDS, SEED = (int(sys.argv[i]) if len(sys.argv) > i else x for i, x in
 RUN = {"python": [sys.executable, f"{HERE}/api.py"], "typescript": ["node", f"{HERE}/api.ts"], "bun": ["bun", f"{HERE}/api.ts"]}
 ALL = (1, 2, 3)
 dice = random.Random(SEED)
+REPLACE = os.environ.get("REPLACE") == "1"
+carried = [0, 0]
 
 
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -54,6 +58,8 @@ class Relay:
     async def carry(self, r, w):
         try:
             while data := await r.read(65536):
+                carried[0] += len(data)
+                if b"told" in data or b"nothing" in data or b"only for this" in data: carried[1] += 1
                 await self.open.wait()
                 w.write(data)
                 await w.drain()
@@ -72,9 +78,12 @@ async def main(d):
     urls = ",".join(f"http://127.0.0.1:{web[i]}" for i in ALL)
     logs = {i: open(f"{d}/{i}.out", "a") for i in ALL}
 
-    def machine(i, new=False):
+    disk = {i: f"{d}/{i}.log" for i in ALL}
+    moves, waits = [], []
+
+    def machine(i, new=False, replace=False):
         everyone = ",".join(f"127.0.0.1:{peer[j] if j == i else way[i, j]}=http://127.0.0.1:{web[j]}" for j in ALL)
-        return subprocess.Popen([CLOT, "--member", str(i), "--members", everyone, *(["--first-time"] if new else []), "--log", f"{d}/{i}.log", "--listen", f"127.0.0.1:{web[i]}"], env=env, stdout=logs[i], stderr=logs[i])
+        return subprocess.Popen([CLOT, "--member", str(i), "--members", everyone, *(["--first-time"] if new else ["--replace"] if replace else []), "--log", disk[i], "--listen", f"127.0.0.1:{web[i]}"], env=env, stdout=logs[i], stderr=logs[i])
 
     helper = lambda: subprocess.Popen([*RUN[WORKER], "far", urls, "2"], env=env, stdout=open(f"{d}/helpers", "a"), stderr=subprocess.STDOUT)
     procs, helpers = {i: machine(i, True) for i in ALL}, [helper(), helper()]
@@ -86,12 +95,74 @@ async def main(d):
         trace(INTERRUPT, procs[i].pid)
         os.waitpid(procs[i].pid, WALL)
 
+    def said(i, what, since=0): return what in open(f"{d}/{i}.out").read()[since:]
+
+    async def swap(i):
+        """Machine i is lost, and a new one gets its place. If the old one still works at first, the new one has to wait."""
+        busy.add(i)
+        n = len(moves)
+        old_disk, old, early = disk[i], procs[i], n % 2 == 1
+        size = os.path.getsize(f"{d}/{i}.out")
+        if not early:
+            old.kill()
+            old.wait()
+        disk[i] = f"{d}/{i}.{n}.log"
+        # Half of them come at another address, and the others have to find out.
+        elsewhere = early or n % 4 == 2
+        if elsewhere: peer[i], = ports(1)
+        if early:
+            keep, web[i] = web[i], ports(1)[0]
+            procs[i] = machine(i, replace=True)
+            await asyncio.sleep(12)
+            if said(i, "has everything now", size): sys.exit(f"seed {SEED}: machine {i} was replaced while it worked\n{says()}")
+            old.kill()
+            old.wait()
+            web[i], new = keep, procs[i]
+            new.kill()
+            new.wait()
+            procs[i] = machine(i, replace=True)
+        else:
+            procs[i] = machine(i, replace=True)
+            for a in ALL:
+                if a != i and not elsewhere: relays[a, i].to = peer[i]
+        gone, until = time.time(), time.time() + 45
+        waits.append(i)
+        while not said(i, "has everything now", size):
+            if time.time() > until: sys.exit(f"seed {SEED}: machine {i} doesn't get its place\n{says()}")
+            if procs[i].poll() is not None: sys.exit(f"seed {SEED}: the new machine {i} ended\n{says()}")
+            await asyncio.sleep(0.05)
+        moves.append(time.time() - gone)
+        waits.clear()
+        did["swap"] += 1
+        # The old one comes back. It may still think that it leads.
+        port, w = ports(2)
+        everyone = ",".join(f"127.0.0.1:{port if j == i else way[i, j]}=http://127.0.0.1:{web[j]}" for j in ALL)
+        old_one = lambda *more: subprocess.Popen([CLOT, "--member", str(i), "--members", everyone, "--log", old_disk, "--listen", f"127.0.0.1:{w}", *more], env=env, stderr=subprocess.PIPE, text=True)
+        for more in ([], ["--replace"]):
+            back = old_one(*more)
+            until = time.time() + 40
+            while back.poll() is None and time.time() < until: await asyncio.sleep(0.05)
+            back.kill()
+            heard = back.stderr.read()
+            if "place in the cluster now" not in heard: sys.exit(f"seed {SEED}: the old machine {i} came back {more}\n{heard}\n{says()}")
+            # It has to know that by itself from now on, also if it can't ask anyone.
+            if not os.path.exists(old_disk + ".replaced"): sys.exit(f"seed {SEED}: the old machine {i} has forgotten that it was replaced")
+        busy.discard(i)
+
+    async def swaps():
+        while time.time() < began + SECONDS - 20:
+            await asyncio.sleep(dice.uniform(0.5, 2))
+            i = l if len(moves) % 2 == 0 and (l := leader()) else dice.choice(ALL)
+            if i not in busy: await swap(i)
+
     async def trouble():
         what = dice.choice(["kill", "kill", "freeze", "daze", "daze", "cut", "alone", "all", "worker"])
         i = dice.choice(ALL)
         # Usually whoever leads, because that's when it matters.
         if dice.random() < 0.6 and (l := leader()): i = l
         long = dice.uniform(0.05, 2.5)
+        # Only a leader that lasts for ten seconds knows that a machine is gone.
+        if waits: what, long = dice.choice(["cut", "worker", "freeze"]), long / 25
         if what in ("kill", "freeze", "daze"):
             if i in busy: return
             busy.add(i)
@@ -109,7 +180,7 @@ async def main(d):
             else: trace(DETACH, procs[i].pid)
             busy.discard(i)
         elif what == "all":
-            if busy: return
+            if busy or REPLACE: return
             busy.update(ALL)
             for j in ALL: procs[j].kill()
             for j in ALL: procs[j].wait()
@@ -191,7 +262,7 @@ async def main(d):
     await scene()
     client = subprocess.Popen([*RUN[CLIENT], "client", urls, str(COUNT)], env=env, stdout=open(f"{d}/out", "w"), stderr=open(f"{d}/client.err", "w"))
     began = time.time()
-    watchers = [asyncio.create_task(x) for x in (tell(), *(doubt(i) for i in ALL for _ in range(30)))]
+    watchers = [asyncio.create_task(x) for x in (tell(), *([swaps()] if REPLACE else []), *(doubt(i) for i in ALL for _ in range(30)))]
     try:
         while client.poll() is None and time.time() < began + SECONDS + 60:
             await asyncio.sleep(dice.uniform(0.05, 0.8))
@@ -212,8 +283,10 @@ async def main(d):
         for x in [client, *helpers, *procs.values()]: x.kill()
     wrong, ended, unsure, maybe = judge(d, COUNT)
     wrong = [*old, *wrong]
+    if carried[1] or not carried[0]: wrong.append(f"something could be read on the way: {carried}")
+    if REPLACE and not moves: wrong.append("nobody was replaced")
     terms = sum("leads now" in l for i in ALL for l in open(f"{d}/{i}.out"))
-    print(f"seed {SEED}, {CLIENT} -> {WORKER}: {ended} workflows in {took:.0f} s, {terms} leaders, {dict(did)}, {unsure} signals and {maybe} effects unsure, {asked[200]} of {sum(asked.values())} doubts answered:", "ok" if not wrong else f"{len(wrong)} WRONG {wrong[:4]}")
+    print(f"seed {SEED}, {CLIENT} -> {WORKER}: {ended} workflows in {took:.0f} s, {terms} leaders, {dict(did)}, {unsure} signals and {maybe} effects unsure, {asked[200]} of {sum(asked.values())} doubts answered,", f"places given after {[round(m) for m in moves]} s:" if moves else "", "ok" if not wrong else f"{len(wrong)} WRONG {wrong[:4]}")
     if wrong and os.environ.get("KEEP"): shutil.copytree(d, os.environ["KEEP"], dirs_exist_ok=True)
     return bool(wrong)
 

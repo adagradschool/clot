@@ -13,12 +13,15 @@
 (* machines drop what it stands for. `log` still has that, so that TLC can compare, but `start`  *)
 (* says how much of it the machine really lost.                                                 *)
 (*                                                                                              *)
+(* Seats aren't in here, only which machines count. The first three do, and with `Spares` another   *)
+(* one can come for one of them, in two steps. Those are entries that say who counts from there on. *)
+(*                                                                                              *)
 (* Left out: timers, the question before an election, stepping down, reads, and the notes about *)
 (* flushes. The simulator covers those. Here a machine whose disk was damaged always knows how  *)
 (* far it had vouched, which node.blood has to work out from the disk.                          *)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
-CONSTANTS Machines, MaxTerm, MaxLog, MaxCrashes, MaxDamage,
+CONSTANTS Machines, Spares, MaxTerm, MaxLog, MaxCrashes, MaxDamage,
           Copies,       \* whether the start of the log is ever dropped
           Flaw          \* "none", or a mistake that TLC should catch
 Nobody == "nobody"
@@ -26,7 +29,8 @@ ASSUME Flaw \in {"none", "votes twice", "votes for a shorter log", "sends before
                  "counts its own unflushed copy", "commits an older term's entry",
                  "forgets what it vouched for", "leads while damaged", "trusts its unchecked tail",
                  "ignores the chain", "asks before flushing",
-                 "drops before the copy is committed", "goes on before it has started over"}
+                 "drops before the copy is committed", "goes on before it has started over",
+                 "swaps in one step", "changes before the last is certain"}
 
 VARIABLES
   term, vote, role, log,            \* in memory
@@ -40,6 +44,7 @@ VARIABLES
   crashes, damage,
   start, sureStart,                 \* how much of the start of the log is gone, in memory and on disk
   copies,                           \* the <<index, term>> of every entry that's a copy
+  changes,                          \* every <<index, term, who counts>> that says so. A copy is one too
   committed,                        \* every <<index, term>> that was ever committed
   leaders                           \* every <<term, machine>> that won
 
@@ -49,7 +54,7 @@ helds  == <<heldVote, heldHave>>
 net    == <<asked, given, offered, told, have>>
 limits == <<crashes, damage>>
 seen   == <<committed, leaders>>
-starts == <<start, sureStart, copies>>
+starts == <<start, sureStart, copies, changes>>
 vars   == <<memory, disk, helds, net, limits, seen, starts>>
 Terms  == 1..MaxTerm
 
@@ -58,7 +63,16 @@ Min(a, b) == IF a < b THEN a ELSE b
 Spot(l)   == [term |-> IF l = <<>> THEN 0 ELSE l[Len(l)], index |-> Len(l)]
 Before(a, b) == a.term < b.term \/ (a.term = b.term /\ a.index < b.index)
 TermAt(l, i) == IF i = 0 THEN 0 ELSE l[i]
-Majority(s)  == 2 * Cardinality(s) > Cardinality(Machines)
+First        == Machines \ Spares
+Quorum       == Cardinality(First) \div 2 + 1
+\* Who counts, as far as a machine with this log knows: the last entry that says so, committed or not. If the start
+\* is gone and nothing after it says so, it doesn't know.
+SaidAt(l, from) == LET at == {c \in changes : c[1] > from /\ c[1] <= Len(l) /\ l[c[1]] = c[2]}
+                   IN  IF at = {} THEN {} ELSE {CHOOSE c \in at : \A d \in at : d[1] <= c[1]}
+Counts(m)    == LET said == SaidAt(log[m], start[m]) IN
+                IF said # {} THEN (CHOOSE c \in said : TRUE)[3]
+                ELSE IF m \in Spares \/ start[m] > 0 THEN {} ELSE First
+Majority(m, s)  == Cardinality(s \cap Counts(m)) >= Quorum
 Vouched(m)   == IF Before(Spot(log[m]), promised[m]) /\ Flaw # "forgets what it vouched for"
                 THEN promised[m] ELSE Spot(log[m])
 Damaged(m)   == Before(Spot(log[m]), promised[m])
@@ -76,7 +90,7 @@ Init ==
   /\ offered = [t \in Terms |-> <<>>]  /\ told = [t \in Terms |-> 0]
   /\ have = [t \in Terms |-> [m \in Machines |-> 0]]
   /\ crashes = 0 /\ damage = 0 /\ committed = {} /\ leaders = {}
-  /\ start = [m \in Machines |-> 0] /\ sureStart = [m \in Machines |-> 0] /\ copies = {}
+  /\ start = [m \in Machines |-> 0] /\ sureStart = [m \in Machines |-> 0] /\ copies = {} /\ changes = {}
 
 Flushed(m) == sureTerm[m] = term[m] /\ sureVote[m] = vote[m] /\ sureLog[m] = log[m]
 
@@ -92,7 +106,7 @@ Flush(m) ==
   /\ sureVote' = [sureVote EXCEPT ![m] = vote[m]]
   \* What's added too early goes to the old file, and is gone with it.
   /\ sureLog'  = [sureLog EXCEPT ![m] = IF StartingOver(m) THEN SubSeq(log[m], 1, start[m]) ELSE log[m]]
-  /\ sureStart' = [sureStart EXCEPT ![m] = start[m]] /\ UNCHANGED <<start, copies>>
+  /\ sureStart' = [sureStart EXCEPT ![m] = start[m]] /\ UNCHANGED <<start, copies, changes>>
   /\ given' = IF heldVote[m] THEN given \cup {[term |-> term[m], from |-> m, to |-> vote[m]]} ELSE given
   /\ have' = IF heldHave[m] > 0 THEN [have EXCEPT ![term[m]][m] = Max(@, heldHave[m])] ELSE have
   /\ asked' = IF heldVote[m] /\ vote[m] = m THEN asked \cup {[term |-> term[m], from |-> m, last |-> Spot(log[m])]} ELSE asked
@@ -125,7 +139,7 @@ Restart(m, t, v, l, p, s) ==
   /\ sureTerm' = [sureTerm EXCEPT ![m] = t] /\ sureVote' = [sureVote EXCEPT ![m] = v]
   /\ sureLog' = [sureLog EXCEPT ![m] = l]
   /\ start' = [start EXCEPT ![m] = s] /\ sureStart' = [sureStart EXCEPT ![m] = s]
-  /\ UNCHANGED <<net, seen, copies>>
+  /\ UNCHANGED <<net, seen, copies, changes>>
 
 PowerCut(m) ==
   /\ crashes < MaxCrashes /\ crashes' = crashes + 1 /\ UNCHANGED damage
@@ -153,7 +167,7 @@ Enter(m, t) ==
   /\ heldHave' = [heldHave EXCEPT ![m] = IF t > term[m] THEN 0 ELSE @]
 
 Stand(m, t) ==
-  /\ t > term[m] /\ Len(log[m]) < MaxLog
+  /\ t > term[m] /\ Len(log[m]) < MaxLog /\ m \in Counts(m)
   /\ ~Damaged(m) \/ Flaw = "leads while damaged"
   /\ Enter(m, t) /\ vote' = [vote EXCEPT ![m] = m]
   /\ role' = [role EXCEPT ![m] = "candidate"]
@@ -177,17 +191,36 @@ Vote(m, a) ==
 Put(m, l) == log' = [log EXCEPT ![m] = l] /\ offered' = [offered EXCEPT ![term[m]] = l]
 
 Win(m) ==
-  /\ role[m] = "candidate" /\ Majority({g.from : g \in {g \in given : g.term = term[m] /\ g.to = m}})
+  /\ role[m] = "candidate" /\ Majority(m, {g.from : g \in {g \in given : g.term = term[m] /\ g.to = m}})
   /\ role' = [role EXCEPT ![m] = "leader"]
   /\ leaders' = leaders \cup {<<term[m], m>>}
   /\ Put(m, Append(log[m], term[m]))
-  /\ UNCHANGED <<term, vote, promised, disk, helds, asked, given, told, have, limits, committed, starts>>
+  /\ changes' = IF Spares = {} THEN changes ELSE changes \cup {<<Len(log[m]) + 1, term[m], Counts(m)>>}
+  /\ UNCHANGED <<term, vote, promised, disk, helds, asked, given, told, have, limits, committed, start, sureStart, copies>>
 
 Propose(m) ==
   /\ role[m] = "leader" /\ Len(log[m]) < MaxLog
   /\ Put(m, Append(log[m], term[m]))
-  /\ copies' \in {copies} \cup IF Copies /\ log[m] # <<>> THEN {copies \cup {<<Len(log[m]) + 1, term[m]>>}} ELSE {}
+  /\ \/ UNCHANGED <<copies, changes>>
+     \/ /\ Copies /\ log[m] # <<>> /\ copies' = copies \cup {<<Len(log[m]) + 1, term[m]>>}
+        /\ changes' = IF Spares = {} THEN changes ELSE changes \cup {<<Len(log[m]) + 1, term[m], Counts(m)>>}
   /\ UNCHANGED <<term, vote, role, promised, disk, helds, asked, given, told, have, limits, seen, start, sureStart>>
+
+\* The old one goes before the new one counts, and each step has to be certain before the next. That the new one
+\* first catches up is only so that nobody has to wait for it, so that's left out.
+Change(m) ==
+  /\ role[m] = "leader" /\ Len(log[m]) < MaxLog
+  /\ LET now == Counts(m)
+         said == SaidAt(log[m], start[m])
+     IN /\ \A c \in said : c[1] <= told[term[m]] \/ Flaw = "changes before the last is certain"
+        /\ told[term[m]] > 0 \/ Flaw = "changes before the last is certain"
+        /\ \E new \in IF Flaw = "swaps in one step" THEN {(now \ {x}) \cup {y} : x \in now \ {m}, y \in Spares \ now}
+                     ELSE IF Cardinality(now) = Cardinality(First) THEN {now \ {x} : x \in now \ {m}}
+                     ELSE {now \cup {y} : y \in Spares \ now} :
+             /\ Cardinality(new) >= Quorum
+             /\ changes' = changes \cup {<<Len(log[m]) + 1, term[m], new>>}
+  /\ Put(m, Append(log[m], term[m]))
+  /\ UNCHANGED <<term, vote, role, promised, disk, helds, asked, given, told, have, limits, seen, start, sureStart, copies>>
 
 \* A copy at `c[1]` stands for everything before that. This machine doesn't have to have it on disk, only what
 \* it drops. It may know that the copy is committed later than it is, but never sooner.
@@ -197,7 +230,7 @@ Drop(m) ==
        /\ c[1] <= Len(log[m]) /\ log[m][c[1]] = c[2] /\ c[1] - 1 > start[m]
        /\ c[1] - 1 <= Len(sureLog[m]) /\ SubSeq(sureLog[m], 1, c[1] - 1) = SubSeq(log[m], 1, c[1] - 1)
        /\ start' = [start EXCEPT ![m] = c[1] - 1]
-  /\ UNCHANGED <<memory, disk, helds, net, limits, seen, sureStart, copies>>
+  /\ UNCHANGED <<memory, disk, helds, net, limits, seen, sureStart, copies, changes>>
 
 \* The leader of `t` says that its log starts after `from`, and this one doesn't have what comes before.
 StartOver(m, t, from) ==
@@ -212,7 +245,7 @@ StartOver(m, t, from) ==
   /\ heldVote' = [heldVote EXCEPT ![m] = IF t > term[m] THEN FALSE ELSE @]
   /\ heldHave' = [heldHave EXCEPT ![m] = 0]
   /\ role' = [role EXCEPT ![m] = "follower"]
-  /\ UNCHANGED <<promised, disk, net, limits, seen, sureStart, copies>>
+  /\ UNCHANGED <<promised, disk, net, limits, seen, sureStart, copies, changes>>
 
 \* Receives the piece of the leader's log after `from`, up to `upto`, and how much is committed.
 Take(m, t, from, upto) ==
@@ -245,7 +278,7 @@ Own(m) == IF Flaw = "counts its own unflushed copy" THEN Len(log[m])
 Commit(m) ==
   /\ role[m] = "leader"
   /\ \E k \in told[term[m]] + 1..Len(log[m]) :
-       /\ Majority({n \in Machines : IF n = m THEN Own(m) >= k ELSE have[term[m]][n] >= k})
+       /\ Majority(m, {n \in Machines : IF n = m THEN Own(m) >= k ELSE have[term[m]][n] >= k})
        /\ log[m][k] = term[m] \/ Flaw = "commits an older term's entry"
        /\ told' = [told EXCEPT ![term[m]] = k]
        /\ committed' = committed \cup { <<i, log[m][i]>> : i \in 1..k }
@@ -253,6 +286,7 @@ Commit(m) ==
 
 Next == \E m \in Machines :
   \/ Flush(m) \/ PowerCut(m) \/ Rot(m) \/ Win(m) \/ Propose(m) \/ Commit(m) \/ Drop(m)
+  \/ Spares # {} /\ Change(m)
   \/ Copies /\ \E t \in Terms, from \in 1..MaxLog : StartOver(m, t, from)
   \/ \E t \in Terms : Stand(m, t)
   \/ \E a \in asked : Vote(m, a)
@@ -272,5 +306,5 @@ NewestLeaderHasAll ==
 LeaderHasWholeCopy ==
   \A m \in Machines : (role[m] = "leader" /\ start[m] > 0)
      => \E c \in copies : c[1] = start[m] + 1 /\ Len(log[m]) >= c[1] /\ log[m][c[1]] = c[2]
-Same == Permutations(Machines)
+Same == Permutations(First)
 =============================================================================

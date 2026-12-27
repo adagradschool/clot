@@ -6,6 +6,7 @@ Keeps one log on several machines, for clot's [clusters](../README.md#running-a-
   and it leaves messages to send and writes to make.
 - `shelf.blood`: where everything goes in the file, and what a file still says after a crash.
 - `wire.blood`: messages as bytes.
+- `noise.blood`: how two machines make sure of each other, and encrypt what they say.
 - `keeper.blood`: the real thing around those three: connections, clocks, the file, and an `Office` where the engine leaves its orders.
 - `stock.blood`: files that go with the log and are too big for it. A machine only takes an entry once it has the files that it mentions.
 - `cluster_tests.blood`: a whole cluster in one thread, where one seed decides everything.
@@ -21,7 +22,7 @@ blood test 'replica.nothing acknowledged is lost, whatever goes wrong' --release
 Each seed makes 3 or 5 machines and goes on for a few simulated seconds. Messages are late, lost,
 repeated and out of order. Links are cut in one direction or both. Machines crash, freeze, lose power
 alone or together, and have clocks up to 10% fast or slow. Flushes are slow or fail. After a power cut, each
-unflushed write is there, gone or torn, in any combination. Half the seeds have one disk that keeps going bad,
+unflushed write is there, gone or torn, in any combination. Machines lose their disks and are replaced, and sometimes the old one is still there. Half the seeds have one disk that keeps going bad,
 and a quarter lose one machine for good. In every other seed the disks are real bytes, in the real file format.
 
 It checks all the time that:
@@ -69,6 +70,8 @@ Worlds that TLC has gone through completely, without finding a mistake:
 Not finished: `2 2 0 1` was stopped after 25 minutes and 6.4 million states, with no mistake found and 553,000 states
 to go.
 
+`SPARES=d` adds a machine that can take the place of another one. With 2 terms and 2 entries, TLC went through more than 4 million different states without finding a mistake, but not through all of them.
+
 To check the checkers, mistakes are planted on purpose. TLC finds 7 of the 10 in `flaws.sh`. An eighth, "asks before
 flushing", was in the model by accident once, and TLC found that too. "Commits an older term's entry" and "ignores the
 chain" need bigger worlds than it could finish here. Direct tests in `cluster_tests.blood` cover both. Of
@@ -110,6 +113,10 @@ the whole copy, and finds it broken when machines drop too early (`COPIES=TRUE`)
 - With a full disk, making the new file and putting it in place could be one step. That can't be taken back, so the machine stopped
   instead of going on with the old file.
 
+Then came [replacing machines](../DISTRIBUTED.md#replacing-a-machine). TLC finds what goes wrong if that's done in one step, or if a change doesn't wait for the last one.
+The simulator found one mistake before there was any code around it: a machine that had been replaced took a vote for the new one as its own.
+28 more were planted. 26 are caught. The other two change nothing: one leaves out a rule that follows from another one, and one only makes the new machine wait longer.
+
 `conformance/cluster_check.py` runs three real processes and kills, freezes and isolates them. It also stops only the keeper's
 thread, so that the engine goes on without knowing that it was replaced: that's how it finds a leader that gives old answers.
 
@@ -119,4 +126,4 @@ thread, so that the engine goes on without knowing that it was replaced: that's 
   either a write that a power cut broke off, or damage. The node writes down how far it has flushed about
   every 50 ms, without anything waiting for it, and that tells the two apart. In between, it can't.
 - Only one machine's disk goes bad at a time.
-- A machine whose whole disk is gone is a new machine. There's no way to add one yet.
+- A machine whose whole disk is gone is a new machine, and is started like one.

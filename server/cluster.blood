@@ -233,7 +233,7 @@ fn note(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes
 
 /// Runs one machine until something breaks. Every thread ends with the program.
 pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
-    let raw = std.os.into_raw(replica.open_shelf(member)?)
+    let raw = std.os.into_raw(replica.open_shelf(member, replica.new_who()?)?)
     let door = open_door(member.members[member.me - 1].address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     let poll = std.sys.Poll.open()?
@@ -270,6 +270,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
                 replica.KeeperError.Io { error } => why_keeper(.Io { error: error.clone() })
                 replica.KeeperError.NoFile => why_keeper(.NoFile)
                 replica.KeeperError.InUse => why_keeper(.InUse)
+                replica.KeeperError.Replaced => why_keeper(.Replaced)
                 replica.KeeperError.DiskFailed { error } => why_keeper(.DiskFailed { error: error.clone() })
                 replica.KeeperError.Broken { why: what } => why_keeper(.Broken { why: what.clone() })
             }
@@ -299,8 +300,9 @@ fn why_log(e: clot.LogError) -> str {
 fn why_keeper(e: replica.KeeperError) -> str {
     match e {
         .Io { error } => "can't use the log: $error"
-        .NoFile => "there's no log here. If this machine has never been in the cluster, start it with --first-time. If it has lost its log, don't: it may have promised something that it no longer knows"
+        .NoFile => "there's no log here. If this machine has never been in the cluster, and the cluster is new, start it with --first-time. If it has lost its log, or comes for another one, start it with --replace"
         .InUse => "another clot has this log open"
+        .Replaced => "another machine has this one's place in the cluster now. To use it again as a new one, delete its log, the folder and the note next to that, and start it with --replace"
         .DiskFailed { error } => "writing the log failed: $error. Start again to see what's there"
         .Broken { why } => "this shouldn't happen: $why"
     }
