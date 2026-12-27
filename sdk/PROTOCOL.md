@@ -206,6 +206,13 @@ Two frames without contents are new:
   should see to that itself, also if a workflow never pauses.
 - **The engine keeps nothing about a connection that's closed.** Workflows it had kept there are sent whole to the next one.
 
+### When it's a function
+
+With `--function URL`, the engine sends `POST URL` with `Authorization: Bearer TOKEN` and no body whenever there's work that nobody takes.
+Check the token, and then connect to the engine like above. Where that is has to come from your own settings, never from the request.
+Say goodbye when there's been nothing to do for a moment, or when your time is nearly up. Then answer with 200. The engine
+takes any other status as a failure, also a 200 if no worker with that function's version came, and waits longer each time before it calls again.
+
 ## Is yours right?
 
 `conformance/check.py` makes up programs and runs them in your worker and in Blood at the same time. The

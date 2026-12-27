@@ -10,6 +10,15 @@ fn with_ours(s: Server, crew: clot.Crew, calls: u64, theirs: str) -> str {
     clot.gauge(mut b, "clot_workflows_under_way", "Workflows that a worker has been given.", clot.jobs_given(crew))
     clot.counter(mut b, "clot_workers_replaced_total", "Workers of the server's own that crashed or took too long.", crew.replaced)
     clot.gauge(mut b, "clot_calls_under_way", "Slow calls that wait for an answer.", calls)
+    if s.functions.len() > 0 {
+        clot.head(mut b, "clot_functions_under_way", "gauge", "Calls to functions that haven't ended yet.")
+        for f in s.functions { clot.line(mut b, "clot_functions_under_way", clot.label("version", f.version), "${f.calls.len()}") }
+        clot.head(mut b, "clot_function_calls_total", "counter", "Calls to functions, and how they ended.")
+        for f in s.functions {
+            clot.line(mut b, "clot_function_calls_total", "${clot.label("version", f.version)},ended=\"well\"", "${f.went_well}")
+            clot.line(mut b, "clot_function_calls_total", "${clot.label("version", f.version)},ended=\"badly\"", "${f.went_badly}")
+        }
+    }
     clot.gauge(mut b, "clot_connections", "Open connections, connected workers included.", s.open)
     clot.gauge(mut b, "clot_waiting_clients", "Requests that wait for a workflow to end.", s.waiting)
     clot.head(mut b, "clot_round_seconds", "histogram", "How long everyone has to wait while the server does one thing after the other. Everything goes through this.")

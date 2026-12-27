@@ -1,0 +1,101 @@
+/// Functions that only run while there's work. The engine calls their URL, and then they connect like any other worker,
+/// do what there is to do, and leave.
+namespace server
+
+/// It becomes a worker with this version when it's called.
+pub struct Function { pub version: str = "", pub url: str }
+
+/// A call that hasn't ended.
+@derive(Copy) struct Out { number: u64, since: u64 }
+
+struct Calling {
+    version: str
+    url: str
+    calls: Vec<Out> = Vec.new()
+    /// When a worker with this version was last here.
+    seen: u64 = 0
+    /// Since when there's been too much to do for those who are here.
+    short: u64 = 0
+    /// When the last call began.
+    called: u64 = 0
+    /// How many went wrong in a row, and when to try again.
+    fails: u64 = 0
+    again: u64 = 0
+    went_well: u64 = 0
+    went_badly: u64 = 0
+}
+
+/// How long work may wait before one more gets called.
+const PATIENCE: u64 = 250000000
+/// No platform that calls functions lets them run for longer.
+const LONGEST_CALL: i64 = 900
+const LONGEST_REST: u64 = 60000000000
+
+/// How many to call now. The first at once, and then twice as many each time that's not enough.
+fn how_many(f: Calling, ready: u64, here: u64, most: u64, now: u64) -> u64 {
+    if ready == 0 || now < f.again || f.calls.len() >= most { return 0 }
+    // The ones that were here have all left, so they won't do it, even if some are still ending.
+    if here == 0 && (f.calls.len() == 0 || f.seen > f.called) { return 1 }
+    if now - std.num.max(f.short, f.called) < PATIENCE { return 0 }
+    std.num.min(std.num.max(f.calls.len(), 1), std.num.min(most - f.calls.len(), ready))
+}
+
+/// It answered. That's only good if a worker really came.
+fn ended(mut f: Calling, number: u64, r: clot.Response, now: u64) -> Option<str> {
+    let since = 0u64
+    let left: Vec<Out> = Vec.new()
+    for o in f.calls { if o.number == number { since = o.since } else { left.push(o) } }
+    f.calls = move left
+    let why = match r {
+        .Got { status, body } if status >= 200 && status < 300 => if f.seen >= since { "" } else { "answered, but no worker with ${if f.version == "" { "no version" } else { "version ${f.version}" }} came: ${body.trim()}" }
+        .Got { status, body } => "answered $status: ${body.trim()}"
+        .GotOther { status } => "answered $status"
+        .NotSent { reason } => "can't be called: $reason"
+        .Unsure { reason } => "didn't answer: $reason"
+    }
+    if why == "" { f.fails = 0; f.again = 0; f.went_well += 1; return .None }
+    f.went_badly += 1
+    f.fails += 1
+    f.again = now + std.num.min(1000000000u64 << std.num.min(f.fails - 1, 10), LONGEST_REST)
+    .Some(why)
+}
+
+fn call_functions(mut s: Server, mut courier: clot.Courier, crew: clot.Crew, needed: Vec<clot.Need>) needs { std.sys.Clock, std.sys.Stdio } {
+    if s.functions.len() == 0 { return }
+    for a in clot.take_answers(mut courier) {
+        for i in 0..s.functions.len() {
+            if !s.functions[i].calls.any({ o => o.number == a.number }) { continue }
+            if ended(mut s.functions[i], a.number, a.response, s.now) is .Some(why) {
+                let rest = (s.functions[i].again - s.now) / 1000000000
+                complain("the function at ${s.functions[i].url} $why. Trying again after $rest s")
+            }
+        }
+    }
+    let here = clot.workers_here(crew)
+    for i in 0..s.functions.len() {
+        let workers = 0u64
+        for r in here { if r.version == s.functions[i].version { workers = r.workers } }
+        if workers > 0 { s.functions[i].seen = s.now }
+        let ready = 0u64
+        for n in needed { if n.version == s.functions[i].version { ready = n.ready } }
+        if ready == 0 { s.functions[i].short = 0; continue }
+        s.hurry = true
+        if s.functions[i].short == 0 { s.functions[i].short = s.now }
+        for _ in 0..how_many(s.functions[i], ready, workers, s.options.most_calls, s.now) {
+            let number = clot.call_for_us(mut courier, "", clot.Request {
+                method: "POST", url: s.functions[i].url.clone(), headers: [("Authorization", "Bearer ${s.options.token}")]
+                timeout: std.time.seconds(LONGEST_CALL), most_bytes: 65536
+            })
+            s.functions[i].calls.push(Out { number, since: s.now })
+            s.functions[i].called = s.now
+        }
+    }
+}
+
+fn complain(text: str) needs { std.sys.Stdio } {
+    // Not in the middle of a character.
+    let end = std.num.min(text.len(), 500)
+    while end > 0 && end < text.len() && text.byte(end) & 192 == 128 { end -= 1 }
+    let short = text[0..end].clone()
+    try { std.sys.Stdio.write_err_bytes("clot: ${short.replace("\n", " ")}\n")? } catch { _ => () }
+}

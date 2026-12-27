@@ -33,13 +33,16 @@ pub linear struct Courier {
     no_shows: u64
     looked_ns: i64
     pub replaced: u64
+    /// How many of those it has are the program's own.
+    ours: u64
+    answers: Vec<Answer>
 }
 
 pub fn call_courier(options: CourierOptions) -> Courier needs { std.sys.Process } fails { std.sys.IoError } {
     let child = launch(options.command, options.megabytes)?
     Courier {
         child: move child, options: options.clone(), has: std.Map.new(), next: 0, out: std.bytes.Bytes.new(), sent: 0
-        got: std.bytes.Bytes.new(), here: false, no_shows: 0, looked_ns: 0, replaced: 0
+        got: std.bytes.Bytes.new(), here: false, no_shows: 0, looked_ns: 0, replaced: 0, ours: 0, answers: Vec.new()
     }
 }
 
@@ -49,25 +52,42 @@ pub fn dismiss_courier(move c: Courier) needs { std.sys.Process } {
     std.sys.IoChild.abort(move child)
 }
 
+/// The answer to a call that no workflow asked for.
+pub struct Answer { pub number: u64, pub response: Response }
+
+const OURS: u64 = 18446744073709551615
+
+/// Makes a call that no workflow asked for. If the courier dies meanwhile, the answer is `Unsure`. Gives its number.
+pub fn call_for_us(mut c: Courier, key: str, request: Request) -> u64 needs { std.sys.Clock } {
+    let call = Call { who: OURS, born: 0, lane: 0, step: 0, key: key.clone(), request: write_request(request), limit_ns: request.timeout.ns, retry: .Never, backoff: request.backoff, again: false }
+    hand_over(mut c, call, std.sys.Clock.now().to_i64())
+    c.ours += 1
+    c.next - 1
+}
+
+pub fn take_answers(mut c: Courier) -> Vec<Answer> { std.mem.replace<Vec<Answer>>(mut c.answers, Vec.new()) }
+
+fn hand_over(mut c: Courier, call: Call, now: i64) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(c.next)
+    put_text(mut b, call.key)
+    put_text(mut b, call.request)
+    c.out.push_u32_le(b.len().to_u32())
+    c.out.push_bytes(b.view_of())
+    let until_ns = if call.limit_ns > FOREVER - now - GRACE { FOREVER } else { now + call.limit_ns + GRACE }
+    let _ = c.has.insert(c.next, Sent { call: call.clone(), until_ns })
+    c.next += 1
+}
+
 /// Hands over new calls and takes the answers that have come. With nothing else to do, it waits up
 /// to `patience_ns` for one. Call it after `run_due`. Returns how many calls are on their way, or
 /// wait for their turn.
 pub fn exchange(mut c: Courier, patience_ns: u64) -> u64 needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, CourierWontStart, std.sys.IoError } {
     let now = std.sys.Clock.now().to_i64()
-    let calls = Store.take_calls(c.options.most - c.has.len())?
+    let calls = Store.take_calls(c.options.most - std.num.min(c.has.len() - c.ours, c.options.most))?
     // If it died while it had nothing to do, that's no reason to doubt the next calls.
     if calls.len() > 0 && c.has.len() == 0 && c.here && pull_in(mut c.child, mut c.got, 0) { replace_courier(mut c)? }
-    for call in calls {
-        let b = std.bytes.Bytes.new()
-        b.push_u64_le(c.next)
-        put_text(mut b, call.key)
-        put_text(mut b, call.request)
-        c.out.push_u32_le(b.len().to_u32())
-        c.out.push_bytes(b.view_of())
-        let until_ns = if call.limit_ns > FOREVER - now - GRACE { FOREVER } else { now + call.limit_ns + GRACE }
-        let _ = c.has.insert(c.next, Sent { call: call.clone(), until_ns })
-        c.next += 1
-    }
+    for call in calls { hand_over(mut c, call, now) }
     if c.has.len() == 0 { return Store.calls_waiting() }
     push_out(mut c.child, mut c.out, mut c.sent)
     let gone = pull_in(mut c.child, mut c.got, patience_ns)
@@ -89,7 +109,7 @@ pub fn exchange(mut c: Courier, patience_ns: u64) -> u64 needs { Store, std.sys.
         let read = try { let n = get_u64(mut r)?; Option<(u64, str)>.Some((n, get_text(mut r)?)) } catch { _ => Option<(u64, str)>.None }
         let .Some((n, answer)) = read else { wrong = true; break }
         let .Some(s) = c.has.remove(n) else { wrong = true; break }
-        Store.call_done(s.call, answer)
+        if s.call.who == OURS { c.ours -= 1; c.answers.push(Answer { number: n, response: read_response(answer) }) } else { Store.call_done(s.call, answer) }
         at += 4 + size
     }
     c.got.push_bytes(got.view_of()[at..got.len()])
@@ -100,7 +120,7 @@ pub fn exchange(mut c: Courier, patience_ns: u64) -> u64 needs { Store, std.sys.
         c.has.for_each { _, s => if s.until_ns < now { stuck = true } }
     }
     if gone || wrong || stuck { replace_courier(mut c)? }
-    c.has.len() + Store.calls_waiting()
+    c.has.len() - c.ours + Store.calls_waiting()
 }
 
 fn replace_courier(mut c: Courier) needs { Store, std.sys.Process } fails { CourierWontStart, std.sys.IoError } {
@@ -113,7 +133,10 @@ fn replace_courier(mut c: Courier) needs { Store, std.sys.Process } fails { Cour
     }
     // In the order they went out, so that every run of a simulation is the same.
     let lost: Vec<(u64, Call)> = Vec.new()
-    for (n, s) in c.has.entries() { lost.push((n, s.call.clone())) }
+    for (n, s) in c.has.entries() {
+        if s.call.who == OURS { c.answers.push(Answer { number: n, response: .Unsure { reason: "the process that makes calls ended" } }) } else { lost.push((n, s.call.clone())) }
+    }
+    c.ours = 0
     lost.sort_by_key { x => x.0 }
     // The last one first, because those that never began go back to the front of the line.
     while (try lost.pop()) is .Ok((_, call)) { Store.call_lost(call, c.here) }

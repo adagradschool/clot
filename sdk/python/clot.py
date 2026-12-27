@@ -16,6 +16,7 @@ answered from its history. So all it does to the outside, and all it learns from
 through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says. With `connect` instead of
 `serve`, you start it yourself, on any machine that can reach the engine.
 """
+import hmac as _hmac
 import http.client as _http
 import json as _json
 import os as _os
@@ -32,7 +33,7 @@ import time as _time
 import traceback as _traceback
 import urllib.parse as _urls
 
-__all__ = ["serve", "connect", "Failure", "Cancelled", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
+__all__ = ["serve", "connect", "lend", "on_lambda", "on_request", "Failure", "Cancelled", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
 
 FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
@@ -935,7 +936,8 @@ class _Line:
 
     def __init__(self, where, token, workflows, leaving, hello, ahead=None):
         self.where, self.token, self.workflows, self.leaving, self.hello, self.ahead = where, token, workflows, leaving, hello, ahead
-        self.since = self.limit = None
+        self.since = self.limit = self.tally = None
+        self.nap = 0.5
 
     def look(self):
         """The main thread calls this all the time, also while this line's own thread is busy."""
@@ -995,6 +997,8 @@ class _Line:
                     self.limit = int(value) / 1000
             del have[:stop + 4]
             s.sendall(self.hello)
+            if self.tally:
+                self.tally.did(0)
             self.work(s, have)
         finally:
             s.close()
@@ -1002,7 +1006,7 @@ class _Line:
     def work(self, s, have):
         desks, heard = {}, _time.monotonic()
         spoke = heard
-        s.settimeout(0.5)
+        s.settimeout(self.nap)
         while True:
             at = 0
             while len(have) - at >= 4 and not self.leaving.is_set():
@@ -1011,11 +1015,15 @@ class _Line:
                     break
                 if size:
                     self.since = _time.monotonic()
+                    if self.tally:
+                        self.tally.start()
                     out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, self.workflows)
                     self.since = None
+                    if self.tally:
+                        self.tally.did(1)
                     s.settimeout(30)
                     s.sendall(_struct.pack("<I", len(out)) + out)
-                    s.settimeout(0.5)
+                    s.settimeout(self.nap)
                 at += 4 + size
             if at:
                 heard = _time.monotonic()
@@ -1359,3 +1367,108 @@ def open(path, workflows, *, engine=None, at_once=8, version=None, args=()):
     The workflows run in `at_once` threads. `engine` is the engine's program. Otherwise it's `CLOT_ENGINE`, or `clot-server` from the
     `PATH`. `args` are more of its own options, like `["--keep", "7d"]`."""
     return Clot(path, workflows, engine, at_once, version, args)
+
+
+class _Tally:
+    """What the connections of a function do. `last` is when one of them last did something."""
+
+    def __init__(self):
+        self.lock, self.busy, self.jobs, self.last, self.met = _threading.Lock(), 0, 0, 0, False
+
+    def start(self):
+        with self.lock:
+            self.busy += 1
+
+    def did(self, n):
+        with self.lock:
+            self.busy, self.jobs, self.last, self.met = self.busy - n, self.jobs + n, _time.monotonic(), True
+
+
+def lend(workflows, url=None, token=None, version=None, at_once=8, idle=0.3, most=50):
+    """Is a worker for as long as there's something to do, and then returns how much it did. For functions that run
+    somewhere they're paid for by the second. `on_lambda` and `on_request` do this when the engine calls them.
+
+    `url` is where the engine is: `CLOT_URL`, unless you say so. For a cluster, all its machines, in `CLOT_URL` with commas between them.
+    After `idle` seconds without work it ends. You pay for those, but starting anew takes time too. After `most` seconds it starts on
+    nothing new, even if there's more to do. Leave enough of what the platform allows for the longest step."""
+    url = url or [u.strip() for u in _os.environ.get("CLOT_URL", "").split(",") if u.strip()]
+    if not url:
+        raise ValueError("set CLOT_URL to where the engine is")
+    token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
+    leaving, tally, hello, why = _threading.Event(), _Tally(), _hello(version), []
+
+    def stay():
+        line = _Line(_Where(url), token, workflows, leaving, hello, 4)
+        line.tally, line.nap = tally, 0.02
+        for _ in range(2 * len(line.where.all) + 1):
+            if leaving.is_set():
+                return
+            line.at = _urls.urlsplit(line.where.at)
+            try:
+                return line.visit()
+            except _Moved as e:
+                if not line.where.follow(e.args[0], "/worker"):
+                    line.where.next()
+            except Exception as e:
+                why.append(e)
+                # The engine calls again if it needs to.
+                if isinstance(e, Refused) or tally.met:
+                    return
+                line.where.next()
+
+    began = _time.monotonic()
+    threads = [_threading.Thread(target=stay, daemon=True) for _ in range(at_once)]
+    for t in threads:
+        t.start()
+    while any(t.is_alive() for t in threads):
+        now = _time.monotonic()
+        if now - began > most or (not tally.busy and now - tally.last > idle if tally.met else now - began > 10):
+            leaving.set()
+        _time.sleep(0.02)
+    if not tally.met:
+        raise why[-1] if why else ConnectionError("the engine can't be reached")
+    return tally.jobs
+
+
+def _answer_call(method, auth, workflows, options):
+    """What a call from the engine gets. Whoever doesn't know the token can't make this run."""
+    token = options.get("token") or _os.environ.get("CLOT_TOKEN", "")
+    if not token:
+        return 500, "set CLOT_TOKEN to what the engine has"
+    if not _hmac.compare_digest((auth or "").encode(), f"Bearer {token}".encode()):
+        return 401, "that isn't the token"
+    if method != "POST":
+        return 405, "only POST"
+    try:
+        return 200, f"did {lend(workflows, **options)}"
+    except Exception as e:
+        _traceback.print_exc()
+        return 502, f"{options.get('url') or _os.environ.get('CLOT_URL', 'no CLOT_URL')}: {e}"
+
+
+def on_lambda(workflows, **options):
+    """A function for AWS Lambda with a function URL. Set its auth type to NONE, because this checks the token itself.
+
+        handler = clot.on_lambda({"order": order})
+
+    Give its URL to the engine with `--function`. The options are those of `lend`."""
+    def handler(event, context=None):
+        auth = next((v for k, v in (event.get("headers") or {}).items() if k.lower() == "authorization"), "")
+        mine = dict(options)
+        if "most" not in mine and hasattr(context, "get_remaining_time_in_millis"):
+            # Half of its time, or all but 10 s of it, so that a step that's under way can end.
+            left = context.get_remaining_time_in_millis() / 1000
+            mine["most"] = max(left / 2, left - 10)
+        method = ((event.get("requestContext") or {}).get("http") or {}).get("method", "POST")
+        status, text = _answer_call(method, auth, workflows, mine)
+        return {"statusCode": status, "body": text}
+    return handler
+
+
+def on_request(workflows, **options):
+    """The same for platforms that take a WSGI app: `app = clot.on_request({"order": order})`."""
+    def app(environ, start_response):
+        status, text = _answer_call(environ["REQUEST_METHOD"], environ.get("HTTP_AUTHORIZATION"), workflows, options)
+        start_response(f"{status} {_http.responses[status]}", [("Content-Type", "text/plain; charset=utf-8")])
+        return [text.encode()]
+    return app

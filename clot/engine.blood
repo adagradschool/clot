@@ -206,6 +206,8 @@ pub service Store {
     fn take_for(rooms: Vec<Room>) -> Vec<Job>
     /// Whether any of them could do something right now.
     fn has_more() -> bool
+    fn needs_of() -> Vec<Need>
+    fn expect(versions: Vec<str>)
     /// A worker has said which version it has. `own` if the engine started it.
     fn meet(version: str, own: bool)
     fn versions() -> Vec<VersionInfo>
@@ -350,6 +352,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_for(mut l, now, rooms, options.round) } }
     }
+    fn needs_of() -> Vec<Need> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; list_needs(mut l, now, options.round) } } }
+    fn expect(versions: Vec<str>) { std.sync.Shared.with_mutex(log) { mut l => expect_workers(mut l, versions) } }
     fn has_more() -> bool { std.sync.Shared.with_mutex(log) { mut l => { call_in(mut l.state); waiting_here(l) > 0 } } }
     fn meet(version: str, own: bool) { std.sync.Shared.with_mutex(log) { mut l => meet(mut l, version, own) } }
     fn versions() -> Vec<VersionInfo> { std.sync.Shared.with_mutex(log) { mut l => list_versions(l) } }
@@ -907,6 +911,12 @@ pub fn remove_value(key: str, name: str) -> Option<str> needs { Store } fails { 
 pub fn clear_values(key: str) -> Option<str> needs { Store } fails { LogError } { let who = Store.edit(key, .None, .None); Store.save()?; who }
 
 /// When the next workflow is due, or `.None` if only a signal can wake one.
+/// What waits for a worker, by version. It also wakes what's due, so call it if there may be no workers at all.
+pub fn needs_now() -> Vec<Need> needs { Store } { Store.needs_of() }
+
+/// There may be no workers with these versions now, but there will be if they're needed.
+pub fn expect_versions(versions: Vec<str>) needs { Store } fails { LogError } { Store.expect(versions); Store.save()? }
+
 /// Whether calling `save` soon is useful, even if nothing else happens.
 pub fn is_tidying() -> bool needs { Store } { Store.is_tidying() }
 pub fn next_wake() -> Option<i64> needs { Store } { Store.next_wake() }

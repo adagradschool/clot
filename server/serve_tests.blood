@@ -9,3 +9,46 @@ test "connections leave some files for everything else" {
     assert room_for_connections("Max open files   unlimited   unlimited   files", 1000, 4) == 1000
     assert room_for_connections("", 1000, 4) == 1000
 }
+
+test "functions are called when there's work, more of them if that's not enough, and never too many" {
+    let second = 1000000000u64
+    let f = Calling { version: "", url: "https://example.com" }
+    // Nothing to do, then something.
+    assert how_many(f, 0, 0, 10, second) == 0
+    f.short = second
+    assert how_many(f, 50, 0, 10, second) == 1
+    f.calls.push(Out { number: 1, since: second })
+    f.called = second
+    // It's on its way, so give it a moment. If that's not enough, twice as many each time.
+    assert how_many(f, 50, 0, 10, second + PATIENCE - 1) == 0
+    assert how_many(f, 50, 0, 10, second + PATIENCE) == 1
+    f.calls.push(Out { number: 2, since: second + PATIENCE })
+    f.called = second + PATIENCE
+    assert how_many(f, 50, 8, 10, second + PATIENCE * 2) == 2
+    assert how_many(f, 1, 8, 10, second + PATIENCE * 2) == 1
+    assert how_many(f, 50, 8, 3, second + PATIENCE * 2) == 1
+    assert how_many(f, 50, 8, 2, second + PATIENCE * 9) == 0
+    // They were here and have left, though the calls haven't ended yet.
+    f.seen = second + PATIENCE + 1
+    assert how_many(f, 50, 0, 10, second + PATIENCE + 2) == 1
+}
+
+test "a function that goes wrong gets more and more rest" {
+    let f = Calling { version: "v1", url: "https://example.com" }
+    let now = 1000000000u64
+    let rests: Vec<u64> = Vec.new()
+    for n in 0..8u64 {
+        f.calls.push(Out { number: n, since: now })
+        assert ended(mut f, n, .Got { status: 500, body: "oh no" }, now) == .Some("answered 500: oh no")
+        rests.push((f.again - now) / 1000000000)
+        assert how_many(f, 9, 0, 10, f.again - 1) == 0 && how_many(f, 9, 0, 10, f.again) == 1
+    }
+    assert rests == [1, 2, 4, 8, 16, 32, 60, 60]
+    // It says that all is well, but nobody came.
+    f.calls.push(Out { number: 8, since: now })
+    assert ended(mut f, 8, .Got { status: 200, body: "" }, now) is .Some(_) && f.fails == 9
+    f.calls.push(Out { number: 9, since: now })
+    f.seen = now
+    assert ended(mut f, 9, .Got { status: 200, body: "" }, now) is .None && f.fails == 0 && f.again == 0 && f.calls.len() == 0
+    assert f.went_well == 1 && f.went_badly == 9
+}

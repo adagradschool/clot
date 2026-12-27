@@ -689,6 +689,8 @@ pub struct Log {
     /// Who it hands workflows to: whoever asks, or workers that each have a version.
     takes_all: bool = true
     rooms: Vec<Room> = Vec.new()
+    /// Versions whose workers come when they're called.
+    callable: Vec<str> = Vec.new()
     report: bool = false
     finished: Vec<(str, Status)> = Vec.new()
     /// Calls that nobody has taken yet.

@@ -25,7 +25,7 @@
 import { writeSync } from "node:fs";
 import inspector from "node:inspector";
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
 import { Worker as Thread } from "node:worker_threads";
@@ -1164,7 +1164,10 @@ export async function connect(workflows: Record<string, Workflow>, url: string |
   process.exit(0);
 }
 
-type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array; ahead?: number };
+type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array; ahead?: number; tally?: Tally };
+
+/** What the connections of a function do. `last` is when one of them last did something. */
+type Tally = { busy: number; jobs: number; last: number; met: boolean };
 
 /** Keeps one connection. */
 async function stay(where: Where, token: string, workflows: Record<string, Workflow>, life: Life) {
@@ -1238,7 +1241,9 @@ function visit(at: URL, token: string, workflows: Record<string, Workflow>, life
         if (have.length < to) break;
         if (size > 0) {
           if (life.leaving) break;
+          if (life.tally) life.tally.busy++;
           const out = await runJob(new Reader(have, at + 4, to), line, workflows);
+          if (life.tally) [life.tally.busy, life.tally.jobs, life.tally.last] = [life.tally.busy - 1, life.tally.jobs + 1, performance.now()];
           if (socket.destroyed) return;
           // It keeps what it's given, and the next job writes over this one's.
           socket.write(Buffer.from(out));
@@ -1264,6 +1269,7 @@ function visit(at: URL, token: string, workflows: Record<string, Workflow>, life
       if (limit) watch(life, Number(limit.split(":")[1]));
       have = have.subarray(stop + 4);
       open = true;
+      if (life.tally) [life.tally.met, life.tally.last] = [true, performance.now()];
       socket.write(life.hello);
     };
     socket.on(secure ? "secureConnect" : "connect", () => {
@@ -1693,4 +1699,103 @@ export async function open(path: string, workflows: Record<string, Workflow>, op
     await gone;
     clearTimeout(timer);
   })()));
+}
+
+export type LendOptions = {
+  /** Where the engine is: `CLOT_URL`, unless you say so. For a cluster, all its machines, in `CLOT_URL` with commas between them. */
+  url?: string | string[];
+  token?: string;
+  version?: string;
+  /** How many workflows can be in the middle of a step at once. */
+  atOnce?: number;
+  /** After how many milliseconds without work it ends. You pay for those, but starting anew takes time too. */
+  idle?: number;
+  /** After how many milliseconds it starts on nothing new, even if there's more to do. Leave enough of what the platform
+   * allows for the longest step. */
+  most?: number;
+};
+
+/** Is a worker for as long as there's something to do, and then returns how much it did. For functions that run somewhere
+ * they're paid for by the second. `onRequest` and `onLambda` do this when the engine calls them. */
+export async function lend(workflows: Record<string, Workflow>, options: LendOptions = {}): Promise<number> {
+  const url = options.url ?? process.env.CLOT_URL?.split(",").map(u => u.trim());
+  if (!url) throw new Error("set CLOT_URL to where the engine is");
+  const token = options.token ?? process.env.CLOT_TOKEN ?? "";
+  const { idle = 300, most = 50_000 } = options;
+  const [began, tally] = [performance.now(), { busy: 0, jobs: 0, last: 0, met: false }];
+  // The platform stops a function that never ends.
+  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version), ahead: 4, tally };
+  const leave = () => {
+    life.leaving = true;
+    for (const w of life.wake) w();
+  };
+  const timer = setInterval(() => {
+    const now = performance.now();
+    if (now - began > most || (tally.met ? !tally.busy && now - tally.last > idle : now - began > 10_000)) leave();
+  }, 20);
+  let why: unknown;
+  const line = async () => {
+    const where = new Where(url);
+    for (let tries = 0; tries < 2 * where.all.length + 1 && !life.leaving; tries++) {
+      try {
+        const to = await visit(new URL(where.at), token, workflows, life);
+        if (!to) return;
+        if (!where.follow(to, "/worker")) where.next();
+      } catch (e) {
+        why = e;
+        // The engine calls again if it needs to.
+        if (e instanceof Refused || tally.met) return;
+        where.next();
+      }
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: options.atOnce ?? 8 }, line));
+  } finally {
+    clearInterval(timer);
+  }
+  if (!tally.met) throw why ?? new Error("the engine can't be reached");
+  return tally.jobs;
+}
+
+/** What a call from the engine gets. Whoever doesn't know the token can't make this run. */
+async function answerCall(method: string, auth: string | null | undefined, workflows: Record<string, Workflow>, options: LendOptions): Promise<[number, string]> {
+  const token = options.token ?? process.env.CLOT_TOKEN ?? "";
+  if (!token) return [500, "set CLOT_TOKEN to what the engine has"];
+  const hash = (text: string) => createHash("sha256").update(text).digest();
+  if (!timingSafeEqual(hash(auth ?? ""), hash(`Bearer ${token}`))) return [401, "that isn't the token"];
+  if (method !== "POST") return [405, "only POST"];
+  try {
+    return [200, `did ${await lend(workflows, options)}`];
+  } catch (e) {
+    console.error(e);
+    return [502, `${options.url ?? process.env.CLOT_URL ?? "no CLOT_URL"}: ${(e as Error).message}`];
+  }
+}
+
+/** A function for platforms that take a `Request` and give a `Response`, on Node or Bun:
+ *
+ *     export const POST = onRequest({ order });
+ *
+ * Give its URL to the engine with `--function`. */
+export function onRequest(workflows: Record<string, Workflow>, options: LendOptions = {}): (request: Request) => Promise<Response> {
+  return async request => {
+    const [status, text] = await answerCall(request.method, request.headers.get("authorization"), workflows, options);
+    return new Response(text, { status });
+  };
+}
+
+/** A function for AWS Lambda with a function URL. Set its auth type to NONE, because this checks the token itself.
+ *
+ *     export const handler = onLambda({ order });
+ */
+export function onLambda(workflows: Record<string, Workflow>, options: LendOptions = {}) {
+  return async (event: { headers?: Record<string, string | undefined>; requestContext?: { http?: { method?: string } } }, context?: { getRemainingTimeInMillis?: () => number }) => {
+    const auth = Object.entries(event.headers ?? {}).find(([name]) => name.toLowerCase() === "authorization")?.[1];
+    // Half of its time, or all but 10 s of it, so that a step that's under way can end.
+    const left = context?.getRemainingTimeInMillis?.();
+    const most = options.most ?? (left === undefined ? undefined : Math.max(left / 2, left - 10_000));
+    const [statusCode, body] = await answerCall(event.requestContext?.http?.method ?? "POST", auth, workflows, { ...options, most });
+    return { statusCode, body };
+  };
 }

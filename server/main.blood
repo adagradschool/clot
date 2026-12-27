@@ -27,6 +27,9 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --first-time         start without a log. Only for the first machines of a new cluster
     --replace            the same, for a machine that comes for one that's gone for good, or that has
                          lost its log. It has the same --member as that one
+    --function URL       calls it when there's work, and then it connects as a worker until there's none. With
+                         versions, one for each: --function v1=URL. Needs CLOT_TOKEN
+    --function-calls N   how many calls each function may have at once (10)
     --embedded           for a program that has clot as a part of itself, like the SDKs' `open`. It says
                          where it listens on stdout, and ends once stdin has. Needs CLOT_TOKEN
     --allow-http         let `fetch` use http://, which isn't secret
@@ -38,7 +41,7 @@ should be random, for example from `openssl rand -hex 32`."
 
 pub struct Usage { pub why: str }
 
-struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, replace: bool, embedded: bool, private: Vec<str>, command: Vec<str> }
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, replace: bool, embedded: bool, private: Vec<str>, functions: Vec<Function>, most_calls: u64, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? 0
@@ -46,8 +49,15 @@ fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     n
 }
 
+fn function_of(text: str, others: Vec<Function>) -> Function fails { Usage } {
+    // A URL can have a `=` too, but only after this.
+    let start = text.find("http://") ?? text.find("https://") ?? fail Usage { why: "$text isn't a URL like https://example.com/work, or VERSION= and that" }
+    let version = if start == 0 { "" } else if start > 1 && text[start - 1..start] == "=" { text[0..start - 1].clone() } else { fail Usage { why: "$text should be VERSION=URL" } }
+    if others.any({ f => f.version == version }) { fail Usage { why: "there are two functions for ${if version == "" { "no version" } else { "version $version" }}" } }
+    Function { version, url: text[start..text.len()].clone() }
+}
 fn understand(args: Vec<str>) -> Given fails { Usage } {
-    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, replace: false, embedded: false, private: Vec.new(), command: Vec.new() }
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, replace: false, embedded: false, private: Vec.new(), functions: Vec.new(), most_calls: 10, command: Vec.new() }
     let i = 0u64
     while i < args.len() {
         let name = args[i].clone()
@@ -62,7 +72,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--history" | "--idle" | "--private" | "--member" | "--members" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--history" | "--idle" | "--private" | "--member" | "--members" | "--function" | "--function-calls" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -78,6 +88,8 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--history" => history_of(value, mut g.keep)?
             "--idle" => g.keep.park_after = length(value)?
             "--private" => g.private.push(value)
+            "--function" => g.functions.push(function_of(value, g.functions)?)
+            "--function-calls" => g.most_calls = count(name, value, 1000)?
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
         }
@@ -86,6 +98,8 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
     if g.members.len() == 0 && (g.member != 0 || g.first_time || g.replace) { fail Usage { why: "a cluster needs --members" } }
     if g.first_time && g.replace { fail Usage { why: "a machine is either one of the first or replaces one, not both" } }
     if g.command.len() == 0 { g.workers = 0 }
+    if g.functions.len() > 0 && (g.command.len() > 0 || g.embedded) { fail Usage { why: "with --function, there can't be a command or --embedded" } }
+    for f in g.functions { if !g.allow_http && !f.url.starts_with("https://") { fail Usage { why: "${f.url} isn't https://, so anyone on the way could read the token. If that's fine, add --allow-http" } } }
     if g.embedded && (g.members.len() > 0 || g.command.len() > 0) { fail Usage { why: "--embedded is for one machine, whose workers connect" } }
     g
 }
@@ -138,11 +152,12 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     let token = std.sys.Env.var("CLOT_TOKEN") ?? ""
     if token == "" && !is_here(g.address) { fail Usage { why: "set CLOT_TOKEN to listen on ${g.address.ip()}, or anyone who reaches it could start workflows" } }
     if token == "" && g.embedded { fail Usage { why: "--embedded needs a CLOT_TOKEN" } }
+    if token == "" && g.functions.len() > 0 { fail Usage { why: "--function needs a CLOT_TOKEN, or anyone could call the function" } }
     let courier: Vec<str> = [std.sys.Fs.resolve("/proc/self/exe")?, "courier"]
     if g.allow_http { courier.push("--allow-http") }
     if g.allow_private { courier.push("--allow-private") }
     let options = Options {
-        address: g.address, token, guests: true, private: g.private.clone(), embedded: g.embedded
+        address: g.address, token, guests: true, private: g.private.clone(), embedded: g.embedded, functions: g.functions.clone(), most_calls: g.most_calls
         crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }
         connections: most_connections(1000, g.workers)

@@ -128,6 +128,29 @@ fn tell_versions(s: State) -> Vec<Record> {
 
 fn has_room_for(l: Log, name: str) -> bool { for r in l.rooms { if r.version == name && r.workers > 0 { return true } }; false }
 
+/// How many workflows could go on right now, if there were a worker with this version for them.
+pub struct Need { pub version: str, pub ready: u64 }
+
+/// Also wakes those that are due, which otherwise only happens when there's a worker.
+fn list_needs(mut l: Log, now: i64, most: u64) -> Vec<Need> needs { Paper } {
+    let total = l.state.ready.len()
+    for v in l.state.versions { total += v.ready.len() }
+    // If nobody takes them, they stay on disk.
+    if total < most { wake_all_due(mut l, now, most - total) }
+    let out: Vec<Need> = [Need { version: current(l.state), ready: l.state.ready.len() }]
+    for v in l.state.versions {
+        if v.ready.len() == 0 { continue }
+        if v.name == out[0].version { out[0].ready += v.ready.len() } else { out.push(Need { version: v.name.clone(), ready: v.ready.len() }) }
+    }
+    out
+}
+
+/// There are workers with these versions whenever there's something for them to do.
+fn expect_workers(mut l: Log, versions: Vec<str>) {
+    l.callable = versions.clone()
+    if l.state.current is .None && versions.len() > 0 && !versions.contains("") { commit(mut l, .Current { version: versions[0].clone(), command: false }) }
+}
+
 /// How many wait for someone who's here. The others can only wait for a worker to come.
 fn waiting_here(l: Log) -> u64 {
     let n = 0u64
@@ -209,7 +232,7 @@ fn meet(mut l: Log, version: str, own: bool) {
     if !own && l.state.current is .None && version != "" && !has_room_for(l, "") { commit(mut l, .Current { version: version.clone(), command: false }) }
 }
 
-fn is_known_version(l: Log, name: str) -> bool { name != "" && (current(l.state) == name || find_version(l.state, name) is .Some(_) || has_room_for(l, name)) }
+fn is_known_version(l: Log, name: str) -> bool { name != "" && (current(l.state) == name || find_version(l.state, name) is .Some(_) || has_room_for(l, name) || l.callable.contains(name)) }
 
 /// These say what's wrong, or nothing.
 fn promote(mut l: Log, name: str) -> Option<str> {

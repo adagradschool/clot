@@ -215,7 +215,7 @@ A worker runs one workflow at a time and answers before it starts the next. So:
 
 The others lose nothing and repeat nothing. If it died in the middle of an effect that mustn't be repeated, the workflow is told so.
 
-**Compared with Restate's Node.js processes:** one Node process runs many workflows at once, so a crash or an endless loop there stops all of them. Here it stops one. But Restate's processes can run other code versions side by side, and can be serverless. Workers here can't yet.
+**Compared with Restate's Node.js processes:** one Node process runs many workflows at once, so a crash or an endless loop there stops all of them. Here it stops one. Both can run several code versions side by side, and both can be serverless.
 
 **Why not green threads?** They make waiting cheap, and here waiting is already free: a workflow that waits is only a history, with no stack or thread. They wouldn't isolate anything, because they share one memory and one crash ends them all.
 
@@ -297,7 +297,7 @@ await connect(workflows, "https://clot.example.com", { token });   // clot.conne
 CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command: it waits for workers
 ```
 
-- **Workers connect to the engine**, never the other way around. So only the engine needs an address, and workers can be behind a firewall. It also means that they can't be serverless functions.
+- **Workers connect to the engine**, never the other way around. So only the engine needs an address, and workers can be behind a firewall. [Functions](#functions-that-only-run-when-theres-work) get called first, and then do the same.
 - **It's the same as over a pipe after that**: one workflow at a time for each connection, and the same rules when one crashes. A broken connection counts as a crash, because nobody can tell the difference.
 - **Stopping one is safe.** On SIGTERM it finishes the steps it's on, and the engine gives the rest to others. So you can replace workers while everything runs.
 - **They connect again by themselves**, after the engine or the network was away.
@@ -305,6 +305,37 @@ CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command:
 - **`atOnce` (`at_once`) runs several workflows at once in one process**, for steps that wait a lot. Then a crash takes down as many, and after three in a row the engine may set aside one that did nothing wrong. `ctx.fetch` doesn't need it.
 - **All workers of a [version](#changing-the-code) have to have all its workflows.** The engine doesn't look at which one has what.
 - **The engine speaks no TLS.** Put a proxy that does in front of it, one that lets `Upgrade` through, or use a private network. The token lets workers and clients in alike.
+
+## Functions that only run when there's work
+
+On platforms like AWS Lambda or Vercel, nothing runs until someone calls. So the engine does, and then the function connects like any other worker, does what there is to do, and ends:
+
+```ts
+import { onRequest, onLambda } from "./sdk/typescript/clot.ts";
+
+export const POST = onRequest({ order });            // for platforms that take a Request and give a Response
+export const handler = onLambda({ order });          // for AWS Lambda, with a function URL whose auth type is NONE
+```
+
+```python
+handler = clot.on_lambda({"order": order})           # app = clot.on_request({"order": order}) for WSGI
+```
+
+```sh
+CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878 --function https://shop.example.com/work
+```
+
+The function needs `CLOT_URL`, where it reaches the engine, and the same `CLOT_TOKEN`.
+
+- **One call can do a lot**: every step of a workflow, and several workflows at once (`atOnce`, 8). While they all sleep or wait for signals, nothing runs.
+- **Busy means more calls.** If work waits for 0.25 s, one more is called, then two more, and so on, up to `--function-calls` (10) at once.
+- **It ends after 0.3 s without work** (`idle`). You pay for those, but starting anew takes time too.
+- **It stops taking work before its time is up** (`most`: 50 s, or on Lambda all but the last 10 s). What's left goes on in the next call. A step that takes longer than the platform allows never ends.
+- **If a call goes wrong, the engine waits longer each time**, from 1 s to 1 minute, and says why on stderr. What crashes a function counts like a crash of any worker.
+- **The function has to be able to reach the engine.** An engine in a private network can't be reached from outside.
+- **For a new version, add another function**: `--function v1=URL --function v2=URL`, each with its `CLOT_VERSION`. Then `client.promote("v2")`. See below.
+- **Only the token protects it.** The engine sends it with every call, so it insists on `https://`.
+- **It hasn't run on a real platform yet**, only on pretend ones on the same machine.
 
 ## Changing the code
 
@@ -529,6 +560,7 @@ python3 conformance/results_check.py ./clot-server                     # results
 python3 conformance/park_check.py ./clot-server                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
 python3 conformance/rolling_check.py ./clot-server                     # one new version after the other, with `kill -9`. Also with CLUSTER=3
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
+python3 conformance/function_check.py ./clot-server                    # functions on a pretend platform: how many get called, with `kill -9` for all
 python3 conformance/open_check.py ./clot-server                        # programs with clot inside, with `kill -9` for them and for the engine
 python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
@@ -558,5 +590,5 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Next, towards what Restate can do
 
-1. Workers that only have some of the workflows, and serverless ones that the engine calls
+1. Workers that only have some of the workflows
 2. Clusters: making them bigger or smaller, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)

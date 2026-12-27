@@ -22,6 +22,10 @@ pub struct Options {
     pub patience: std.time.Duration = std.time.seconds(60)
     /// How long it may do nothing before it looks whether it's still in charge.
     pub longest_nap: std.time.Duration = std.time.seconds(1)
+    /// What to call when there's work. Needs a courier.
+    pub functions: Vec<Function> = Vec.new()
+    /// How many calls each of them may have at once.
+    pub most_calls: u64 = 10
     /// Ends once stdin has, because then whoever started this program is gone.
     pub embedded: bool = false
 }
@@ -57,6 +61,9 @@ struct Conn {
 
 struct Server {
     options: Options
+    functions: Vec<Calling> = Vec.new()
+    /// Something waits for a worker.
+    hurry: bool = false
     conns: Vec<Conn> = Vec.new()
     free: Vec<u64> = Vec.new()
     turns: u64 = 0
@@ -363,11 +370,12 @@ fn sweep(mut s: Server, crew: clot.Crew) needs { std.sys.Net, clot.Store } {
 
 /// How long there's nothing to do unless something arrives.
 fn idle_ns(s: Server) -> u64 needs { clot.Store, std.sys.Clock } {
-    let most: i64 = std.num.min(s.options.longest_nap.ns, if s.waiting > 0 || s.workers.len() > 0 { 100000000 } else { 1000000000 })
+    let most: i64 = std.num.min(s.options.longest_nap.ns, if s.hurry { 50000000 } else if s.waiting > 0 || s.workers.len() > 0 { 100000000 } else { 1000000000 })
     if s.patient.len() > 0 { return std.num.min(s.rested - std.num.min(s.rested, s.now), 1000000) }
     if clot.is_tidying() { return 1000000 }
     let .Some(due) = clot.next_wake() else { return most.to_u64() }
-    std.num.max(std.num.min(due - std.sys.Clock.wall().ns, most), 0).to_u64()
+    // If it's still there after a round, nobody is here to take it, and too many wait already.
+    std.num.max(std.num.min(due - std.sys.Clock.wall().ns, most), 1000000).to_u64()
 }
 
 /// What to leave for everything that isn't a connection: the log, results, the other machines and the couriers.
@@ -422,6 +430,8 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
     std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     if options.embedded { std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: PARENT }, std.sys.Interest.of(.Readable))? }
     let s = Server { options: options.clone() }
+    for f in options.functions { s.functions.push(Calling { version: f.version.clone(), url: f.url.clone() }) }
+    if s.functions.len() > 0 { clot.expect_versions(s.functions.map({ f => f.version.clone() }))? }
     // Whoever still waits for an answer can't have one from here.
     defer { for slot in 0..s.conns.len() { close(mut s, slot) } }
     let events: Vec<std.sys.PollEvent> = Vec.new()
@@ -443,7 +453,13 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         seat_guests(mut s, mut crew)
         look_around(mut s, crew, calls)
         ran = if options.crew.workers == 0 && !options.guests { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
-        if couriers.len() > 0 { calls = clot.exchange(mut couriers[0], 0)? }
+        // Also without functions, because there may be nobody else to notice what's due.
+        let needs_now = if options.guests { clot.needs_now() } else { Vec.new() }
+        s.hurry = false
+        if couriers.len() > 0 {
+            call_functions(mut s, mut couriers[0], crew, needs_now)
+            calls = clot.exchange(mut couriers[0], 0)?
+        }
         brief(mut s, mut crew)
         deliver(mut s)
         if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew) }

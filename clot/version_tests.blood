@@ -443,3 +443,26 @@ test "a branch that has ended doesn't change its mind once the others know what 
         assert has_said("a")? == "old" && has_said("b")? == "new" && has_said("c")? == "old"
     }
 }
+
+test "what waits for a worker that isn't there" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        expect_versions(["v1", "v2"])?
+        // As a server says when nobody is here.
+        assert Store.take_for([]).len() == 0
+        assert start("a", "nap", "")? && start("b", "nap", "")?
+        // The first one that can be called is current, because nobody said otherwise.
+        assert needs_now().map({ n => (n.version.clone(), n.ready) }) == [("v1", 2)]
+        assert Store.promote("v2") is .None && Store.promote("v3") is .Some(_)
+        assert needs_now()[0].version == "v2" && needs_now()[0].ready == 2
+        // One that begins later is noticed when it's time, though nobody is here to take it.
+        assert start_after(std.time.seconds(60), "c", "", "nap", "")?
+        assert needs_now()[0].ready == 2
+        Calendar.pass(61000000000)
+        assert needs_now()[0].ready == 3 && next_wake() is .None
+        // A worker gets all of them, once it's on disk which version they have.
+        let rooms: Vec<Room> = [Room { version: "v2", places: 9, workers: 1 }]
+        assert Store.take_for(rooms).len() == 0
+        Store.save()?
+        assert Store.take_for(rooms).len() == 3 && needs_now()[0].ready == 0
+    }
+}
