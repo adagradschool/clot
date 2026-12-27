@@ -403,3 +403,31 @@ test "a machine that hears that its file is damaged looks, and only then gets an
         }
     }
 }
+
+test "a few chunks are asked for at once, but not many, and not more than can be written" {
+    provide { std.sys.MemFs, Writers } {
+        Rack.turn(1)
+        let k = new_keeper()
+        k.stock.folder = folder_of(log_of(1))
+        k.now = 1000
+        let chunk = Vec.filled<u8>(CHUNK, 1)
+        let sums = std.bytes.Bytes.new()
+        for _ in 0..12u64 { sums.push_u64_le(std.hash.xxh64(std.bytes.Bytes.from_vec(chunk.clone()).view_of(), 0)) }
+        let f = File { id: name_of(sums, 12 * CHUNK), size: 12 * CHUNK }
+        std.sys.Fs.make_dir_all(k.stock.folder)?
+        k.stock.wanted.push(f)
+        mind_files(mut k)?
+        assert k.stock.fetching.clone() is .Some(a) && a.asked == 4 * CHUNK
+        for i in 0..5u64 { hear_parcel(mut k, 2, 0, .Piece { id: f.id, at: i * CHUNK, bytes: std.bytes.Bytes.from_vec(chunk.clone()) }) }
+        // Five are waiting to be written, so there's no more until some are.
+        assert k.stock.fetching.clone() is .Some(b) && b.got == 5 * CHUNK && b.asked == 8 * CHUNK
+        // One got lost with its connection. Those behind it don't count, and it starts again where it was.
+        hear_parcel(mut k, 2, 0, .Piece { id: f.id, at: 6 * CHUNK, bytes: std.bytes.Bytes.from_vec(chunk.clone()) })
+        for _ in 0..5u64 { Rack.work() }
+        k.now += 1001
+        mind_files(mut k)?
+        assert k.stock.fetching.clone() is .Some(c) && c.got == 5 * CHUNK && c.from == 3 && c.asked == 9 * CHUNK
+        for i in 5..12u64 { hear_parcel(mut k, 3, 0, .Piece { id: f.id, at: i * CHUNK, bytes: std.bytes.Bytes.from_vec(chunk.clone()) }); Rack.work(); mind_files(mut k)? }
+        assert k.stock.fetching is .None && k.stock.have.contains(f.id) && std.sys.Fs.stat("${k.stock.folder}/${f.id}")?.len == 12 * CHUNK
+    }
+}

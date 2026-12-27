@@ -129,6 +129,10 @@ def leader(limit=60, but=None):
 def term(): return max(numbers(i).get("clot_term", 0) for i in ALL)
 
 
+# Entries. What's on its way to another city doesn't count, and that can be some dozens under load.
+NEAR = 100
+
+
 def settled(limit=120):
     """Waits until all three have everything. Gives how long that took."""
     began = time.monotonic()
@@ -136,7 +140,7 @@ def settled(limit=120):
         try: l = leader(5)
         except SystemExit: continue
         m = numbers(l)
-        if all(m.get(f'clot_member_silent_seconds{{member="{i}"}}', 9) < 0.5 and m.get(f'clot_member_behind{{member="{i}"}}', 9) <= 5 for i in ALL if i != l): return time.monotonic() - began
+        if all(m.get(f'clot_member_silent_seconds{{member="{i}"}}', 9) < 0.5 and m.get(f'clot_member_behind{{member="{i}"}}', 999) <= NEAR for i in ALL if i != l): return time.monotonic() - began
         time.sleep(0.02)
     raise SystemExit("one of them doesn't catch up")
 
@@ -432,7 +436,7 @@ def move(i):
             if time.monotonic() > t + 300: raise SystemExit(f"machine {i} doesn't get its place")
             time.sleep(0.1)
         took = time.monotonic() - t; settled()
-        say(f"  machine {i} has been replaced: it had everything {ms(took)} after it started; longest gap {ms(probe.longest(probe.good[0][1]))}, {term() - before:.0f} new terms")
+        say(f"  machine {i} has been replaced: it had everything {ms(took)} after it started, which was {on(i, f"du -sm {home(i)} | cut -f1").strip()} MB; longest gap {ms(probe.longest(probe.good[0][1]))}, {term() - before:.0f} new terms")
         probe.end()
         bad, text = load.verdict(900); say(f"  meanwhile: {text}")
         if bad: wrong.append(f"replacing {i}: {bad}")

@@ -12,6 +12,7 @@ namespace replica
 
 /// How much is sent at a time.
 pub const CHUNK: u64 = 262144
+const AT_ONCE: u64 = 4
 
 /// What the name is made from: the hashes of all its chunks, and its size.
 pub fn name_of(sums: std.bytes.Bytes, size: u64) -> u64 {
@@ -96,8 +97,8 @@ pub struct FileJob { pub file: File, pub at: u64, pub bytes: std.bytes.Bytes, pu
 /// One that the leader wants to mention.
 struct Offered { file: File, since: u64, said_at: u64 = 0, has: Vec<bool> }
 
-/// The one that's being fetched. `got` is how much has arrived. The writer still has `unwritten` of it, or of an earlier try.
-struct Fetching { file: File, from: u64, got: u64 = 0, asked: Option<u64> = .None, unwritten: u64 = 0, heard: u64, tries: u64 = 0, sums: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// The one that's being fetched. `got` is how much has arrived, and `asked` how much has been asked for. The writer still has `unwritten` of it, or of an earlier try.
+struct Fetching { file: File, from: u64, got: u64 = 0, asked: u64 = 0, unwritten: u64 = 0, heard: u64, tries: u64 = 0, sums: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 /// One that may be damaged here, and how much of it has been looked at.
 struct Checking { id: u64, at: u64 = 0, sums: std.bytes.Bytes = std.bytes.Bytes.new() }
@@ -210,10 +211,9 @@ fn hear_parcel(mut k: Keeper, from: u64, who: u64, p: Parcel) needs { Office, st
         .Gone { id } => if k.stock.fetching.clone() is .Some(f) { if f.file.id == id && f.from == from { ask_another(mut k) } }
         .Piece { id, at, bytes } => {
             let .Some(f) = k.stock.fetching.clone() else { return }
-            if f.file.id != id || f.from != from || at != f.got || f.asked != .Some(at) || bytes.len() != std.num.min(CHUNK, f.file.size - at) { return }
+            if f.file.id != id || f.from != from || at != f.got || f.asked <= at || bytes.len() != std.num.min(CHUNK, f.file.size - at) { return }
             f.sums.push_u64_le(std.hash.xxh64(bytes.view_of(), 0))
             f.got += bytes.len()
-            f.asked = .None
             f.heard = k.now
             let done = f.got == f.file.size
             if done && name_of(f.sums, f.file.size) != id {
@@ -268,16 +268,17 @@ fn read_chunk(path: str, at: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs 
     } catch { _ => .None }
 }
 
-/// The writer shouldn't fall far behind.
+/// Asks for a few chunks at once, or each would wait for the way there and back. But not many: on a slow line everything else
+/// waits behind them, and a leader that isn't heard in time is replaced. The writer shouldn't fall far behind either.
 fn ask_more(mut k: Keeper) {
     let .Some(f) = k.stock.fetching.clone() else { return }
-    if f.asked is .Some(_) || f.got == f.file.size || f.unwritten > 4 * CHUNK { return }
-    f.asked = .Some(f.got)
-    f.heard = k.now
-    let want = Parcel.Want { id: f.file.id, at: f.got }
+    if f.asked == f.got { f.heard = k.now }
     let from = f.from
+    while f.asked < f.file.size && f.asked - f.got < AT_ONCE * CHUNK && f.unwritten <= 4 * CHUNK {
+        send_parcel(mut k, from, .Want { id: f.file.id, at: f.asked })
+        f.asked = std.num.min(f.asked + CHUNK, f.file.size)
+    }
     k.stock.fetching = .Some(f)
-    send_parcel(mut k, from, want)
 }
 
 fn after(k: Keeper, p: u64) -> u64 {
@@ -298,7 +299,7 @@ fn ask_another(mut k: Keeper) {
         return
     }
     f.from = after(k, f.from)
-    f.asked = .None
+    f.asked = f.got
     k.stock.fetching = .Some(f)
     ask_more(mut k)
 }
@@ -329,7 +330,7 @@ fn mind_files(mut k: Keeper) needs { Office, std.sys.Fs } fails { KeeperError } 
     }
     if k.stock.fetching.clone() is .Some(f) {
         // Not while it only waits for the writer.
-        if f.asked is .Some(_) && k.now > f.heard + 1000 { ask_another(mut k) }
+        if f.asked > f.got && k.now > f.heard + 1000 { ask_another(mut k) }
     } else if k.stock.wanted.len() > 0 && k.now >= k.stock.fetch_after && k.options.members.len() > 1 {
         let from = if k.node.leader != 0 && k.node.leader != k.options.me { k.node.leader } else { after(k, k.options.me) }
         k.stock.fetching = .Some(Fetching { file: k.stock.wanted[0], from, heard: k.now })
