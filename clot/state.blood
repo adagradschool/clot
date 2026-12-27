@@ -89,6 +89,8 @@ enum Record {
     Tell { who: u64 }
     /// It isn't in the pool that's named after its kind.
     Pool { who: u64, pool: str }
+    /// Its last step in this lane was begun, but nobody ever started on it. So it's as if it wasn't there.
+    Spare { who: u64, lane: u64, step: u64 }
     /// It does nothing as long as this is `on`.
     Pause { who: u64, on: bool }
     /// Takes away one value of its key, or without a name all of them.
@@ -471,7 +473,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -495,6 +497,7 @@ fn apply(mut s: State, r: Record) {
             // Whatever would have woken it didn't. If it can't begin yet, that's still to come.
             if !on { wake(mut s, who) }
         }
+        .Spare { who, lane, .. } => { let _ = try s.all[who].lanes[lane].history.pop() }
         .Drop { who, lane, step, what, name } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
             if s.all[who].key is .Some(k) { edit(mut s, k, Edit { name: name.clone(), value: .None }) }
@@ -619,6 +622,7 @@ fn fits(s: State, r: Record) -> bool {
         .Start { who, id, .. } => can_begin(s, who, id)
         .Signal { to, .. } => is_there(s, to)
         .Set { who, lane, step, .. } | .Again { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } | .Drop { who, lane, step, .. } => has_place(s, who, lane, step)
+        .Spare { who, lane, step } => is_there(s, who) && lane < s.all[who].lanes.len() && step > 0 && step == s.all[who].lanes[lane].history.len() && s.all[who].lanes[lane].history[step - 1].state == .Begun && s.all[who].lanes[lane].history[step - 1].tries == 0
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)

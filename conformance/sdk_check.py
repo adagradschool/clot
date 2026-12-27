@@ -13,10 +13,10 @@ SUSPENDED, SAVING, ENDED, DONE, FAILED, STUCK, RUNNING = 0, 1, 3, 0, 1, 2, 3
 def text(s): return struct.pack("<I", len(s.encode())) + s.encode()
 
 
-def job(kind, begun=False):
+def job(kind, begun=False, place=0xFFFFFFFF, unsaved=False):
     """A new workflow, or one whose first step `a` was noted as begun and may be done now."""
     fresh = struct.pack("<III", 1, 0, 1) if begun else struct.pack("<I", 0)
-    b = struct.pack("<QIQB", 7, 0xFFFFFFFF, 10**18, 0) + fresh + struct.pack("<I", 0) + b"\x01" + text("w") + text("") + text(kind) + text("")
+    b = struct.pack("<QIQB", 7, place, 10**18, 0) + fresh + (struct.pack("<III", 1, 0, 0) if unsaved else struct.pack("<I", 0)) + b"\x01" + text("w") + text("") + text(kind) + text("")
     if begun: b += struct.pack("<BQII", 3, 0, 0, 1) + text("a") + text("") + b"\x00"
     return struct.pack("<I", len(b)) + b
 
@@ -64,6 +64,16 @@ for _ in range(2):  # One mistake mustn't spoil what comes after it.
     if LANGUAGE != "python":
         expect("no await", ENDED, STUCK, "await")
         expect("two at once", ENDED, STUCK, "one step at a time")
+# What led to a step isn't saved yet, so it waits. Then the worker is told to carry on, with nothing new.
+p.stdin.write(job("unsure", begun=True, place=3, unsaved=True))
+p.stdin.flush()
+waited = hear()
+p.stdin.write(struct.pack("<IQIQB", 21, 7, 3, 10**18, 1))
+p.stdin.flush()
+went_on = hear()
+if waited[:2] != (SAVING, RUNNING) or went_on[:2] != (ENDED, FAILED):
+    wrong += 1
+    print(f"WRONG {LANGUAGE}: an unsaved lane: {waited}, then {went_on}")
 N, batch, t = 20000, job("fast") * 200, time.time()
 for _ in range(N // 200):
     p.stdin.write(batch)

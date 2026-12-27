@@ -32,6 +32,8 @@ struct Tray {
     /// Which workflow it keeps in each place, and roughly how many bytes that takes.
     keeps: Vec<u64> = Vec.new()
     kept: u64 = 0
+    /// How many workflows it wants to have waiting, if that's less than usual.
+    ahead: u64 = std.u64.MAX
     /// It has said hello, and which version of the workflows it has.
     here: bool = false
     version: str = ""
@@ -74,17 +76,22 @@ pub fn jobs_given(crew: Crew) -> u64 { let n = 0u64; for t in crew.trays { n += 
 /// Whether it can be given anything. It first has to say hello, because only then it's clear what it can run.
 fn takes_work(t: Tray) -> bool { t.here && !t.empty && !t.dismissed && !t.gone }
 
+/// How many more it can be given.
+fn room_in(crew: Crew, i: u64) -> u64 { let most = std.num.min(crew.options.ahead, crew.trays[i].ahead); most - std.num.min(crew.trays[i].jobs.len(), most) }
+
 /// The worker with the least to do, or the one that knows this workflow, if that isn't much busier.
 /// There has to be one that takes work of this version.
 fn who_takes(crew: Crew, who: u64, version: str) -> u64 {
     let least = crew.trays.len()
     let knows: Option<u64> = .None
+    let full = true
     for k in 0..crew.trays.len() {
         if !takes_work(crew.trays[k]) || crew.trays[k].version != version { continue }
-        if least == crew.trays.len() || crew.trays[k].jobs.len() < crew.trays[least].jobs.len() { least = k }
+        let room = room_in(crew, k) > 0
+        if least == crew.trays.len() || room && full || room != full && crew.trays[k].jobs.len() < crew.trays[least].jobs.len() { least = k; full = !room }
         if has_it(crew.trays[k], who) { knows = .Some(k) }
     }
-    if knows is .Some(k) && crew.trays[k].jobs.len() < crew.options.ahead && crew.trays[k].jobs.len() <= crew.trays[least].jobs.len() + crew.options.ahead / 4 { k } else { least }
+    if knows is .Some(k) && room_in(crew, k) > 0 && crew.trays[k].jobs.len() <= crew.trays[least].jobs.len() + crew.options.ahead / 4 { k } else { least }
 }
 
 /// The first thing a worker sends.
@@ -146,9 +153,10 @@ pub fn run_until_idle_apart(mut crew: Crew) needs { Store, std.sys.Process, std.
 fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let rooms: Vec<Room> = Vec.new()
     let places = 0u64
-    for t in crew.trays {
+    for i in 0..crew.trays.len() {
+        let t = crew.trays[i]
         if !takes_work(t) { continue }
-        let more = crew.options.ahead - std.num.min(t.jobs.len(), crew.options.ahead)
+        let more = room_in(crew, i)
         places += more
         let new = true
         for r in 0..rooms.len() { if rooms[r].version == t.version { rooms[r].places += more; rooms[r].workers += 1; new = false } }
@@ -308,9 +316,9 @@ const STILL_HERE: u64 = 0
 /// It won't start on anything it was given and hasn't answered.
 const GOODBYE: u64 = 0xFFFFFFFF
 
-/// Makes room for a guest, and gives the number of its tray.
-pub fn welcome_guest(mut crew: Crew) -> u64 {
-    let tray = Tray { guest: true }
+/// Makes room for a guest, and gives the number of its tray. It's never given more than `ahead` at once.
+pub fn welcome_guest(mut crew: Crew, ahead: u64) -> u64 {
+    let tray = Tray { guest: true, ahead: std.num.max(ahead, 1) }
     for i in 0..crew.trays.len() { if crew.trays[i].empty { crew.trays[i] = move tray; return i } }
     crew.trays.push(move tray)
     crew.trays.len() - 1

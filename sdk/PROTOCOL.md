@@ -32,7 +32,7 @@ as `u32`s for each.
 | `u64` | a number for the workflow |
 | `u32` | where to keep it, or `0xFFFFFFFF` to not keep it |
 | `u64` | the time now. Use this, and not your own clock |
-| `u8` | 1: carry on with what you kept there. Everything you did is saved, and there's nothing more in this job. 0: here's all of it |
+| `u8` | 1: carry on with what you kept there. Everything is saved, also the lanes that the job before said weren't, and there's nothing more in this job. 0: here's all of it |
 | places | steps that are begun but surely not attempted: *fresh* |
 | places | lanes that did something that isn't saved yet. The step is 0 |
 | records | the workflow, up to the end |
@@ -181,6 +181,7 @@ GET /worker HTTP/1.1
 Host: ...
 Connection: Upgrade
 Upgrade: clot-worker-1
+Clot-Ahead: 4                    (if you want that many jobs at once at most, instead of 256)
 Authorization: Bearer TOKEN      (if the engine has a CLOT_TOKEN)
 ```
 

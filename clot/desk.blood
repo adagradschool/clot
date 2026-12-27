@@ -97,6 +97,8 @@ fn seat(mut o: Office, bytes: [u8]) -> u64 fails { Unreadable } {
         o.desks[at].asks.clear()
         o.desks[at].log.pending.clear()
         o.desks[at].log.saved = o.desks[at].log.state.count
+        // The job before may have said that some lanes weren't saved. That's over, even if nothing was added since.
+        for lane in 0..o.desks[at].log.state.all[0].lanes.len() { o.desks[at].log.state.all[0].lanes[lane].last = 0 }
         o.desks[at].log.run = Run {}
     } else {
         o.desks[at] = unpack_job(mut r, now)?

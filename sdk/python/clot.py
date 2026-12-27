@@ -21,9 +21,11 @@ import json as _json
 import os as _os
 import random as _random
 import signal as _signal
+import secrets as _secrets
 import socket as _socket
 import ssl as _ssl
 import struct as _struct
+import subprocess as _subprocess
 import sys as _sys
 import threading as _threading
 import time as _time
@@ -776,6 +778,9 @@ def _run_job(job, desks, workflows):
     if carry_on:
         d = desks[place]
         d.pending, d.asks, d.asked, d.stop = bytearray(), bytearray(), 0, None
+        # The job before may have said that some lanes weren't saved. That's over, even if nothing was added since.
+        for lane in d.lanes:
+            lane.last = 0
     else:
         d = _unpack(r)
         if place != _NOWHERE:
@@ -882,7 +887,7 @@ class _Moved(Exception):
     pass
 
 
-def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, version=None):
+def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, version=None, ahead=None):
     """Runs workflows for an engine somewhere else, until this program is told to stop.
 
     For a cluster, give a list with the addresses of all its machines.
@@ -894,11 +899,12 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
     than one helps if they wait inside `run` steps. But if one crashes this process, the engine can't tell
     which one it was. `token` is what the engine has as `CLOT_TOKEN`. `version` is as in `serve`. Workers with a
     new version only get new workflows after `Client.promote`. The old ones have to stay until `Client.versions` says that nothing
-    of theirs is unfinished."""
+    of theirs is unfinished. `ahead` is how many workflows each connection can have waiting. The next ones go to whoever has room
+    first. So make it small if steps take long, and leave it if they don't."""
     hello = _hello(version)
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, no = _threading.Event(), []
-    lines = [_Line(_Where(url), token, workflows, leaving, hello) for _ in range(at_once)]
+    lines = [_Line(_Where(url), token, workflows, leaving, hello, ahead) for _ in range(at_once)]
 
     def stay(line):
         try:
@@ -927,8 +933,8 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
 class _Line:
     """One connection to an engine, and the thread that works for it."""
 
-    def __init__(self, where, token, workflows, leaving, hello):
-        self.where, self.token, self.workflows, self.leaving, self.hello = where, token, workflows, leaving, hello
+    def __init__(self, where, token, workflows, leaving, hello, ahead=None):
+        self.where, self.token, self.workflows, self.leaving, self.hello, self.ahead = where, token, workflows, leaving, hello, ahead
         self.since = self.limit = None
 
     def look(self):
@@ -968,7 +974,8 @@ class _Line:
             if secure:
                 s = _ssl.create_default_context().wrap_socket(s, server_hostname=self.at.hostname)
             auth = f"Authorization: Bearer {self.token}\r\n" if self.token else ""
-            s.sendall(f"GET {self.at.path.rstrip('/')}/worker HTTP/1.1\r\nHost: {self.at.netloc}\r\nConnection: Upgrade\r\nUpgrade: {_PROTOCOL}\r\n{auth}\r\n".encode())
+            ahead = f"Clot-Ahead: {self.ahead}\r\n" if self.ahead else ""
+            s.sendall(f"GET {self.at.path.rstrip('/')}/worker HTTP/1.1\r\nHost: {self.at.netloc}\r\nConnection: Upgrade\r\nUpgrade: {_PROTOCOL}\r\n{auth}{ahead}\r\n".encode())
             have = bytearray()
             while (stop := have.find(b"\r\n\r\n")) < 0:
                 if len(have) > 65536 or not (data := s.recv(65536)):
@@ -1266,3 +1273,89 @@ class Client:
         except (ValueError, KeyError, TypeError):
             why = text[:200]
         raise Refused(status, why)
+
+
+class Clot(Client):
+    """What `open` gives: a client for an engine that belongs to this program."""
+
+    def __init__(self, path, workflows, engine, at_once, version, args):
+        self._engine = engine or _os.environ.get("CLOT_ENGINE") or "clot-server"
+        self._token = _secrets.token_hex(24)
+        # The workflows run in here, so a time limit would only end this program. An hour is for connections that hang.
+        self._args = ["--embedded", "--log", _os.fspath(path), "--limit", "3600", *args]
+        self._leaving, self._closing = _threading.Event(), _threading.Lock()
+        hello = _hello(version)
+        self._launch("127.0.0.1:0")
+        super().__init__(f"http://{self._at}", self._token)
+        lines = [_Line(_Where(f"http://{self._at}"), self._token, workflows, self._leaving, hello, 4) for _ in range(at_once)]
+        self._threads = [_threading.Thread(target=line.stay, daemon=True) for line in lines]
+        self._keeper = _threading.Thread(target=self._keep, daemon=True)
+        for t in (*self._threads, self._keeper):
+            t.start()
+
+    def _launch(self, at):
+        try:
+            self._child = _subprocess.Popen([self._engine, "--listen", at, *self._args], stdin=_subprocess.PIPE, stdout=_subprocess.PIPE,
+                                            stderr=_subprocess.PIPE, env={**_os.environ, "CLOT_TOKEN": self._token})
+        except OSError as e:
+            raise RuntimeError(f"can't start {self._engine}: {e.strerror}") from None
+        said = self._child.stdout.readline().decode().strip()
+        if not said:
+            why = self._child.communicate()[1].decode(errors="replace").strip()
+            raise RuntimeError(why or f"{self._engine} ended with {self._child.returncode}")
+        self._at = said
+
+    def _keep(self):
+        """If the engine is killed or breaks, nothing is lost. So start it once more, where the others look for it."""
+        while True:
+            for line in self._child.stderr:
+                _sys.stderr.write(line.decode(errors="replace"))
+            self._child.wait()
+            for tries in range(1, 1 << 30):
+                with self._closing:
+                    if self._leaving.is_set():
+                        return
+                    print("clot: the engine ended. Starting it again", file=_sys.stderr, flush=True)
+                    try:
+                        self._launch(self._at)
+                        break
+                    except RuntimeError as e:
+                        print(e, file=_sys.stderr, flush=True)
+                self._leaving.wait(min(tries * 0.2, 5))
+
+    def close(self):
+        """Finishes the steps that are under way, and stops the engine. Everything else goes on after the next `open`."""
+        with self._closing:
+            self._leaving.set()
+        for t in self._threads:
+            t.join()
+        try:
+            self._child.stdin.close()
+        except OSError:
+            pass
+        try:
+            self._child.wait(10)
+        except _subprocess.TimeoutExpired:
+            self._child.kill()
+        self._keeper.join()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def open(path, workflows, *, engine=None, at_once=8, version=None, args=()):
+    """Runs workflows in this very program, and keeps them in a file. There's no server to set up.
+
+        with clot.open("app.log", {"order": order}) as c:
+            c.start("order-1", "order", "a book")
+            print(c.result("order-1"))
+
+    Whatever was going on when the program last ended, however it did, goes on now. Only one program can have the file open. If
+    another one has it, this raises `RuntimeError`.
+
+    The workflows run in `at_once` threads. `engine` is the engine's program. Otherwise it's `CLOT_ENGINE`, or `clot-server` from the
+    `PATH`. `args` are more of its own options, like `["--keep", "7d"]`."""
+    return Clot(path, workflows, engine, at_once, version, args)

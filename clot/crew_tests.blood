@@ -172,3 +172,82 @@ test "branches that follow branches wait for what those did" {
     let _ = seat(mut office, pack_job(mut l, 0, 0, 0, false).view_of())?
     for lane in 0..5u64 { assert !held(office, lane) }
 }
+
+test "a step that nobody started on isn't interrupted, if the engine can say goodbye" (seed: u64) {
+    let spared = 0u64
+    for n in 0..20u64 {
+        // It stops after so many rounds, and the rest happens in another process.
+        let politely = n % 2 == 0
+        provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(seed) } {
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+                let _ = start("a", "order", "tea")?
+                let _ = signal("a", "approval", "yes")?
+                for _ in 0..n / 2 {
+                    for j in Store.take_ready(1) { Store.hand_in(j.who, run_job(Store.hand_out(j.who, NOWHERE, false).view_of()).view_of()) }
+                    Store.save()?
+                }
+                if politely { Store.part()? }
+            } }
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+                idle_apart()?
+                assert status("a")? is .Some(.Done { .. })
+            } }
+            let sent = World.seen().emails
+            assert sent == 1 || !politely && sent == 0
+            if sent == 0 { spared += 1 }
+        }
+    }
+    assert spared > 0
+}
+
+test "a step that a worker has isn't spared" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        let _ = start("a", "order", "tea")?
+        let _ = signal("a", "approval", "yes")?
+        // Every farewell but the last finds it with nobody, so the email begins again and again.
+        for n in 0..12u64 {
+            let jobs = Store.take_ready(1)
+            let packed: Vec<std.bytes.Bytes> = jobs.map({ j => Store.hand_out(j.who, NOWHERE, false) })
+            Store.part()?
+            for i in 0..jobs.len() { Store.hand_in(jobs[i].who, run_job(packed[i].view_of()).view_of()) }
+            Store.save()?
+        }
+        assert status("a")? == .Some(.Done { result: "shipped" }) && World.seen().emails == 1
+    } }
+}
+
+test "a step that a worker may have done isn't spared, so it's never done twice" {
+    for done in 0..8u64 {
+        provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(done) } {
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+                let _ = start("a", "order", "tea")?
+                let _ = signal("a", "approval", "yes")?
+                for _ in 0..done {
+                    for j in Store.take_ready(1) { Store.hand_in(j.who, run_job(Store.hand_out(j.who, NOWHERE, false).view_of()).view_of()) }
+                    Store.save()?
+                }
+                // It does what it was given, but the engine ends before it hears of that.
+                for j in Store.take_ready(1) { let _ = run_job(Store.hand_out(j.who, NOWHERE, false).view_of()) }
+                Store.part()?
+            } }
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+                idle_apart()?
+                assert status("a")? is .Some(.Done { .. })
+            } }
+            assert World.seen().emails == 1
+        }
+    }
+}
+
+test "a step that was tried before keeps its count" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        let l = Log {}
+        let _ = add(mut l, "a", "", "order", "tea", 0, -1, 0, "")
+        let begun = Record.Set { who: 0, lane: 0, step: 1, what: "book", answer: "", state: .Begun }
+        commit(mut l, begun)
+        assert fits(l.state, .Spare { who: 0, lane: 0, step: 1 }) && !fits(l.state, .Spare { who: 0, lane: 0, step: 2 }) && !fits(l.state, .Spare { who: 0, lane: 1, step: 1 })
+        commit(mut l, .Again { who: 0, lane: 0, step: 1, what: "book", answer: "", tries: 2 })
+        commit(mut l, begun)
+        assert !fits(l.state, .Spare { who: 0, lane: 0, step: 1 })
+    }
+}

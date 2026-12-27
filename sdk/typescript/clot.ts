@@ -24,6 +24,8 @@
  */
 import { writeSync } from "node:fs";
 import inspector from "node:inspector";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import net from "node:net";
 import tls from "node:tls";
 import { Worker as Thread } from "node:worker_threads";
@@ -1017,6 +1019,8 @@ async function runJob(r: Reader, line: Line, workflows: Record<string, Workflow>
   if (carryOn) {
     d = line.desks.get(place)!;
     [d.asked, d.stop] = [0, undefined];
+    // The job before may have said that some lanes weren't saved. That's over, even if nothing was added since.
+    for (const l of d.lanes) l.last = 0;
   } else {
     d = unpack(r, line);
     if (place !== NOWHERE) line.desks.set(place, d);
@@ -1130,6 +1134,9 @@ export type ConnectOptions = ServeOptions & {
   /** How many workflows to run at once, each over its own connection. More than one helps if they wait
    * inside `run` steps. But if one crashes this process, the engine can't tell which one it was. */
   atOnce?: number;
+  /** How many workflows each connection can have waiting. The next ones go to whoever has room first. So make it small if
+   * steps take long, and leave it if they don't. */
+  ahead?: number;
 };
 
 /** Runs workflows for an engine somewhere else, until this program is told to stop.
@@ -1141,7 +1148,7 @@ export type ConnectOptions = ServeOptions & {
  * `Client.versions` says that nothing of theirs is unfinished. */
 export async function connect(workflows: Record<string, Workflow>, url: string | string[] = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
   new Where(url);
-  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version) };
+  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version), ahead: options.ahead };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();
@@ -1157,7 +1164,7 @@ export async function connect(workflows: Record<string, Workflow>, url: string |
   process.exit(0);
 }
 
-type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array };
+type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array; ahead?: number };
 
 /** Keeps one connection. */
 async function stay(where: Where, token: string, workflows: Record<string, Workflow>, life: Life) {
@@ -1261,7 +1268,8 @@ function visit(at: URL, token: string, workflows: Record<string, Workflow>, life
     };
     socket.on(secure ? "secureConnect" : "connect", () => {
       const auth = token ? `Authorization: Bearer ${token}\r\n` : "";
-      socket.write(`GET ${at.pathname.replace(/\/$/, "")}/worker HTTP/1.1\r\nHost: ${at.host}\r\nConnection: Upgrade\r\nUpgrade: ${PROTOCOL}\r\n${auth}\r\n`);
+      const ahead = life.ahead ? `Clot-Ahead: ${life.ahead}\r\n` : "";
+      socket.write(`GET ${at.pathname.replace(/\/$/, "")}/worker HTTP/1.1\r\nHost: ${at.host}\r\nConnection: Upgrade\r\nUpgrade: ${PROTOCOL}\r\n${auth}${ahead}\r\n`);
     });
     socket.on("data", (chunk: Buffer) => {
       heard = Date.now();
@@ -1591,4 +1599,98 @@ export class Client {
       throw new Refused(status, why);
     }
   }
+}
+
+export type OpenOptions = ServeOptions & {
+  /** The engine's program. Otherwise it's `CLOT_ENGINE`, or `clot-server` from the `PATH`. */
+  engine?: string;
+  /** How many workflows can be in the middle of a step at once. */
+  atOnce?: number;
+  /** More of the engine's own options, like `["--keep", "7d"]`. */
+  args?: string[];
+};
+
+/** What `open` gives: a client for an engine that belongs to this program. */
+export class Clot extends Client {
+  #close: () => Promise<void>;
+  constructor(url: string, token: string, close: () => Promise<void>) {
+    super(url, { token });
+    this.#close = close;
+  }
+  /** Finishes the steps that are under way, and stops the engine. Everything else goes on after the next `open`. */
+  close(): Promise<void> {
+    return this.#close();
+  }
+  [Symbol.asyncDispose]() {
+    return this.#close();
+  }
+}
+
+/** Runs workflows in this very program, and keeps them in a file. There's no server to set up.
+ *
+ *     const clot = await open("app.log", { order });
+ *     await clot.start("order-1", "order", "a book");
+ *
+ * Whatever was going on when the program last ended, however it did, goes on now. Only one program can have the file open. If another one
+ * has it, this throws. The program doesn't end by itself before `close`. */
+export async function open(path: string, workflows: Record<string, Workflow>, options: OpenOptions = {}): Promise<Clot> {
+  const token = randomBytes(24).toString("hex");
+  const engine = options.engine ?? (process.env.CLOT_ENGINE || "clot-server");
+  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version), ahead: 4 };
+  let child: ChildProcess;
+  let gone: Promise<void>;
+  // The workflows run in here, so a time limit would only end this program. An hour is for connections that hang.
+  const launch = (address: string) => new Promise<string>((ready, failed) => {
+    const its = spawn(engine, ["--embedded", "--log", path, "--listen", address, "--limit", "3600", ...(options.args ?? [])], {
+      stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CLOT_TOKEN: token },
+    });
+    child = its;
+    let [said, complained, there] = ["", "", false];
+    its.stdin!.on("error", () => {});
+    its.stderr!.on("data", d => {
+      if (there) process.stderr.write(d);
+      else complained += d;
+    });
+    its.stdout!.on("data", d => {
+      said += d;
+      if (there || !said.includes("\n")) return;
+      there = true;
+      ready(said.split("\n")[0]);
+    });
+    gone = new Promise(over => {
+      const end = (why: string) => (over(), failed(new Error(why)));
+      its.on("error", e => end(`can't start ${engine}: ${e.message}`));
+      its.on("close", (code, signal) => {
+        end(complained.trim() || `${engine} ended with ${signal ?? code}`);
+        if (there && !life.leaving) void again(1);
+      });
+    });
+  });
+  const at = await launch("127.0.0.1:0");
+  /** It's killed or it broke. Nothing is lost, so start it once more, where the others look for it. */
+  const again = async (tries: number) => {
+    console.error("clot: the engine ended. Starting it again");
+    try {
+      await launch(at);
+    } catch (e) {
+      console.error((e as Error).message);
+      await new Promise(done => setTimeout(done, Math.min(tries * 200, 5000)));
+      if (!life.leaving) void again(tries + 1);
+      return;
+    }
+    if (life.leaving) child.stdin!.end();
+  };
+  const url = `http://${at}`;
+  const lines = Array.from({ length: options.atOnce ?? 16 }, () => stay(new Where(url), token, workflows, life));
+  for (const l of lines) l.catch(e => console.error(e));
+  let closing: Promise<void> | undefined;
+  return new Clot(url, token, () => (closing ??= (async () => {
+    life.leaving = true;
+    for (const w of life.wake) w();
+    await Promise.allSettled(lines);
+    child.stdin!.end();
+    const timer = setTimeout(() => child.kill("SIGKILL"), 10000);
+    await gone;
+    clearTimeout(timer);
+  })()));
 }

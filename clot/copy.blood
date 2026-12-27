@@ -38,7 +38,7 @@ fn new_copy(s: State, frames: u64) -> Copying {
 /// Call this before `r` changes anything.
 fn before_change(mut c: Copying, s: State, r: Record) {
     match r {
-        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } => copy_workflow(mut c, s, who)
+        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } => copy_workflow(mut c, s, who)
         .Signal { to, .. } => copy_workflow(mut c, s, to)
         .Send { who, to, .. } | .Call { who, to, .. } => { copy_workflow(mut c, s, who); copy_workflow(mut c, s, to) }
         .Close { who, .. } => {

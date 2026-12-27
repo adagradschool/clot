@@ -129,6 +129,26 @@ with tempfile.TemporaryDirectory() as d:
         # Still there?
         g.say(b"\0\0\0\0")
         check("echo", g.job(2) == b"")
+        # One that wants little at once gets little at once, and the next when it's done with one.
+        small = Guest(s, Clot_Ahead="2")
+        g.say(b"\xff\xff\xff\xff")
+        check("the other one leaves", g.hung_up(2))
+        for i in range(6): s.begin(f"few{i}")
+        check("two at first", small.job() and small.job() and small.job(0.3) is None)
+        for i in range(6):
+            small.say(reply(ENDED, 0, "ok"))
+            if i < 4: check("one for each it does", small.job(3))
+        for i in range(6): check("few at once", s.how(f"few{i}", 5) == ("done", "ok"))
+        # But when they're all full, the others get the rest.
+        for i in range(6): s.begin(f"rest{i}")
+        time.sleep(0.2)
+        g = Guest(s)
+        check("the rest goes to one with room", all(g.job(3) for _ in range(4)))
+        for _ in range(4): g.say(reply(ENDED, 0, "ok"))
+        for _ in range(2): small.say(reply(ENDED, 0, "ok"))
+        for i in range(6): check("the rest", s.how(f"rest{i}", 5) == ("done", "ok"))
+        small.say(b"\xff\xff\xff\xff")
+        check("the small one leaves", small.hung_up(2))
         # Goodbye gives everything back, without a mark against it, and hangs up.
         for i in range(5): s.begin(f"bye{i}")
         first = g.job()

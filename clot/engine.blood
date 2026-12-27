@@ -228,6 +228,9 @@ pub service Store {
     fn lost(who: u64, why: str, most: u64)
     /// A worker had it, but never started on it.
     fn give_back(who: u64)
+    /// Call this last, when no worker has anything any more. It notes which `.Never` steps nobody has started on.
+    /// Otherwise the next process can't know, and has to say that they were interrupted.
+    fn part() fails { LogError }
     /// At most `most` calls to make. Everything that led to them is on disk.
     fn take_calls(most: u64) -> Vec<Call> fails { LogError }
     /// How many calls nobody has taken yet.
@@ -372,6 +375,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply); settle_pool(mut l, who) } } }
     fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => { lost(mut l, who, why, most); settle_pool(mut l, who) } } }
     fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who); settle_pool(mut l, who) } } }
+    fn part() fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => { spare_all(mut l); timed_save(mut l)? } } }
     fn take_calls(most: u64) -> Vec<Call> fails { LogError } {
         std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { timed_save(mut l)? }; calls } }
     }
@@ -770,6 +774,17 @@ fn lost(mut l: Log, who: u64, why: str, most: u64) {
     if l.state.all[who].crashes < most { wake(mut l.state, who); return }
     l.state.all[who].crashes = 0
     close(mut l, who, .Stuck { reason: why.clone() })
+}
+
+fn spare_all(mut l: Log) {
+    for who in 0..l.state.all.len() {
+        if !is_running(l.state, who) || l.state.all[who].away { continue }
+        for p in untried(l.state, who) {
+            // An earlier attempt is only in this step, so it has to stay.
+            let r = Record.Spare { who, lane: p.lane, step: p.step }
+            if fits(l.state, r) { commit(mut l, r) }
+        }
+    }
 }
 
 fn lasting(s: State, key: str, name: str) -> Option<str> {

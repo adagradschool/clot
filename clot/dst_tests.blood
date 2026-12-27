@@ -445,6 +445,8 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
             _ => { let _ = Runs.due()? }
         }
     }
+    // Half of them get to say what nobody has started on.
+    if Dice.roll(2) == 0 { Store.part()? }
     false
 }
 

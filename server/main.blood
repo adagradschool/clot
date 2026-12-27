@@ -27,6 +27,8 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --first-time         start without a log. Only for the first machines of a new cluster
     --replace            the same, for a machine that comes for one that's gone for good, or that has
                          lost its log. It has the same --member as that one
+    --embedded           for a program that has clot as a part of itself, like the SDKs' `open`. It says
+                         where it listens on stdout, and ends once stdin has. Needs CLOT_TOKEN
     --allow-http         let `fetch` use http://, which isn't secret
     --allow-private      let `fetch` reach addresses inside your network
 
@@ -36,7 +38,7 @@ should be random, for example from `openssl rand -hex 32`."
 
 pub struct Usage { pub why: str }
 
-struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, replace: bool, private: Vec<str>, command: Vec<str> }
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, replace: bool, embedded: bool, private: Vec<str>, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? 0
@@ -45,7 +47,7 @@ fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
 }
 
 fn understand(args: Vec<str>) -> Given fails { Usage } {
-    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, replace: false, private: Vec.new(), command: Vec.new() }
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, replace: false, embedded: false, private: Vec.new(), command: Vec.new() }
     let i = 0u64
     while i < args.len() {
         let name = args[i].clone()
@@ -55,6 +57,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--allow-private" => { g.allow_private = true; continue }
             "--first-time" => { g.first_time = true; continue }
             "--replace" => { g.replace = true; continue }
+            "--embedded" => { g.embedded = true; continue }
             "--" => {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
@@ -83,6 +86,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
     if g.members.len() == 0 && (g.member != 0 || g.first_time || g.replace) { fail Usage { why: "a cluster needs --members" } }
     if g.first_time && g.replace { fail Usage { why: "a machine is either one of the first or replaces one, not both" } }
     if g.command.len() == 0 { g.workers = 0 }
+    if g.embedded && (g.members.len() > 0 || g.command.len() > 0) { fail Usage { why: "--embedded is for one machine, whose workers connect" } }
     g
 }
 
@@ -133,11 +137,12 @@ fn is_here(a: std.sys.SocketAddr) -> bool { let s = "${a.ip()}"; s.starts_with("
 fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Usage, replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let token = std.sys.Env.var("CLOT_TOKEN") ?? ""
     if token == "" && !is_here(g.address) { fail Usage { why: "set CLOT_TOKEN to listen on ${g.address.ip()}, or anyone who reaches it could start workflows" } }
+    if token == "" && g.embedded { fail Usage { why: "--embedded needs a CLOT_TOKEN" } }
     let courier: Vec<str> = [std.sys.Fs.resolve("/proc/self/exe")?, "courier"]
     if g.allow_http { courier.push("--allow-http") }
     if g.allow_private { courier.push("--allow-private") }
     let options = Options {
-        address: g.address, token, guests: true, private: g.private.clone()
+        address: g.address, token, guests: true, private: g.private.clone(), embedded: g.embedded
         crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }
         connections: most_connections(1000, g.workers)
@@ -151,7 +156,11 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     }
     let door = open_door(g.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
-    provide { clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } { serve(options, door)? }
+    if g.embedded { clot.wait_for_log(g.log, std.time.seconds(5)) }
+    provide { clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } {
+        if g.embedded { std.sys.Stdio.write_out("${g.address.ip()}:${std.sys.Net.local_port(door)?}\n")? }
+        serve(options, door)?
+    }
 }
 
 pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Usage, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
@@ -164,7 +173,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(rules)? }
         return
     }
-    let why = try { let g = understand(args)?; provide { std.tasks.PoolTasks } { start(g)? }; "it ended" } catch {
+    let why = try { let g = understand(args)?; provide { std.tasks.PoolTasks } { start(g)? }; if g.embedded { return }; "it ended" } catch {
         Usage { why } => why
         clot.LogError.InUse => why_log(.InUse)
         clot.LogError.Damaged { at } => why_log(.Damaged { at })

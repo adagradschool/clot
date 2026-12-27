@@ -263,6 +263,28 @@ what Blood workflows can: effects, retries, sleeps, signals, children, values, b
 - **Slow work belongs in `ctx.fetch`.** A `ctx.run` step keeps its worker busy, also in a branch, and has to fit in the crew's `limit`.
 - **They're slower than Blood.** One process does about 40,000 one-step workflows a second in Python and 100,000 in Node or Bun, without the engine's part.
 
+## Clot inside your program
+
+With `open` there's no server to set up. It's a file, like SQLite:
+
+```ts
+import { open } from "./sdk/typescript/clot.ts";
+
+const clot = await open("app.log", { order });             // with clot.open("app.log", {"order": order}) as c:   in Python
+await clot.start("order-1", "order", "a book");
+console.log(await clot.result("order-1"));
+await clot.close();
+```
+
+It gives you everything the client has. The engine is `clot-server`, which `open` starts in the background and talks to on this machine only. It looks for it in `engine`, then in `CLOT_ENGINE`, then in the `PATH`.
+
+- **Whatever was going on goes on**, after the next `open`, however the program ended.
+- **A killed program loses little.** The engine outlives it by a moment, and writes down which `never` steps nobody had started on. So only those it was in the middle of can count as interrupted: `atOnce` of them at most (`at_once`), which is 16 in TypeScript and 8 in Python. If the engine dies too, as in a power cut, more can be reported.
+- **If only the engine dies**, `open` starts it again.
+- **One program for each file.** A second one gets an error. If you need more, run a server and use `connect`: the workflows stay the same.
+- **Nothing is isolated.** Workflows run in your program, so one that crashes takes it down, and will again after the next start. An endless loop in TypeScript stops everything.
+- **The disk has to stay**, so it's not for serverless functions, or containers without a volume.
+
 ## Workers on other machines
 
 With `connect` instead of `serve`, you start the workers yourself, wherever you like:
@@ -507,6 +529,7 @@ python3 conformance/results_check.py ./clot-server                     # results
 python3 conformance/park_check.py ./clot-server                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
 python3 conformance/rolling_check.py ./clot-server                     # one new version after the other, with `kill -9`. Also with CLUSTER=3
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
+python3 conformance/open_check.py ./clot-server                        # programs with clot inside, with `kill -9` for them and for the engine
 python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3

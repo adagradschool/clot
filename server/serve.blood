@@ -22,6 +22,8 @@ pub struct Options {
     pub patience: std.time.Duration = std.time.seconds(60)
     /// How long it may do nothing before it looks whether it's still in charge.
     pub longest_nap: std.time.Duration = std.time.seconds(1)
+    /// Ends once stdin has, because then whoever started this program is gone.
+    pub embedded: bool = false
 }
 
 struct Wait { id: str, until: u64, status: u64, plain: bool }
@@ -47,6 +49,8 @@ struct Conn {
     last: bool = false
     /// It's a worker now, with this tray. From then on it doesn't speak HTTP.
     tray: Option<u64> = .None
+    /// How much it wants to be given at once, if it's a worker.
+    ahead: u64 = std.u64.MAX
 }
 
 @derive(Copy) struct Asker { slot: u64, turn: u64 }
@@ -76,6 +80,7 @@ struct Server {
 }
 
 const LISTENER: u64 = 18446744073709551000
+const PARENT: u64 = 18446744073709551001
 
 fn reason(status: u64) -> str {
     match status {
@@ -160,6 +165,7 @@ fn take_in(mut s: Server, slot: u64, a: Ask) {
     let limit = s.options.crew.limit.ns / 1000000
     s.conns[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: $WORKER\r\nClot-Limit-Ms: $limit\r\n\r\n")
     s.conns[slot].last = false
+    s.conns[slot].ahead = std.num.parse_u64(a.header("clot-ahead") ?? "") ?? std.u64.MAX
     s.guests.push(slot)
     s.ready.push(slot)
 }
@@ -317,7 +323,7 @@ fn seat_guests(mut s: Server, mut crew: clot.Crew) needs { clot.Store } {
     for tray in std.mem.replace<Vec<u64>>(mut s.left, Vec.new()) { clot.guest_left(mut crew, tray) }
     for slot in std.mem.replace<Vec<u64>>(mut s.guests, Vec.new()) {
         if !s.conns[slot].open { continue }
-        let tray = clot.welcome_guest(mut crew)
+        let tray = clot.welcome_guest(mut crew, s.conns[slot].ahead)
         s.conns[slot].tray = .Some(tray)
         // It may have started talking already.
         clot.hear_guest(mut crew, tray, s.conns[slot].rx.view_of())
@@ -387,6 +393,15 @@ pub fn most_connections(wanted: u64, workers: u64) -> u64 needs { std.sys.Fs } {
     room_for_connections(try { std.sys.Fs.read_text("/proc/self/limits")? } catch { _ => "" }, wanted, workers)
 }
 
+/// Whoever started this is gone, and its workers with it. What they said before that still counts.
+fn part(mut s: Server, mut crew: clot.Crew) needs { std.sys.Net, std.sys.Process, std.sys.Clock, Front, clot.Store } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
+    seat_guests(mut s, mut crew)
+    for w in s.workers { if s.conns[w.slot].turn == w.turn && s.conns[w.slot].open { receive(mut s, mut crew, w.slot); close(mut s, w.slot) } }
+    seat_guests(mut s, mut crew)
+    let _ = clot.run_due_apart(mut crew)?
+    clot.Store.part()?
+}
+
 /// Do this first, because if the address is taken there's no reason to start anything.
 pub fn open_door(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4096 })?
@@ -397,7 +412,7 @@ pub fn open_door(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net }
 
 /// Serves until something goes wrong that only a restart can fix. Being killed is fine at any time.
 /// Needs a log that was opened with `report`.
-pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Front, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart } {
+pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Front, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart } {
     let crew = clot.assemble(options.crew)?
     defer clot.dismiss(move crew)
     let couriers = Vec.new_linear<clot.Courier>()
@@ -405,6 +420,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Net, std.sys
     if options.courier.command.len() > 0 { couriers.push(clot.call_courier(options.courier)?) }
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    if options.embedded { std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: PARENT }, std.sys.Interest.of(.Readable))? }
     let s = Server { options: options.clone() }
     // Whoever still waits for an answer can't have one from here.
     defer { for slot in 0..s.conns.len() { close(mut s, slot) } }
@@ -419,6 +435,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Net, std.sys
         for e in events {
             let slot = e.token.raw
             if slot == LISTENER { welcome(mut s, mut poll, listener); continue }
+            if slot == PARENT { if std.sys.Stdio.read_in(mut std.bytes.Bytes.new())? == 0 { part(mut s, mut crew)?; return }; continue }
             if !s.conns[slot].open { continue }
             if e.readable || e.hangup || e.error { receive(mut s, mut crew, slot) }
             if e.writable { s.ready.push(slot) }
