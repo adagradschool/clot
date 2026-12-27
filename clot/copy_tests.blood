@@ -18,6 +18,8 @@ layer TwoLogs: Paper, Both needs { Dice, Now, std.sys.Fs } {
     fn load() -> Log fails { LogError } { empty_log() }
     fn add(_number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } { std.sync.Shared.with_mutex(two) { mut t => t.whole.push(records.clone()) }; at + 1 }
     fn confirm(_certain: bool) fails { LogError } { }
+    fn add_later(_number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } { std.sync.Shared.with_mutex(two) { mut t => t.whole.push(records.clone()) }; at + 1 }
+    fn landed(_wait: bool) -> u64 fails { LogError } { 0 }
     fn is_big() -> bool { Dice.roll(3) == 0 }
     fn begin_copy(_end: u64) -> bool { std.sync.Shared.with_mutex(two) { mut t => { t.parts = Vec.new(); t.from = t.whole.len() } }; true }
     fn add_copy(records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> bool { std.sync.Shared.with_mutex(two) { mut t => t.parts.push(records.clone()) }; Dice.roll(40) > 0 }

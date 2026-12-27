@@ -1,4 +1,4 @@
-/// The server. One thread does everything: it reads requests, runs a round of the engine, and
+/// The server. One thread does everything, or with several engines, one for each: it reads requests, runs a round of the engine, and
 /// sends the answers once what they say is on disk.
 namespace server
 
@@ -26,6 +26,8 @@ pub struct Options {
     pub functions: Vec<Function> = Vec.new()
     /// How many calls each of them may have at once.
     pub most_calls: u64 = 10
+    /// How many threads share the workflows. For a log that's there already, this can't change.
+    pub engines: u64 = 1
     /// Ends once stdin has, because then whoever started this program is gone.
     pub embedded: bool = false
 }
@@ -42,6 +44,9 @@ struct Conn {
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
     sent: u64 = 0
+    /// What it's told once everything that led to it is on disk, and how much came to that so far.
+    held_back: std.bytes.Bytes = std.bytes.Bytes.new()
+    let_go: u64 = 0
     wants_write: bool = false
     /// The workflow whose end it waits for. Until then, its next request has to wait.
     wait: Option<Wait> = .None
@@ -53,11 +58,18 @@ struct Conn {
     last: bool = false
     /// It's a worker now, with this tray. From then on it doesn't speak HTTP.
     tray: Option<u64> = .None
+    /// It's about to go to another engine.
+    leaves: bool = false
     /// How much it wants to be given at once, if it's a worker.
     ahead: u64 = std.u64.MAX
 }
 
 @derive(Copy) struct Asker { slot: u64, turn: u64 }
+
+/// What may be sent once the save `number` is safe: for each connection, up to where.
+struct Gate { number: u64, outs: Vec<(Asker, u64)> }
+
+struct Leaving { slot: u64, to: u64, ask: Ask }
 
 struct Server {
     options: Options
@@ -81,6 +93,9 @@ struct Server {
     /// When the next of them may have its turn.
     rested: u64 = 0
     rounds: clot.Histogram = clot.Histogram {}
+    gates: std.VecDeque<Gate> = std.VecDeque.new()
+    /// Connections that belong to another engine.
+    leaving: Vec<Leaving> = Vec.new()
     /// Connections with an answer to send.
     ready: Vec<u64> = Vec.new()
     now: u64 = 0
@@ -88,6 +103,7 @@ struct Server {
 
 const LISTENER: u64 = 18446744073709551000
 const PARENT: u64 = 18446744073709551001
+const BELL: u64 = 18446744073709551002
 
 fn reason(status: u64) -> str {
     match status {
@@ -100,8 +116,8 @@ fn reason(status: u64) -> str {
 
 fn answer(mut s: Server, slot: u64, status: u64, kind: str, body: str) {
     let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
-    s.conns[slot].tx.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n$last\r\n")
-    s.conns[slot].tx.push_str(body)
+    s.conns[slot].held_back.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n$last\r\n")
+    s.conns[slot].held_back.push_str(body)
     s.ready.push(slot)
 }
 
@@ -109,7 +125,7 @@ fn answer(mut s: Server, slot: u64, status: u64, kind: str, body: str) {
 /// knows that machine.
 fn point(mut s: Server, slot: u64, to: str) {
     let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
-    s.conns[slot].tx.push_str("HTTP/1.1 307 Temporary Redirect\r\nLocation: $to\r\nContent-Length: 0\r\n$last\r\n")
+    s.conns[slot].held_back.push_str("HTTP/1.1 307 Temporary Redirect\r\nLocation: $to\r\nContent-Length: 0\r\n$last\r\n")
     s.ready.push(slot)
 }
 
@@ -158,6 +174,7 @@ fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
     s.conns[slot].held = .None
     s.conns[slot].rx = std.bytes.Bytes.new()
     s.conns[slot].tx = std.bytes.Bytes.new()
+    s.conns[slot].held_back = std.bytes.Bytes.new()
     s.free.push(slot)
     s.open -= 1
     try { std.sys.Net.close(std.os.from_raw(s.conns[slot].fd))? } catch { _ => () }
@@ -167,10 +184,10 @@ fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
 const WORKER: str = "clot-worker-1"
 
 /// Turns a connection into a worker's.
-fn take_in(mut s: Server, slot: u64, a: Ask) {
+fn take_in(mut s: Server, slot: u64, a: Ask, engines: u64) {
     if a.header("upgrade") != .Some(WORKER) { answer(mut s, slot, 426, "application/json", "{\"error\":\"this server speaks $WORKER\"}"); return }
     let limit = s.options.crew.limit.ns / 1000000
-    s.conns[slot].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: $WORKER\r\nClot-Limit-Ms: $limit\r\n\r\n")
+    s.conns[slot].held_back.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: $WORKER\r\nClot-Limit-Ms: $limit\r\n${if engines == 1 { "" } else { "Clot-Engines: $engines\r\n" }}\r\n")
     s.conns[slot].last = false
     s.conns[slot].ahead = std.num.parse_u64(a.header("clot-ahead") ?? "") ?? std.u64.MAX
     s.guests.push(slot)
@@ -178,11 +195,11 @@ fn take_in(mut s: Server, slot: u64, a: Ask) {
 }
 
 /// Handles the next request, if it's all there and the one before it is answered.
-fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
-    if s.conns[slot].tray is .Some(_) || s.guests.contains(slot) { return }
-    if !s.conns[slot].open || s.conns[slot].wait is .Some(_) || s.conns[slot].held is .Some(_) || s.conns[slot].tx.len() > 0 || s.conns[slot].rx.len() == 0 { return }
+fn handle(mut s: Server, slot: u64) needs { Front, Here, clot.Store } {
+    if s.conns[slot].tray is .Some(_) || s.conns[slot].leaves || s.guests.contains(slot) { return }
+    if !s.conns[slot].open || s.conns[slot].wait is .Some(_) || s.conns[slot].held is .Some(_) || s.conns[slot].tx.len() > 0 || s.conns[slot].held_back.len() > 0 || s.conns[slot].rx.len() == 0 { return }
     match hear(s.conns[slot].rx.view_of(), s.options.biggest_body) {
-        .More { go_on } => if go_on && !s.conns[slot].told { s.conns[slot].told = true; s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n"); s.ready.push(slot) }
+        .More { go_on } => if go_on && !s.conns[slot].told { s.conns[slot].told = true; s.conns[slot].held_back.push_str("HTTP/1.1 100 Continue\r\n\r\n"); s.ready.push(slot) }
         .Bad { status, why } => {
             s.conns[slot].last = true
             answer(mut s, slot, status, "application/json", "{\"error\":${quoted(why)}}")
@@ -194,19 +211,25 @@ fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
             s.conns[slot].last = !ask.again
             let no = turned_away(s.options, ask)
             if no is .None && is_private(s.options, ask) { no = .Some(refuse(403, "only other workflows can start one of this kind")) }
-            if no is .None && ask.path.len() == 1 && ask.path[0] == "worker" && s.options.guests { take_in(mut s, slot, ask); return }
+            if no is .None && ask.path.len() == 1 && ask.path[0] == "worker" && s.options.guests {
+                let share = Here.share()
+                let engine = engine_for(ask, share)
+                if engine == share.me { take_in(mut s, slot, ask, share.of) } else { carry_out(mut s, slot, ask, .Elsewhere { engine }) }
+                return
+            }
             if no is .None && is_for_people(ask) {
                 s.patient.push(Asker { slot, turn: s.conns[slot].turn })
                 s.conns[slot].held = .Some(ask)
                 return
             }
-            carry_out(mut s, slot, no ?? Front.plan(ask))
+            carry_out(mut s, slot, ask, no ?? Front.plan(ask))
         }
     }
 }
 
-fn carry_out(mut s: Server, slot: u64, p: Plan) needs { clot.Store } {
+fn carry_out(mut s: Server, slot: u64, a: Ask, p: Plan) needs { clot.Store } {
     match p {
+        .Elsewhere { engine } => { s.conns[slot].leaves = true; s.leaving.push(Leaving { slot, to: engine, ask: a.clone() }) }
         .Json { status, body } => answer(mut s, slot, status, "application/json", body)
         .Moved { to } => point(mut s, slot, to)
         .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
@@ -241,14 +264,14 @@ fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Front, clot.S
             .Text { body } if is_for_metrics(ask) => Plan.Text { body: with_ours(s, crew, calls, body) }
             p => p
         }
-        carry_out(mut s, next.slot, plan)
+        carry_out(mut s, next.slot, ask, plan)
         let now = std.sys.Clock.now()
         s.rested = now + 9 * (now - from)
         return
     }
 }
 
-fn receive(mut s: Server, mut crew: clot.Crew, slot: u64) needs { std.sys.Net, Front, clot.Store } {
+fn receive(mut s: Server, mut crew: clot.Crew, slot: u64) needs { std.sys.Net, Front, Here, clot.Store } {
     let fd = std.os.from_raw(s.conns[slot].fd)
     let gone = false
     let more = true
@@ -283,7 +306,7 @@ fn transmit(mut s: Server, mut poll: std.sys.Poller, slot: u64) needs { std.sys.
     }
     let done = s.conns[slot].sent == s.conns[slot].tx.len()
     if done {
-        if s.conns[slot].last { close(mut s, slot); return }
+        if s.conns[slot].last && s.conns[slot].held_back.len() == 0 { close(mut s, slot); return }
         s.conns[slot].tx.clear()
         s.conns[slot].sent = 0
     }
@@ -294,6 +317,47 @@ fn transmit(mut s: Server, mut poll: std.sys.Poller, slot: u64) needs { std.sys.
     }
 }
 
+/// Lets go of what was held back, up to there.
+fn let_go(mut c: Conn, upto: u64) {
+    if upto <= c.let_go { return }
+    let n = upto - c.let_go
+    c.let_go = upto
+    if c.tx.len() == 0 && n == c.held_back.len() { c.tx = std.mem.replace<std.bytes.Bytes>(mut c.held_back, std.bytes.Bytes.new()); return }
+    c.tx.push_bytes(c.held_back.view_of()[0..n])
+    c.held_back.consume(n)
+}
+
+/// After a round: nothing that it wants to say may leave before what it did is on disk. It's sent later if the disk, or the other
+/// machines, take longer than this takes to do more.
+fn close_gate(mut s: Server) needs { clot.Store } fails { clot.LogError } {
+    let number = clot.Store.save_later()?
+    let certain = s.ready.len() > 0 && s.gates.len() == 0 && clot.Store.landed(false)? >= number
+    // What it read may be out of date if another machine leads by now. A save that lands later proves that none did.
+    clot.Store.confirm(certain)?
+    let outs: Vec<(Asker, u64)> = Vec.new()
+    for slot in std.mem.replace<Vec<u64>>(mut s.ready, Vec.new()) { if s.conns[slot].open { outs.push((Asker { slot, turn: s.conns[slot].turn }, s.conns[slot].let_go + s.conns[slot].held_back.len())) } }
+    if outs.len() > 0 { s.gates.push_back(Gate { number, outs }) }
+}
+
+/// Sends what's safe by now.
+fn open_gates(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Front, Here, clot.Store } fails { clot.LogError } {
+    if s.gates.len() == 0 { return }
+    let landed = clot.Store.landed(s.gates.len() > MOST_GATES)?
+    while s.gates.pop_front() is .Some(g) {
+        if g.number > landed { s.gates.push_front(g); break }
+        for (who, upto) in g.outs {
+            if !s.conns[who.slot].open || s.conns[who.slot].turn != who.turn { continue }
+            let_go(mut s.conns[who.slot], upto)
+            transmit(mut s, mut poll, who.slot)
+            // The next one may have come along with it.
+            handle(mut s, who.slot)
+        }
+    }
+}
+
+/// How many rounds may wait for the disk before the engine does too.
+const MOST_GATES: u64 = 8
+
 fn welcome(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while true {
         let fd = match try std.sys.Net.accept_nonblocking(listener) {
@@ -301,13 +365,45 @@ fn welcome(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs {
             // Out of file descriptors, most likely. Don't spin until some are free.
             .Err(e) => { if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }; return }
         }
-        s.turns += 1
-        let c = Conn { fd, turn: s.turns, since: s.now }
-        let slot = s.conns.len()
-        if (try s.free.pop()) is .Ok(old) { slot = old; s.conns[slot] = move c } else { s.conns.push(move c) }
-        s.open += 1
+        let slot = place(mut s, fd)
         if s.open > s.options.connections { close(mut s, slot); continue }
         try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))? } catch { _ => close(mut s, slot) }
+    }
+}
+
+fn place(mut s: Server, fd: i32) -> u64 {
+    s.turns += 1
+    let c = Conn { fd, turn: s.turns, since: s.now }
+    let slot = s.conns.len()
+    if (try s.free.pop()) is .Ok(old) { slot = old; s.conns[slot] = move c } else { s.conns.push(move c) }
+    s.open += 1
+    slot
+}
+
+/// Hands on the connections that belong to other engines. From then on, this one doesn't touch them.
+fn see_off(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Hall } {
+    for l in std.mem.replace<Vec<Leaving>>(mut s.leaving, Vec.new()) {
+        if !s.conns[l.slot].open || !s.conns[l.slot].leaves { continue }
+        let fd = s.conns[l.slot].fd
+        if (try std.sys.Poll.deregister(mut poll, fd)) is .Err(_) { close(mut s, l.slot); continue }
+        let rest = std.mem.replace<std.bytes.Bytes>(mut s.conns[l.slot].rx, std.bytes.Bytes.new())
+        s.conns[l.slot].open = false
+        s.free.push(l.slot)
+        s.open -= 1
+        Hall.pass(l.to, Caller { fd, ask: l.ask, rest })
+    }
+}
+
+/// Takes over connections from other engines, and answers what they came for.
+fn take_over(mut s: Server, mut poll: std.sys.Poller, me: u64) needs { std.sys.Net, std.sys.Poll, Front, Here, Hall, clot.Store } {
+    for c in Hall.collect(me) {
+        let slot = place(mut s, c.fd)
+        if s.open > s.options.connections { close(mut s, slot); continue }
+        s.conns[slot].rx = c.rest
+        s.conns[slot].last = !c.ask.again
+        if (try std.sys.Poll.register(mut poll, c.fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err(_) { close(mut s, slot); continue }
+        if c.ask.path.len() == 1 && c.ask.path[0] == "worker" { take_in(mut s, slot, c.ask, Here.share().of); continue }
+        carry_out(mut s, slot, c.ask, Front.plan(c.ask))
     }
 }
 
@@ -345,9 +441,9 @@ fn brief(mut s: Server, mut crew: clot.Crew) needs { std.sys.Net } {
     for w in std.mem.replace<Vec<Asker>>(mut s.workers, Vec.new()) {
         if !s.conns[w.slot].open || s.conns[w.slot].turn != w.turn { continue }
         let .Some(tray) = s.conns[w.slot].tray else { continue }
-        let before = s.conns[w.slot].tx.len()
-        if !clot.tell_guest(mut crew, tray, mut s.conns[w.slot].tx) { close(mut s, w.slot); continue }
-        if s.conns[w.slot].tx.len() > before && !s.conns[w.slot].wants_write { s.ready.push(w.slot) }
+        let before = s.conns[w.slot].held_back.len()
+        if !clot.tell_guest(mut crew, tray, mut s.conns[w.slot].held_back) { close(mut s, w.slot); continue }
+        if s.conns[w.slot].held_back.len() > before { s.ready.push(w.slot) }
         left.push(w)
     }
     s.workers = left
@@ -402,7 +498,7 @@ pub fn most_connections(wanted: u64, workers: u64) -> u64 needs { std.sys.Fs } {
 }
 
 /// Whoever started this is gone, and its workers with it. What they said before that still counts.
-fn part(mut s: Server, mut crew: clot.Crew) needs { std.sys.Net, std.sys.Process, std.sys.Clock, Front, clot.Store } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
+fn part(mut s: Server, mut crew: clot.Crew) needs { std.sys.Net, std.sys.Process, std.sys.Clock, Front, Here, clot.Store } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
     seat_guests(mut s, mut crew)
     for w in s.workers { if s.conns[w.slot].turn == w.turn && s.conns[w.slot].open { receive(mut s, mut crew, w.slot); close(mut s, w.slot) } }
     seat_guests(mut s, mut crew)
@@ -420,8 +516,11 @@ pub fn open_door(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net }
 
 /// Serves until something goes wrong that only a restart can fix. Being killed is fine at any time.
 /// Needs a log that was opened with `report`.
-pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Front, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart } {
-    let crew = clot.assemble(options.crew)?
+pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Front, Here, Hall, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart } {
+    let how = options.crew.clone()
+    // `transmit` comes after the save.
+    how.saves_later = Hall.has_bells()
+    let crew = clot.assemble(how)?
     defer clot.dismiss(move crew)
     let couriers = Vec.new_linear<clot.Courier>()
     defer { for c in move couriers { clot.dismiss_courier(move c) } }
@@ -429,6 +528,13 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     if options.embedded { std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: PARENT }, std.sys.Interest.of(.Readable))? }
+    let share = Here.share()
+    let (bell, rope): (i32, i32) = if Hall.has_bells() { hang_bell()? } else { (-1, -1) }
+    defer { for raw in [bell, rope] { if raw >= 0 { try { std.sys.Net.close(std.os.from_raw(raw))? } catch { _ => () } } } }
+    if bell >= 0 {
+        std.sys.Poll.register(mut poll, bell, std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable))?
+        Hall.sit(share.me, rope)
+    }
     let s = Server { options: options.clone() }
     for f in options.functions { s.functions.push(Calling { version: f.version.clone(), url: f.url.clone() }) }
     if s.functions.len() > 0 { clot.expect_versions(s.functions.map({ f => f.version.clone() }))? }
@@ -440,16 +546,19 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
     let swept = 0u64
     while true {
         let rest = if ran > 0 || s.ready.len() > 0 { 0 } else if calls > 0 { 1000000 } else { idle_ns(s) }
+        if rest > 0 && !Hall.doze(share.me) { rest = 0 }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rest))?
         s.now = std.sys.Clock.now()
         for e in events {
             let slot = e.token.raw
             if slot == LISTENER { welcome(mut s, mut poll, listener); continue }
+            if slot == BELL { let fd = std.os.from_raw(bell); let _ = try std.sys.Net.recv_upto(fd, mut std.bytes.Bytes.new(), 4096); let _ = std.os.into_raw(move fd); continue }
             if slot == PARENT { if std.sys.Stdio.read_in(mut std.bytes.Bytes.new())? == 0 { part(mut s, mut crew)?; return }; continue }
             if !s.conns[slot].open { continue }
             if e.readable || e.hangup || e.error { receive(mut s, mut crew, slot) }
-            if e.writable { s.ready.push(slot) }
+            if e.writable && s.conns[slot].open { transmit(mut s, mut poll, slot); handle(mut s, slot) }
         }
+        take_over(mut s, mut poll, share.me)
         seat_guests(mut s, mut crew)
         look_around(mut s, crew, calls)
         ran = if options.crew.workers == 0 && !options.guests { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
@@ -463,14 +572,9 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         brief(mut s, mut crew)
         deliver(mut s)
         if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew) }
-        // Everything the answers say is on disk after this.
-        clot.Store.save()?
-        clot.Store.confirm(s.ready.len() > 0)?
-        for slot in std.mem.replace<Vec<u64>>(mut s.ready, Vec.new()) {
-            transmit(mut s, mut poll, slot)
-            // The next one may have come along with it.
-            handle(mut s, slot)
-        }
+        close_gate(mut s)?
+        open_gates(mut s, mut poll)?
+        see_off(mut s, mut poll)
         clot.observe_time(mut s.rounds, (std.sys.Clock.now() - s.now).to_i64())
     }
 }

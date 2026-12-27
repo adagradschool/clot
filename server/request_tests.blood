@@ -72,7 +72,7 @@ test "only programs on this machine, or with the token, get in" {
     }
 }
 
-fn code(p: Plan) -> u64 { match p { .Follow { status, .. } | .Json { status, .. } => status, .Text { .. } => 200, .Moved { .. } => 307 } }
+fn code(p: Plan) -> u64 { match p { .Follow { status, .. } | .Json { status, .. } => status, .Text { .. } => 200, .Moved { .. } => 307, .Elsewhere { .. } => 0 } }
 
 layer Echo: clot.Workflows { fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { input.clone() } }
 
@@ -80,7 +80,7 @@ layer Echo: clot.Workflows { fn run(_kind: str, input: str) -> str fails { clot.
 fn put(target: str) -> u64 needs { Front } fails { NotFound } { code(Front.plan(ask("PUT", target, "Host: h")?)) }
 
 fn repeats(compact_over: u64) needs { std.sys.Fs } fails { clot.LogError, NotFound } {
-    provide { Noon, clot.FileLog("/c.log", clot.Options { compact_over }), clot.Ledger(clot.Options { compact_over }), Echo, Api } {
+    provide { At(Share {}), Noon, clot.FileLog("/c.log", clot.Options { compact_over }), clot.Ledger(clot.Options { compact_over }), Echo, Api } {
         assert put("/workflows/a?kind=k&key=q")? == 200 && put("/workflows/a?kind=k")? == 409 && put("/workflows/a?kind=kk&key=q")? == 409
         assert clot.Store.is_same("a", "q", "k", "") && !clot.Store.is_same("a", "q", "k", "x") && !clot.Store.is_same("b", "q", "k", "")
     }
@@ -88,7 +88,7 @@ fn repeats(compact_over: u64) needs { std.sys.Fs } fails { clot.LogError, NotFou
 
 test "starting one again is noticed, also after it finished and the log was rewritten" {
     provide { std.sys.MemFs } {
-        provide { Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Echo, Api } {
+        provide { At(Share {}), Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Echo, Api } {
             assert put("/workflows/a?kind=k&key=q")? == 201
             for i in 0..50u64 { let _ = put("/workflows/more$i?kind=k")? }
             clot.run_until_idle()?
@@ -103,7 +103,7 @@ test "starting one again is noticed, also after it finished and the log was rewr
 layer Noon: clot.Now { fn ns() -> i64 { 0 } }
 
 test "every route" {
-    provide { std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Api } {
+    provide { At(Share {}), std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Api } {
         for (status, method, target) in [
             (201u64, "PUT", "/workflows/a?kind=k&key=q"), (200, "PUT", "/workflows/a?kind=k&key=q"), (409, "PUT", "/workflows/a?kind=k"), (409, "PUT", "/workflows/a?kind=j&key=q")
             (400, "PUT", "/workflows/b"), (404, "GET", "/workflows/b"), (200, "GET", "/workflows/a?wait=3"), (400, "GET", "/workflows/a?wait=soon"), (405, "DELETE", "/workflows/a")
@@ -132,7 +132,7 @@ test "clients cannot start private workflows, but can do anything else with them
 layer Explains: clot.Workflows { fn run(_kind: str, _input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { fail clot.Failure { reason: "no", data: "{\"a\":\"☃\"}" } } }
 
 test "what a failure comes with, who is paused and the values of a key are in the JSON" {
-    provide { std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Explains, Api } {
+    provide { At(Share {}), std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Explains, Api } {
         assert put("/workflows/a?kind=k")? == 201 && put("/workflows/b?kind=k&key=q")? == 201
         assert body_of(Front.plan(ask("POST", "/workflows/b/pause", "Host: h")?)) == ""
         clot.run_until_idle()?
@@ -151,7 +151,7 @@ fn body_of(p: Plan) -> str { match p { .Json { body, .. } => body.clone(), _ => 
 layer Refuses: clot.Workflows { fn run(_kind: str, _input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { fail clot.Failure { reason: "a \"bad\" day" } } }
 
 test "a list and a history are JSON, whatever is in them" {
-    provide { std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Refuses, Api } {
+    provide { At(Share {}), std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Refuses, Api } {
         assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[]}"
         assert put("/workflows/a%22b?kind=k&key=q")? == 201
         assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[{\"id\":\"a\\\"b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\"}]}"

@@ -340,6 +340,13 @@ layer Watched: Paper needs { Paper, Outside } {
         end
     }
     fn confirm(certain: bool) fails { LogError } { Paper.confirm(certain)? }
+    fn add_later(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError } {
+        Outside.may_drop(number, std.sync.Shared.with_mutex(state) { mut s => letters_dropped(mut s, records.view_of()) })
+        let end = Paper.add_later(number, at, records, boxes)?
+        Outside.has_frames(number)
+        end
+    }
+    fn landed(wait: bool) -> u64 fails { LogError } { Paper.landed(wait)? }
     fn is_big() -> bool { Paper.is_big() }
     fn begin_copy(end: u64) -> bool { Paper.begin_copy(end) }
     fn add_copy(records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> bool { Paper.add_copy(records, boxes) }

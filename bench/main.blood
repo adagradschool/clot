@@ -50,6 +50,39 @@ layer LoadgenApi: server.Front needs { clot.Store } {
     }
 }
 
+/// The same for several engines.
+layer LoadgenAccent: server.Accent {
+    fn hear(a: server.Ask) -> server.Meaning {
+        let p = a.path
+        let id = a.header("idempotency-key") ?? ""
+        match p[0] {
+            "w" if p.len() == 3 => .Run { id, key: "", kind: p[1].clone(), input: p[2].clone() }
+            "w" if p.len() == 2 => .Run { id, key: "", kind: p[1].clone(), input: "" }
+            "counter" if p.len() == 3 => .Run { id, key: p[1].clone(), kind: "add", input: "${field(a.body, "idx")} ${field(a.body, "delta")}" }
+            "Counter" if p.len() == 3 && p[2] == "init" => .Run { id, key: p[1].clone(), kind: "init", input: numbers(a.body, ",") }
+            "Counter" if p.len() == 3 && p[2] == "get" => .Values { key: p[1].clone() }
+            _ => .Usual
+        }
+    }
+    fn show(values: Vec<(str, str)>) -> str {
+        for (name, value) in values { if name == "vals" { return "[$value]" } }
+        let out = ""
+        for i in 0..10u64 {
+            let now = "0"
+            for (name, value) in values { if name == "c$i" { now = value.clone() } }
+            out = "$out${if i == 0 { "" } else { "," }}$now"
+        }
+        "[$out]"
+    }
+}
+
+fn several(path: str, options: server.Options, log: clot.Options) needs { server.Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    try { server.join_cluster(server.on_its_own(path)?, options, log)? } catch {
+        replica.KeeperError.Io { .. } | replica.KeeperError.NoFile | replica.KeeperError.InUse | replica.KeeperError.Replaced | replica.KeeperError.DiskFailed { .. } | replica.KeeperError.Broken { .. } => fail clot.LogError.Broken
+        _ => ?
+    }
+}
+
 /// What a worker process runs.
 layer Everything: clot.Workflows needs { clot.Journal, clot.Workers, clot.Values, std.sys.Stdio } {
     fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
@@ -74,6 +107,12 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
             return
         }
         "calls" => { calls(std.sys.Env.arg(1) ?? "", number(std.sys.Env.arg(2) ?? "1000"), std.sys.Env.arg(3) ?? "slow", number(std.sys.Env.arg(4) ?? "2000"), number(std.sys.Env.arg(5) ?? "0"))?; return }
+        "cores" => {
+            provide { std.tasks.PoolTasks, Tracked } {
+                try { cores(std.sys.Env.arg(1) ?? "", number(std.sys.Env.arg(2) ?? "1"), number(std.sys.Env.arg(3) ?? "100000"), number(std.sys.Env.arg(4) ?? "1000"), std.sys.Env.arg(5) == .Some("apart"))? } catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, _ => fail clot.LogError.Broken }
+            }
+            return
+        }
         "check" => { check()?; return }
         "cost" => { cost()?; return }
         "mail" => { mail(number(std.sys.Env.arg(1) ?? "20000"))?; return }
@@ -89,12 +128,17 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         while std.sys.Env.arg(i) is .Some(word) { crew.command.push(word); i += 1 }
     }
     let options = server.Options { address: std.sys.SocketAddr.localhost(port), crew, guests: std.sys.Env.arg(2) == .Some("far"), courier: clot.CourierOptions { command: Vec.new() }, connections: server.most_connections(100000, 16) }
-    let door = server.open_door(options.address)?
-    defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     let log = clot.Options { report: true }
     if std.sys.Env.var("KEEP_SECONDS") is .Some(n) { log.keep = std.time.Duration { ns: number(n).to_i64() * 1000000000 } }
+    if std.sys.Env.var("ENGINES") is .Some(n) { options.engines = number(n) }
+    if options.engines > 1 {
+        provide { std.tasks.PoolTasks, LoadgenAccent } { several(path, options, log)? }
+        return
+    }
+    let door = server.open_door(options.address)?
+    defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     provide {
-        clot.WallClock, clot.FileLog(path, log), clot.Ledger(log)
+        server.At(server.Share {}), server.Alone, clot.WallClock, clot.FileLog(path, log), clot.Ledger(log)
         clot.DurableWorkers, clot.DurableValues, Workloads, LoadgenApi
     } { server.serve(options, door)? }
 }

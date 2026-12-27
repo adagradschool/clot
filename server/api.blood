@@ -34,10 +34,24 @@ pub enum Plan {
     Text { body: str }
     /// The same request belongs there.
     Moved { to: str }
+    /// Another engine in this program has what it's about.
+    Elsewhere { engine: u64 }
 }
 
 /// Decides what to do about a request. Whatever it changes is on disk before the answer goes out.
 pub service Front { fn plan(a: Ask) -> Plan }
+
+/// Requests in another way than the API's, for programs like the benchmark that have their own.
+pub enum Meaning {
+    /// It's one of the API's.
+    Usual
+    /// Starts this one if it's new, and answers with its result.
+    Run { id: str, key: str, kind: str, input: str }
+    /// The values of a key, as `Accent.show` has them.
+    Values { key: str }
+}
+pub shareable service Accent { fn hear(a: Ask) -> Meaning; fn show(values: Vec<(str, str)>) -> str }
+pub layer NoAccent: Accent { fn hear(_a: Ask) -> Meaning { .Usual } fn show(_values: Vec<(str, str)>) -> str { "" } }
 
 pub const LONGEST_WAIT: i64 = 60000000000
 
@@ -49,8 +63,21 @@ pub fn quoted(s: str) -> str {
 
 pub fn refuse(status: u64, why: str) -> Plan { .Json { status, body: "{\"error\":${quoted(why)}}" } }
 
-pub layer Api: Front needs { clot.Store, clot.Now } {
+/// Which engine should answer. The position in a list says so too: see `list`.
+fn engine_for(a: Ask, share: Share) -> u64 {
+    if share.of == 1 || a.path.len() == 0 { return share.me }
+    match a.path[0] {
+        "workflows" if a.path.len() > 1 => clot.home_of(a.path[1], share.of)
+        "keys" if a.path.len() > 1 => clot.home_of_key(a.path[1], share.of)
+        "worker" => std.num.min(std.num.parse_u64(a.param("engine") ?? "0") ?? 0, share.of - 1)
+        _ => share.me
+    }
+}
+
+pub layer Api: Front needs { clot.Store, clot.Now, Here } {
     fn plan(a: Ask) -> Plan {
+        let engine = engine_for(a, Here.share())
+        if engine != Here.share().me { return .Elsewhere { engine } }
         let p = a.path
         match p[0] {
             "workflows" if p.len() >= 2 && p[1] != "" => workflow(a)

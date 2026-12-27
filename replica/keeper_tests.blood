@@ -8,10 +8,13 @@ layer ByHand: Office, Hand {
     let s: std.sync.Shared<std.sync.Mutex<Notes>> = std.sync.Shared.new_mutex<Notes>(Notes {})
     fn answers() -> Vec<str> { std.sync.Shared.with_mutex(s) { mut n => std.mem.replace<Vec<str>>(mut n.answers, Vec.new()) } }
     fn finish_writes(count: u64) { std.sync.Shared.with_mutex(s) { mut n => n.done += count } }
-    fn ask(move _o: Order) -> Answer { .Replaced }
+    fn ask(_desk: u64, move _o: Order) -> Answer { .Replaced }
+    fn post(_desk: u64, move _o: Order) { }
+    fn reply_to(_desk: u64, _wait: bool) -> Option<Answer> { .None }
+    fn clear(_desk: u64) { }
     fn lead() -> Lead { Lead {} }
-    fn take_orders() -> Vec<Order> { Vec.new() }
-    fn answer(move a: Answer) {
+    fn take_orders() -> Vec<(u64, Order)> { Vec.new() }
+    fn answer(_desk: u64, move a: Answer) {
         let what = match a { .Yes { .. } => "yes", .Replaced => "replaced", .Contents { entries, .. } => "${entries.len()} entries" }
         std.sync.Shared.with_mutex(s) { mut n => n.answers.push(what.clone()) }
     }
@@ -96,9 +99,9 @@ fn only_this_term() needs { Office, Hand, std.sys.Fs } fails { KeeperError } {
         let _ = Hand.answers()
         let had = k.node.log.len()
         // It led before, lost the lead, and has it again. The engine from back then hasn't noticed.
-        take_order(mut k, .Add { term: term - 1, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("old")) })?
+        take_order(mut k, 0, .Add { term: term - 1, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("old")) })?
         assert Hand.answers() == ["replaced"] && k.node.log.len() == had
-        take_order(mut k, .Add { term, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("new")) })?
+        take_order(mut k, 0, .Add { term, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("new")) })?
         flush(mut k)?
         assert Hand.answers().len() == 0 && k.node.log.len() == had + 1
         // A follower without what was before says nothing about this one.
@@ -119,10 +122,13 @@ layer AtOnce(path: str, raw: i32): Office, Hand needs { std.sys.Fs } {
     let w: std.sync.Shared<std.sync.Mutex<Written>> = std.sync.Shared.new_mutex<Written>(Written {})
     fn answers() -> Vec<str> { Vec.new() }
     fn finish_writes(_n: u64) { }
-    fn ask(move _o: Order) -> Answer { .Replaced }
+    fn ask(_desk: u64, move _o: Order) -> Answer { .Replaced }
+    fn post(_desk: u64, move _o: Order) { }
+    fn reply_to(_desk: u64, _wait: bool) -> Option<Answer> { .None }
+    fn clear(_desk: u64) { }
     fn lead() -> Lead { Lead {} }
-    fn take_orders() -> Vec<Order> { Vec.new() }
-    fn answer(move _a: Answer) { }
+    fn take_orders() -> Vec<(u64, Order)> { Vec.new() }
+    fn answer(_desk: u64, move _a: Answer) { }
     fn standing() -> Standing { Standing {} }
     fn stand(move _s: Standing) { }
     fn announce(_l: Lead) { }
@@ -162,7 +168,7 @@ fn keep_dropping(g: std.rand.Rng, raw: i32, full: bool) -> Keeper needs { Office
         if drops > 0 { dropped = true }
         // The writer may be busy with another file while this is added.
         if g.below(2) == 0 { arrange_all(mut k); start_flush(mut k) }
-        take_order(mut k, .Slip { term, contents: move b, drops })?
+        take_order(mut k, 0, .Slip { term, contents: move b, drops })?
         let _ = said.insert(end(k.node), text)
         for _ in 0..g.below(3) { go_on(mut k)? }
         // What isn't on disk yet has to stay in memory.
@@ -247,4 +253,33 @@ test "a machine that came for another is reached where it says it is, but only w
     h.member.address = std.sys.SocketAddr.localhost(10)
     note_place(mut k, h)
     assert address_of(k, 3) == std.sys.SocketAddr.localhost(10) && k.known.len() == 2
+}
+
+test "whoever sits down at a desk next doesn't get the answers of the one before" {
+    provide { std.sys.Poll.Test } {
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(WAKE_KEEPER)?
+        defer std.sys.Waker.release(move waker)
+        let answers = Vec.new_linear<std.sync.Channel<Answer>>()
+        defer { for a in move answers { let _ = std.sync.Channel.into_vec<Answer>(move a) } }
+        for _ in 0..2u64 { answers.push(std.sync.Channel.unbounded<Answer>()) }
+        let jobs = std.sync.Channel.unbounded<Job>()
+        defer { let _ = std.sync.Channel.into_vec<Job>(move jobs) }
+        provide { OpenOffice(waker, answers, jobs) } {
+            for _ in 0..3u64 { Office.post(1, .Vouch { term: 5 }) }
+            Office.answer(1, .Yes { index: 7 })
+            assert Office.reply_to(1, false) is .Some(.Yes { index: 7 })
+            Office.answer(1, .Yes { index: 8 })
+            Office.answer(1, .Replaced)
+            Office.answer(0, .Yes { index: 3 })
+            Office.clear(1)
+            // These are its own.
+            Office.answer(1, .Yes { index: 9 })
+            assert Office.ask(1, .Vouch { term: 6 }) is .Yes { index: 9 }
+            assert Office.reply_to(1, false) is .None
+            // Nothing is coming now, so this doesn't wait, and the other desk still has what it was told.
+            Office.clear(1)
+            assert Office.ask(0, .Vouch { term: 6 }) is .Yes { index: 3 }
+        }
+    }
 }

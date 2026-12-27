@@ -164,6 +164,38 @@ acknowledged: clot at 17,000 a second, isolated at 12,000, Restate at 500.
 
 Not run: W2, soak and overload tests, and the real failover tests, which need several machines.
 
+## Several engines on one machine
+
+One engine is one thread. This is an experiment with several, each with its own share of the workflows, on a computer with 4 cores.
+`clot-bench cores FILE ENGINES WORKFLOWS WAVE [apart]` runs 10 compiled steps for each workflow, with nothing else on the machine: no
+workers, no HTTP. Workflows a second, the middle one of three runs with 2,000 at a time:
+
+| Engines | One log for all | A log for each |
+|---|---|---|
+| 1 | 53,600 | 58,200 |
+| 2 | 97,500 | 98,900 |
+| 3 | 103,000 | 143,000 |
+| 4 | 111,000 | 189,000 |
+
+**One log stops at about twice as much as one engine.** Its thread is busy for only about a third of the time; the engines wait for one flush
+after another, while logs of their own are flushed side by side. Other sizes, from 500 to 20,000 at a time, don't change that.
+
+With TypeScript, 10 steps, 2 Node.js processes and the load generator on the same 4 cores (`ENGINES=2` for one log; two whole servers
+for a log each):
+
+| | Half done within, 8,000 a second | 13,000 a second |
+|---|---|---|
+| One engine | 4–5 ms | falls behind |
+| Two engines, one log | 20–28 ms | falls behind |
+| Two engines, a log each | 5 ms | keeps up |
+
+So one log for all isn't worth finishing. **It's only here to be measured:** `clot-server` has no option for it, because workflows with keys,
+signals and children would go wrong when they belong to different engines.
+
+What came out of it is that an engine in a cluster doesn't stand still any more while the others save what it did. It goes on, and holds
+back only what it has to say. In two runs each, one after the other, a cluster of three did 21,100–21,800 workflows of three steps a second, up from
+16,700–17,200.
+
 ## When the leader dies
 
 `bench/failover.py ./clot-server` runs three steps of the same TypeScript in each workflow, on 2 Node.js processes, first with one machine and then with

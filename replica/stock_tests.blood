@@ -37,10 +37,13 @@ layer Writers: Office, Rack needs { std.sys.Fs } {
     fn write(move j: Job) { std.sync.Shared.with_mutex(s) { mut b => { let i = b.now; b.all[i].jobs.push(j.clone()) } } }
     fn written() -> Written { std.sync.Shared.with_mutex(s) { mut b => b.all[b.now].written.clone() } }
     fn files_written() -> Vec<FileWritten> { std.sync.Shared.with_mutex(s) { mut b => { let i = b.now; std.mem.replace<Vec<FileWritten>>(mut b.all[i].files, Vec.new()) } } }
-    fn ask(move _o: Order) -> Answer { .Replaced }
+    fn ask(_desk: u64, move _o: Order) -> Answer { .Replaced }
+    fn post(_desk: u64, move _o: Order) { }
+    fn reply_to(_desk: u64, _wait: bool) -> Option<Answer> { .None }
+    fn clear(_desk: u64) { }
     fn lead() -> Lead { Lead {} }
-    fn take_orders() -> Vec<Order> { Vec.new() }
-    fn answer(move _a: Answer) { }
+    fn take_orders() -> Vec<(u64, Order)> { Vec.new() }
+    fn answer(_desk: u64, move _a: Answer) { }
     fn standing() -> Standing { Standing {} }
     fn stand(move _s: Standing) { }
     fn announce(_l: Lead) { }
@@ -121,7 +124,7 @@ fn engine(mut w: Site) needs { Rack, Office, std.sys.Fs } fails { KeeperError, s
             let ready: Vec<File> = Vec.new()
             for f in w.offered { if is_stocked(w.k[i], f.id) { ready.push(f) } }
             if ready.len() == 0 { return }
-            take_order(mut w.k[i], .Add { term, contents: entry_with(ready, w.g.below(50)) })?
+            take_order(mut w.k[i], 0, .Add { term, contents: entry_with(ready, w.g.below(50)) })?
             w.added += 1
             for f in ready { w.offered.retain({ o => o != f }) }
         }
@@ -131,9 +134,9 @@ fn engine(mut w: Site) needs { Rack, Office, std.sys.Fs } fails { KeeperError, s
             if last <= node + 3 || w.g.below(4) > 0 { return }
             let files: Vec<File> = Vec.new()
             for f in needs_files(mut w, i) { if w.g.below(3) > 0 { files.push(f) } }
-            take_order(mut w.k[i], .Slip { term, contents: entry_with(files, 40), drops: last })?
+            take_order(mut w.k[i], 0, .Slip { term, contents: entry_with(files, 40), drops: last })?
         }
-        4 | 5 => take_order(mut w.k[i], .Add { term, contents: entry_with(Vec.new(), 1 + w.g.below(300)) })?
+        4 | 5 => take_order(mut w.k[i], 0, .Add { term, contents: entry_with(Vec.new(), 1 + w.g.below(300)) })?
         _ => ()
     }
 }

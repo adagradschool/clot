@@ -219,6 +219,12 @@ pub service Store {
     fn enter(who: u64)
     fn leave(ended: Status)
     fn save() fails { LogError }
+    /// Like `save`, but it doesn't wait. It gives a number, and until `landed` gives that or more, nothing that came of what
+    /// happened before may leave this process.
+    fn save_later() -> u64 fails { LogError }
+    fn landed(wait: bool) -> u64 fails { LogError }
+    /// Says that nothing leaves this process before the next `save`. So what's handed out until then can count as saved.
+    fn promise_save()
     /// Before telling anyone something that was only read: is this still the engine? In a cluster,
     /// another machine may have taken over. Without `certain`, it only says what's known already.
     fn confirm(certain: bool) fails { LogError }
@@ -366,13 +372,17 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => confirm(mut l, certain)? } }
     fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); timed_save(mut l)? } }
         // What waits for a round shouldn't wait for this every time.
-        let from = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => {
-            if from < l.tidy_at && l.tidy_at < later(from, ONE_SECOND) { return }
-            tidy(mut l, options)?
-            l.tidy_at = later(from, std.time.Duration { ns: (Now.ns() - from) * TIDY_SHARE })
-        } }
+        tidy_sometimes(log, options)?
     }
+    fn landed(wait: bool) -> u64 fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => land(mut l, wait)? } }
+    fn save_later() -> u64 fails { LogError } {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); let _ = save_later(mut l)? } }
+        tidy_sometimes(log, options)?
+        // Tidying may have saved something as well.
+        std.sync.Shared.with_mutex(log) { mut l => l.left }
+    }
+    fn promise_save() { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); l.saved = l.state.count } } }
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes {
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; pack_job(mut l, who, now, place, has_it) } }
@@ -406,6 +416,15 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn all_values(key: str) -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); if l.state.by_key.get_cloned(key) is .Some(k) { l.state.keys[k].values.clone() } else { Vec.new() } } } }
     fn edit(key: str, name: Option<str>, value: Option<str>) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => edit_value(mut l, key, name, value) } }
     fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); lasting(l.state, key, name) } } }
+}
+
+fn tidy_sometimes(log: std.sync.Shared<std.sync.Mutex<Log>>, options: Options) needs { Paper, Now } fails { LogError } {
+    let from = Now.ns()
+    std.sync.Shared.with_mutex(log) { mut l => {
+        if from < l.tidy_at && l.tidy_at < later(from, ONE_SECOND) { return }
+        tidy(mut l, options)?
+        l.tidy_at = later(from, std.time.Duration { ns: (Now.ns() - from) * TIDY_SHARE })
+    } }
 }
 
 fn timed_save(mut l: Log) needs { Paper, Now } fails { LogError } {
@@ -954,6 +973,22 @@ pub fn run_due() -> u64 needs { Store, Workflows } fails { LogError } {
     }
     Store.save()?
     jobs.len()
+}
+
+/// Like `run_until_idle`, but while one half of what's ready is being saved, it runs the other. None goes on before what it did
+/// last is safe.
+pub fn run_until_idle_in_halves(most: u64) needs { Store, Workflows } fails { LogError } {
+    while true {
+        // These aren't part of the save that's under way: whatever that covers was put behind them.
+        let jobs = Store.take_ready(most)
+        for job in jobs {
+            Store.enter(job.who)
+            Store.leave(run_one(job.kind, job.input))
+        }
+        let _ = Store.landed(true)?
+        if jobs.len() == 0 && !Store.has_more() { Store.save()?; return }
+        let _ = Store.save_later()?
+    }
 }
 
 /// Runs rounds until every workflow is finished or waiting.

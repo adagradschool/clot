@@ -21,6 +21,8 @@ pub enum LogError {
     Replaced
     /// The file with these results is damaged. Until it's back, nobody can tell whether some workflows have run.
     Results { id: u64 }
+    /// So many engines share this log, and that's not how it was opened.
+    Engines { of: u64 }
 }
 
 /// Where the log is kept: in a file, or on several machines.
@@ -36,6 +38,10 @@ pub service Paper {
     fn begin_copy(end: u64) -> bool
     /// Adds a part. `false` if that didn't work, and then there's no copy any more. The log is as before.
     fn add_copy(records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> bool
+    /// Like `add`, but it may only be safe later. `landed` says when.
+    fn add_later(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError }
+    /// How many of those are safe, from the first on. With `wait`, all of them are after this.
+    fn landed(wait: bool) -> u64 fails { LogError }
     /// After the last part, until this gives where the log ends now.
     fn end_copy() -> Option<u64> fails { LogError }
     /// Starts a file for results that don't fit into memory. There's only one at a time. These three give `false` if
@@ -65,20 +71,12 @@ pub layer FileLog(path: str, options: Options): Paper needs { std.sys.Fs } fails
     defer close_cabinet(cabinet)
 
     fn load() -> Log fails { LogError } { std.sync.Shared.with_mutex(files) { mut f => load(mut f)? } }
-    fn add(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } {
-        let out = std.bytes.Bytes.new()
-        frame(mut out, MAGIC, number, records.view_of())
-        std.sync.Shared.with_mutex(files) { mut f => {
-            let end = at + out.len()
-            if end > f.room {
-                f.room = end + std.num.min(ROOM, end)
-                out.resize(f.room - at, 0)
-            }
-            write_and_flush(f.log, at, out.view_of())?
-            f.end = end
-            end
-        } }
+    fn add(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } { std.sync.Shared.with_mutex(files) { mut f => add_frame_to(mut f, number, at, records)? } }
+    // The disk is here, and handing this to another thread takes longer than most flushes.
+    fn add_later(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } {
+        std.sync.Shared.with_mutex(files) { mut f => { let end = add_frame_to(mut f, number, at, records)?; f.later += 1; end } }
     }
+    fn landed(_wait: bool) -> u64 fails { LogError } { std.sync.Shared.with_mutex(files) { mut f => f.later } }
     fn is_big() -> bool { std.sync.Shared.with_mutex(files) { mut f => f.end > options.compact_over && f.end / 2 >= f.base } }
     fn begin_copy(end: u64) -> bool { std.sync.Shared.with_mutex(files) { mut f => begin_copy(mut f, path, end) } }
     fn add_copy(records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> bool { std.sync.Shared.with_mutex(files) { mut f => add_copy(mut f, path, records.view_of()) } }
@@ -92,6 +90,19 @@ pub layer FileLog(path: str, options: Options): Paper needs { std.sys.Fs } fails
     fn box_only(ids: Vec<u64>) { std.sync.Shared.with_mutex(cabinet) { mut c => box_only(c, ids) } }
     // The lock sees to it.
     fn confirm(_certain: bool) fails { LogError } { }
+}
+
+fn add_frame_to(mut f: Files, number: u64, at: u64, records: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { LogError } {
+    let out = std.bytes.Bytes.new()
+    frame(mut out, MAGIC, number, records.view_of())
+    let end = at + out.len()
+    if end > f.room {
+        f.room = end + std.num.min(ROOM, end)
+        out.resize(f.room - at, 0)
+    }
+    write_and_flush(f.log, at, out.view_of())?
+    f.end = end
+    end
 }
 
 fn io<T>(move got: Result<T, std.sys.IoError>) -> T fails { LogError } {
@@ -680,6 +691,9 @@ pub struct Log {
     end: u64 = 0
     /// Records known to be on disk.
     saved: u64 = 0
+    /// How many saves were left without waiting, and how many of those are safe.
+    left: u64 = 0
+    landed: u64 = 0
     broken: bool = false
     /// Why, if it wasn't a write.
     trouble: Option<LogError> = .None
@@ -760,7 +774,7 @@ fn commit_quietly(mut l: Log, r: Record) {
 /// Writes everything pending as one frame, and waits until it's safely on disk.
 fn save(mut l: Log) needs { Paper } fails { LogError } {
     check(l)?
-    if l.pending.len() == 0 { return }
+    if l.pending.len() == 0 { wait_for_all(mut l)?; return }
     // Until this works, assume it didn't. After a failed flush, a second one proves nothing.
     l.broken = true
     l.wrote += l.pending.len()
@@ -768,11 +782,43 @@ fn save(mut l: Log) needs { Paper } fails { LogError } {
     l.end = Paper.add(l.frames + 1, l.end, l.pending, l.mentions)?
     l.broken = false
     l.proved = true
+    // They come one after another.
+    l.landed = l.left
+    count_frame(mut l)
+}
+
+fn count_frame(mut l: Log) {
     l.frames += 1
     l.saved = l.state.count
     l.pending.clear()
     l.mentions.clear()
 }
+
+/// Like `save`, but it doesn't wait. Until `land` gives the number that this does, nothing that was done since the last save may
+/// leave this process, and nothing that was read since then either.
+fn save_later(mut l: Log) -> u64 needs { Paper } fails { LogError } {
+    check(l)?
+    if l.pending.len() == 0 { return l.left }
+    l.broken = true
+    l.wrote += l.pending.len()
+    l.tally.bytes += l.pending.len()
+    l.end = Paper.add_later(l.frames + 1, l.end, l.pending, l.mentions)?
+    l.broken = false
+    l.left += 1
+    count_frame(mut l)
+    l.left
+}
+
+fn land(mut l: Log, wait: bool) -> u64 needs { Paper } fails { LogError } {
+    check(l)?
+    if l.landed == l.left { return l.landed }
+    l.broken = true
+    l.landed = Paper.landed(wait)?
+    l.broken = false
+    l.landed
+}
+
+fn wait_for_all(mut l: Log) needs { Paper } fails { LogError } { let _ = land(mut l, true)? }
 
 fn check(l: Log) fails { LogError } {
     if l.trouble is .Some(e) { fail e.clone() }
@@ -820,6 +866,8 @@ struct Files {
     small: u64 = 0
     /// Up to where the log is in the copy.
     joined: u64 = 0
+    /// How many `add_later`s there were.
+    later: u64 = 0
 }
 
 fn folder_is_safe(path: str) needs { std.sys.Fs } fails { LogError } {
@@ -942,6 +990,8 @@ fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { try { std.sys.Fs.close(
 
 /// Next to the log.
 fn new_cabinet(path: str) -> std.sync.Shared<std.sync.Mutex<Cabinet>> { std.sync.Shared.new_mutex<Cabinet>(Cabinet { folder: "$path.results" }) }
+/// The same, for one of several engines that share a folder.
+pub fn new_cabinet_of(path: str, engine: u64) -> std.sync.Shared<std.sync.Mutex<Cabinet>> { std.sync.Shared.new_mutex<Cabinet>(Cabinet { folder: "$path.results", temp: if engine == 0 { "new" } else { "new.$engine" } }) }
 fn close_cabinet(c: std.sync.Shared<std.sync.Mutex<Cabinet>>) needs { std.sys.Fs } { std.sync.Shared.with_mutex(c) { mut c => put_away(mut c) } }
 
 /// Waits until no other process has this log, but not for longer than `patience`. After that, opening it still says who has it.

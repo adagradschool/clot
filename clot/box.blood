@@ -421,7 +421,8 @@ fn look_in(b: Box, id: str, h: u64) -> Option<Past> needs { Paper } fails { LogE
 }
 
 /// The folder with the boxes, and the one that's being written. As a number, because it stays open meanwhile.
-pub struct Cabinet { pub folder: str, now: Option<i32> = .None, at: u64 = 0, flushed: u64 = 0 }
+/// `temp` is what a file is called until it's whole.
+pub struct Cabinet { pub folder: str, temp: str = "new", now: Option<i32> = .None, at: u64 = 0, flushed: u64 = 0 }
 
 pub fn box_path(folder: str, id: u64) -> str { "$folder/$id" }
 
@@ -429,7 +430,7 @@ pub fn box_path(folder: str, id: u64) -> str { "$folder/$id" }
 fn put_away(mut c: Cabinet) needs { std.sys.Fs } {
     if c.now is .Some(raw) { close_file(std.os.from_raw(raw)) }
     c.now = .None
-    try { std.sys.Fs.remove("${c.folder}/new")? } catch { _ => () }
+    try { std.sys.Fs.remove("${c.folder}/${c.temp}")? } catch { _ => () }
 }
 
 pub fn box_new(mut c: Cabinet) -> bool needs { std.sys.Fs } {
@@ -437,7 +438,7 @@ pub fn box_new(mut c: Cabinet) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(c.folder)?
         folder_is_safe(c.folder)?
-        let fd = open_file("${c.folder}/new", .ReadWriteCreateTrunc)?
+        let fd = open_file("${c.folder}/${c.temp}", .ReadWriteCreateTrunc)?
         c.now = .Some(std.os.into_raw(move fd))
         c.at = 0
         c.flushed = 0
@@ -471,7 +472,7 @@ pub fn box_done(mut c: Cabinet, id: u64) -> bool needs { std.sys.Fs } {
             defer { let _ = std.os.into_raw(move fd) }
             std.sys.Fs.sync(fd, .Stable)?
         }
-        std.sys.Fs.rename("${c.folder}/new", box_path(c.folder, id))?
+        std.sys.Fs.rename("${c.folder}/${c.temp}", box_path(c.folder, id))?
         folder_is_safe(box_path(c.folder, id))?
         true
     } catch { _ => false }

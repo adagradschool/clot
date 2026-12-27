@@ -19,6 +19,9 @@ pub struct CrewOptions {
     /// How many workflows a worker can have waiting. If one runs for ever, the ones behind it wait
     /// until `limit`.
     pub ahead: u64 = 256
+    /// Without processes of its own: whoever has the connections calls `Store.save` before anything is sent. That's one flush
+    /// for each round instead of two.
+    pub saves_later: bool = false
 }
 
 /// What one worker has been given and hasn't answered yet, first one first.
@@ -160,7 +163,7 @@ pub fn run_due_apart(mut crew: Crew) -> u64 needs { Store, std.sys.Process, std.
         // Nothing yet, so rest until one of them has something, but not for long.
         for i in 0..crew.children.len_linear() { if crew.trays[i].jobs.len() > 0 || !crew.trays[i].here { let _ = collect(mut crew, i, 200000)?; break } }
     }
-    Store.save()?
+    if crew.options.saves_later && crew.children.len_linear() == 0 { Store.promise_save() } else { Store.save()? }
     hand_round(mut crew)?
     let busy = 0u64
     // One that hasn't said hello yet may be who the others wait for.

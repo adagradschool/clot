@@ -81,12 +81,19 @@ pub struct Written { pub jobs: u64 = 0, pub last: Outcome = Outcome {} }
 pub struct Standing { pub term: u64 = 0, pub members: Vec<Contact> = Vec.new() }
 
 pub shareable service Office {
-    /// For the engine. Waits for the answer.
-    fn ask(move o: Order) -> Answer
+    /// For an engine. Waits for the answer. Each engine has its own `desk`, from 0, so that several can ask at once.
+    fn ask(desk: u64, move o: Order) -> Answer
+    /// The same in two steps. Answers to one desk come in the order of what it asked for, as long as that's only `Add`s.
+    fn post(desk: u64, move o: Order)
+    /// Without `wait`, `.None` if it isn't there yet.
+    fn reply_to(desk: u64, wait: bool) -> Option<Answer>
+    /// Waits for every answer that this desk still has coming, and throws them away. Whoever sits down at it next would take them
+    /// for its own, and what they're about could still get into the log after it read that.
+    fn clear(desk: u64)
     fn lead() -> Lead
     /// For the keeper.
-    fn take_orders() -> Vec<Order>
-    fn answer(move a: Answer)
+    fn take_orders() -> Vec<(u64, Order)>
+    fn answer(desk: u64, move a: Answer)
     fn announce(l: Lead)
     /// For whoever watches the cluster. It's a little old.
     fn standing() -> Standing
@@ -101,19 +108,46 @@ pub shareable service Office {
     fn close()
 }
 
-struct Desk { standing: Standing = Standing {}, orders: Vec<Order> = Vec.new(), lead: Lead = Lead {}, written: Written = Written {}, files: Vec<FileWritten> = Vec.new() }
+struct Desk { standing: Standing = Standing {}, orders: Vec<(u64, Order)> = Vec.new(), lead: Lead = Lead {}, written: Written = Written {}, files: Vec<FileWritten> = Vec.new(),
+    /// How many answers each desk has coming.
+    owed: std.Map<u64, u64> = std.Map.new() }
 
-pub layer OpenOffice(waker: std.sys.Waker, answers: std.sync.Channel<Answer>, jobs: std.sync.Channel<Job>): Office {
+fn order(mut d: Desk, at: u64, move o: Order) {
+    let _ = d.owed.insert(at, (d.owed.get(at) ?? 0) + 1)
+    d.orders.push((at, move o))
+}
+
+fn got_one(mut d: Desk, at: u64) { let _ = d.owed.insert(at, (d.owed.get(at) ?? 0).saturating_sub(1)) }
+
+/// One of `answers` for each engine.
+pub layer OpenOffice(waker: std.sys.Waker, answers: Vec<std.sync.Channel<Answer>>, jobs: std.sync.Channel<Job>): Office {
     let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk {})
 
-    fn ask(move o: Order) -> Answer {
-        std.sync.Shared.with_mutex(desk) { mut d => d.orders.push(move o) }
+    fn ask(at: u64, move o: Order) -> Answer {
+        std.sync.Shared.with_mutex(desk) { mut d => order(mut d, at, move o) }
         waker.wake()
-        try { answers.recv()? } catch { _ => .Replaced }
+        let a = try { answers[at].recv()? } catch { _ => .Replaced }
+        std.sync.Shared.with_mutex(desk) { mut d => got_one(mut d, at) }
+        move a
+    }
+    fn post(at: u64, move o: Order) {
+        std.sync.Shared.with_mutex(desk) { mut d => order(mut d, at, move o) }
+        waker.wake()
+    }
+    fn reply_to(at: u64, wait: bool) -> Option<Answer> {
+        let got: Option<Answer> = if wait { .Some(try { answers[at].recv()? } catch { _ => .Replaced }) } else {
+            match answers[at].try_recv() { .Ok(a) => .Some(move a), .Err(_) => if answers[at].is_closed() { .Some(.Replaced) } else { .None } }
+        }
+        if got is .Some(_) { std.sync.Shared.with_mutex(desk) { mut d => got_one(mut d, at) } }
+        move got
+    }
+    fn clear(at: u64) {
+        let left = std.sync.Shared.with_mutex(desk) { mut d => d.owed.remove(at) ?? 0 }
+        for _ in 0..left { let _ = try { answers[at].recv()? } catch { _ => return } }
     }
     fn lead() -> Lead { std.sync.Shared.with_mutex(desk) { mut d => d.lead.clone() } }
-    fn take_orders() -> Vec<Order> { std.sync.Shared.with_mutex(desk) { mut d => std.mem.replace<Vec<Order>>(mut d.orders, Vec.new()) } }
-    fn answer(move a: Answer) { let _ = answers.send(move a) }
+    fn take_orders() -> Vec<(u64, Order)> { std.sync.Shared.with_mutex(desk) { mut d => std.mem.replace<Vec<(u64, Order)>>(mut d.orders, Vec.new()) } }
+    fn answer(at: u64, move a: Answer) { let _ = answers[at].send(move a) }
     fn standing() -> Standing { std.sync.Shared.with_mutex(desk) { mut d => d.standing.clone() } }
     fn stand(move s: Standing) { std.sync.Shared.with_mutex(desk) { mut d => d.standing = move s } }
     fn announce(l: Lead) { std.sync.Shared.with_mutex(desk) { mut d => d.lead = l.clone() } }
@@ -129,7 +163,7 @@ pub layer OpenOffice(waker: std.sys.Waker, answers: std.sync.Channel<Answer>, jo
         waker.wake()
     }
     fn files_written() -> Vec<FileWritten> { std.sync.Shared.with_mutex(desk) { mut d => std.mem.replace<Vec<FileWritten>>(mut d.files, Vec.new()) } }
-    fn close() { jobs.close(); answers.close() }
+    fn close() { jobs.close(); for i in 0..answers.len_linear() { answers[i].close() } }
 }
 
 fn put_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -138,7 +172,13 @@ fn put_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.
 }
 
 /// The file as numbers, because the keeper reads from it at the same time, and it can become another one.
-struct Shelves { path: str, now: i32, next: Option<i32> = .None, arriving: Option<i32> = .None, unflushed: u64 = 0 }
+struct Shelves { path: str, now: i32, next: Option<i32> = .None, arriving: Option<i32> = .None, unflushed: u64 = 0,
+    /// Up to where there are zeros behind the last slot, or slots that were written over them.
+    room: u64 = 0 }
+
+/// How many zeros to write behind the log at once. A flush takes much longer if the file gets longer with it. Nothing after the
+/// last slot matters any more, so they can't hit anything.
+const ROOM: u64 = 262144
 
 fn with_file<T>(raw: i32, f: |std.os.Fd| -> T) -> T {
     let fd = std.os.from_raw(raw)
@@ -190,12 +230,20 @@ fn do_all(mut s: Shelves, ops: Vec<Op>) -> Outcome needs { std.sys.Fs } fails { 
     let r = Outcome {}
     for op in ops {
         match op {
-            .Write { at, bytes } => with_file<Result<(), std.sys.IoError>>(s.now) { fd => try put_at(fd, at, bytes.view_of()) }?
-            .Truncate { len } => with_file<Result<(), std.sys.IoError>>(s.now) { fd => try std.sys.Fs.truncate(fd, len) }?
+            .Write { at, bytes } => {
+                let end = at + bytes.len()
+                if at < SLOTS || end <= s.room { with_file<Result<(), std.sys.IoError>>(s.now) { fd => try put_at(fd, at, bytes.view_of()) }?; continue }
+                let more = bytes.clone()
+                more.resize(end + ROOM - at, 0)
+                with_file<Result<(), std.sys.IoError>>(s.now) { fd => try put_at(fd, at, more.view_of()) }?
+                s.room = end + ROOM
+            }
+            .Truncate { len } => { s.room = 0; with_file<Result<(), std.sys.IoError>>(s.now) { fd => try std.sys.Fs.truncate(fd, len) }? }
             .Carry { from, to, at } => if (try carry(mut s, from, to, at)) is .Err(_) { drop_next(mut s); r.no_room = true }
             .Switch { from, to, at, head } => {
                 carry(mut s, from, to, at)?
                 swap(mut s, head)?
+                s.room = 0
                 r.file = .Some(s.now)
             }
         }
@@ -231,21 +279,24 @@ fn write_file(mut s: Shelves, j: FileJob) needs { std.sys.Fs } fails { std.sys.I
     sync_folder("$folder/${j.file.id}")?
 }
 
+/// Does one job, and says how it went. `false` if nobody knows any more what's on disk.
+fn do_job(mut s: Shelves, job: Job) -> bool needs { Office, std.sys.Fs } {
+    if job.file.clone() is .Some(f) {
+        // It isn't the log, so if this fails, it can just be tried again.
+        let good = try { write_file(mut s, f)?; true } catch { _ => false }
+        if !good { drop_arriving(mut s) }
+        Office.did_file(FileWritten { id: f.file.id, size: f.bytes.len(), done: f.done, good })
+        return true
+    }
+    let r = try { do_all(mut s, job.ops)? } catch { e => Outcome { failed: .Some(e.clone()) } }
+    Office.did_write(r)
+    r.failed is .None
+}
+
 /// The writer's thread. After a failed flush nobody knows what's on disk, so it stops there.
 pub fn write_all(path: str, raw: i32) needs { Office, std.sys.Fs } {
     let s = Shelves { path: path.clone(), now: raw }
-    while move Office.next_job() is .Some(job) {
-        if job.file is .Some(f) {
-            // It isn't the log, so if this fails, it can just be tried again.
-            let good = try { write_file(mut s, f)?; true } catch { _ => false }
-            if !good { drop_arriving(mut s) }
-            Office.did_file(FileWritten { id: f.file.id, size: f.bytes.len(), done: f.done, good })
-            continue
-        }
-        let r = try { do_all(mut s, job.ops)? } catch { e => Outcome { failed: .Some(e.clone()) } }
-        Office.did_write(r)
-        if r.failed is .Some(_) { return }
-    }
+    while move Office.next_job() is .Some(job) { if !do_job(mut s, job) { return } }
 }
 
 /// A connection to another machine. Each machine makes its own to every other, and only talks on those. What
@@ -281,6 +332,9 @@ const WELCOME: u64 = 0
 const MISMATCH: u64 = 1
 const OUT: u64 = 2
 
+/// `what` is an entry or a read.
+@derive(Copy) struct Awaited { desk: u64, term: u64, what: u64 }
+
 struct Keeper {
     options: KeeperOptions
     secret: [u8; 32] = [0u8; 32]
@@ -314,6 +368,9 @@ struct Keeper {
     busy: bool = false
     due: bool = false
     raw: i32 = -1
+    /// The file, if this writes to it itself. See `assign`.
+    own: Option<Shelves> = .None
+    own_failed: bool = false
     /// The job makes another file of it. Whatever had a number below `moved_below` is somewhere else then.
     moved: Option<Moved> = .None
     moved_below: u64 = 0
@@ -321,9 +378,9 @@ struct Keeper {
     move_at: u64 = 0
     /// How often it had to start over from a copy.
     fresh_starts: u64 = 0
-    /// What the engine is waiting for.
-    adding: Option<(u64, u64)> = .None
-    vouching: Option<(u64, u64)> = .None
+    /// What the engines are waiting for.
+    adding: Vec<Awaited> = Vec.new()
+    vouching: Vec<Awaited> = Vec.new()
     reads: u64 = 0
     said: Lead = Lead {}
     stood: u64 = 0
@@ -692,7 +749,7 @@ fn arrange_all(mut k: Keeper) {
     }
 }
 
-fn start_flush(mut k: Keeper) needs { Office } {
+fn start_flush(mut k: Keeper) needs { Office, std.sys.Fs } {
     if k.busy { return }
     let base = k.node.base
     let moves = wants_move(k.shelf, base) && k.now >= k.move_at
@@ -704,7 +761,17 @@ fn start_flush(mut k: Keeper) needs { Office } {
     k.in_job = std.mem.replace<Vec<u64>>(mut k.unsettled, Vec.new())
     k.jobs += 1
     k.busy = true
-    Office.write(Job { ops: std.mem.replace<Vec<Op>>(mut k.ops, Vec.new()) })
+    assign(mut k, Job { ops: std.mem.replace<Vec<Op>>(mut k.ops, Vec.new()) })
+}
+
+/// Without other machines, nobody needs an answer while the disk is busy, and handing it to another thread and back takes
+/// longer than most flushes.
+fn assign(mut k: Keeper, move j: Job) needs { Office, std.sys.Fs } {
+    if k.own is .None { Office.write(move j); return }
+    if k.own_failed { return }
+    let s = k.own.take() ?? Shelves { path: k.options.file.clone(), now: k.raw }
+    if !do_job(mut s, j) { k.own_failed = true }
+    k.own = .Some(move s)
 }
 
 fn end_flush(mut k: Keeper) needs { Office, std.sys.Fs } fails { KeeperError } {
@@ -755,30 +822,30 @@ fn stamp(mut k: Keeper) needs { std.sys.Fs } fails { KeeperError } {
     }
 }
 
-fn take_order(mut k: Keeper, move o: Order) needs { Office, std.sys.Fs } fails { KeeperError } {
+fn take_order(mut k: Keeper, desk: u64, move o: Order) needs { Office, std.sys.Fs } fails { KeeperError } {
     match move o {
         .Add { term, contents: b } => {
-            if k.node.role != .Leader || k.node.term != term { Office.answer(.Replaced); return }
+            if k.node.role != .Leader || k.node.term != term { Office.answer(desk, .Replaced); return }
             let size = b.len()
             let key = keep(mut k, move b)
-            if propose(mut k.node, key, size, 0) is .Some(index) { k.adding = .Some((term, index)) } else { Office.answer(.Replaced) }
+            if propose(mut k.node, key, size, 0) is .Some(index) { k.adding.push(Awaited { desk, term, what: index }) } else { Office.answer(desk, .Replaced) }
             arrange_all(mut k)
         }
         .Slip { term, contents: b, drops } => {
-            if k.node.role != .Leader || k.node.term != term { Office.answer(.Replaced); return }
+            if k.node.role != .Leader || k.node.term != term { Office.answer(desk, .Replaced); return }
             let size = b.len()
             let key = keep(mut k, move b)
-            Office.answer(if propose(mut k.node, key, size, drops) is .Some(index) { .Yes { index } } else { .Replaced })
+            Office.answer(desk, if propose(mut k.node, key, size, drops) is .Some(index) { .Yes { index } } else { .Replaced })
             arrange_all(mut k)
         }
-        .Offer { term, file } => Office.answer(if k.node.role == .Leader && k.node.term == term && offer_file(mut k, file) { .Yes { index: 0 } } else { .Replaced })
-        .IsStocked { term, id } => Office.answer(if k.node.role == .Leader && k.node.term == term { .Yes { index: if is_stocked(k, id) { 1 } else { 0 } } } else { .Replaced })
+        .Offer { term, file } => Office.answer(desk, if k.node.role == .Leader && k.node.term == term && offer_file(mut k, file) { .Yes { index: 0 } } else { .Replaced })
+        .IsStocked { term, id } => Office.answer(desk, if k.node.role == .Leader && k.node.term == term { .Yes { index: if is_stocked(k, id) { 1 } else { 0 } } } else { .Replaced })
         .Vouch { term } => {
             k.reads += 1
-            if k.node.term == term && ask_read(mut k.node, k.reads) { k.vouching = .Some((term, k.reads)) } else { Office.answer(.Replaced) }
+            if k.node.term == term && ask_read(mut k.node, k.reads) { k.vouching.push(Awaited { desk, term, what: k.reads }) } else { Office.answer(desk, .Replaced) }
         }
         .Fetch { term, from } => {
-            if k.node.term != term || !is_in_charge(k.node) { Office.answer(.Replaced); return }
+            if k.node.term != term || !is_in_charge(k.node) { Office.answer(desk, .Replaced); return }
             let entries: Vec<std.bytes.Bytes> = Vec.new()
             let bytes = 0u64
             let base = k.node.base.index
@@ -791,7 +858,7 @@ fn take_order(mut k: Keeper, move o: Order) needs { Office, std.sys.Fs } fails {
                 entries.push(move b)
                 i += 1
             }
-            Office.answer(.Contents { entries, from: start, base, next: if i > k.node.commit { 0 } else { i } })
+            Office.answer(desk, .Contents { entries, from: start, base, next: if i > k.node.commit { 0 } else { i } })
         }
     }
 }
@@ -799,17 +866,15 @@ fn take_order(mut k: Keeper, move o: Order) needs { Office, std.sys.Fs } fails {
 /// Tells the engine what became certain.
 fn report(mut k: Keeper) needs { Office } {
     let vouched: Vec<Read> = std.mem.replace<Vec<Read>>(mut k.node.answered, Vec.new())
-    if k.adding is .Some(a) {
-        let (term, index) = a
+    for a in std.mem.replace<Vec<Awaited>>(mut k.adding, Vec.new()) {
         // What's dropped was committed, and it was this machine that put it there.
-        let there = index <= k.node.base.index && k.node.role == .Leader && k.node.term == term || index > k.node.base.index && index <= end(k.node) && term_at(k.node, index) == term
-        if there && k.node.commit >= index { k.adding = .None; Office.answer(.Yes { index }) } else if !there || k.node.role != .Leader || k.node.term != term { k.adding = .None; Office.answer(.Replaced) }
+        let there = a.what <= k.node.base.index && k.node.role == .Leader && k.node.term == a.term || a.what > k.node.base.index && a.what <= end(k.node) && term_at(k.node, a.what) == a.term
+        if there && k.node.commit >= a.what { Office.answer(a.desk, .Yes { index: a.what }) } else if !there || k.node.role != .Leader || k.node.term != a.term { Office.answer(a.desk, .Replaced) } else { k.adding.push(a) }
     }
-    if k.vouching is .Some(v) {
-        let (term, id) = v
+    for v in std.mem.replace<Vec<Awaited>>(mut k.vouching, Vec.new()) {
         let yes = false
-        for r in vouched { if r.id == id { yes = true } }
-        if yes { k.vouching = .None; Office.answer(.Yes { index: 0 }) } else if k.node.role != .Leader || k.node.term != term { k.vouching = .None; Office.answer(.Replaced) }
+        for r in vouched { if r.id == v.what { yes = true } }
+        if yes { Office.answer(v.desk, .Yes { index: 0 }) } else if k.node.role != .Leader || k.node.term != v.term { Office.answer(v.desk, .Replaced) } else { k.vouching.push(v) }
     }
     let url = if k.node.leader == 0 { Option<str>.None } else { Option<str>.Some(url_of(k, k.node.leader)) }
     let now = Lead { term: if is_in_charge(k.node) { .Some(k.node.term) } else { .None }, url }
@@ -921,6 +986,7 @@ fn keep_going(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listen
     k.secret = stretch(options.secret)
     if k.node.who != 0 && !is_member(k.node) { say("waits for a place in the cluster. The machine it comes for has to be gone") }
     let had_place = is_member(k.node)
+    if options.members.len() == 1 { k.own = .Some(Shelves { path: options.file.clone(), now: raw }) }
     try { std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENING }, std.sys.Interest.of(.Readable))? } catch { e => fail KeeperError.Io { error: e.clone() } }
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let starts = 0u64
@@ -934,7 +1000,7 @@ fn keep_going(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listen
             else if raw >= EARS { listen_to(mut k, raw - EARS) }
             else if raw > LINES { attend(mut k, mut poll, raw - LINES, e.readable || e.hangup || e.error, e.writable) }
         }
-        for o in move Office.take_orders() { take_order(mut k, move o)? }
+        for (desk, o) in move Office.take_orders() { take_order(mut k, desk, move o)? }
         end_flush(mut k)?
         mind_files(mut k)?
         tick(mut k.node, k.now)
@@ -943,6 +1009,8 @@ fn keep_going(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listen
         arrange_all(mut k)
         if k.fresh_starts != starts { starts = k.fresh_starts; say("was away for longer than the log goes back, so it starts over from a copy") }
         start_flush(mut k)
+        // It may have been done right there.
+        if k.own is .Some(_) { end_flush(mut k)?; arrange_all(mut k) }
         for p in 1..k.lines.len() {
             if p == options.me { continue }
             if k.lines[p].fd is .None { if k.now >= k.lines[p].again_at { ring(mut k, mut poll, p) } }

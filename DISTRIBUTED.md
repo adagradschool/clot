@@ -87,6 +87,8 @@ numbered and in order, as Raft needs. On top of the basic protocol:
 to send and frames to write. The simulator then owns all of the network, the clocks and the disks.
 Half of the simulations keep the machines' disks as real bytes, in the format of the real file.
 
+**Each partition gets its own log.** Sharing one was tried, and stops at about twice what one engine does ([numbers](bench/README.md#several-engines-on-one-machine)).
+
 **Partitions come after replication.** Each workflow belongs to one, by a hash of its key or id. A
 message between partitions is kept in the sender's log until the receiver's log has it, and the
 receiver drops repeats by number.

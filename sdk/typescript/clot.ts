@@ -1188,7 +1188,7 @@ export type ConnectOptions = WorkerOptions & {
  * `Client.versions` says that nothing of theirs is unfinished. */
 export async function connect(workflows: Record<string, Workflow>, url: string | string[] = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
   new Where(url);
-  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version, options.partial ? Object.keys(workflows) : undefined), ahead: options.ahead };
+  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version, options.partial ? Object.keys(workflows) : undefined), ahead: options.ahead, engines: 0 };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();
@@ -1196,7 +1196,18 @@ export async function connect(workflows: Record<string, Workflow>, url: string |
   process.once("SIGTERM", leave).once("SIGINT", leave);
   const token = options.token ?? process.env.CLOT_TOKEN ?? "";
   try {
-    await Promise.all(Array.from({ length: options.atOnce ?? 1 }, () => stay(new Where(url, token), token, workflows, life)));
+    await new Promise<void>((done, broken) => {
+      let open = 0;
+      const more = (engine: number) => {
+        open++;
+        stay(new Where(url, token), token, workflows, life, engine).then(() => --open || done(), broken);
+      };
+      // Each engine only has some of the workflows, so it needs connections to all of them.
+      life.spread = engines => {
+        for (; life.engines < engines; life.engines++) for (let i = 0; i < (options.atOnce ?? 1); i++) more(life.engines);
+      };
+      life.spread(1);
+    });
   } catch (e) {
     leave();
     throw e;
@@ -1204,19 +1215,19 @@ export async function connect(workflows: Record<string, Workflow>, url: string |
   process.exit(0);
 }
 
-type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array; ahead?: number; tally?: Tally };
+type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array; ahead?: number; tally?: Tally; engines: number; spread?: (engines: number) => void };
 
 /** What the connections of a function do. `last` is when one of them last did something. */
 type Tally = { busy: number; jobs: number; last: number; met: boolean };
 
 /** Keeps one connection. */
-async function stay(where: Where, token: string, workflows: Record<string, Workflow>, life: Life) {
+async function stay(where: Where, token: string, workflows: Record<string, Workflow>, life: Life, engine = 0) {
   let pause = 100;
   while (!life.leaving) {
     const began = Date.now();
     const at = new URL(where.at);
     try {
-      const to = await visit(where, token, workflows, life);
+      const to = await visit(where, token, workflows, life, engine);
       // Unless it's sent back and forth, it can go there at once.
       if (to && where.follow(to, "/worker") && pause < 400) {
         pause *= 2;
@@ -1239,7 +1250,7 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
 }
 
 /** One connection, from beginning to end. Gives where to go instead, if it's told to. */
-function visit(where: Where, token: string, workflows: Record<string, Workflow>, life: Life): Promise<string | undefined> {
+function visit(where: Where, token: string, workflows: Record<string, Workflow>, life: Life, engine = 0): Promise<string | undefined> {
   const from = where.at;
   const at = new URL(from);
   return new Promise((done, broken) => {
@@ -1315,13 +1326,15 @@ function visit(where: Where, token: string, workflows: Record<string, Workflow>,
       if (limit) watch(life, Number(limit.split(":")[1]));
       have = have.subarray(stop + 4);
       open = true;
+      const engines = headers.find(h => /^clot-engines:/i.test(h));
+      if (engines) life.spread?.(Number(engines.split(":")[1]));
       if (life.tally) [life.tally.met, life.tally.last] = [true, performance.now()];
       socket.write(life.hello);
     };
     socket.on(secure ? "secureConnect" : "connect", () => {
       const auth = token ? `Authorization: Bearer ${token}\r\n` : "";
       const ahead = life.ahead ? `Clot-Ahead: ${life.ahead}\r\n` : "";
-      socket.write(`GET ${at.pathname.replace(/\/$/, "")}/worker HTTP/1.1\r\nHost: ${at.host}\r\nConnection: Upgrade\r\nUpgrade: ${PROTOCOL}\r\n${auth}${ahead}\r\n`);
+      socket.write(`GET ${at.pathname.replace(/\/$/, "")}/worker${engine ? `?engine=${engine}` : ""} HTTP/1.1\r\nHost: ${at.host}\r\nConnection: Upgrade\r\nUpgrade: ${PROTOCOL}\r\n${auth}${ahead}\r\n`);
     });
     socket.on("data", (chunk: Buffer) => {
       heard = Date.now();

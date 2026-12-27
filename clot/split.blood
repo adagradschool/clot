@@ -1,0 +1,12 @@
+/// Which engine has what, if several share the work.
+///
+/// A workflow lives where its id says, and the ids of its children begin with its own, so they live there too. A
+/// key has a place of its own, and so do its values. How many engines there are can't change, because then
+/// everything would be somewhere else.
+namespace clot
+
+/// The engine that has the workflow `id`.
+pub fn home_of(id: str, engines: u64) -> u64 { if engines == 1 { 0 } else { std.hash.xxh64(std.bytes.of_str(id.split("/")[0]), 1) % engines } }
+
+/// The engine that has the key.
+pub fn home_of_key(key: str, engines: u64) -> u64 { if engines == 1 { 0 } else { std.hash.xxh64(std.bytes.of_str(key), 2) % engines } }

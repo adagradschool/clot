@@ -166,13 +166,13 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
         let secret = std.sys.Env.var("CLOT_SECRET") ?? ""
         if secret.len() < 16 { fail Usage { why: "a cluster needs a CLOT_SECRET of at least 16 characters, the same on every machine" } }
         let member = replica.KeeperOptions { file: g.log.clone(), me: g.member, members: g.members.clone(), secret, first_time: g.first_time, replace: g.replace }
-        join_cluster(member, options, g.keep)?
+        provide { NoAccent } { join_cluster(member, options, g.keep)? }
         return
     }
     let door = open_door(g.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     if g.embedded { clot.wait_for_log(g.log, std.time.seconds(5)) }
-    provide { clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } {
+    provide { At(Share {}), Alone, clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } {
         if g.embedded { std.sys.Stdio.write_out("${g.address.ip()}:${std.sys.Net.local_port(door)?}\n")? }
         serve(options, door)?
     }
@@ -195,6 +195,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         clot.LogError.Broken => why_log(.Broken)
         clot.LogError.Io { error } => why_log(.Io { error: error.clone() })
         clot.LogError.Replaced => why_log(.Replaced)
+        clot.LogError.Engines { of } => why_log(.Engines { of })
         clot.LogError.Results { id } => why_log(.Results { id })
         replica.KeeperError.Io { error } => why_keeper(.Io { error: error.clone() })
         replica.KeeperError.NoFile => why_keeper(.NoFile)

@@ -4,7 +4,7 @@
 
 Everything runs on this computer, so there's no distance between the machines, and they share its cores.
 """
-import asyncio, os, re, socket, subprocess, sys, tempfile, time
+import asyncio, os, random, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLOT = os.path.abspath(sys.argv[1])
@@ -100,6 +100,19 @@ async def load(c, clients, seconds, tag, rate=None, kills=0):
     return done, dead
 
 
+async def still_there(c, tag, count):
+    """Ask for 10,000 of the finished ones again, by name. Results move out of the log, so looking for them in there isn't enough."""
+    left = random.sample(range(1, count + 1), min(count, 10000))
+
+    async def some():
+        me = Client(c)
+        while left:
+            i = left.pop()
+            got = await me.ask("GET", f"/workflows/{tag}{i}")
+            assert '"done"' in got, (tag, i, got)
+    await asyncio.gather(*(some() for _ in range(50)))
+
+
 def ms(xs, q): return f"{sorted(xs)[min(len(xs) - 1, int(len(xs) * q))] * 1000:.1f}"
 
 
@@ -112,10 +125,7 @@ async def main():
                 a, _ = await load(c, 1, 3, "alone")
                 b, _ = await load(c, 200, 6, "many")
                 span = max(y for _, y in b) - min(x for x, _ in b)
-                # Each one is there, and took all its steps: the leader's own log says so.
-                log = open(f"{d}/{c.at}.log", "rb").read()
-                there = len({x for x in re.findall(rb"many\d+", log)})
-                assert there >= len(b), (there, len(b))
+                await still_there(c, "many", len(b))
                 print(f"{n} machine{'s' if n > 1 else ''}: one at a time {ms([y - x for x, y in a], .5)} ms each, 200 at a time {len(b) / span:,.0f} a second, half within {ms([y - x for x, y in b], .5)} ms", flush=True)
                 if n == 3:
                     e, dead = await load(c, 400, 5 * (KILLS + 1), "steady", len(b) / span / 2, KILLS)
@@ -123,6 +133,7 @@ async def main():
                         t0 = min(x for x, _ in e)
                         print("done in each half second:", [sum(t0 + h / 2 <= y < t0 + h / 2 + .5 for _, y in e) for h in range(int(2 * 5 * (KILLS + 1)) + 8)], "kills at", [f"{t - t0:.1f}" for t in dead])
                         for i in range(3): print(open(f"{d}/{i}.out").read()[-900:])
+                    await still_there(c, "steady", len(e))
                     # How long until something that was asked for after the kill was done.
                     back = [min(y for x, y in e if x > t) - t for t in dead]
                     assert len(set(c.killed)) > 1, "it can't always have been the same one"
