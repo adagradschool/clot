@@ -1,0 +1,467 @@
+/// Where workflows go that have nothing to do for a while, and values of keys that nobody uses: into files that
+/// never change, like those for results. A workflow is written down as the records that would make it again.
+///
+/// All that stays in memory is a filter, a bit for each one that says whether it's still there, and when the
+/// next one of each part is due. To wake one, its records go into the log again. So the log never needs these
+/// files to tell what's in memory, and what's in a file but not there any more is only wasted space.
+///
+/// It goes like this, a bit at a time while the engine carries on:
+///
+/// 1. `Listing`: finds those that did nothing for a while. If they're too few to be worth it, that's it.
+/// 2. `Packing`: writes them to a file. Meanwhile they're still in memory, and anything may happen to them.
+/// 3. `Moving`: the log gets to know the file, and then of each one that it's only there. Those that changed
+///    since the first step stay where they are.
+///
+/// A few kinds always stay in memory: those that started others or wait for them, those that others wait for,
+/// and those that share their key with others that haven't ended.
+///
+///     a workflow is called `w` and its id, a key `k` and its name. What follows the name:
+///     number u32 | what it is u8 | when it's due u64 | what it was started with u64 | its status | n u32 | n bytes
+namespace clot
+
+const PARK_MAGIC: u32 = 0x4B524143
+/// More than this don't go into one file.
+const MOST_ITEMS: u64 = 32768
+
+/// A workflow, a key that a workflow in the same file has, or a key that nobody has.
+const A_WORKFLOW: u8 = 0
+const A_TAKEN_KEY: u8 = 1
+const A_FREE_KEY: u8 = 2
+
+/// What the state has of a file: which of its numbers are still there. One bit each.
+struct Park { note: BoxNote, there: Vec<u64>, left: u64 = 0 }
+
+fn new_park(note: BoxNote) -> Park { Park { note, there: Vec.filled<u64>(note.count / 64 + 1, 0) } }
+
+fn find_park(s: State, id: u64) -> Option<u64> { for i in 0..s.parks.len() { if s.parks[i].note.id == id { return .Some(i) } }; .None }
+
+fn is_parked(p: Park, n: u64) -> bool { n < p.note.count && (p.there[n / 64] >> (n % 64)) & 1 == 1 }
+
+fn mark_parked(mut s: State, id: u64, n: u64, there: bool) {
+    let i = find_park(s, id) ?? return
+    if is_parked(s.parks[i], n) == there { return }
+    s.parks[i].there[n / 64] = s.parks[i].there[n / 64] ^ (1u64 << (n % 64))
+    if there { s.parks[i].left += 1 } else { s.parks[i].left -= 1 }
+}
+
+fn count_bits(all: Vec<u64>) -> u64 {
+    let n = 0u64
+    for w in all { let x = w; while x != 0 { x = x & (x - 1); n += 1 } }
+    n
+}
+
+/// Takes a workflow out of memory, and its key if it has one.
+fn move_out(mut s: State, who: u64) {
+    let old = std.mem.replace<Workflow>(mut s.all[who], nobody())
+    // It may still be in `ready`, as in `end_workflow`.
+    s.all[who].queued = old.queued
+    let _ = s.by_id.remove(old.id)
+    if old.key is .Some(k) { move_key_out(mut s, k) }
+}
+
+fn move_key_out(mut s: State, k: u64) {
+    s.keys[k].values.clear()
+    s.keys[k].line.clear()
+    s.keys[k].users = 0
+    drop_key(mut s, k)
+}
+
+/// One that's on its way out. If anything about it changes, it isn't any more.
+struct Item {
+    /// Its position, or its key's if it's no workflow.
+    at: u64
+    flow: bool
+    stamp: u64
+    wake_ns: i64
+    name: str
+}
+
+enum Stage { Listing, Packing, Moving }
+
+struct Parking {
+    stage: Stage = .Listing
+    /// How far it got in the current stage.
+    at: u64 = 0
+    weight: u64 = 0
+    items: Vec<Item> = Vec.new()
+    all: Vec<(u64, u64)> = Vec.new()
+    /// Only what didn't change since this record.
+    before: u64 = 0
+    /// Which record was the last when this began.
+    began: u64 = 0
+    park: u64 = 0
+}
+
+/// A file that's open.
+struct Garage {
+    box: Box
+    size: u64
+    /// When the next one is due in each part, and in all. That may be too early if it isn't in there any more.
+    due: Vec<i64> = Vec.new()
+    soonest: i64 = FOREVER
+    /// Which group to empty next, once few are left.
+    broom: u64 = 0
+}
+
+fn open_garage(note: BoxNote) -> Garage needs { Paper } fails { LogError } {
+    let g = Garage { box: open_box(note, PARK_MAGIC)?, size: note.size }
+    for t in g.box.times { g.due.push(t.first_ns) }
+    g.soonest = soonest_of(g)
+    move g
+}
+
+/// Someone is in there now who may have to wake.
+fn expect(mut g: Garage, i: Item) {
+    if i.wake_ns == 0 || i.wake_ns >= FOREVER { return }
+    let part = part_of(hash_of("w${i.name}"), g.box.parts.len())
+    g.due[part] = std.num.min(g.due[part], i.wake_ns)
+    g.soonest = std.num.min(g.soonest, i.wake_ns)
+}
+
+fn soonest_of(g: Garage) -> i64 {
+    let least = FOREVER
+    for d in g.due { least = std.num.min(least, d) }
+    least
+}
+
+/// When it has to wake, or `FOREVER` if only someone else can wake it.
+fn due_of(w: Workflow) -> i64 { if w.status is .Stuck { .. } || w.wake_ns == 0 { FOREVER } else { w.wake_ns } }
+
+/// Whether it can go now. It must not be about to do anything, and nobody may need its position.
+fn can_park(s: State, who: u64, before: u64, soon: i64) -> bool {
+    let w = s.all[who]
+    if has_ended(s, who) || w.queued || w.away || w.missed || w.watching || w.watchers.len() > 0 || w.stamp > before { return false }
+    // One that runs and doesn't say what it waits for is behind others that have its key.
+    if w.status is .Running && w.wake_ns == 0 || due_of(w) < soon { return false }
+    if w.key is .Some(k) && s.keys[k].users != 1 { return false }
+    for lane in w.lanes {
+        for e in lane.history {
+            if e.out || e.fresh || e.what.starts_with("call ") { return false }
+            // Waiting for a signal is the one step that begins and then takes its time.
+            if !lane.lost && (e.state == .Asked || e.state == .Begun && !e.what.starts_with("wait ")) { return false }
+        }
+    }
+    true
+}
+
+fn can_park_key(s: State, k: u64, before: u64) -> bool {
+    s.keys[k].users == 0 && s.keys[k].values.len() > 0 && s.keys[k].stamp <= before
+}
+
+/// About how much memory it takes.
+fn weigh_workflow(s: State, who: u64) -> u64 {
+    let w = s.all[who]
+    let n = 600 + 2 * w.id.len() + w.kind.len() + w.input.len()
+    for lane in w.lanes { n += 64; for e in lane.history { n += 80 + e.what.len() + e.answer.len() } }
+    for m in w.inbox { n += 60 + m.name.len() + m.payload.len() }
+    if w.key is .Some(k) { n += weigh_key(s, k) }
+    n
+}
+
+fn weigh_key(s: State, k: u64) -> u64 {
+    let n = 200 + 2 * s.keys[k].name.len()
+    for (name, value) in s.keys[k].values { n += 48 + name.len() + value.len() }
+    n
+}
+
+/// Looks at up to `most` of them. `true` once that was all.
+fn list_some(mut p: Parking, s: State, soon: i64, most: u64) -> bool {
+    let left = most
+    let flows = s.all.len()
+    while p.at < flows + s.keys.len() && p.items.len() < MOST_ITEMS {
+        if left == 0 { return false }
+        left -= 1
+        let at = p.at
+        p.at += 1
+        let n = p.items.len()
+        if at < flows {
+            if !can_park(s, at, p.before, soon) { continue }
+            p.weight += weigh_workflow(s, at)
+            p.all.push((hash_of("w${s.all[at].id}"), 2 * n))
+            if s.all[at].key is .Some(k) { p.all.push((hash_of("k${s.keys[k].name}"), 2 * n + 1)) }
+            p.items.push(Item { at, flow: true, stamp: s.all[at].stamp, wake_ns: s.all[at].wake_ns, name: s.all[at].id.clone() })
+        } else {
+            let k = at - flows
+            if !can_park_key(s, k, p.before) { continue }
+            p.weight += weigh_key(s, k)
+            p.all.push((hash_of("k${s.keys[k].name}"), 2 * n))
+            p.items.push(Item { at: k, flow: false, stamp: s.keys[k].stamp, wake_ns: 0, name: s.keys[k].name.clone() })
+        }
+    }
+    true
+}
+
+/// Whether nothing about it changed since it was listed.
+fn is_as_listed(s: State, i: Item, soon: i64) -> bool {
+    if i.flow { i.at < s.all.len() && s.all[i.at].id == i.name && s.all[i.at].wake_ns == i.wake_ns && can_park(s, i.at, i.stamp, soon) }
+    else { i.at < s.keys.len() && s.keys[i.at].name == i.name && can_park_key(s, i.at, i.stamp) }
+}
+
+/// Writes number `n` of the list, or the name of its key. `.None` if it changed. Otherwise, when it's due.
+fn put_item(mut b: std.bytes.Bytes, s: State, items: Vec<Item>, n: u64, key: bool) -> Option<i64> {
+    let i = items[n]
+    if !is_as_listed(s, i, 0) { return .None }
+    let body = std.bytes.Bytes.new()
+    let name = ""
+    let what = A_WORKFLOW
+    let due = FOREVER
+    let mark = 0u64
+    let status = Status.Running
+    if !i.flow {
+        name = "k${i.name}"
+        what = A_FREE_KEY
+        for r in tell_key(s, i.at) { encode(mut body, r) }
+    } else if key {
+        let .Some(k) = s.all[i.at].key else { return .None }
+        name = "k${s.keys[k].name}"
+        what = A_TAKEN_KEY
+        body.push_str(i.name)
+    } else {
+        name = "w${i.name}"
+        due = due_of(s.all[i.at])
+        status = s.all[i.at].status.clone()
+        let its = ""
+        if s.all[i.at].key is .Some(k) {
+            its = s.keys[k].name.clone()
+            for r in tell_key(s, k) { encode(mut body, r) }
+        }
+        mark = mark_of(its, s.all[i.at].kind, s.all[i.at].input)
+        for r in tell_workflow(s, i.at) { encode(mut body, r) }
+    }
+    put_text(mut b, name)
+    b.push_u32_le(n.to_u32())
+    b.push_byte(what)
+    b.push_u64_le(due.to_u64())
+    b.push_u64_le(mark)
+    put_status(mut b, status)
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body.view_of())
+    .Some(due)
+}
+
+/// What a file has under a name.
+struct Found { garage: u64 = 0, name: str, n: u64, what: u8, mark: u64, status: Status, body: std.bytes.Bytes }
+
+fn get_item(mut r: std.bytes.Reader) -> Found fails { Unreadable } {
+    let name = get_text(mut r)?
+    let n = get_u32(mut r)?
+    let what = get_byte(mut r)?
+    let _ = get_u64(mut r)?
+    let mark = get_u64(mut r)?
+    let status = get_status(mut r)?
+    let size = get_u32(mut r)?
+    let .Some(bytes) = r.take(size) else { fail Unreadable {} }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(bytes)
+    Found { name, n, what, mark, status, body: move body }
+}
+
+/// Everything in one group.
+fn items_in(b: Box, part: u64, group: u64) -> Vec<Found> needs { Paper } fails { LogError } {
+    let out: Vec<Found> = Vec.new()
+    let .Some(bytes) = read_group(b, part, group)? else { return move out }
+    let r = std.bytes.Reader.new(bytes.view_of())
+    let _ = r.u32_le()
+    while !r.is_empty() { out.push(try { get_item(mut r)? } catch { _ => fail LogError.Results { id: b.id } }) }
+    move out
+}
+
+/// If a file can't be read, nobody knows what's in it. Then nothing can be saved or confirmed any more.
+fn give_up(mut l: Log, e: LogError) { l.broken = true; l.trouble = .Some(e.clone()) }
+
+/// What's parked under `name`. This only reads.
+fn find_parked(mut l: Log, name: str) -> Option<Found> needs { Paper } {
+    if l.garages.len() == 0 { return .None }
+    let h = hash_of(name)
+    for i in 0..l.garages.len() {
+        if !may_have(l.garages[i].box, h) { continue }
+        let all = match try items_in(l.garages[i].box, part_of(h, l.garages[i].box.parts.len()), h % GROUPS) {
+            .Ok(v) => move v
+            .Err(e) => { give_up(mut l, e); return .None }
+        }
+        for f in all {
+            if f.name == name && is_parked(l.state.parks[i], f.n) {
+                let got = f.clone()
+                got.garage = i
+                return .Some(got)
+            }
+        }
+    }
+    .None
+}
+
+/// Back into memory and into the log. A workflow runs again up to where it was, which is how it finds out what
+/// it waits for.
+fn unpark(mut l: Log, f: Found) needs { Paper } {
+    let park = l.state.parks[f.garage].note.id
+    if f.what == A_TAKEN_KEY {
+        let id = try { std.text.from_utf8(std.slice.to_vec(f.body.view_of()))? } catch { _ => { give_up(mut l, .Results { id: park }); return } }
+        let _ = fetch(mut l, id)
+        return
+    }
+    let all: Vec<Record> = Vec.new()
+    let r = std.bytes.Reader.new(f.body.view_of())
+    while !r.is_empty() { all.push(try { decode(mut r)? } catch { _ => { give_up(mut l, .Results { id: park }); return } }) }
+    commit(mut l, .Wake { park, n: f.n })
+    let who = if f.what == A_WORKFLOW { free_place(mut l) } else { NEXT }
+    for r in all { commit(mut l, at_place(r, who)) }
+}
+
+/// The records of a workflow, for another position.
+fn at_place(r: Record, who: u64) -> Record {
+    match r {
+        .Start { who: _, id, key, kind, input, at_ns } => .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns }
+        .Hold { who: _, keep_ns } => .Hold { who, keep_ns }
+        .Lined { who: _, turn } => .Lined { who, turn }
+        .Fork { who: _, lane, step, what, count } => .Fork { who, lane, step, what: what.clone(), count }
+        .Again { who: _, lane, step, what, answer, tries } => .Again { who, lane, step, what: what.clone(), answer: answer.clone(), tries }
+        .Set { who: _, lane, step, what, answer, state } => .Set { who, lane, step, what: what.clone(), answer: answer.clone(), state }
+        .Signal { to: _, name, payload, bad } => .Signal { to: who, name: name.clone(), payload: payload.clone(), bad }
+        .Cancel { who: _ } => .Cancel { who }
+        .Close { who: _, status, until_ns } => .Close { who, status: status.clone(), until_ns }
+        _ => r.clone()
+    }
+}
+
+/// The position of `id` if it hasn't ended, after getting it into memory if it wasn't.
+fn fetch(mut l: Log, id: str) -> Option<u64> needs { Paper } {
+    if l.state.by_id.get_cloned(id) is .Some(who) { return .Some(who) }
+    if find_parked(mut l, "w$id") is .Some(f) { unpark(mut l, f) }
+    l.state.by_id.get_cloned(id)
+}
+
+/// Gets a key into memory, and the workflow that has it. Do this before anyone else gets in line for it.
+fn fetch_key(mut l: Log, key: str) needs { Paper } {
+    if key == "" || l.state.by_key.contains(key) { return }
+    if find_parked(mut l, "k$key") is .Some(f) { unpark(mut l, f) }
+}
+
+/// Wakes those that are due, until about `most` have something to do.
+fn wake_due(mut l: Log, now: i64, most: u64) needs { Paper } {
+    let left = most - std.num.min(most, l.state.ready.len())
+    for i in 0..l.garages.len() {
+        while left > 0 && l.garages[i].soonest <= now {
+            let part = 0u64
+            for k in 0..l.garages[i].due.len() { if l.garages[i].due[k] == l.garages[i].soonest { part = k; break } }
+            match try wake_part(mut l, i, part, now, left) {
+                .Ok(n) => left -= n
+                .Err(e) => { give_up(mut l, e); return }
+            }
+        }
+    }
+}
+
+fn wake_part(mut l: Log, i: u64, part: u64, now: i64, most: u64) -> u64 needs { Paper } fails { LogError } {
+    let id = l.garages[i].box.id
+    let t = l.garages[i].box.times[part]
+    let bytes = Paper.box_read(id, t.at, 4 + 20 * t.n)?
+    let r = std.bytes.Reader.new(bytes.view_of())
+    if r.u32_le() != .Some(sum_at(t.at, bytes.view_of()[4..bytes.len()])) { fail LogError.Results { id } }
+    let next = FOREVER
+    let woken = 0u64
+    for _ in 0..t.n {
+        let due = (r.u64_le() ?? 0).to_i64()
+        let h = r.u64_le() ?? 0
+        let n = (r.u32_le() ?? 0).to_u64()
+        if !is_parked(l.state.parks[i], n) { continue }
+        if due > now || woken == most { next = std.num.min(next, due); continue }
+        for f in items_in(l.garages[i].box, part, h % GROUPS)? {
+            if f.n == n && f.what == A_WORKFLOW { let got = f.clone(); got.garage = i; unpark(mut l, got) }
+        }
+        if is_parked(l.state.parks[i], n) { fail LogError.Results { id } }
+        woken += 1
+    }
+    l.garages[i].due[part] = next
+    l.garages[i].soonest = soonest_of(l.garages[i])
+    woken
+}
+
+/// Whether it's time to look for some that can go.
+fn wants_to_park(l: Log, options: Options) -> bool { l.now >= l.park_at && l.state.all.len() + l.state.keys.len() > 0 && options.park_over < std.u64.MAX }
+
+/// Does a bit more of the parking.
+fn park_some(mut l: Log, options: Options, most: u64) needs { Paper } {
+    let soon = later(l.now, options.park_after)
+    match l.park.stage {
+        .Listing => {
+            if l.park.at == 0 { l.park.began = l.state.count; l.park.before = l.idle_since }
+            if !list_some(mut l.park, l.state, soon, 1 + most / 32) { return }
+            let parked = 0u64
+            for g in l.garages { parked += g.size }
+            if l.park.items.len() == 0 || l.park.weight < std.num.max(options.park_over, parked / 32) { stop_parking(mut l, options); return }
+            l.pack = Packing { sorted: true, items: std.mem.replace<Vec<Item>>(mut l.park.items, Vec.new()), parks: true, count: 0, until_ns: 0 }
+            l.pack.crates.push(Crate { class: 0, all: std.mem.replace<Vec<(u64, u64)>>(mut l.park.all, Vec.new()) })
+            l.park.stage = .Packing
+        }
+        .Packing => {
+            if l.pack.crate == 0 {
+                if !pack_some(mut l.pack, l.state, l.state.count, most) { l.pack = Packing {}; stop_parking(mut l, options) }
+                return
+            }
+            let note = l.pack.notes[0]
+            let g = try { open_garage(note)? } catch { _ => { l.pack = Packing {}; stop_parking(mut l, options); return } }
+            // Nobody is in there yet, so nobody is due.
+            for i in 0..g.due.len() { g.due[i] = FOREVER }
+            g.soonest = FOREVER
+            l.garages.push(move g)
+            commit(mut l, .Park { note })
+            l.mentions.push(note)
+            l.park.park = note.id
+            l.park.at = 0
+            l.park.items = std.mem.replace<Vec<Item>>(mut l.pack.items, Vec.new())
+            l.pack = Packing {}
+            l.park.stage = .Moving
+        }
+        .Moving => {
+            while l.park.at < l.park.items.len() {
+                if l.pending.len() >= most { return }
+                let n = l.park.at
+                l.park.at += 1
+                let i = l.park.items[n].clone()
+                if !is_as_listed(l.state, i, l.now) { continue }
+                if i.flow { commit(mut l, .Moved { park: l.park.park, n, who: i.at }); l.leaving.push(i.at); expect(mut l.garages[l.garages.len() - 1], i) }
+                else { commit(mut l, .MovedKey { park: l.park.park, n, key: i.name }) }
+            }
+            // If there were as many as fit, there may be more.
+            let full = l.park.items.len() == MOST_ITEMS
+            stop_parking(mut l, options)
+            if full { l.park_at = l.now }
+        }
+    }
+}
+
+fn stop_parking(mut l: Log, options: Options) {
+    l.parking = false
+    // Whatever does nothing until the next time was idle for that long.
+    l.idle_since = l.park.began
+    l.park_at = later(l.now, options.park_after)
+    l.park = Parking {}
+}
+
+/// Deletes files that are empty, and gets the last few out of those that nearly are.
+fn clear_parks(mut l: Log) needs { Paper } {
+    let i = 0u64
+    while i < l.garages.len() {
+        let left = l.state.parks[i].left
+        if left == 0 {
+            let id = l.garages[i].box.id
+            commit(mut l, .Unpark { park: id })
+            let _ = try l.garages.remove(i)
+            l.unboxed.push(id)
+            continue
+        }
+        if left < l.state.parks[i].note.count / 4 && l.garages[i].broom < l.garages[i].box.parts.len() * GROUPS {
+            let at = l.garages[i].broom
+            l.garages[i].broom += 1
+            match try items_in(l.garages[i].box, at / GROUPS, at % GROUPS) {
+                .Ok(all) => for f in all {
+                    if f.what != A_TAKEN_KEY && is_parked(l.state.parks[i], f.n) { let got = f.clone(); got.garage = i; unpark(mut l, got) }
+                }
+                .Err(e) => { give_up(mut l, e); return }
+            }
+            // One file at a time.
+            return
+        }
+        i += 1
+    }
+}

@@ -1,9 +1,12 @@
 /// Cuts the power around every disk write of two orders and a warehouse.
 namespace clot
 
+/// The orders go to disk while they wait, so the power goes out in the middle of that too.
+fn all_to_disk() -> Options { Options { keep: ALWAYS, park_over: 0, park_after: std.time.Duration { ns: 0 } } }
+
 /// Opens the database as a new process would, and carries on. Safe to repeat.
 fn whole_story() needs { std.sys.Fs, Shop, Now, Calendar } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options { keep: ALWAYS }), Ledger(Options { keep: ALWAYS }), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { FileLog("/db/clot.log", all_to_disk()), Ledger(all_to_disk()), LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         let _ = start("warehouse", "warehouse", "1")?
         let _ = start("a", "order", "tea")?
         let _ = start("b", "order", "ink")?
@@ -18,7 +21,7 @@ fn whole_story() needs { std.sys.Fs, Shop, Now, Calendar } fails { LogError } {
 @derive(Eq) struct Ending { a: Option<Status>, b: Option<Status>, warehouse: Option<Status> }
 
 fn ending() -> Ending needs { std.sys.Fs, Now } fails { LogError } {
-    provide { FileLog("/db/clot.log", Options { keep: ALWAYS }), Ledger(Options { keep: ALWAYS }) } {
+    provide { FileLog("/db/clot.log", all_to_disk()), Ledger(all_to_disk()) } {
         Ending { a: status("a")?, b: status("b")?, warehouse: status("warehouse")? }
     }
 }

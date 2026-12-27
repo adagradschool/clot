@@ -202,7 +202,7 @@ fn take_part(options: Options, file: str, log: clot.Options) needs { replica.Off
     let door = open_door(options.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     // Whoever takes over has to be quick. It can make the log shorter while it works.
-    let log = clot.Options { report: log.report, keep: log.keep, keep_kinds: log.keep_kinds.clone(), compact_over: log.compact_over, compact_bytes: log.compact_bytes, compact_first: false, round: log.round, pack_over: log.pack_over }
+    let log = clot.Options { report: log.report, keep: log.keep, keep_kinds: log.keep_kinds.clone(), compact_over: log.compact_over, compact_bytes: log.compact_bytes, compact_first: false, round: log.round, pack_over: log.pack_over, park_over: log.park_over, park_after: log.park_after }
     let engine = options.clone()
     engine.longest_nap = std.time.millis(10)
     let idle = engine.clone()

@@ -148,7 +148,7 @@ has grown enough. It never makes one before it starts to work, so that taking ov
 
 ## Files next to the log
 
-Results of workflows that have ended are in files, so that they need neither memory nor space in the log. In a cluster, whoever leads next needs them too: without one, it can't tell whether a workflow has run.
+Results of workflows that have ended are in files, and so are workflows that wait for long, so that they need neither memory nor space in the log. In a cluster, whoever leads next needs them too: without one, it can't tell whether a workflow has run.
 
 **A machine only takes an entry once it has every file that the entry mentions.** So whatever Raft says about entries is true for files as well: once an entry is committed, most machines have its files, and only a machine that has all committed entries can win. The protocol itself doesn't know about files. While something is missing, the keeper tells it only that the leader is still there.
 

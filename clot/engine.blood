@@ -179,6 +179,9 @@ pub service Store {
     fn is_same(id: str, key: str, kind: str, input: str) -> bool
     fn next_wake() -> Option<i64>
     fn is_tidying() -> bool
+    /// How many workflows that haven't ended are in memory, and how many are only on disk, with keys that
+    /// nobody uses counted like them.
+    fn counts() -> (u64, u64)
     /// At most `most`, or a round's worth if that's less.
     fn take_ready(most: u64) -> Vec<Job>
     fn enter(who: u64)
@@ -224,6 +227,10 @@ pub struct Options {
     pub compact_first: bool = true
     /// Once results take more memory than this, or a hundredth of what's on disk already, they go to disk too.
     pub pack_over: u64 = 4194304
+    /// Workflows that wait and keys that nobody uses go to disk once those that were idle for `park_after` take
+    /// more memory than this, or a thirty-second of what's there already.
+    pub park_over: u64 = 4194304
+    pub park_after: std.time.Duration = std.time.Duration { ns: 60000000000 }
     /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
     pub round: u64 = 1000
     /// Whether to keep a list for `Store.take_finished`.
@@ -279,8 +286,9 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
     fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(mut l, id) } } }
     fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; is_same(mut l, id, key, kind, input) } } }
-    fn is_tidying() -> bool { std.sync.Shared.with_mutex(log) { mut l => l.copying || l.joining || l.packing } }
-    fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
+    fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut l => { let n = 0u64; for p in l.state.parks { n += p.left }; (l.state.by_id.len(), n) } } }
+    fn is_tidying() -> bool { std.sync.Shared.with_mutex(log) { mut l => l.copying || l.joining || l.packing || l.parking } }
+    fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l) } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_ready(mut l, now, std.num.min(most, options.round)) } }
@@ -313,9 +321,9 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         std.sync.Shared.with_mutex(log) { mut l => call_done(mut l, c, answer, now) }
     }
     fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => call_lost(mut l, c, began) } }
-    fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(l.state) } }
+    fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(mut l) } }
     fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
-    fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => lasting(l.state, key, name) } }
+    fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); lasting(l.state, key, name) } } }
 }
 
 fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper, Now } fails { LogError } {
@@ -327,8 +335,13 @@ fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper
     settle_in(mut l)
     let ids: Vec<u64> = Vec.new()
     for note in l.state.boxes { ids.push(note.id) }
+    for p in l.state.parks { ids.push(p.note.id) }
     Paper.box_only(ids)
-    for note in l.state.boxes.clone() { l.boxes.push(open_box(note)?); l.boxed += note.size }
+    for note in l.state.boxes.clone() { l.boxes.push(open_box(note, BOX_MAGIC)?); l.boxed += note.size }
+    let parks: Vec<BoxNote> = Vec.new()
+    for p in l.state.parks { parks.push(p.note) }
+    for note in parks { l.garages.push(open_garage(note)?) }
+    l.park_at = later(l.now, options.park_after)
     if options.compact_first && Paper.is_big() {
         // Something else may have to be tidied first.
         let tries = 0u64
@@ -348,7 +361,7 @@ fn settle_in(mut l: Log) {
 fn free_place(mut l: Log) -> u64 { l.free.pop() ?? l.state.all.len() }
 
 /// Whether starting `id` would be a repeat.
-fn is_known(mut l: Log, id: str) -> bool needs { Paper } { l.state.by_id.contains(id) || find_past(mut l, id) is .Some(_) }
+fn is_known(mut l: Log, id: str) -> bool needs { Paper } { l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) || find_past(mut l, id) is .Some(_) }
 
 /// How `id` ended, if it did and that's still remembered. If a box can't be read, nobody knows. Then nothing can be saved or confirmed any more, so nobody is told anything wrong.
 fn find_past(mut l: Log, id: str) -> Option<Past> needs { Paper } {
@@ -368,6 +381,7 @@ fn find_past(mut l: Log, id: str) -> Option<Past> needs { Paper } {
 fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64) -> bool needs { Paper } {
     l.now = now
     if is_known(mut l, id) { return false }
+    fetch_key(mut l, key)
     let who = free_place(mut l)
     commit(mut l, .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })
     if keep_ns >= 0 { commit(mut l, .Hold { who, keep_ns }) }
@@ -399,6 +413,13 @@ fn sweep_past(mut l: Log) {
     }
 }
 
+/// Every file that the log needs.
+fn all_notes(s: State) -> Vec<BoxNote> {
+    let out = s.boxes.clone()
+    for p in s.parks { out.push(p.note) }
+    out
+}
+
 /// Between rounds, when everything is saved.
 fn tidy(mut l: Log, options: Options) needs { Paper } fails { LogError } {
     let wrote = std.mem.replace<u64>(mut l.wrote, 0)
@@ -410,17 +431,19 @@ fn tidy(mut l: Log, options: Options) needs { Paper } fails { LogError } {
     if l.copying {
         let all = copy_some(mut l.copy, l.state, l.now, std.num.max(options.compact_bytes, wrote))
         // They're all in the last part.
-        let good = Paper.add_copy(l.copy.out, if all { l.state.boxes.clone() } else { Vec.new() })
+        let good = Paper.add_copy(l.copy.out, if all { all_notes(l.state) } else { Vec.new() })
         l.copy.out.clear()
         if !good || all { l.copying = false; l.copy = Copying {} }
         l.joining = good && all
         return
     }
     if l.packing { pack(mut l, std.num.max(options.compact_bytes, wrote)); return }
+    if l.parking { park_some(mut l, options, std.num.max(options.compact_bytes, wrote)); return }
     // `save` comes first, so the log doesn't need them any more.
     for id in std.mem.replace<Vec<u64>>(mut l.unboxed, Vec.new()) { Paper.box_drop(id) }
     sweep_past(mut l)
     drop_boxes(mut l)
+    clear_parks(mut l)
     if l.pending.len() > 0 { return }
     if l.now >= l.pack_after && (l.state.sealed.len() > 0 || l.state.past_weight > std.num.max(options.pack_over, std.num.max(l.boxed / 100, 2 * l.left_over))) {
         if l.state.sealed.len() == 0 { commit(mut l, .Seal) }
@@ -429,7 +452,8 @@ fn tidy(mut l: Log, options: Options) needs { Paper } fails { LogError } {
         l.packing = true
         return
     }
-    if Paper.is_big() && Paper.begin_copy(l.end) { l.copy = new_copy(l.state, l.frames); l.copying = true }
+    if Paper.is_big() && Paper.begin_copy(l.end) { l.copy = new_copy(l.state, l.frames); l.copying = true; return }
+    if wants_to_park(l, options) { l.parking = true }
 }
 
 /// Forgets the results in boxes that have all expired.
@@ -448,7 +472,7 @@ fn drop_boxes(mut l: Log) {
 fn pack(mut l: Log, most: u64) needs { Paper } {
     if !l.pack.sorted { let _ = sort_some(mut l.pack, l.state, l.now, 1 + most / 32); return }
     if l.pack.crate < l.pack.crates.len() {
-        if !pack_some(mut l.pack, l.state.sealed, most) { stop_packing(mut l) }
+        if !pack_some(mut l.pack, l.state, 0, most) { stop_packing(mut l) }
         return
     }
     while l.pack.kept < l.pack.keep.len() {
@@ -463,7 +487,7 @@ fn pack(mut l: Log, most: u64) needs { Paper } {
         commit(mut l, .Past { id, mark: p.mark, status: p.status, until_ns: p.until_ns })
     }
     let new: Vec<Box> = Vec.new()
-    for note in l.pack.notes { new.push(try { open_box(note)? } catch { _ => { stop_packing(mut l); return } }) }
+    for note in l.pack.notes { new.push(try { open_box(note, BOX_MAGIC)? } catch { _ => { stop_packing(mut l); return } }) }
     for b in move new { l.boxes.push(move b) }
     for note in l.pack.notes.clone() {
         commit(mut l, .Box { note })
@@ -490,20 +514,20 @@ fn finish_copy(mut l: Log) -> Option<u64> needs { Paper } fails { LogError } {
     end
 }
 
-fn post(mut l: Log, id: str, name: str, payload: str, bad: bool) -> bool {
-    let .Some(to) = running(l.state, id) else { return false }
+fn post(mut l: Log, id: str, name: str, payload: str, bad: bool) -> bool needs { Paper } {
+    let .Some(to) = running(mut l, id) else { return false }
     commit(mut l, .Signal { to, name: name.clone(), payload: payload.clone(), bad })
     true
 }
 
-fn cancel_by_id(mut l: Log, id: str) -> bool {
-    let .Some(who) = running(l.state, id) else { return false }
+fn cancel_by_id(mut l: Log, id: str) -> bool needs { Paper } {
+    let .Some(who) = running(mut l, id) else { return false }
     cancel_one(mut l, who)
     true
 }
 
-fn kill_by_id(mut l: Log, id: str) -> bool {
-    let .Some(who) = l.state.by_id.get_cloned(id) else { return false }
+fn kill_by_id(mut l: Log, id: str) -> bool needs { Paper } {
+    let .Some(who) = fetch(mut l, id) else { return false }
     // Those it waits for have no one to work for any more. It's rare, so looking at all is fine.
     let own = "$id/"
     let doomed: Vec<str> = Vec.new()
@@ -518,8 +542,8 @@ fn kill_by_id(mut l: Log, id: str) -> bool {
 /// How a killed workflow fails.
 pub const KILLED: str = "killed"
 
-fn unstick(mut l: Log, id: str) -> bool {
-    let .Some(who) = l.state.by_id.get_cloned(id) else { return false }
+fn unstick(mut l: Log, id: str) -> bool needs { Paper } {
+    let .Some(who) = fetch(mut l, id) else { return false }
     if !(l.state.all[who].status is .Stuck { .. }) { return false }
     commit(mut l, .Retry { who })
     true
@@ -527,6 +551,7 @@ fn unstick(mut l: Log, id: str) -> bool {
 
 fn status_of(mut l: Log, id: str) -> Option<Status> needs { Paper } {
     if l.state.by_id.get_cloned(id) is .Some(who) { return .Some(l.state.all[who].status.clone()) }
+    if find_parked(mut l, "w$id") is .Some(f) { return .Some(f.status.clone()) }
     if find_past(mut l, id) is .Some(p) { .Some(p.status.clone()) } else { .None }
 }
 
@@ -535,11 +560,18 @@ fn is_same(mut l: Log, id: str, key: str, kind: str, input: str) -> bool needs {
         let its = if l.state.all[who].key is .Some(k) { l.state.keys[k].name.clone() } else { "" }
         return its == key && l.state.all[who].kind == kind && l.state.all[who].input == input
     }
+    if find_parked(mut l, "w$id") is .Some(f) { return f.mark == mark_of(key, kind, input) }
     if find_past(mut l, id) is .Some(p) { p.mark == mark_of(key, kind, input) } else { false }
 }
 
 /// Drops alarms that no longer matter, then says when the next one is.
-fn next_alarm(mut s: State) -> Option<i64> {
+fn next_alarm(mut l: Log) -> Option<i64> {
+    let least = first_alarm(mut l.state) ?? FOREVER
+    for g in l.garages { least = std.num.min(least, g.soonest) }
+    if least < FOREVER { .Some(least) } else { .None }
+}
+
+fn first_alarm(mut s: State) -> Option<i64> {
     if s.ready.len() > 0 { return .Some(0) }
     while s.alarms.peek_cloned() is .Some(top) {
         let a = top.value
@@ -549,7 +581,8 @@ fn next_alarm(mut s: State) -> Option<i64> {
     .None
 }
 
-fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> {
+fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> needs { Paper } {
+    wake_due(mut l, now, most)
     while l.state.alarms.peek_cloned() is .Some(top) {
         let a = top.value
         if a.at_ns > now { break }
@@ -570,6 +603,7 @@ fn take_jobs(mut s: State, most: u64) -> Vec<Job> {
         // like there's nothing left to do. And whatever they wait for still has to wake them.
         if is_running(s, who) && has_turn(s, who) {
             s.all[who].wake_ns = 0
+            s.all[who].watching = false
             jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone() })
         }
     }
@@ -642,9 +676,19 @@ fn lasting(s: State, key: str, name: str) -> Option<str> {
     .None
 }
 
-fn unread(s: State) -> Vec<(str, str)> {
+/// This reads everything there is, so it's only for tests.
+fn unread(mut l: Log) -> Vec<(str, str)> needs { Paper } {
     let out: Vec<(str, str)> = Vec.new()
-    for w in s.all { for m in w.inbox { out.push((w.id.clone(), m.payload.clone())) } }
+    for i in 0..l.garages.len() {
+        for at in 0..l.garages[i].box.parts.len() * GROUPS {
+            for f in try { items_in(l.garages[i].box, at / GROUPS, at % GROUPS)? } catch { e => { give_up(mut l, e); return move out } } {
+                if f.what != A_WORKFLOW || !is_parked(l.state.parks[i], f.n) { continue }
+                let r = std.bytes.Reader.new(f.body.view_of())
+                while !r.is_empty() { if try { decode(mut r)? } catch { _ => break } is .Signal { payload, .. } { out.push((f.name[1..f.name.len()].clone(), payload.clone())) } }
+            }
+        }
+    }
+    for w in l.state.all { for m in w.inbox { out.push((w.id.clone(), m.payload.clone())) } }
     out
 }
 

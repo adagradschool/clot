@@ -31,7 +31,10 @@ pub const CHUNK: u64 = 262144
 /// What's in memory of one part. With `n` 0 there's no filter, so it may have anything.
 @derive(Copy) struct PartRef { at: u64, n: u64, seed: u64, filter: u64 }
 
-struct Box { id: u64, until_ns: i64, parts: Vec<PartRef> = Vec.new(), table: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// For `park.blood`: where a part has the list of who's due when, how long that is, and when the first one is.
+@derive(Copy) struct Times { at: u64, n: u64, first_ns: i64 }
+
+struct Box { id: u64, until_ns: i64, parts: Vec<PartRef> = Vec.new(), table: std.bytes.Bytes = std.bytes.Bytes.new(), times: Vec<Times> = Vec.new() }
 
 fn hash_of(id: str) -> u64 { std.hash.xxh64(std.bytes.of_str(id), 0) }
 
@@ -145,6 +148,10 @@ struct Packing {
     /// Its name once it's on disk.
     id: u64 = 0
     notes: Vec<BoxNote> = Vec.new()
+    /// If it's not for results but for `park.blood`: who's in it. Then `Crate.all` has twice their numbers, and
+    /// one more for the names of keys.
+    parks: bool = false
+    items: Vec<Item> = Vec.new()
 }
 
 /// Doubles with the time that's left.
@@ -189,15 +196,16 @@ fn sort_some(mut p: Packing, s: State, now: i64, most: u64) -> bool {
 }
 
 /// Does a bit of the current crate. `false` if there's no room for it, or the disk fails.
-fn pack_some(mut p: Packing, g: std.Map<str, Past>, most: u64) -> bool needs { Paper } {
+/// `until_ns` is only for `parks`: something that makes the file different from every other.
+fn pack_some(mut p: Packing, s: State, unique: u64, most: u64) -> bool needs { Paper } {
     if !p.open {
         if !Paper.box_new() { return false }
         p.open = true
         p.dealt = 0
         p.done = 0
         p.size = 0
-        p.count = 0
-        p.until_ns = 0
+        p.count = p.items.len()
+        p.until_ns = if p.parks { unique.to_i64() } else { 0 }
         p.whole = false
         p.sums.clear()
         p.table.clear()
@@ -215,7 +223,7 @@ fn pack_some(mut p: Packing, g: std.Map<str, Past>, most: u64) -> bool needs { P
         }
         return true
     }
-    if !p.whole { fill_box(mut p, g, most) }
+    if !p.whole { fill_box(mut p, s, most) }
     while next_chunk(mut p) is .Some(b) { if !Paper.box_add(b) { return false } }
     if p.whole {
         let id = name_of(p.sums, p.size)
@@ -226,7 +234,7 @@ fn pack_some(mut p: Packing, g: std.Map<str, Past>, most: u64) -> bool needs { P
 }
 
 /// Goes on until there are about `most` more bytes to write.
-fn fill_box(mut p: Packing, g: std.Map<str, Past>, most: u64) {
+fn fill_box(mut p: Packing, s: State, most: u64) {
     let n = p.crates[p.crate].all.len()
     let to = std.num.min(n, p.dealt + 1 + most / 16)
     while p.dealt < to {
@@ -238,13 +246,13 @@ fn fill_box(mut p: Packing, g: std.Map<str, Past>, most: u64) {
     let begun = p.size + p.out.len()
     while p.done < p.parts.len() {
         if p.size + p.out.len() - begun >= most { return }
-        pack_part(mut p, g)
+        pack_part(mut p, s)
         p.done += 1
     }
     let table_at = p.size + p.out.len()
     p.out.push_bytes(p.table.view_of())
     let t = std.bytes.Bytes.new()
-    t.push_u32_le(BOX_MAGIC)
+    t.push_u32_le(if p.parks { PARK_MAGIC } else { BOX_MAGIC })
     t.push_u32_le(p.parts.len().to_u32())
     t.push_u64_le(p.count)
     t.push_u64_le(p.until_ns.to_u64())
@@ -255,21 +263,26 @@ fn fill_box(mut p: Packing, g: std.Map<str, Past>, most: u64) {
     p.whole = true
 }
 
-fn pack_part(mut p: Packing, g: std.Map<str, Past>) {
+fn pack_part(mut p: Packing, s: State) {
     let at = p.size + p.out.len()
     let all = std.mem.replace<Vec<(u64, u64)>>(mut p.parts[p.done], Vec.new())
     let groups: Vec<Vec<u64>> = Vec.new()
     for _ in 0..GROUPS { groups.push(Vec.new()) }
     let keys: Vec<u64> = Vec.new()
     for (h, i) in all { groups[h % GROUPS].push(i); keys.push(h) }
+    let times: Vec<(i64, u64, u64)> = Vec.new()
     let head = std.bytes.Bytes.new()
     let body = std.bytes.Bytes.new()
     for group in groups {
         if group.len() > 0 {
             let b = std.bytes.Bytes.new()
             for i in group {
-                let past = std.Map.values_view(g)[i]
-                put_text(mut b, std.Map.keys_view(g)[i])
+                if p.parks {
+                    if put_item(mut b, s, p.items, i / 2, i % 2 == 1) is .Some(due) && due < FOREVER { times.push((due, i / 2, hash_of("w${p.items[i / 2].name}"))) }
+                    continue
+                }
+                let past = std.Map.values_view(s.sealed)[i]
+                put_text(mut b, std.Map.keys_view(s.sealed)[i])
                 b.push_u64_le(past.mark)
                 b.push_u64_le(past.until_ns.to_u64())
                 put_status(mut b, past.status)
@@ -284,10 +297,23 @@ fn pack_part(mut p: Packing, g: std.Map<str, Past>) {
     head.push_u32_le(sum_at(at, head.view_of()))
     p.out.push_bytes(head.view_of())
     p.out.push_bytes(body.view_of())
+    let times_at = p.size + p.out.len()
+    times.sort()
+    if p.parks {
+        let b = std.bytes.Bytes.new()
+        for (due, n, h) in times { b.push_u64_le(due.to_u64()); b.push_u64_le(h); b.push_u32_le(n.to_u32()) }
+        p.out.push_u32_le(sum_at(times_at, b.view_of()))
+        p.out.push_bytes(b.view_of())
+    }
     let (n, seed, slots) = make_filter(keys)
     p.table.push_u64_le(at)
     p.table.push_u32_le(n.to_u32())
     p.table.push_u32_le(seed.to_u32())
+    if p.parks {
+        p.table.push_u64_le(times_at)
+        p.table.push_u32_le(times.len().to_u32())
+        p.table.push_u64_le((if times.len() > 0 { times[0].0 } else { FOREVER }).to_u64())
+    }
     for s in slots { p.table.push_u16_le(s.to_u16()) }
 }
 
@@ -303,7 +329,7 @@ fn next_chunk(mut p: Packing) -> Option<std.bytes.Bytes> {
 }
 
 /// Reads what has to be in memory.
-fn open_box(note: BoxNote) -> Box needs { Paper } fails { LogError } {
+fn open_box(note: BoxNote, its_magic: u32) -> Box needs { Paper } fails { LogError } {
     let bad = LogError.Results { id: note.id }
     if note.size < TRAILER { fail bad }
     let t = Paper.box_read(note.id, note.size - TRAILER, TRAILER)?
@@ -314,7 +340,7 @@ fn open_box(note: BoxNote) -> Box needs { Paper } fails { LogError } {
     let _ = r.u64_le()
     let table_at = r.u64_le() ?? 0
     let sum = r.u32_le() ?? 0
-    if magic != BOX_MAGIC || r.u32_le() != .Some(std.hash.crc32c(t.view_of()[0..TRAILER - 4])) || table_at > note.size - TRAILER { fail bad }
+    if magic != its_magic || r.u32_le() != .Some(std.hash.crc32c(t.view_of()[0..TRAILER - 4])) || table_at > note.size - TRAILER { fail bad }
     let b = Box { id: note.id, until_ns: note.until_ns, table: Paper.box_read(note.id, table_at, note.size - TRAILER - table_at)? }
     if std.hash.crc32c(b.table.view_of()) != sum { fail bad }
     let r = std.bytes.Reader.new(b.table.view_of())
@@ -324,6 +350,12 @@ fn open_box(note: BoxNote) -> Box needs { Paper } fails { LogError } {
         let n = (r.u32_le() ?? 0).to_u64()
         let seed = (r.u32_le() ?? 0).to_u64()
         filter += 16
+        if its_magic == PARK_MAGIC {
+            let from = r.u64_le() ?? 0
+            let n = (r.u32_le() ?? 0).to_u64()
+            b.times.push(Times { at: from, n, first_ns: (r.u64_le() ?? 0).to_i64() })
+            filter += 20
+        }
         if r.take(6 * n) is .None { fail bad }
         b.parts.push(PartRef { at, n, seed, filter })
         filter += 6 * n
@@ -331,21 +363,29 @@ fn open_box(note: BoxNote) -> Box needs { Paper } fails { LogError } {
     move b
 }
 
-/// How `id` ended, if that's in there. Only looks at the disk if the filter says so.
-fn look_in(b: Box, id: str, h: u64) -> Option<Past> needs { Paper } fails { LogError } {
-    if !may_have(b, h) { return .None }
-    let at = b.parts[part_of(h, b.parts.len())].at
+/// A group with its checksum in front, or nothing if it's empty.
+fn read_group(b: Box, part: u64, group: u64) -> Option<std.bytes.Bytes> needs { Paper } fails { LogError } {
+    let at = b.parts[part].at
     let head = Paper.box_read(b.id, at, PART_HEAD)?
     let r = std.bytes.Reader.new(head.view_of())
     let from = 0u64
     let to = 0u64
-    for i in 0..GROUPS { let end = (r.u32_le() ?? 0).to_u64(); if i < h % GROUPS { from = end } else if i == h % GROUPS { to = end } }
+    for i in 0..GROUPS { let end = (r.u32_le() ?? 0).to_u64(); if i < group { from = end } else if i == group { to = end } }
     if r.u32_le() != .Some(sum_at(at, head.view_of()[0..PART_HEAD - 4])) { fail LogError.Results { id: b.id } }
     if to == from { return .None }
     let start = at + PART_HEAD + from
-    let group = Paper.box_read(b.id, start, to - from)?
+    let bytes = Paper.box_read(b.id, start, to - from)?
+    let r = std.bytes.Reader.new(bytes.view_of())
+    if r.u32_le() != .Some(sum_at(start, bytes.view_of()[4..bytes.len()])) { fail LogError.Results { id: b.id } }
+    .Some(bytes)
+}
+
+/// How `id` ended, if that's in there. Only looks at the disk if the filter says so.
+fn look_in(b: Box, id: str, h: u64) -> Option<Past> needs { Paper } fails { LogError } {
+    if !may_have(b, h) { return .None }
+    let .Some(group) = read_group(b, part_of(h, b.parts.len()), h % GROUPS)? else { return .None }
     let r = std.bytes.Reader.new(group.view_of())
-    if r.u32_le() != .Some(sum_at(start, group.view_of()[4..group.len()])) { fail LogError.Results { id: b.id } }
+    let _ = r.u32_le()
     try {
         while !r.is_empty() {
             let name = get_text(mut r)?

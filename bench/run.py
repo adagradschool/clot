@@ -16,6 +16,9 @@ import glob, json, os, resource, shutil, signal, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, '.work')
 ENV = {k: v for k, v in os.environ.items() if 'proxy' not in k.lower()}
+# The load generator is in Go. By default its garbage collector stops it more than once a second, and what should have
+# been sent then counts as slow answers. With this, it seldom does.
+LOADGEN_ENV = {**ENV, 'GOGC': os.environ.get('GOGC', '1000')}
 LOADGEN_CORES = os.environ.get('LOADGEN_CORES')  # taskset lists, to keep the two apart
 NODE_PROCESSES = os.environ.get('NODE_PROCESSES', '2')
 HOLD = int(os.environ.get('HOLD', '30'))
@@ -97,7 +100,7 @@ def load(system, workload, rate, seconds, warmup=3, extra=()):
     subprocess.run(pin(LOADGEN_CORES, [f'{WORK}/loadgen', 'run', *flags, '--workload', workload, '--rate', str(rate),
                    '--run-id', os.path.basename(out), '--warmup', f'{warmup}s', '--duration', f'{seconds}s',
                    '--request-deadline', '20s', '--drain', '30s', '--out', out, *extra]),
-                   env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   env=LOADGEN_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     took = time.time() - t0
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     phase = json.load(open(f'{out}/summary.json'))['phases'][-1]

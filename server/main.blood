@@ -15,6 +15,7 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --keep TIME          how long to remember a workflow that has ended (24h). Until then, starting
                          it again does nothing. After that, it runs again. KIND=TIME is only for
                          one kind of workflow, and can be repeated: --keep 6h --keep payment=30d
+    --idle TIME          how long a workflow waits in memory, before it only waits on disk (1m)
     --memory MB          how much memory a copy may use (512)
     --member N           which machine of a cluster this is, from 1
     --members LIST       all of them, the same everywhere: PEER=URL,PEER=URL,...
@@ -51,7 +52,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--member" | "--members" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--idle" | "--member" | "--members" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -64,6 +65,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--member" => g.member = count(name, value, 7)?
             "--members" => g.members = everyone(value)?
             "--keep" => keep_what(value, mut g.keep)?
+            "--idle" => g.keep.park_after = length(value)?
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
         }

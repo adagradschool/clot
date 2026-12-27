@@ -13,7 +13,7 @@ fn sealed(count: u64, until_ns: i64) -> State {
 fn pack_all(s: State, most: u64) -> Vec<BoxNote> needs { Paper, Dice } {
     let p = Packing {}
     while !sort_some(mut p, s, 0, 1 + Dice.roll(500)) { }
-    while p.crate < p.crates.len() { assert pack_some(mut p, s.sealed, 1 + Dice.roll(most)) }
+    while p.crate < p.crates.len() { assert pack_some(mut p, s, 0, 1 + Dice.roll(most)) }
     p.notes.clone()
 }
 
@@ -23,7 +23,7 @@ test "everything in a box is found, and nothing else is" (seed: u64) {
         let s = sealed(count, HOUR)
         let notes = pack_all(s, 200000)
         assert notes.len() == 1 && notes[0].count == count && notes[0].until_ns == HOUR + count.to_i64() - 1
-        let b = open_box(notes[0])?
+        let b = open_box(notes[0], BOX_MAGIC)?
         for i in 0..count {
             let .Some(p) = look_in(b, "w$i", hash_of("w$i"))? else { assert false; return }
             assert p.mark == i && p.until_ns == HOUR + i.to_i64() && p.status == (past_of(s, "w$i") ?? Past { mark: 0, status: .Running, until_ns: 0 }).status
@@ -53,7 +53,7 @@ test "a box that something changed is noticed, wherever that is" (seed: u64) {
             std.sys.Fs.write(path, bytes)?
             // It may only concern a few of them. But no one is ever told anything wrong.
             let noticed = false
-            match try open_box(note) {
+            match try open_box(note, BOX_MAGIC) {
                 .Err(LogError.Results { id }) => { assert id == note.id; noticed = true }
                 .Err(_) => assert false
                 .Ok(b) => for i in 0..count {
@@ -69,7 +69,7 @@ test "a box that something changed is noticed, wherever that is" (seed: u64) {
     }
 }
 
-fn boxing() -> Options { Options { keep_kinds: [("quick", hours(1)), ("long", hours(720))].to_vec(), compact_over: 0, compact_bytes: 3000, pack_over: 2000, compact_first: false } }
+fn boxing() -> Options { Options { keep_kinds: [("quick", hours(1)), ("long", hours(720))].to_vec(), compact_over: 0, compact_bytes: 3000, pack_over: 2000, park_over: 0, park_after: hours(0), compact_first: false } }
 
 fn settle_down() needs { Store } fails { LogError } { for _ in 0..200u64 { Store.save()? } }
 

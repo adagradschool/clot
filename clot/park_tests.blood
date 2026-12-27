@@ -1,0 +1,242 @@
+/// Workflows that wait on disk instead of in memory.
+namespace clot
+
+layer Idlers: Workflows needs { Timers, Signals, Values, Workers } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "nap" => { Timers.sleep(hours(30))?; "rested" }
+            "letter" => "got ${Signals.wait("msg")?}"
+            "hold" => { Values.set("n", input)?; let m = Signals.wait("go")?; "$m ${Values.get("n")? ?? "nothing"}" }
+            "set" => { let old = Values.get("n")? ?? "nothing"; Values.set("n", input)?; old }
+            "tidy up" => try { Signals.wait("msg")? } catch { Failure { reason } => "stopped: $reason", _ => ? }
+            // Somebody else's. This one can't be told when it ends if it's only on disk.
+            "ask" => if Workers.result(input)? is .Done { result } { result } else { "failed" }
+            "starts" => { let kid = Workers.start("kid", "", "x", input)?; if Workers.result(kid)? is .Done { result } { "kid: $result" } else { "failed" } }
+            "parent" => Workers.answer(Workers.start("kid", "", "nap", "")?)?
+            _ => "did $input"
+        }
+    }
+}
+
+fn parks() -> Options { Options { keep: ALWAYS, compact_over: 2000, compact_bytes: 3000, park_over: 0, park_after: hours(0) } }
+
+test "those that wait are only on disk, and still get their letters and wake in time, even after a restart" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            for i in 0..700u64 { assert start("n$i", "nap", "x$i")? && start("l$i", "letter", "")?; if i % 100 == 0 { run_until_idle()?; settle_down()? } }
+            run_until_idle()?
+            for _ in 0..5u64 { settle_down()? }
+            assert Store.counts() == (0, 1400)
+            assert next_wake() == .Some(30 * HOUR)
+        }
+        assert std.sys.Fs.read("/clot.log")?.len() < 60000
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            // Nothing has to run just because the engine did.
+            assert run_due()? == 0 && Store.counts() == (0, 1400)
+            assert !start("n5", "nap", "x5")? && status("n5")? == .Some(.Running) && status("n700")? is .None
+            assert Store.is_same("n5", "", "nap", "x5") && !Store.is_same("n5", "", "nap", "x6")
+            assert Store.counts() == (0, 1400)
+            for i in 0..700u64 { if i % 2 == 0 { assert signal("l$i", "msg", "$i")? } }
+            run_until_idle()?
+            for i in 0..700u64 { assert status("l$i")? == .Some(if i % 2 == 0 { Status.Done { result: "got $i" } } else { .Running }) }
+            Calendar.pass(30 * HOUR - 1)
+            assert run_due()? == 0
+            Calendar.pass(1)
+            run_until_idle()?
+            for i in 0..700u64 { assert status("n$i")? == .Some(.Done { result: "rested" }) }
+            settle_down()?
+            assert Store.counts() == (0, 350)
+        }
+    }
+}
+
+test "a key goes with the workflow that has it, and what's left of it stays" {
+    provide { std.sys.MemFs, TestTime } {
+        for life in 0..3u64 {
+            provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+                assert start_with_key("a$life", "k", "hold", "$life")?
+                run_until_idle()?
+                settle_down()?
+                assert Store.counts() == (0, 1)
+                // It has to wait for the one on disk.
+                assert start_with_key("b$life", "k", "set", "x$life")?
+                run_until_idle()?
+                assert status("b$life")? == .Some(.Running)
+                settle_down()?
+                assert Store.counts() == (2, 0)
+                assert signal("a$life", "go", "went")?
+                run_until_idle()?
+                assert status("a$life")? == .Some(.Done { result: "went $life" }) && status("b$life")? == .Some(.Done { result: "$life" })
+                settle_down()?
+                assert Store.counts() == (0, 1)
+                assert Store.value("k", "n") == .Some("x$life")
+                assert Store.value("k", "m") is .None && Store.value("j", "n") is .None
+                settle_down()?
+            }
+            provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+                assert Store.counts() == (0, 1)
+                assert start_with_key("c$life", "k", "set", "y$life")?
+                run_until_idle()?
+                assert status("c$life")? == .Some(.Done { result: "x$life" })
+            }
+        }
+    }
+}
+
+test "one on disk can be cancelled, killed, or not have begun yet" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+        assert start("c", "tidy up", "")? && start("k", "letter", "")? && start_after(hours(5), "later", "key", "set", "1")? && start_after(hours(5), "never", "", "x", "")?
+        run_until_idle()?
+        settle_down()?
+        assert Store.counts() == (0, 4)
+        assert next_wake() == .Some(5 * HOUR)
+        assert cancel("c")? && kill("k")? && cancel("never")? && !cancel("nobody")? && !kill("nobody")? && !signal("nobody", "msg", "")?
+        run_until_idle()?
+        assert status("c")? == .Some(.Done { result: "stopped: $CANCELLED" }) && status("k")? == .Some(.Failed { reason: KILLED }) && status("never")? == .Some(.Failed { reason: CANCELLED })
+        assert status("later")? == .Some(.Running)
+        settle_down()?
+        Calendar.pass(5 * HOUR)
+        run_until_idle()?
+        assert status("later")? == .Some(.Done { result: "nothing" })
+    }
+}
+
+test "those that others wait for stay where they are" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+        assert start("p", "parent", "")?
+        run_until_idle()?
+        settle_down()?
+        assert Store.counts() == (2, 0)
+        Calendar.pass(30 * HOUR)
+        run_until_idle()?
+        assert status("p")? == .Some(.Done { result: "rested" })
+    }
+}
+
+test "one that waits for somebody else's workflow is told when that ends" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+        // It can be on disk already when someone asks.
+        assert start("l", "letter", "")?
+        run_until_idle()?
+        settle_down()?
+        assert Store.counts() == (0, 1)
+        assert start("p", "ask", "l")?
+        run_until_idle()?
+        settle_down()?
+        assert Store.counts() == (2, 0)
+        assert signal("l", "msg", "hi")?
+        run_until_idle()?
+        assert status("p")? == .Some(.Done { result: "got hi" })
+    }
+}
+
+test "a workflow that starts one that's already there, on disk, gets that one" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+        assert start("p/kid", "letter", "")?
+        run_until_idle()?
+        settle_down()?
+        assert Store.counts() == (0, 1)
+        assert start("p", "starts", "x")?
+        // It asked for that one, so it's back in memory, and nobody new is there.
+        assert run_due()? == 1 && Store.counts() == (2, 0)
+        run_until_idle()?
+        assert signal("p/kid", "msg", "hi")?
+        run_until_idle()?
+        assert status("p/kid")? == .Some(.Done { result: "got hi" })
+        assert status("p")? == .Some(.Done { result: "kid: got hi" })
+    }
+}
+
+test "only what's been idle for a while goes, and only if it's worth it" {
+    let options = parks()
+    options.park_after = hours(2)
+    options.park_over = 10000
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+        for i in 0..5u64 { assert start("l$i", "letter", "")? }
+        for _ in 0..6u64 { run_until_idle()?; settle_down()?; Calendar.pass(HOUR) }
+        assert Store.counts() == (5, 0)
+        for i in 5..100u64 { assert start("l$i", "letter", "")? }
+        run_until_idle()?
+        settle_down()?
+        assert Store.counts() == (100, 0)
+        for _ in 0..6u64 { Calendar.pass(HOUR); let _ = signal("l7", "other", "")?; run_until_idle()?; settle_down()? }
+        // This one keeps getting letters.
+        assert Store.counts() == (1, 99)
+    }
+}
+
+test "files don't stay for the sake of a few" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+        for i in 0..2000u64 { assert start("l$i", "letter", "")? }
+        run_until_idle()?
+        for _ in 0..5u64 { settle_down()? }
+        let before = std.sys.Fs.list("/clot.log.results")?[0].name.clone()
+        for i in 0..2000u64 { if i % 10 != 0 { assert signal("l$i", "msg", "")? }; if i % 50 == 0 { run_until_idle()? } }
+        run_until_idle()?
+        for _ in 0..20u64 { settle_down()?; run_until_idle()? }
+        assert Store.counts() == (0, 200)
+        for f in std.sys.Fs.list("/clot.log.results")? { assert f.name != before }
+        for i in 0..200u64 { assert signal("l${i * 10}", "msg", "late")? }
+        run_until_idle()?
+        for i in 0..200u64 { assert status("l${i * 10}")? == .Some(.Done { result: "got late" }) }
+    }
+}
+
+test "if a file is damaged, nobody is told anything wrong" (seed: u64) {
+    provide { std.sys.MemFs, TestTime, Seeded(seed) } {
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            for i in 0..60u64 { assert start("l$i", "letter", "")? && start("n$i", "nap", "")? }
+            run_until_idle()?
+            settle_down()?
+            assert Store.counts() == (0, 120)
+        }
+        let path = "/clot.log.results/${std.sys.Fs.list("/clot.log.results")?[0].name}"
+        let good = std.sys.Fs.read(path)?
+        let noticed = 0u64
+        for _ in 0..60u64 {
+            let bad = good.clone()
+            let at = Dice.roll(good.len())
+            bad[at] = bad[at] ^ (1 + Dice.roll(255)).to_u8()
+            std.sys.Fs.write(path, bad)?
+            let how = try {
+                provide { FileLog("/clot.log", Options { keep: ALWAYS }), Ledger(Options { keep: ALWAYS }), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+                    for i in 0..60u64 { if status("l$i")? != .Some(.Running) || status("n$i")? != .Some(.Running) { fail LogError.Broken } }
+                    Calendar.pass(30 * HOUR)
+                    run_until_idle()?
+                    for i in 0..60u64 { if status("n$i")? != .Some(.Done { result: "rested" }) { fail LogError.Broken } }
+                }
+                "right"
+            } catch { LogError.Results { .. } => "noticed", _ => "wrong" }
+            assert how != "wrong"
+            if how == "noticed" { noticed += 1 } else { return }
+        }
+        assert noticed > 0
+    }
+}
+
+/// The same workflows after someone changed their code.
+layer Changed: Workflows needs { Signals } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { Signals.wait("something else")? }
+}
+
+test "one that's stuck says so from disk, and carries on once its code is back" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Changed } {
+            assert start("l", "letter", "")?
+        }
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } { run_until_idle()? }
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Changed } {
+            assert signal("l", "msg", "hi")?
+            run_until_idle()?
+            assert status("l")? is .Some(.Stuck { .. })
+            settle_down()?
+            assert Store.counts() == (0, 1) && status("l")? is .Some(.Stuck { .. })
+        }
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            assert Store.counts() == (0, 1) && status("l")? is .Some(.Stuck { .. })
+            assert retry("l")?
+            run_until_idle()?
+            assert status("l")? == .Some(.Done { result: "got hi" })
+        }
+    }
+}

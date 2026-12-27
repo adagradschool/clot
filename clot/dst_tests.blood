@@ -370,6 +370,7 @@ fn rough_options() -> Options needs { Dice } {
     let short = std.time.Duration { ns: Dice.roll(3).to_i64() * HOUR }
     Options {
         compact_over: if Dice.roll(3) > 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), compact_first: Dice.roll(3) == 0, pack_over: if Dice.roll(3) == 0 { 4194304 } else { Dice.roll(400) }, round: 1 + Dice.roll(4)
+        park_over: if Dice.roll(3) == 0 { 4194304 } else { Dice.roll(3000) }, park_after: std.time.Duration { ns: Dice.roll(4).to_i64() * HOUR / 2 }
         keep: ALWAYS, keep_kinds: if Dice.roll(2) == 0 { Vec.new() } else { [("child", short), ("count", short)].to_vec() }
     }
 }

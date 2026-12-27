@@ -59,6 +59,18 @@ enum Record {
     Emptied
     /// It's not needed any more.
     Unbox { id: u64 }
+    /// The next ones are about a file that `park.blood` made. At first there's nobody in it.
+    Park { note: BoxNote }
+    /// From now on the workflow at `who` is only number `n` in there, and its key with it.
+    Moved { park: u64, n: u64, who: u64 }
+    /// The same for a key that no workflow has.
+    MovedKey { park: u64, n: u64, key: str }
+    /// It's not there any more. What it was comes next.
+    Wake { park: u64, n: u64 }
+    /// Who's in there, one bit each. Only in a rewritten log.
+    There { park: u64, there: Vec<u64> }
+    /// Nobody is.
+    Unpark { park: u64 }
     Retry { who: u64 }
     Cancel { who: u64 }
 }
@@ -120,6 +132,10 @@ struct Workflow {
     changed: bool = true
     /// Its place in its key's line: behind those with a lower one.
     turn: u64 = 0
+    /// Which record was the last about it.
+    stamp: u64 = 0
+    /// It waits for another workflow.
+    watching: bool = false
     /// How long to keep its result, or less than 0 for as long as usual.
     keep_ns: i64 = -1
 }
@@ -134,6 +150,8 @@ struct Key {
     users: u64 = 0
     values: Vec<(str, str)> = Vec.new()
     line: std.VecDeque<u64> = std.VecDeque.new()
+    /// Which record last changed any of this.
+    stamp: u64 = 0
 }
 
 @derive(Copy, Eq, Ord) struct Alarm { at_ns: i64, who: u64 }
@@ -148,6 +166,8 @@ struct State {
     /// What's being put into boxes, and the boxes, oldest first.
     sealed: std.Map<str, Past> = std.Map.new()
     boxes: Vec<BoxNote> = Vec.new()
+    /// Workflows and keys that are only on disk.
+    parks: Vec<Park> = Vec.new()
     keys: Vec<Key> = Vec.new()
     by_key: std.Map<str, u64> = std.Map.new()
     free_keys: Vec<u64> = Vec.new()
@@ -230,6 +250,7 @@ fn wake_after_save(mut s: State, who: u64) {
 
 fn deliver(mut s: State, to: u64, name: str, payload: str, bad: bool) {
     s.all[to].changed = true
+    s.all[to].stamp = s.count
     s.all[to].inbox.push(Letter { name: name.clone(), payload: payload.clone(), bad })
     wake(mut s, to)
 }
@@ -250,6 +271,7 @@ fn key_of(mut s: State, name: str) -> u64 {
     let k = s.free_keys.pop() ?? s.keys.len()
     let _ = s.by_key.insert(name.clone(), k)
     if k == s.keys.len() { s.keys.push(Key { name: name.clone() }) } else { s.keys[k] = Key { name: name.clone() } }
+    s.keys[k].stamp = s.count
     k
 }
 
@@ -260,6 +282,7 @@ fn get_in_line(mut s: State, who: u64, k: u64, turn: u64) {
 }
 
 fn put(mut s: State, k: u64, name: str, value: str) {
+    s.keys[k].stamp = s.count
     for i in 0..s.keys[k].values.len() {
         if s.keys[k].values[i].0 == name {
             s.keys[k].values[i].1 = value.clone()
@@ -278,7 +301,7 @@ fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: st
     lanes.push(Lane { last: s.count })
     // While a log is loaded nothing runs, so the one before may still be in `ready`. Once is enough.
     let queued = s.all[who].queued
-    s.all[who] = Workflow { id: id.clone(), born: s.count, key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns, queued }
+    s.all[who] = Workflow { id: id.clone(), born: s.count, key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns, queued, stamp: s.count }
     if k is .Some(i) { s.keys[i].users += 1 }
     if at_ns != 0 { s.alarms.push(std.Reverse { value: Alarm { at_ns, who } }); return }
     if k is .Some(i) { get_in_line(mut s, who, i, s.turns + 1) }
@@ -320,6 +343,7 @@ fn leave_key(mut s: State, k: u64, who: u64) {
         s.keys[k].line = move left
     }
     s.keys[k].users -= 1
+    s.keys[k].stamp = s.count
     if s.keys[k].users == 0 { drop_key(mut s, k) }
 }
 
@@ -353,6 +377,16 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
+        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Retry { who } | .Cancel { who } => s.all[who].stamp = s.count
+        _ => ()
+    }
+    match r {
+        .Park { note } => s.parks.push(new_park(note))
+        .Moved { park, n, who } => { move_out(mut s, who); mark_parked(mut s, park, n, true) }
+        .MovedKey { park, n, key } => { if s.by_key.get_cloned(key) is .Some(k) { move_key_out(mut s, k) }; mark_parked(mut s, park, n, true) }
+        .Wake { park, n } => mark_parked(mut s, park, n, false)
+        .There { park, there } => if find_park(s, park) is .Some(i) { s.parks[i].left = count_bits(there); s.parks[i].there = there.clone() }
+        .Unpark { park } => s.parks.retain({ p => p.note.id != park })
         .Start { who, id, key, kind, input, at_ns } => begin_workflow(mut s, who, id, key, kind, input, at_ns)
         .Hold { who, keep_ns } => s.all[who].keep_ns = keep_ns
         .Past { id, mark, status, until_ns } => remember(mut s, id, Past { mark, status: status.clone(), until_ns })
@@ -367,6 +401,8 @@ fn apply(mut s: State, r: Record) {
             s.all[who].due_ns = 0
             s.all[who].wake_ns = 0
             if s.all[who].key is .Some(k) { get_in_line(mut s, who, k, turn) }
+            // In a rewritten log it's too soon to tell who is first, but then `Sorted` does this again.
+            wake(mut s, who)
         }
         .Sorted { frames } => {
             s.stands_for = .Some(frames)
@@ -473,8 +509,16 @@ fn fits(s: State, r: Record) -> bool {
         .Seal => s.sealed.len() == 0
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)
+        .Park { note } => find_park(s, note.id) is .None && note.count <= MOST_ITEMS
+        .Moved { park, n, who } => has_room(s, park, n) && is_there(s, who)
+        .MovedKey { park, n, key } => has_room(s, park, n) && s.by_key.contains(key)
+        .Wake { park, n } => if find_park(s, park) is .Some(i) { is_parked(s.parks[i], n) } else { false }
+        .There { park, there } => if find_park(s, park) is .Some(i) { there.len() == s.parks[i].there.len() } else { false }
+        .Unpark { park } => if find_park(s, park) is .Some(i) { s.parks[i].left == 0 } else { false }
     }
 }
+
+fn has_room(s: State, park: u64, n: u64) -> bool { if find_park(s, park) is .Some(i) { n < s.parks[i].note.count && !is_parked(s.parks[i], n) } else { false } }
 
 fn has_box(s: State, id: u64) -> bool { for b in s.boxes { if b.id == id { return true } }; false }
 

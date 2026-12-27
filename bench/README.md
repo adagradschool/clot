@@ -76,6 +76,21 @@ bench/run.py max clot-far w1b 3000
 bench/run.py max restate w1b 400
 ```
 
+### A million that wait
+
+`bench/waiting.py ./clot-server 1000000` starts orders that charge a card and then wait for a signal for up to 30 days.
+
+| | 100,000, all in memory | 100,000 | 1,000,000 |
+|---|---|---|---|
+| Memory while they wait | 93 MB | 18 MB | 29 MB |
+| Disk | 20 MB | 28 MB | 273 MB |
+| Until a new process answers | 0.11 s | 0.05 s | 0.05 s |
+| One gets its signal, runs and has ended: half within | 0.42 ms | 0.41 ms | 0.69 ms |
+| 99% within | 0.90 ms | 0.97 ms | 7.6 ms |
+
+The first is clot with nothing idle for long enough to go to disk. These ran while tests used the other cores, one signal at a time, and the
+files were in the page cache. A disk that has to be read takes longer, and the engine does nothing else meanwhile.
+
 ## Workflows in Blood
 
 What clot can do when the workflows are compiled. **This isn't a comparison of like with like:** clot runs Blood, inside the engine or in 3

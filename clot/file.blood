@@ -192,6 +192,40 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             b.push_u64_le(id)
         }
         .Seal => b.push_byte(27)
+        .Park { note } => {
+            b.push_byte(29)
+            b.push_u64_le(note.id)
+            b.push_u64_le(note.size)
+            b.push_u64_le(note.until_ns.to_u64())
+            b.push_u64_le(note.count)
+        }
+        .Moved { park, n, who } => {
+            b.push_byte(30)
+            b.push_u64_le(park)
+            b.push_u32_le(n.to_u32())
+            b.push_u64_le(who)
+        }
+        .MovedKey { park, n, key } => {
+            b.push_byte(31)
+            b.push_u64_le(park)
+            b.push_u32_le(n.to_u32())
+            put_text(mut b, key)
+        }
+        .Wake { park, n } => {
+            b.push_byte(32)
+            b.push_u64_le(park)
+            b.push_u32_le(n.to_u32())
+        }
+        .There { park, there } => {
+            b.push_byte(33)
+            b.push_u64_le(park)
+            b.push_u32_le(there.len().to_u32())
+            for w in there { b.push_u64_le(w) }
+        }
+        .Unpark { park } => {
+            b.push_byte(34)
+            b.push_u64_le(park)
+        }
         .Emptied => b.push_byte(28)
         .Lined { who, turn } => {
             b.push_byte(23)
@@ -311,12 +345,34 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let who = get_u64(mut r)?
             .Lined { who, turn: get_u64(mut r)? }
         }
-        25 => {
+        25 | 29 => {
             let id = get_u64(mut r)?
             let size = get_u64(mut r)?
             let until_ns = get_u64(mut r)?.to_i64()
-            .Box { note: BoxNote { id, size, until_ns, count: get_u64(mut r)? } }
+            let note = BoxNote { id, size, until_ns, count: get_u64(mut r)? }
+            if tag == 25 { .Box { note } } else { .Park { note } }
         }
+        30 => {
+            let park = get_u64(mut r)?
+            let n = get_u32(mut r)?
+            .Moved { park, n, who: get_u64(mut r)? }
+        }
+        31 => {
+            let park = get_u64(mut r)?
+            let n = get_u32(mut r)?
+            .MovedKey { park, n, key: get_text(mut r)? }
+        }
+        32 => {
+            let park = get_u64(mut r)?
+            .Wake { park, n: get_u32(mut r)? }
+        }
+        33 => {
+            let park = get_u64(mut r)?
+            let there: Vec<u64> = Vec.new()
+            for _ in 0..get_u32(mut r)? { there.push(get_u64(mut r)?) }
+            .There { park, there }
+        }
+        34 => .Unpark { park: get_u64(mut r)? }
         26 => .Unbox { id: get_u64(mut r)? }
         27 => .Seal
         28 => .Emptied
@@ -508,6 +564,14 @@ pub struct Log {
     left_over: u64 = 0
     /// Boxes that nobody needs once what's pending is saved.
     unboxed: Vec<u64> = Vec.new()
+    /// The files in `state.parks`, opened, in the same order.
+    garages: Vec<Garage> = Vec.new()
+    /// Workflows are on their way into one, when to look for some again, and since which record they must have
+    /// been idle then.
+    parking: bool = false
+    park: Parking = Parking {}
+    park_at: i64 = 0
+    idle_since: u64 = 0
     /// When there's time for more tidying.
     tidy_at: i64 = 0
     /// Boxes that what's pending mentions.

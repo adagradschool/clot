@@ -237,10 +237,10 @@ fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails {
     if got.starts_with("+") { .Some(got[1..got.len()].clone()) } else { .None }
 }
 
-fn send(mut l: Log, to: str, name: str, payload: str) -> bool fails { Stop, Failure } {
+fn send(mut l: Log, to: str, name: str, payload: str) -> bool needs { Paper } fails { Stop, Failure } {
     let what = "send $to $name $payload"
     if !advance(mut l, what)? {
-        if running(l.state, to) is .Some(target) {
+        if running(mut l, to) is .Some(target) {
             commit(mut l, .Send { who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: target, name: name.clone(), payload: payload.clone() })
         } else {
             set(mut l, what, "gone", .Done)
@@ -250,19 +250,20 @@ fn send(mut l: Log, to: str, name: str, payload: str) -> bool fails { Stop, Fail
 }
 
 /// The position of `id`, if it's running.
-fn running(s: State, id: str) -> Option<u64> {
-    let .Some(who) = s.by_id.get_cloned(id) else { return .None }
-    if is_running(s, who) { .Some(who) } else { .None }
+fn running(mut l: Log, id: str) -> Option<u64> needs { Paper } {
+    let .Some(who) = fetch(mut l, id) else { return .None }
+    if is_running(l.state, who) { .Some(who) } else { .None }
 }
 
 fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) needs { Paper } fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { return }
-    if l.state.by_id.contains(id) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
+    if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
         // This workflow may ask how it ended for as long as it runs. A box doesn't wait for that.
         if !l.state.past.contains(id) { commit(mut l, .Past { id: id.clone(), mark: p.mark, status: p.status.clone(), until_ns: p.until_ns }) }
         set(mut l, what, "", .Done)
     } else {
+        fetch_key(mut l, key)
         commit(mut l, .Call {
             who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: free_place(mut l)
             id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns
@@ -270,10 +271,10 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) needs 
     }
 }
 
-fn cancel_step(mut l: Log, id: str) -> bool fails { Stop, Failure } {
+fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failure } {
     let what = "cancel $id"
     if !advance(mut l, what)? {
-        if running(l.state, id) is .Some(target) {
+        if running(mut l, id) is .Some(target) {
             set(mut l, what, "sent", .Done)
             cancel_one(mut l, target)
         } else { set(mut l, what, "gone", .Done) }
@@ -296,7 +297,7 @@ fn cancel_one(mut l: Log, who: u64) {
 fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure } {
     let what = "result $id"
     if !advance(mut l, what)? {
-        if l.state.by_id.get_cloned(id) is .Some(other) {
+        if fetch(mut l, id) is .Some(other) {
             // Not written down: a run after a restart comes back here and watches again.
             let who = l.run.who
             if is_cancelled(l) {
@@ -305,6 +306,7 @@ fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure }
             }
             let me = Watcher { who, born: l.state.all[who].born }
             if !l.state.all[other].watchers.contains(me) { l.state.all[other].watchers.push(me) }
+            l.state.all[who].watching = true
             halt<()>(mut l, .Suspended { until_ns: FOREVER })?
         }
         match status_of(mut l, id) ?? Status.Running {

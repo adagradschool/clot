@@ -128,7 +128,7 @@ test "the log stays short, and every new leader starts from a copy without missi
         let letters: Vec<u64> = Vec.new()
         for term in 1..12u64 {
             Puppet.elect(.Some(term))
-            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(300), compact_first: g.below(4) == 0 }
+            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(300), compact_first: g.below(4) == 0, park_over: g.below(1000), park_after: std.time.Duration { ns: 0 } }
             provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options) } {
                 for i in 0..n {
                     let how = clot.status("w$i")?
@@ -205,22 +205,29 @@ test "results in files are there for every new leader" (seed: u64) {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
         let g = std.rand.seeded(seed)
         let n = 0u64
+        let later = 0u64
+        let waited = 0u64
         for term in 1..8u64 {
             Puppet.elect(.Some(term))
-            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(3000), compact_first: g.below(4) == 0, pack_over: 1 + g.below(1500) }
+            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(3000), compact_first: g.below(4) == 0, pack_over: 1 + g.below(1500), park_over: g.below(3000), park_after: std.time.Duration { ns: 0 } }
             provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options) } {
                 for i in 0..n { assert clot.status("w$i")? == .Some(clot.Status.Failed { reason: clot.KILLED }) && !clot.start("w$i", "order", "")? }
                 for _ in 0..g.below(80) { assert clot.start("w$n", "order", "")? && clot.kill("w$n")?; n += 1 }
+                // These only begin tomorrow, so they wait in files too.
+                for i in 0..later { assert clot.status("later$i")? == .Some(clot.Status.Running) && !clot.start("later$i", "order", "")? }
+                for _ in 0..g.below(30) { assert clot.start_after(std.time.seconds(86400), "later$later", if g.below(2) == 0 { "" } else { "k$later" }, "order", "")?; later += 1 }
                 for _ in 0..g.below(60) { clot.Store.save()? }
+                if later > 0 && clot.Store.counts().1 > 0 { waited += 1 }
             }
         }
+        if seed == 0 { assert waited > 0 }
         assert n < 100 || std.sys.Fs.list("/c.log.results")?.len() > 0
     }
 }
 
 test "a leader that was replaced doesn't blame the disk for what the next one deleted" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
-        let options = clot.Options { compact_over: 0, compact_bytes: 3000, pack_over: 1 }
+        let options = clot.Options { compact_over: 0, compact_bytes: 3000, pack_over: 1, park_over: 0, park_after: std.time.Duration { ns: 0 } }
         provide { ClusterClock, ClusterLog(1, "/c.log", options), clot.Ledger(options) } {
             for i in 0..20u64 { assert clot.start("w$i", "order", "")? && clot.kill("w$i")? }
             for _ in 0..60u64 { clot.Store.save()? }
@@ -260,15 +267,15 @@ test "files that nobody needs any more make the log worth rewriting" {
 test "the log always says which files it needs, with and without a copy" {
     for over in [0u64, 1000000] {
         provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
-            let options = clot.Options { compact_over: over, compact_bytes: 3000, pack_over: 1 }
+            let options = clot.Options { compact_over: over, compact_bytes: 3000, pack_over: 1, park_over: 0, park_after: std.time.Duration { ns: 0 } }
             provide { ClusterClock, ClusterLog(1, "/c.log", options), clot.Ledger(options) } {
                 for i in 0..60u64 {
-                    assert clot.start("w$i", "order", "")? && clot.kill("w$i")?
+                    assert clot.start("w$i", "order", "")? && clot.kill("w$i")? && clot.start_after(std.time.seconds(86400), "later$i", "", "order", "")?
                     if i % 20 == 19 { for _ in 0..100u64 { clot.Store.save()? } }
                 }
                 assert (Puppet.room().0 > 0) == (over == 0)
                 let files = std.sys.Fs.list("/c.log.results")?
-                assert files.len() > 0
+                assert files.len() > 0 && clot.Store.counts() == (0, 60)
                 for f in files { assert Puppet.mentioned().contains(std.num.parse_u64(f.name) ?? 0) }
             }
         }
