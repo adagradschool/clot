@@ -142,6 +142,7 @@ def settled(limit=120):
         m = numbers(l)
         if all(m.get(f'clot_member_silent_seconds{{member="{i}"}}', 9) < 0.5 and m.get(f'clot_member_behind{{member="{i}"}}', 999) <= NEAR for i in ALL if i != l): return time.monotonic() - began
         time.sleep(0.02)
+    say("  they don't catch up:", " ".join(f"{k}={v}" for k, v in sorted(numbers(leader()).items()) if "member" in k or k == "clot_term"))
     raise SystemExit("one of them doesn't catch up")
 
 
@@ -443,7 +444,7 @@ def move(i):
     return do
 
 
-PHASES = {"start": first, "gaps": gaps, "check": check, "faults": faults, "speed": speed, "move2": move(2), "move3": move(3)}
+PHASES = {"chaos": lambda label: case("trouble at random", 1, 620, chaos), "start": first, "gaps": gaps, "check": check, "faults": faults, "speed": speed, "move2": move(2), "move3": move(3)}
 try:
     for p in sys.argv[3:]:
         name, _, label = p.partition(":")
