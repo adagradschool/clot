@@ -51,17 +51,27 @@ fn are_here(names: [str]) needs { Store } {
 }
 
 /// Does everything that workers with these versions can do.
-fn work_with(names: [str]) needs { Store, WhoRan } fails { LogError } {
+fn work_with(names: [str]) needs { Store, WhoRan } fails { LogError } { work_in(rooms_of(names))? }
+
+/// The same workers, but for each version one has the first few of these kinds and another one the rest.
+fn split_up(names: [str], kinds: [str]) -> Vec<Room> needs { Dice } {
+    let out: Vec<Room> = Vec.new()
+    for n in names {
+        let at = Dice.roll(kinds.len() + 1)
+        for some in [kinds[0..at], kinds[at..kinds.len()]] { if some.len() > 0 { out.push(Room { version: n.clone(), places: 1 + Dice.roll(3), workers: 1, kinds: .Some(std.slice.to_vec(some)) }) } }
+    }
+    out
+}
+
+fn work_in(rooms: Vec<Room>) needs { Store, WhoRan } fails { LogError } {
     let n = 1u64
     while n > 0 || Store.has_more() {
         // Like the crew: what's decided is on disk before anyone acts on it.
         Store.save()?
-        let jobs = Store.take_for(rooms_of(names))
+        let jobs = Store.take_for(rooms)
         n = jobs.len()
         for j in jobs {
-            let fine = false
-            for n in names { if n == j.version { fine = true } }
-            assert fine
+            assert rooms[j.room].version == j.version && has_kind(rooms[j.room], j.kind)
             Store.hand_in(j.who, run_as(j.who, j.version).view_of())
         }
     }
@@ -329,7 +339,7 @@ test "nobody ever runs on another version than before" (seed: u64) {
                     let kinds = ["waits", "naps", "chain", "parent", ""]
                     let _ = start_with_key("$made", if Dice.roll(4) == 0 { "k${Dice.roll(2)}" } else { "" }, kinds[Dice.roll(5)], "xx")?
                     made += 1
-                    work_with(names)?
+                    if Dice.roll(2) == 0 { work_with(names)? } else { work_in(split_up(names, kinds))? }
                     if Dice.roll(3) == 0 { newest += 1; are_here(["v$newest"]); assert promote_version("v$newest")? is .None }
                     if Dice.roll(6) == 0 { let _ = promote_version("v${1 + Dice.roll(newest)}")? }
                     for id in 0..made { for part in ["", "/kid", "/next"] { if Dice.roll(4) == 0 { let _ = signal("$id$part", "go", "")? } } }

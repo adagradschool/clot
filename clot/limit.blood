@@ -36,8 +36,8 @@ struct Gates {
     /// Those where someone in line may be able to go on.
     open: Vec<u64> = Vec.new()
     turns: u64 = 0
-    /// Which versions have workers, or `.None` if anyone can run anything.
-    here: Option<Vec<str>> = .None
+    /// What the workers here can run, or `.None` if anyone can run anything.
+    here: Option<Vec<Room>> = .None
     /// Those that got in although no worker has them right now.
     early: Vec<u64> = Vec.new()
 }
@@ -143,7 +143,8 @@ fn drop_gate(mut s: State, g: u64) {
 /// Whether anyone who's here could run it.
 fn has_runner(s: State, who: u64) -> bool {
     let .Some(here) = s.gates.here else { return true }
-    here.contains(if line_of(s, who) is .Some(v) { s.versions[v].name.clone() } else { current(s) })
+    let version = if line_of(s, who) is .Some(v) { s.versions[v].name.clone() } else { current(s) }
+    here.any({ r => r.version == version && has_kind(r, s.all[who].kind) })
 }
 
 /// Calls as many as there's room for from every line that has moved.

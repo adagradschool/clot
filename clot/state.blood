@@ -230,7 +230,7 @@ struct State {
     keys: Vec<Key> = Vec.new()
     by_key: std.Map<str, u64> = std.Map.new()
     free_keys: Vec<u64> = Vec.new()
-    ready: std.VecDeque<u64> = std.VecDeque.new()
+    ready: Line = Line {}
     versions: Vec<Version> = Vec.new()
     /// The version for new workflows, if anyone ever said.
     current: Option<str> = .None
@@ -458,8 +458,8 @@ fn sort_lines(mut s: State) {
         line.sort()
         for (_, w) in line { s.keys[k].line.push_back(w) }
     }
-    s.ready.clear()
-    for v in 0..s.versions.len() { s.versions[v].ready.clear() }
+    s.ready = Line {}
+    for v in 0..s.versions.len() { s.versions[v].ready = Line {} }
     for who in 0..s.all.len() { s.all[who].queued = false; wake(mut s, who) }
 }
 

@@ -123,8 +123,8 @@ fn metrics_of(l: Log) -> str {
     let kept = l.state.past.len() + l.state.sealed.len()
     let packed = 0u64
     for x in l.state.boxes { packed += x.count; bytes += x.size }
-    let ready = l.state.ready.len()
-    for v in l.state.versions { ready += v.ready.len() }
+    let ready = l.state.ready.count
+    for v in l.state.versions { ready += v.ready.count }
     gauge(mut b, "clot_workflows_in_memory", "Workflows that haven't ended and are in memory.", l.state.by_id.len())
     gauge(mut b, "clot_waiting_on_disk", "Workflows that haven't ended, and keys that no workflow has, that are only on disk.", parked)
     gauge(mut b, "clot_workflows_ready", "Workflows that could go on but have no worker yet. If this keeps growing, there are too few.", ready)

@@ -74,7 +74,8 @@ fn call_functions(mut s: Server, mut courier: clot.Courier, crew: clot.Crew, nee
     let here = clot.workers_here(crew)
     for i in 0..s.functions.len() {
         let workers = 0u64
-        for r in here { if r.version == s.functions[i].version { workers = r.workers } }
+        // A function has all the workflows. Those that only have some don't make up for it.
+        for r in here { if r.version == s.functions[i].version && r.kinds is .None { workers = r.workers } }
         if workers > 0 { s.functions[i].seen = s.now }
         let ready = 0u64
         for n in needed { if n.version == s.functions[i].version { ready = n.ready } }

@@ -20,11 +20,14 @@ struct Version {
     /// Another one runs its workflows.
     runs_on: Option<u64> = .None
     /// Those that have something to do. The ones without a version are in `State.ready`.
-    ready: std.VecDeque<u64> = std.VecDeque.new()
+    ready: Line = Line {}
 }
 
-/// Workers of one version, and how many workflows they have room for.
-pub struct Room { pub version: str, pub places: u64, pub workers: u64 }
+/// Workers of one version that have the same workflows, and how many they have room for. `kinds` is `.None` for those that
+/// didn't say that others have the rest: they get everything.
+pub struct Room { pub version: str, pub places: u64, pub workers: u64, pub kinds: Option<Vec<str>> = .None }
+
+fn has_kind(r: Room, kind: str) -> bool { if r.kinds is .Some(some) { some.contains(kind) } else { true } }
 
 /// `unfinished` counts the workflows that began with it, and `ready` those that wait for a worker.
 /// `runs_on` isn't empty if another version runs them. Once nothing is unfinished and it isn't
@@ -54,21 +57,19 @@ fn line_of(s: State, who: u64) -> Option<u64> { if s.all[who].version is .Some(v
 
 fn get_ready(mut s: State, who: u64, first: bool) {
     s.all[who].queued = true
-    let line = line_of(s, who)
-    match (line, first) {
-        (.None, false) => s.ready.push_back(who)
-        (.None, true) => s.ready.push_front(who)
-        (.Some(v), false) => s.versions[v].ready.push_back(who)
-        (.Some(v), true) => s.versions[v].ready.push_front(who)
+    let kind = s.all[who].kind.clone()
+    match line_of(s, who) {
+        .None => line_up(mut s.ready, kind, who, first)
+        .Some(v) => line_up(mut s.versions[v].ready, kind, who, first)
     }
 }
 
 /// The next one in a list that has something to do. A list can also have workflows that ended since, or
 /// went to another list, or others that have their position now. Those that do wait for something have
-/// `queued` only once they're woken.
-fn next_ready(mut s: State, line: Option<u64>) -> Option<u64> {
+/// `queued` only once they're woken. With `only`, it's the next one of these kinds.
+fn next_ready(mut s: State, line: Option<u64>, only: Option<Vec<str>>) -> Option<u64> {
     while true {
-        let next = if line is .Some(v) { s.versions[v].ready.pop_front() ?? return .None } else { s.ready.pop_front() ?? return .None }
+        let next = if line is .Some(v) { call_up(mut s.versions[v].ready, only) ?? return .None } else { call_up(mut s.ready, only) ?? return .None }
         if !s.all[next].queued || s.all[next].held is .Some(_) || line_of(s, next) != line { continue }
         s.all[next].queued = false
         if may_go(s, next) { return .Some(next) }
@@ -94,7 +95,7 @@ fn reroute(mut s: State, from: str, to: str) {
     let b = version_of(mut s, to)
     // Those that wait are in the list of whoever runs them, and that may be about to change.
     let waiting: Vec<u64> = Vec.new()
-    for v in 0..s.versions.len() { while s.versions[v].ready.pop_front() is .Some(who) { if s.all[who].queued && line_of(s, who) == .Some(v) { s.all[who].queued = false; waiting.push(who) } } }
+    for v in 0..s.versions.len() { while call_up(mut s.versions[v].ready, .None) is .Some(who) { if s.all[who].queued && line_of(s, who) == .Some(v) { s.all[who].queued = false; waiting.push(who) } } }
     s.versions[a].runs_on = if a == b { .None } else { .Some(b) }
     for who in waiting { get_ready(mut s, who, false) }
 }
@@ -106,7 +107,7 @@ fn clean_lists(mut s: State) {
     for v in 0..s.versions.len() { lines.push(.Some(v)) }
     for line in lines {
         let keep: Vec<u64> = Vec.new()
-        while next_ready(mut s, line) is .Some(who) { keep.push(who) }
+        while next_ready(mut s, line, .None) is .Some(who) { keep.push(who) }
         for who in keep { get_ready(mut s, who, false) }
     }
 }
@@ -133,14 +134,14 @@ pub struct Need { pub version: str, pub ready: u64 }
 
 /// Also wakes those that are due, which otherwise only happens when there's a worker.
 fn list_needs(mut l: Log, now: i64, most: u64) -> Vec<Need> needs { Paper } {
-    let total = l.state.ready.len()
-    for v in l.state.versions { total += v.ready.len() }
+    let total = l.state.ready.count
+    for v in l.state.versions { total += v.ready.count }
     // If nobody takes them, they stay on disk.
     if total < most { wake_all_due(mut l, now, most - total) }
-    let out: Vec<Need> = [Need { version: current(l.state), ready: l.state.ready.len() }]
+    let out: Vec<Need> = [Need { version: current(l.state), ready: l.state.ready.count }]
     for v in l.state.versions {
-        if v.ready.len() == 0 { continue }
-        if v.name == out[0].version { out[0].ready += v.ready.len() } else { out.push(Need { version: v.name.clone(), ready: v.ready.len() }) }
+        if v.ready.count == 0 { continue }
+        if v.name == out[0].version { out[0].ready += v.ready.count } else { out.push(Need { version: v.name.clone(), ready: v.ready.count }) }
     }
     out
 }
@@ -151,19 +152,19 @@ fn expect_workers(mut l: Log, versions: Vec<str>) {
     if l.state.current is .None && versions.len() > 0 && !versions.contains("") { commit(mut l, .Current { version: versions[0].clone(), command: false }) }
 }
 
-/// How many wait for someone who's here. The others can only wait for a worker to come.
+/// How many wait for someone who's here, maybe counted twice if two could take them. The others can only wait for a worker to come.
 fn waiting_here(l: Log) -> u64 {
     let n = 0u64
     if l.takes_all {
-        n = l.state.ready.len()
-        for v in l.state.versions { n += v.ready.len() }
+        n = l.state.ready.count
+        for v in l.state.versions { n += v.ready.count }
         return n
     }
     let now = current(l.state)
     for r in l.rooms {
         if r.workers == 0 { continue }
-        if r.version == now { n += l.state.ready.len() }
-        if find_version(l.state, r.version) is .Some(v) { n += l.state.versions[v].ready.len() }
+        if r.version == now { n += how_long(l.state.ready, r.kinds) }
+        if find_version(l.state, r.version) is .Some(v) { n += how_long(l.state.versions[v].ready, r.kinds) }
     }
     n
 }
@@ -173,10 +174,20 @@ fn waiting_here(l: Log) -> u64 {
 /// others can still get a newer one.
 fn pin_some(mut l: Log, most: u64) {
     let now = current(l.state)
-    if l.takes_all || now == "" || l.state.ready.len() == 0 || !has_room_for(l, now) { return }
+    if l.takes_all || now == "" || l.state.ready.count == 0 || !has_room_for(l, now) { return }
     let v = version_of(mut l.state, now)
-    while l.state.versions[v].ready.len() < most {
-        let who = next_ready(mut l.state, .None) ?? return
+    let rooms = l.rooms.clone()
+    for r in rooms {
+        if r.version != now || r.workers == 0 { continue }
+        // Each kind by itself, or many of one could keep all the others waiting.
+        if r.kinds is .Some(some) { for k in some { pin_these(mut l, v, .Some([k.clone()].to_vec()), most) } } else { pin_these(mut l, v, .None, most) }
+    }
+}
+
+fn pin_these(mut l: Log, v: u64, only: Option<Vec<str>>, most: u64) {
+    let now = l.state.versions[v].name.clone()
+    while how_long(l.state.versions[v].ready, only) < most {
+        let who = next_ready(mut l.state, .None, only) ?? return
         // Those that have to stand in line can still get a newer one.
         if !get_in(mut l.state, who) { continue }
         l.state.gates.early.push(who)
@@ -185,39 +196,40 @@ fn pin_some(mut l: Log, most: u64) {
     }
 }
 
-/// For the workers in `rooms`: each gets what belongs to its version. Those that began come first.
+/// For the workers in `rooms`: each gets what belongs to its version, and only what it has. Those that began come first.
 fn take_for(mut l: Log, now: i64, rooms: Vec<Room>, most: u64) -> Vec<Job> needs { Paper } {
     l.takes_all = false
     l.rooms = rooms.clone()
-    let here: Vec<str> = Vec.new()
-    for r in rooms { if r.workers > 0 { here.push(r.version.clone()) } }
+    let here: Vec<Room> = Vec.new()
+    for r in rooms { if r.workers > 0 { here.push(r.clone()) } }
     l.state.gates.here = .Some(move here)
     wake_all_due(mut l, now, most)
     let jobs: Vec<Job> = Vec.new()
-    for r in rooms {
+    for i in 0..rooms.len() {
+        let r = rooms[i]
         let left = std.num.min(r.places, most - jobs.len())
         let lines: Vec<Option<u64>> = Vec.new()
         if find_version(l.state, r.version) is .Some(v) { lines.push(.Some(v)) }
         if r.version == "" && current(l.state) == "" { lines.push(.None) }
-        for line in lines { left -= take_jobs(mut l.state, line, r.version, left, mut jobs) }
+        for line in lines { left -= take_jobs(mut l.state, line, r, i, left, mut jobs) }
     }
     give_up_early(mut l.state)
     jobs
 }
 
-fn take_jobs(mut s: State, line: Option<u64>, version: str, most: u64, mut jobs: Vec<Job>) -> u64 {
+fn take_jobs(mut s: State, line: Option<u64>, room: Room, at: u64, most: u64, mut jobs: Vec<Job>) -> u64 {
     let n = 0u64
     // A lot of them may only get in line, and that takes time too.
     let looked = 0u64
     while n < most && looked < 4 * std.num.min(most, 1000000) + 1000 {
         call_in(mut s)
-        let Some(who) = next_ready(mut s, line) else { if s.gates.open.len() == 0 { break }; continue }
+        let Some(who) = next_ready(mut s, line, room.kinds) else { if s.gates.open.len() == 0 { break }; continue }
         looked += 1
         if !get_in(mut s, who) { continue }
         s.all[who].wake_ns = 0
         s.all[who].watching = false
         s.all[who].ran = true
-        jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone(), version: version.clone() })
+        jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone(), version: room.version.clone(), room: at })
         n += 1
     }
     n
@@ -268,14 +280,16 @@ fn list_versions(l: Log) -> Vec<VersionInfo> {
         let name = l.state.versions[i].name.clone()
         let to = runs_on(l.state, i)
         let ready = 0u64
-        for n in 0..l.state.versions[to].ready.len() { if l.state.versions[to].ready.get(n) is .Some(w) { let who = w.to_owned(); if l.state.all[who].queued && l.state.all[who].version == .Some(i) { ready += 1 } } }
+        for q in l.state.versions[to].ready.queues { for n in 0..q.waiting.len() { if q.waiting.get(n) is .Some(w) { if l.state.all[w.who].queued && l.state.all[w.who].version == .Some(i) { ready += 1 } } } }
         let info = VersionInfo { current: name == now, name: name.clone(), unfinished: l.state.versions[i].here + l.state.versions[i].parked, ready, workers: 0, runs_on: if to == i { "" } else { l.state.versions[to].name.clone() } }
-        for r in l.rooms { if r.version == name { info.workers = r.workers } }
+        for r in l.rooms { if r.version == name { info.workers += r.workers } }
         if info.current || info.unfinished > 0 || info.workers > 0 { out.push(info) }
     }
     for r in l.rooms {
         if r.workers == 0 || find_version(l.state, r.version) is .Some(_) { continue }
-        out.push(VersionInfo { name: r.version.clone(), current: r.version == now, unfinished: 0, ready: 0, workers: r.workers, runs_on: "" })
+        let new = true
+        for i in 0..out.len() { if out[i].name == r.version { out[i].workers += r.workers; new = false } }
+        if new { out.push(VersionInfo { name: r.version.clone(), current: r.version == now, unfinished: 0, ready: 0, workers: r.workers, runs_on: "" }) }
     }
     out
 }

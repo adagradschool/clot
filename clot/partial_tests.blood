@@ -1,0 +1,149 @@
+/// Workers that only have some of the workflows.
+namespace clot
+
+fn room(version: str, kinds: [str], places: u64) -> Room { Room { version: version.clone(), places, workers: 1, kinds: if kinds.len() == 0 { .None } else { .Some(std.slice.to_vec(kinds)) } } }
+
+/// Which kinds were handed out, in order, and gives all of them back.
+fn who_gets(rooms: Vec<Room>) -> Vec<str> needs { Store } {
+    let jobs = Store.take_for(rooms)
+    for j in jobs { Store.give_back(j.who) }
+    jobs.map({ j => "${j.room}${j.kind}" })
+}
+
+test "a line gives the same as a list that's searched from the front" (seed: u64) {
+    provide { Seeded(seed) } {
+        let l = Line {}
+        let list: Vec<(str, u64)> = Vec.new()
+        // More kinds than it keeps queues for, so some are dropped and come back.
+        let many = [3u64, 250][Dice.roll(2)]
+        for n in 0..1500u64 {
+            let up = n / 300 % 2 == 0
+            if Dice.roll(10) < (if up { 7 } else { 3 }) {
+                let kind = "k${Dice.roll(many)}"
+                if Dice.roll(4) == 0 { line_up(mut l, kind, n, true); let _ = try list.insert(0, (kind, n)) } else { line_up(mut l, kind, n, false); list.push((kind, n)) }
+            } else {
+                let some: Vec<str> = Vec.new()
+                for _ in 0..1 + Dice.roll(5) { some.push("k${Dice.roll(many)}") }
+                let only: Option<Vec<str>> = if Dice.roll(3) == 0 { .None } else { .Some(some.clone()) }
+                let at = list.len()
+                for i in 0..list.len() { if at == list.len() && (only is .None || some.contains(list[i].0)) { at = i } }
+                let expected: Option<u64> = if at < list.len() { .Some(list[at].1) } else { .None }
+                assert call_up(mut l, only) == expected
+                if at < list.len() { let _ = try list.remove(at) }
+            }
+            assert l.count == list.len() && how_long(l, .None) == list.len()
+            assert how_long(l, .Some(["k1"].to_vec())) == list.filter({ x => x.0 == "k1" }).len()
+        }
+    }
+}
+
+test "each worker only gets what it has" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        for (id, kind) in [("1", "a"), ("2", "b"), ("3", "c"), ("4", "a")] { assert start(id, kind, "")? }
+        assert who_gets([room("", ["a"], 9), room("", ["b", "x"], 9)].to_vec()) == ["0a", "0a", "1b"]
+        // Nobody has `c`, so there's nothing for anyone here to do about it, and the engine can rest.
+        assert who_gets([room("", ["x"], 9)].to_vec()).len() == 0
+        assert !Store.has_more() && next_wake() is .None
+        // Those that have more than one kind get them in order, and one that doesn't say gets everything.
+        assert who_gets([room("", ["b", "c"], 9)].to_vec()) == ["0c", "0b"] || who_gets([room("", ["b", "c"], 9)].to_vec()).len() == 2
+        assert who_gets([room("", [], 9)].to_vec()).len() == 4
+        assert who_gets([room("", ["a"], 1), room("", [], 9)].to_vec()).len() == 4
+        // They come back when a worker does.
+        let jobs = Store.take_for([room("", ["c"], 9)].to_vec())
+        assert jobs.len() == 1 && jobs[0].kind == "c"
+    }
+}
+
+test "many of one kind don't keep the others waiting" {
+    for version in ["", "v1"] {
+        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options { round: 10 }), Ledger(Options { round: 10 }) } {
+            if version != "" { Store.meet(version, false) }
+            for i in 0..500u64 { assert start("a$i", "a", "")? }
+            assert start("b", "b", "")?
+            // `a` has a worker, but it's busy.
+            let rooms = [room(version, ["a"], 0), room(version, ["b"], 5)].to_vec()
+            let _ = who_gets(rooms)
+            Store.save()?
+            assert who_gets(rooms) == ["1b"]
+            // And here `a` has nobody.
+            assert start("b2", "b", "")?
+            let alone = [room(version, ["b"], 5)].to_vec()
+            Store.save()?
+            assert who_gets(alone).len() == 2
+        }
+    }
+}
+
+test "a workflow that no worker has isn't given a version" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        Store.meet("v1", false)
+        assert start("a", "a", "")? && start("b", "b", "")?
+        let _ = who_gets([room("v1", ["a"], 9)].to_vec())
+        Store.save()?
+        assert who_gets([room("v1", ["a"], 9)].to_vec()) == ["0a"]
+        assert Store.versions().map({ v => (v.name.clone(), v.unfinished, v.workers) }) == [("v1", 1, 1)]
+        // Until then, it can still get a newer one.
+        let both = [room("v1", ["a"], 9), room("v1", ["c"], 9), room("v2", ["b"], 9)].to_vec()
+        let _ = who_gets(both)
+        assert Store.versions().filter({ v => v.name == "v1" })[0].workers == 2
+        assert promote_version("v2")? is .None
+        let _ = who_gets(both)
+        Store.save()?
+        assert who_gets(both) == ["0a", "2b"]
+        assert Store.versions().map({ v => v.workers }) == [2, 1]
+    }
+}
+
+test "what no worker has takes no place in a pool" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        let _ = limit("p", .Some(1))?
+        for (id, kind) in [("1", "a"), ("2", "b"), ("3", "a")] { let _ = start_in("p", id, "", kind, "")? }
+        let rooms = [room("", ["a"], 9)].to_vec()
+        for _ in 0..2u64 {
+            let jobs = Store.take_for(rooms)
+            assert jobs.len() == 1 && jobs[0].kind == "a" && Store.take_for(rooms).len() == 0
+            assert kill(if jobs[0].who == 0 { "1" } else { "3" })?
+            Store.give_back(jobs[0].who)
+        }
+        assert Store.take_for(rooms).len() == 0
+        assert Store.take_for([room("", ["b"], 9)].to_vec()).len() == 1
+    }
+}
+
+fn hello_of(version: str, kinds: [str]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(HELLO_SOME.to_u32())
+    put_text(mut b, version)
+    b.push_u32_le(kinds.len().to_u32())
+    for k in kinds { put_text(mut b, k) }
+    b
+}
+
+test "how a worker says what it has" {
+    for version in ["", "v7"] {
+        let b = hello_of(version, ["pay", "mail", "pay", "é"])
+        let size = b.len()
+        for n in 4..size { assert read_hello(b.view_of()[0..n]) is .More }
+        // What comes after isn't part of it.
+        b.push_u32_le(9)
+        let .Whole { size: n, team } = read_hello(b.view_of()) else { assert false; return }
+        assert n == size && team.version == version && team.kinds == .Some(["mail", "pay", "é"].to_vec())
+    }
+    assert read_hello(hello_of("", []).view_of()) is .Wrong
+    assert read_hello(hello_of("a b", ["x"]).view_of()) is .Wrong
+    let many: Vec<str> = Vec.new()
+    for i in 0..MOST_WORKFLOWS { many.push("k$i") }
+    assert read_hello(hello_of("", many).view_of()) is .Whole { .. }
+    many.push("one more")
+    assert read_hello(hello_of("", many).view_of()) is .Wrong
+    // It promises more than anyone would wait for.
+    let b = hello_of("", ["x"])
+    b.push_u32_le(1)
+    let long = std.bytes.Bytes.new()
+    long.push_u32_le(HELLO_SOME.to_u32()); long.push_u32_le(0); long.push_u32_le(1); long.push_u32_le(0x7FFFFFFF)
+    assert read_hello(long.view_of()) is .Wrong
+    let bad = hello_of("", ["xy"])
+    bad.truncate(bad.len() - 1)
+    bad.push_byte(255)
+    assert read_hello(bad.view_of()) is .Wrong
+}

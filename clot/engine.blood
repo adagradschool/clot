@@ -178,7 +178,8 @@ pub enum Status {
 }
 
 /// A workflow that has something to do.
-pub struct Job { who: u64, kind: str, input: str, version: str = "" }
+/// `room` says which of those that `take_for` was given it's for.
+pub struct Job { who: u64, kind: str, input: str, version: str = "", room: u64 = 0 }
 
 /// The engine's side of the log. Programs use the functions below instead.
 pub service Store {
@@ -696,8 +697,8 @@ fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> needs { Paper } {
     l.state.gates.here = .None
     l.state.gates.early.clear()
     let jobs: Vec<Job> = Vec.new()
-    let _ = take_jobs(mut l.state, .None, "", most, mut jobs)
-    for v in 0..l.state.versions.len() { let _ = take_jobs(mut l.state, .Some(v), l.state.versions[v].name.clone(), most - jobs.len(), mut jobs) }
+    let _ = take_jobs(mut l.state, .None, Room { version: "", places: most, workers: 1 }, 0, most, mut jobs)
+    for v in 0..l.state.versions.len() { let _ = take_jobs(mut l.state, .Some(v), Room { version: l.state.versions[v].name.clone(), places: most, workers: 1 }, 0, most - jobs.len(), mut jobs) }
     jobs
 }
 

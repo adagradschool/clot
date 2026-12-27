@@ -17,6 +17,10 @@ If it knows which version of the workflows it has, it sends `ELLV` instead, and 
 without spaces or control characters. It only gets workflows that began on that version, and new ones while it's the current
 one. An SDK takes it as an option, and otherwise from `CLOT_VERSION`.
 
+If it only has some of the workflows, and other workers have the rest, it sends `ELLK`, the version as a text, which can be empty here,
+how many workflows it has as a `u32`, and the name of each as a text. It only gets those. That's at most 1000 names, and 1 MiB in all.
+Everyone who doesn't do this gets every workflow. A function shouldn't do it: the engine can't tell what a function has before it calls it.
+
 After that, both sides send frames: the length as a `u32`, then that many bytes. The engine sends jobs and
 the worker sends one reply for each, in the same order. **It has to send a reply before it starts on the
 next job**, because that one might crash it.

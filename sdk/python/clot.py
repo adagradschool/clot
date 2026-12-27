@@ -806,24 +806,35 @@ def _run_job(job, desks, workflows):
     return d.reply(status, text)
 
 
-def _hello(version):
-    """How a worker says that it's here, and which version of the workflows it has."""
+def _hello(version, some=None):
+    """How a worker says that it's here, and which version of the workflows it has. If it only wants some of them, also which."""
     version = _os.environ.get("CLOT_VERSION", "") if version is None else version
-    if not version:
+    if not version and some is None:
         return b"ELLO"
     name = version.encode()
     if len(name) > 200 or any(b < 33 or b == 127 for b in name):
         raise ValueError(f"{version!r} can't be a version: at most 200 bytes, without spaces")
-    return b"ELLV" + _struct.pack("<I", len(name)) + name
+    if some is None:
+        return b"ELLV" + _struct.pack("<I", len(name)) + name
+    if not 0 < len(some) <= 1000:
+        raise ValueError("a partial worker needs at least one workflow, and at most 1000")
+    kinds = [kind.encode() for kind in some]
+    hello = b"ELLK" + _struct.pack("<I", len(name)) + name + _struct.pack("<I", len(kinds)) + b"".join(_struct.pack("<I", len(k)) + k for k in kinds)
+    if len(hello) > 1 << 20:
+        raise ValueError("the names of these workflows are too long")
+    return hello
 
 
-def serve(workflows, version=None):
+def serve(workflows, version=None, partial=False):
     """Runs workflows for the engine that started this program, until it goes away. `workflows` maps each kind to a function that gets
     a `Context` and the input, and returns the answer.
 
     `version` says which version of the code this is, for example its commit. If it isn't given, it's CLOT_VERSION.
-    A workflow stays with the version that it began on, so give it another name whenever the workflows change."""
-    hello = _hello(version)
+    A workflow stays with the version that it began on, so give it another name whenever the workflows change.
+
+    `partial` says that other workers have other workflows, so this one only wants those it has. Then all of them have to say
+    this, because one that doesn't gets every workflow. One that no worker has waits until there is one, also if its name is only a typo."""
+    hello = _hello(version, workflows if partial else None)
     # Anything else that prints would garble what the engine hears, so that goes to stderr.
     hears, says = _os.dup(0), _os.dup(1)
     _os.dup2(2, 1)
@@ -920,7 +931,7 @@ class _Moved(Exception):
     pass
 
 
-def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, version=None, ahead=None):
+def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, version=None, ahead=None, partial=False):
     """Runs workflows for an engine somewhere else, until this program is told to stop.
 
     For a cluster, give a list with the addresses of all its machines.
@@ -933,8 +944,8 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
     which one it was. `token` is what the engine has as `CLOT_TOKEN`. `version` is as in `serve`. Workers with a
     new version only get new workflows after `Client.promote`. The old ones have to stay until `Client.versions` says that nothing
     of theirs is unfinished. `ahead` is how many workflows each connection can have waiting. The next ones go to whoever has room
-    first. So make it small if steps take long, and leave it if they don't."""
-    hello = _hello(version)
+    first. So make it small if steps take long, and leave it if they don't. `partial` is as in `serve`."""
+    hello = _hello(version, workflows if partial else None)
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, no = _threading.Event(), []
     lines = [_Line(_Where(url, token), token, workflows, leaving, hello, ahead) for _ in range(at_once)]

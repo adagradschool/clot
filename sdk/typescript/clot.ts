@@ -1063,22 +1063,40 @@ export type ServeOptions = {
   version?: string;
 };
 
-/** How a worker says that it's here, and which version of the workflows it has. */
-function helloOf(version: string | undefined): Uint8Array {
+export type WorkerOptions = ServeOptions & {
+  /** Other workers have other workflows, so this one only wants those it has. Then all of them have to say this, because one that
+   * doesn't gets every workflow. One that no worker has waits until there is one, also if its name is only a typo. */
+  partial?: boolean;
+};
+
+/** How a worker says that it's here, and which version of the workflows it has. If it only wants some of them, also which. */
+function helloOf(version: string | undefined, some?: string[]): Uint8Array {
   version ??= process.env.CLOT_VERSION ?? "";
-  if (!version) return utf8.encode("ELLO");
+  if (!version && !some) return utf8.encode("ELLO");
   const name = utf8.encode(version);
   if (name.length > 200 || name.some(b => b < 33 || b === 127)) throw new Error(`"${version}" can't be a version: at most 200 bytes, without spaces`);
   const out = Buffer.alloc(8 + name.length);
-  out.write("ELLV");
+  out.write(some ? "ELLK" : "ELLV");
   out.writeUInt32LE(name.length, 4);
   out.set(name, 8);
-  return out;
+  if (!some) return out;
+  if (!some.length || some.length > 1000) throw new Error("a partial worker needs at least one workflow, and at most 1000");
+  const parts = [out, u32(some.length)];
+  for (const kind of some) parts.push(u32(Buffer.byteLength(kind)), Buffer.from(kind));
+  const all = Buffer.concat(parts);
+  if (all.length > 1 << 20) throw new Error("the names of these workflows are too long");
+  return all;
+}
+
+function u32(n: number): Buffer {
+  const b = Buffer.alloc(4);
+  b.writeUInt32LE(n);
+  return b;
 }
 
 /** Runs workflows for the engine that started this program, until it goes away. */
-export async function serve(workflows: Record<string, Workflow>, options: ServeOptions = {}): Promise<void> {
-  const hello = helloOf(options.version);
+export async function serve(workflows: Record<string, Workflow>, options: WorkerOptions = {}): Promise<void> {
+  const hello = helloOf(options.version, options.partial ? Object.keys(workflows) : undefined);
   // Anything else that prints would garble what the engine hears, so that goes to stderr.
   process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
   // Bun's console doesn't go through there.
@@ -1150,7 +1168,7 @@ class Where {
   }
 }
 
-export type ConnectOptions = ServeOptions & {
+export type ConnectOptions = WorkerOptions & {
   /** What the engine has as `CLOT_TOKEN`. */
   token?: string;
   /** How many workflows to run at once, each over its own connection. More than one helps if they wait
@@ -1170,7 +1188,7 @@ export type ConnectOptions = ServeOptions & {
  * `Client.versions` says that nothing of theirs is unfinished. */
 export async function connect(workflows: Record<string, Workflow>, url: string | string[] = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
   new Where(url);
-  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version), ahead: options.ahead };
+  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version, options.partial ? Object.keys(workflows) : undefined), ahead: options.ahead };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();
