@@ -1,7 +1,7 @@
 # Restate's benchmark, on one machine
 
 [restatedev/durable-execution-benchmark](https://github.com/restatedev/durable-execution-benchmark)
-(Apache 2.0), with its load generator unchanged, against clot and one Restate 1.8.2 server.
+(Apache 2.0), with its load generator unchanged, against clot, one Restate 1.8.2 server and [Temporal](#temporal-too-27-december-2026).
 
 ## The same TypeScript for both, 26 December 2026
 
@@ -86,6 +86,48 @@ bench/setup.sh
 export SYSTEM_CORES=0-2 LOADGEN_CORES=3 HOLD=30 NODE_PROCESSES=2
 bench/run.py max clot-far w1b 3000
 bench/run.py max restate w1b 400
+```
+
+## Temporal too, 27 December 2026
+
+Temporal's official server 1.32.2 with its TypeScript SDK 1.25, on the same 3 cores and with the same steps, workers and load generator that
+Restate's benchmark has for it. The highest rate held for 30 s, in workflows a second:
+
+| Workload | Clot | Restate | Temporal |
+|---|---|---|---|
+| W1a: 3 steps in a row | 8,438 | 1,250 | 45 |
+| W1b: 10 steps in a row | 9,375 | 750 | 19 |
+| W3a: 8 steps side by side | 7,500 | 788 | 35 |
+| W3b: 8 branches of 3 steps | 8,438 | 300 | 15 |
+| W4: 8 child workflows of 3 steps | 4,641 | 150 | 4 |
+| A1: keyed counters | 8,438 | 2,362 | 156 |
+
+W1b was measured on that day for all three. For the others, clot's and Restate's numbers are those of the day before, from above.
+
+| W1b | Rate | Half within | 99% within | Cores |
+|---|---|---|---|---|
+| Clot, 10 s | 10 a second | 4.4 ms | 7.6 ms | 0.1 |
+| Restate, 10 s | 10 a second | 23 ms | 30 ms | 0.3 |
+| Temporal, 10 minutes | 10 a second | 204 ms | 605 ms | 1.7 |
+
+- **It's PostgreSQL, and not what Restate measured.** Their Temporal runs on Cassandra and OpenSearch, on three machines with 16 cores each. That's too much for this
+  one. There it held 207 a second for W1b, on 48 cores. Here it needs somewhat less CPU for each workflow than that, so this isn't a broken setup.
+- **Temporal is made to grow by adding machines.** This only shows what one small one can do.
+- **Why it's so much:** each step changes the workflow's row and adds to its history about three times, each in a transaction of its own. Clot writes
+  what all workflows did in a round at once.
+- **It got the benchmark's settings** (no rate limits, 512 shards) and a PostgreSQL that's set up for the memory here. Of 4, 64 and 512 shards, 1 and 2 Node processes, and 15, 40 and 100
+  connections, those that held the most in quick runs with W1b were used, but those runs vary by more than most of the differences.
+- **It got some help:** 20 to 40 s to warm up, because it's about three times slower right after it starts, another worker process for W4's children, 10,000 keys instead of
+  100,000 for A1, and more time for an answer, because the benchmark allows 10 times what it takes when idle. W1b, W4 and A1 were measured twice, and the better one counts.
+  W1b held 13 the first time. W4 had to be repeated because the first run was set up wrong.
+- **Waiting for the disk isn't what's slow.** With `PG_COMMIT=off`, which can lose the last moments in a power cut, it held 16.
+- Its ten minutes were at about half of what it held, and those of the other two at 80%.
+
+In the first of these runs, clot's server stopped at 11,250 a second, because clients had taken all 20,000 files that it could open. It turns them away now.
+
+```sh
+TEMPORAL=1 bench/setup.sh
+WARM_RATE=1 IDLE_RATE=1 NODE_PROCESSES=1 bench/run.py max temporal w4 3
 ```
 
 ### A million that wait

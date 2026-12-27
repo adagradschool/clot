@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Runs Restate's load generator against clot or a single Restate node, on this machine.
+"""Runs Restate's load generator against clot, a single Restate node or Temporal, on this machine.
 
     bench/setup.sh
     bench/run.py max clot w1b          # find the highest rate it holds
     bench/run.py at clot w1b 100       # latency at one rate
     bench/run.py max clot-far w1b      # in TypeScript, on NODE_PROCESSES of Node.js that connect to clot
     bench/run.py max clot-ts w1b       # the same, but clot starts them and talks to them over pipes
+    bench/run.py max temporal w1b      # Temporal on PostgreSQL, see temporal.py. NODE_PROCESSES for each task queue that the workload needs
     WORKERS=3 bench/run.py max clot w1b # with every workflow run in one of 3 other processes
 
 The rules for passing are the benchmark's own (WORKLOAD.md 3.3). The steps are much shorter:
 10 s for each ramp step, 30 s to confirm, and no 10-minute holds.
 """
 import glob, json, os, resource, shutil, signal, subprocess, sys, tempfile, time, urllib.request
+
+import temporal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, '.work')
@@ -22,6 +25,7 @@ LOADGEN_ENV = {**ENV, 'GOGC': os.environ.get('GOGC', '1000')}
 LOADGEN_CORES = os.environ.get('LOADGEN_CORES')  # taskset lists, to keep the two apart
 NODE_PROCESSES = os.environ.get('NODE_PROCESSES', '2')
 HOLD = int(os.environ.get('HOLD', '30'))
+WARM = int(os.environ.get('WARM', '20'))
 SYSTEM_CORES = os.environ.get('SYSTEM_CORES')
 
 
@@ -46,7 +50,7 @@ def until(what):
 class System:
     """A fresh server with an empty disk."""
 
-    def __init__(self, name):
+    def __init__(self, name, workload):
         self.name, self.dir, self.procs = name.split('-')[0], tempfile.mkdtemp(dir=WORK, prefix=name + '-'), []
         if name == 'clot':
             self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000', os.environ.get('WORKERS', '0')])
@@ -56,7 +60,16 @@ class System:
             self.start([f'{WORK}/clot-server', f'{self.dir}/clot.log', '3000', 'far'])
             for _ in range(int(NODE_PROCESSES)):
                 self.start(['node', f'{HERE}/app.ts'], ENGINE='http://127.0.0.1:3000')
-        if self.name == 'clot':
+        if self.name == 'temporal':
+            temporal.prepare()
+            temporal.start_postgres(self.start, temporal.fresh(self.dir))
+            temporal.start_server(self.start)
+            temporal.ready()
+            for queue in {'a1': ['entities'], 'w4': ['w', 'branch']}.get(workload, ['w']):
+                self.start(['node', f'{WORK}/temporal/app/lib/worker.js'], TASK_QUEUE=queue, NODE_PROCESSES=NODE_PROCESSES,
+                           TEMPORAL_ADDRESS='127.0.0.1:7233', METRICS_PORT={'w': '9464', 'branch': '9465', 'entities': '9466'}[queue])
+            time.sleep(3)
+        elif self.name == 'clot':
             until(lambda: http('http://127.0.0.1:3000/Counter/x/get', b''))
         else:
             binary = glob.glob(f'{WORK}/server/node_modules/@restatedev/restate-server-*/bin/restate-server')[0]
@@ -66,9 +79,11 @@ class System:
                        NODE_PROCESSES=NODE_PROCESSES, RESTATE_LOGGING='WARN')
             until(lambda: http('http://127.0.0.1:9070/deployments', b'{"uri":"http://127.0.0.1:9080"}'))
 
-    def start(self, args, **env):
+    def start(self, args, user=None, **env):
         log = open(f'{self.dir}/{len(self.procs)}.log', 'w')
-        self.procs.append(subprocess.Popen(pin(SYSTEM_CORES, args), env={**ENV, **env}, stdout=log, stderr=log, start_new_session=True))
+        self.procs.append(subprocess.Popen(pin(SYSTEM_CORES, args), env={**ENV, **env}, stdout=log, stderr=log, start_new_session=True,
+                                           user=user, group=user, cwd='/' if user else None))
+        return self.procs[-1]
 
     def cpu(self):
         """Seconds of CPU used so far, children included."""
@@ -79,13 +94,14 @@ class System:
                 f = open(stat).read().rsplit(')', 1)[1].split()
             except OSError:
                 continue
-            if int(f[3]) in sessions:
+            if int(f[3]) in sessions or int(f[1]) in sessions:  # PostgreSQL's own processes have sessions of their own
                 total += int(f[11]) + int(f[12])
         return total / os.sysconf('SC_CLK_TCK')
 
     def stop(self):
         for p in self.procs:
-            os.killpg(p.pid, signal.SIGKILL)
+            postgres = any(a.endswith('/postgres') for a in p.args)
+            os.killpg(p.pid, signal.SIGQUIT if postgres else signal.SIGKILL)  # it has to stop its own processes
             p.wait()
         shutil.rmtree(self.dir)
 
@@ -94,6 +110,7 @@ def load(system, workload, rate, seconds, warmup=3, extra=()):
     """One measured phase. The load generator is the same program for both systems."""
     out = tempfile.mkdtemp(dir=WORK, prefix='out-')
     flags = {'clot': ['--system', 'dbos', '--dbos-url', 'http://127.0.0.1:3000'],
+             'temporal': ['--system', 'temporal', '--temporal-address', '127.0.0.1:7233'],
              'restate': ['--system', 'restate', '--restate-ingress', 'http://127.0.0.1:8080', '--restate-scope', 'request']}[system.name]
     before, t0 = system.cpu(), time.time()
     mine = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -102,6 +119,9 @@ def load(system, workload, rate, seconds, warmup=3, extra=()):
                    '--request-deadline', '20s', '--drain', '30s', '--out', out, *extra]),
                    env=LOADGEN_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     took = time.time() - t0
+    for i, p in enumerate(system.procs):
+        if p.poll() is not None:
+            sys.exit(f"{' '.join(p.args)[-80:]} ended with {p.returncode} at {rate}/s: {open(f'{system.dir}/{i}.log').read()[-1500:]}")
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     phase = json.load(open(f'{out}/summary.json'))['phases'][-1]
     return {'rate': rate, 'scheduled': phase['scheduled'], 'ok': phase['ok'], 'failed': phase['failed'], 'dropped': phase['dropped'],
@@ -122,9 +142,14 @@ def show(what, r, ok=None):
           f"cores {r['system_cores']:.1f} + {r['loadgen_cores']:.1f} loadgen  {note}", flush=True)
 
 
+def counters(system):
+    """How the load generator reaches the counters. Clot understands what Restate does."""
+    if system.name == 'temporal': return ['--system', 'temporal', '--temporal-address', '127.0.0.1:7233']
+    return ['--system', 'restate', '--restate-ingress', {'clot': 'http://127.0.0.1:3000', 'restate': 'http://127.0.0.1:8080'}[system.name]]
+
+
 def preload(system, entities):
-    url = {'clot': 'http://127.0.0.1:3000', 'restate': 'http://127.0.0.1:8080'}[system.name]
-    subprocess.run([f'{WORK}/loadgen', 'preload', '--system', 'restate', '--restate-ingress', url, '--entities', str(entities)],
+    subprocess.run([f'{WORK}/loadgen', 'preload', *counters(system), '--entities', str(entities)],
                    env=ENV, check=True, stdout=subprocess.DEVNULL)
 
 
@@ -133,30 +158,32 @@ def main():
     how, name, workload = sys.argv[1:4]
     entities = int(os.environ.get('ENTITIES', '100000'))
     extra = ['--entities', str(entities)] if workload == 'a1' else []
-    system = System(name)
+    system = System(name, workload)
     try:
         if workload == 'a1':
             preload(system, entities)
+        warm = None
+        if system.name == 'temporal' and WARM:
+            warm = load(system, workload, float(os.environ.get('WARM_RATE', '5')), WARM, 0, extra)  # it's about three times slower at first
         if how == 'at':
-            acks = []  # of every run so far: they all add to the same counters
+            acks = [f"{warm['out']}/a1-acks.csv"] if warm else []  # of every run so far: they all add to the same counters
             for rate in sys.argv[4:]:
                 r = load(system, workload, float(rate), int(os.environ.get('SECONDS_EACH', '20')), 5, extra)
                 show('at', r)
                 if workload == 'a1':
-                    url = {'clot': 'http://127.0.0.1:3000', 'restate': 'http://127.0.0.1:8080'}[system.name]
                     acks.append(f"{r['out']}/a1-acks.csv")
-                    v = subprocess.run([f'{WORK}/loadgen', 'verify', '--system', 'restate', '--restate-ingress', url, '--acks', ','.join(acks),
+                    v = subprocess.run([f'{WORK}/loadgen', 'verify', *counters(system), '--acks', ','.join(acks),
                                         '--out', r['out'], *extra], env=ENV, capture_output=True, text=True)
                     print('verify:', 'every counter is right' if v.returncode == 0 else v.stdout + v.stderr)
             return
         if how == 'ramp':
             # Only a quick estimate, to compare settings.
             rate, best = float(sys.argv[4]), 0
-            while passes(r := load(system, workload, rate, 8, 3, extra), 1000):
+            while passes(r := load(system, workload, rate, 8, 3, extra), int(os.environ.get('LIMIT', '1000'))):
                 rate, best, last = rate * 1.2, rate, r
             print(f'RAMP {name} {workload}: ' + (f"{best:.0f}/s, {last['system_cores']:.1f} cores" if best else 'none') + f"; at {rate:.0f}/s p99 {r['p99']:.0f} ms, load generator {r['send_lag_p99']:.0f} ms late", flush=True)
             return
-        ref = load(system, workload, 10, 10, 3, extra)
+        ref = load(system, workload, float(os.environ.get('IDLE_RATE', '10')), 10, 3, extra)  # it has to be idle at this rate
         limit = max(1000, 10 * ref['p50'])
         show('idle', ref)
         rate, good, bad = float(sys.argv[4]) if len(sys.argv) > 4 else 500, None, None
