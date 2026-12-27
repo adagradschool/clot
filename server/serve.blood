@@ -15,7 +15,7 @@ pub struct Options {
     pub private: Vec<str> = Vec.new()
     /// Makes the slow calls. With no command, there's none.
     pub courier: clot.CourierOptions
-    /// More than this are turned away.
+    /// More than this are turned away. If the system allows fewer open files, `main` makes it less.
     pub connections: u64 = 1000
     pub biggest_body: u64 = 1048576
     /// How long a client may take to send a request, or stay without one.
@@ -362,6 +362,29 @@ fn idle_ns(s: Server) -> u64 needs { clot.Store, std.sys.Clock } {
     if clot.is_tidying() { return 1000000 }
     let .Some(due) = clot.next_wake() else { return most.to_u64() }
     std.num.max(std.num.min(due - std.sys.Clock.wall().ns, most), 0).to_u64()
+}
+
+/// What to leave for everything that isn't a connection: the log, results, the other machines and the couriers.
+const FILES_KEPT: u64 = 100
+
+/// How many connections there can be, if `limits` is what's in /proc/self/limits. If they took every file that this program may
+/// open, it couldn't save anything any more, and would have to stop.
+pub fn room_for_connections(limits: str, wanted: u64, workers: u64) -> u64 {
+    for line in limits.split("\n") {
+        if !line.starts_with("Max open files") { continue }
+        for word in line.split(" ") {
+            // The first number is what counts now.
+            let files = std.num.parse_u64(word) ?? continue
+            let kept = std.num.min(FILES_KEPT + 4 * workers, files / 2)
+            return std.num.min(wanted, files - kept)
+        }
+    }
+    wanted
+}
+
+/// The same, for this program. Where there's no such file, it's as many as you want.
+pub fn most_connections(wanted: u64, workers: u64) -> u64 needs { std.sys.Fs } {
+    room_for_connections(try { std.sys.Fs.read_text("/proc/self/limits")? } catch { _ => "" }, wanted, workers)
 }
 
 /// Do this first, because if the address is taken there's no reason to start anything.

@@ -88,7 +88,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         let i = 3u64
         while std.sys.Env.arg(i) is .Some(word) { crew.command.push(word); i += 1 }
     }
-    let options = server.Options { address: std.sys.SocketAddr.localhost(port), crew, guests: std.sys.Env.arg(2) == .Some("far"), courier: clot.CourierOptions { command: Vec.new() }, connections: 100000 }
+    let options = server.Options { address: std.sys.SocketAddr.localhost(port), crew, guests: std.sys.Env.arg(2) == .Some("far"), courier: clot.CourierOptions { command: Vec.new() }, connections: server.most_connections(100000, 16) }
     let door = server.open_door(options.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     let log = clot.Options { report: true }

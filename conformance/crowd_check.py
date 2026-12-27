@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""More connections than the server may have open files: it has to turn some away, and go on working for the others.
+
+    python3 conformance/crowd_check.py ./clot-server [FILES] [WORKFLOWS]
+"""
+import os, resource, socket, subprocess, sys, tempfile, time
+
+CLOT, FILES, COUNT = sys.argv[1], int((sys.argv[2:] + ["300"])[0]), int((sys.argv[3:] + ["20000"])[0])
+
+
+def ask(c, method, path, body=b""):
+    c.sendall(f"{method} {path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: {len(body)}\r\n\r\n".encode() + body)
+    return c.recv(4096)[9:12].decode()
+
+
+with tempfile.TemporaryDirectory() as d, socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    p = subprocess.Popen([CLOT, "--log", f"{d}/log", "--listen", f"127.0.0.1:{port}"], stderr=open(f"{d}/err", "w"),
+                         preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (FILES, FILES)))
+    connect = lambda: socket.create_connection(("127.0.0.1", port), timeout=10)
+    for _ in range(100):
+        try: early = connect(); break
+        except OSError: time.sleep(0.05)
+    wrong, crowd, began = [], [], time.monotonic()
+    try:
+        crowd = [connect() for _ in range(FILES + 200)]
+        time.sleep(0.5)
+        used = len(os.listdir(f"/proc/{p.pid}/fd"))
+        if used > FILES - 50: wrong.append(f"it has {used} of {FILES} files open")
+        # Enough of them that it needs new files for results.
+        for i in range(COUNT):
+            got = ask(early, "PUT", f"/workflows/{i}?kind=x", b"x" * 1000), ask(early, "POST", f"/workflows/{i}/kill")
+            if got != ("201", "200"): wrong.append(f"workflow {i}: {got}"); break
+            if time.monotonic() > began + 60: wrong.append(f"only {i} workflows in a minute"); break
+        for c in crowd: c.close()
+        time.sleep(0.5)
+        if ask(connect(), "PUT", "/workflows/after?kind=x") != "201": wrong.append("nobody gets in afterwards")
+    except OSError as e: wrong.append(repr(e))
+    if p.poll() is not None: wrong.append(f"it ended with {p.returncode}: {open(f'{d}/err').read()[-300:]}")
+    p.kill(); p.wait()
+print(f"{COUNT} workflows with {FILES + 200} connections and {FILES} files:", "ok" if not wrong else f"WRONG {wrong}")
+sys.exit(bool(wrong))

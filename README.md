@@ -507,6 +507,7 @@ python3 conformance/results_check.py ./clot-server                     # results
 python3 conformance/park_check.py ./clot-server                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
 python3 conformance/rolling_check.py ./clot-server                     # one new version after the other, with `kill -9`. Also with CLUSTER=3
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
+python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
 python3 conformance/pause_check.py ./clot-server                       # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3

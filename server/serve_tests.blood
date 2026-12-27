@@ -1,0 +1,11 @@
+namespace server
+
+const LIMITS: str = "Limit                     Soft Limit           Hard Limit           Units     \nMax processes             63000                63000                processes \nMax open files            1024                 524288               files     \n"
+
+test "connections leave some files for everything else" {
+    assert room_for_connections(LIMITS, 1000, 4) == 908
+    assert room_for_connections(LIMITS, 500, 4) == 500
+    assert room_for_connections(LIMITS, 1000, 100000) == 512
+    assert room_for_connections("Max open files   unlimited   unlimited   files", 1000, 4) == 1000
+    assert room_for_connections("", 1000, 4) == 1000
+}
