@@ -370,7 +370,7 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 ## Next, towards what Restate can do
 
 1. Code versions, and starting a finished workflow over
-3. Workers that only have some of the workflows, and serverless ones that the engine calls
-4. Concurrency limits
-5. Listing and inspecting workflows
-6. Clusters: replacing a machine, shrinking the log, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)
+2. Workers that only have some of the workflows, and serverless ones that the engine calls
+3. Concurrency limits
+4. Listing and inspecting workflows
+5. Clusters: replacing a machine, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)

@@ -574,3 +574,16 @@ test "SignalsFuzz: random waits and deliveries give what the model says" (seed: 
         }
     }
 }
+
+test "IngressTest: a repeat gives the same answer until it's forgotten, and then it counts again" {
+    let options = Options { keep: std.time.seconds(5) }
+    provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, options), Ledger(options), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
+        assert start_with_key("one", "c", "add", "2")?
+        finish_all()?
+        assert result_of("one")? == "0 2" && !start_with_key("one", "c", "add", "2")? && result_of("one")? == "0 2"
+        Calendar.pass(5000000000)
+        assert start_with_key("one", "c", "add", "2")?
+        finish_all()?
+        assert result_of("one")? == "2 4" && Store.value("c", "counter") == .Some("4")
+    }
+}

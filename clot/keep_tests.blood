@@ -129,3 +129,69 @@ test "logs from before this carry on, and what ended then is remembered from now
         provide { FileLog("/clot.log", keeps()), Ledger(keeps()) } { assert status("a")? is .None && start("a", "count", "")? }
     }
 }
+
+test "whatever the log gets while it's rewritten is kept, however much that is" {
+    provide { std.sys.MemFs, TestTime } {
+        let options = Options { compact_over: 100, compact_bytes: 1 }
+        let big = "x".repeat(3000000)
+        provide { FileLog("/clot.log", options), Ledger(options) } {
+            for i in 0..8u64 { let _ = start("small$i", "count", "")? }
+            // This begins a copy, and it only goes on in here.
+            Store.save()?
+            assert std.sys.Fs.exists("/clot.log.new")?
+            for i in 0..6u64 { let _ = start("big$i", "count", big)? }
+            // A crash could come after any of these.
+            for _ in 0..20u64 { Store.save()?; assert std.sys.Fs.read("/clot.log")?.len() > 18000000 }
+            assert !std.sys.Fs.exists("/clot.log.new")?
+        }
+        provide { FileLog("/clot.log", options), Ledger(options) } {
+            for i in 0..8u64 { assert status("small$i")? == .Some(Status.Running) }
+            for i in 0..6u64 { assert Store.is_same("big$i", "", "count", big) }
+        }
+    }
+}
+
+test "half a copy isn't a log" {
+    let s = State {}
+    let start = std.bytes.Bytes.new()
+    for i in 0..2u64 { encode(mut start, .Start { who: NEXT, id: "w$i", key: "", kind: "count", input: "", at_ns: 0 }) }
+    assert replay(mut s, start.view_of())
+    let c = new_copy(s, 1)
+    assert !copy_some(mut c, s, 0, 1)
+    let file = std.bytes.Bytes.new()
+    frame(mut file, PART_MAGIC, 1, c.out.view_of())
+    assert (try read_log(file.view_of())) is .Err(LogError.Damaged { .. })
+    c.out.clear()
+    assert copy_some(mut c, s, 0, 1000)
+    frame(mut file, PART_MAGIC, 2, c.out.view_of())
+    assert read_log(file.view_of())?.frames == 1
+}
+
+test "a copy that there's no room for is put aside" {
+    provide { std.sys.MemFs } {
+        let files = open_files("/clot.log")?
+        std.sync.Shared.with_mutex(files) { mut f => {
+            f.end = 5000
+            assert begin_copy(mut f, "/clot.log", 5000)
+            let fd = f.copy ?? -1
+            // Nothing can be written to it any more.
+            close_file(std.os.from_raw(fd))
+            assert !add_copy(mut f, "/clot.log", [1u8, 2, 3])
+            // It isn't tried again until the log is twice as big.
+            assert f.copy is .None && f.base == 5000
+        } }
+        close_files(files)
+        std.sync.Shared.release_mutex(move files)
+        assert !std.sys.Fs.exists("/clot.log.new")?
+    }
+}
+
+test "what's forgotten takes no memory" {
+    provide { std.sys.MemFs, FileLog("/clot.log", Options {}) } {
+        let l = empty_log()
+        for i in 0..5000i64 { apply(mut l.state, .Past { id: "w$i", mark: 0, status: .Done { result: "" }, until_ns: 1 + i }) }
+        l.now = 4000
+        for _ in 0..80u64 { tidy(mut l, Options {})? }
+        assert l.state.past.len() == 1000
+    }
+}

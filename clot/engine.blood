@@ -211,8 +211,9 @@ pub struct Options {
     pub keep_kinds: Vec<(str, std.time.Duration)> = Vec.new()
     /// A log bigger than this many bytes is rewritten each time it has doubled.
     pub compact_over: u64 = 1048576
-    /// How much of that to do in one go. The engine works in between.
-    pub compact_bytes: u64 = 524288
+    /// How much of that to do in one go, or as much as was just added to the log if that's more. The engine works
+    /// in between.
+    pub compact_bytes: u64 = 65536
     /// Whether to do it all at once if it's needed when the log is opened.
     pub compact_first: bool = true
     /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
@@ -363,13 +364,14 @@ fn sweep_past(mut l: Log) {
 
 /// Between rounds, when everything is saved.
 fn tidy(mut l: Log, options: Options) needs { Paper } fails { LogError } {
+    let wrote = std.mem.replace<u64>(mut l.wrote, 0)
     free_places(mut l)
     if l.joining {
         match finish_copy(mut l)? { .Some(end) => { l.end = end; l.joining = false }, .None => () }
         return
     }
     if l.copying {
-        let all = copy_some(mut l.copy, l.state, l.now, options.compact_bytes)
+        let all = copy_some(mut l.copy, l.state, l.now, std.num.max(options.compact_bytes, wrote))
         let good = Paper.add_copy(l.copy.out)
         l.copy.out.clear()
         if !good || all { l.copying = false; l.copy = Copying {} }

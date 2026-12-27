@@ -91,8 +91,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
     let options = server.Options { address: std.sys.SocketAddr.localhost(port), crew, guests: std.sys.Env.arg(2) == .Some("far"), courier: clot.CourierOptions { command: Vec.new() }, connections: 100000 }
     let door = server.open_door(options.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
+    let log = clot.Options { report: true }
+    if std.sys.Env.var("KEEP_SECONDS") is .Some(n) { log.keep = std.time.Duration { ns: number(n).to_i64() * 1000000000 } }
     provide {
-        clot.WallClock, clot.FileLog(path, clot.Options { report: true }), clot.Ledger(clot.Options { report: true })
+        clot.WallClock, clot.FileLog(path, log), clot.Ledger(log)
         clot.DurableWorkers, clot.DurableValues, Workloads, LoadgenApi
     } { server.serve(options, door)? }
 }

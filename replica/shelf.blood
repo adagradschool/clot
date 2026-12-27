@@ -26,8 +26,9 @@ const NOTE: u64 = 512
 const SLOTS: u64 = 4096
 const SLOT_HEAD: u64 = 44
 const DROP_MAGIC: u32 = 0x444C4F43
-/// How much is carried over at a time. The next flush waits for it.
-const PIECE: u64 = 1048576
+/// How much is carried over at a time, or twice what the log just grew by if that's more. The next flush waits
+/// for it.
+const PIECE: u64 = 262144
 
 pub enum Op {
     Write { at: u64, bytes: std.bytes.Bytes }
@@ -63,6 +64,8 @@ pub struct Shelf {
     carried: u64 = 0
     made: bool = false
     piece: u64 = PIECE
+    /// Where the last slot ended at the last flush.
+    was: u64 = 0
 }
 
 /// Whether there's anything to do for the next flush besides what was arranged.
@@ -83,14 +86,17 @@ pub fn finish_batch(mut s: Shelf, base: Spot, mut ops: Vec<Op>) -> Option<Moved>
         s.from = s.ends[base.index - s.base.index - 1]
         s.carried = s.from
         s.made = false
+        s.was = if s.ends.len() == 0 { SLOTS } else { s.ends[s.ends.len() - 1] }
     }
     let .Some(goal) = s.moving.clone() else { return .None }
     let last = if s.ends.len() == 0 { SLOTS } else { s.ends[s.ends.len() - 1] }
     let at = SLOTS + s.carried - s.from
     // Making the new file is a step of its own, however little there is to carry. It's the one that fails if there's
     // no room, and then the old file is still good.
-    if !s.made || last - s.carried > s.piece {
-        let to = std.num.min(s.carried + s.piece, last)
+    let step = std.num.max(s.piece, 2 * (std.num.max(last, s.was) - s.was))
+    s.was = last
+    if !s.made || last - s.carried > step {
+        let to = std.num.min(s.carried + step, last)
         ops.push(.Carry { from: s.carried, to, at })
         s.carried = to
         s.made = true

@@ -411,6 +411,8 @@ pub struct Log {
     state: State = State {}
     /// Records not yet written.
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How many bytes of them were since the last `tidy`.
+    wrote: u64 = 0
     frames: u64 = 0
     end: u64 = 0
     /// Records known to be on disk.
@@ -453,6 +455,7 @@ fn save(mut l: Log) needs { Paper } fails { LogError } {
     if l.pending.len() == 0 { return }
     // Until this works, assume it didn't. After a failed flush, a second one proves nothing.
     l.broken = true
+    l.wrote += l.pending.len()
     l.end = Paper.add(l.frames + 1, l.end, l.pending)?
     l.broken = false
     l.proved = true

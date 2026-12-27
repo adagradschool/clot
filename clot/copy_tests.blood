@@ -82,7 +82,11 @@ test "a rewritten log says what the whole one says" (seed: u64) {
         let programs = random_programs(count)
         let options = rough_options()
         provide { Recorder(programs), TwoLogs, Ledger(options), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
-            for _ in 0..4u64 { let _ = one_life(count, false)? }
+            for _ in 0..4u64 {
+                let _ = one_life(count, false)?
+                // The programs don't expect that, but here only the log matters.
+                if Dice.roll(3) == 0 { let _ = cancel("p${Dice.roll(count)}")? }
+            }
             let _ = one_life(count, true)?
             for _ in 0..200u64 { Store.save()? }
             let t = Both.look()

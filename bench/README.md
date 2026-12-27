@@ -42,12 +42,17 @@ W1b, 10 steps in a row:
 | | Rate | Half within | 99% within | Slowest | Cores |
 |---|---|---|---|---|---|
 | Clot, 10 minutes | 6,000 a second | 8.1 ms | 23 ms | 86 ms | 1.3 |
+| Clot, 10 minutes, keeping results for a minute | 6,000 a second | 4.3 ms | 23 ms | 86 ms | 1.0 |
 | Restate, 10 minutes | 540 a second | 36 ms | 117 ms | 307 ms | 2.4 |
 | Clot, 1 minute | 500 a second | 3.4 ms | 6.6 ms | 23 ms | 0.5 |
 | Restate, 1 minute | 500 a second | 32 ms | 95 ms | 170 ms | 2.3 |
 
-Neither fell behind. But clot never forgets a workflow yet: after 3.6 million of them it used 1.6 GB of memory and 6 GB of disk, and
-both were still growing. Restate's memory levelled off at about 2.5 GB.
+Neither fell behind. In the first of these, clot couldn't forget a workflow yet: after 3.6 million of them it used 1.6 GB of memory and
+6 GB of disk, and both were still growing. Restate's memory levelled off at about 2.5 GB.
+
+The second is newer. With `KEEP_SECONDS=60`, clot's memory levelled off at 133 MB and its log stayed under 135 MB, while the log was
+rewritten again and again. That's 360,000 results at a time. Each takes about 300 bytes of memory, so **with the default of 24 hours, this
+rate would need about 150 GB**. Restate keeps results on disk, so it doesn't have that limit.
 
 ```sh
 bench/setup.sh
@@ -87,5 +92,13 @@ a cluster of three. All of it shares this computer's 4 cores, so **there's no ne
 
 Then half of that load goes on for 35 s, while the leader gets a `kill -9` six times. In three such runs, all 1,150,000 workflows were done
 and no request failed, because clients try again. Something new was done between 0.5 and 1.7 s after a kill. The new leader reads the whole log first, so this
-gets slower as the log grows, and in a cluster it never shrinks yet. When a machine loses power or its network, nobody hears that
+takes longer the more there is to remember:
+
+| After 2,000,000 workflows, one step each | Log | Something new done after |
+|---|---|---|
+| Before clot could forget | 1,344 MB | 2.7 s |
+| Results kept for 24 hours | 508 MB | 1.2–1.4 s |
+| Results kept for 10 seconds | 82 MB | 0.4–1.3 s |
+
+That's four kills each, with little else going on. When a machine loses power or its network, nobody hears that
 its connections are gone, so that can take longer than here.

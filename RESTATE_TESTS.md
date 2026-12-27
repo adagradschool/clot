@@ -34,9 +34,9 @@ Counted per test in the original (`@Test`, not per parameter).
 
 | Suite | Tests | Ported | Waiting for |
 |---|---|---|---|
-| IngressTest | 5 | 3 | expiry of old requests; private handlers |
+| IngressTest | 5 | 4 | private handlers |
 | AwakeableIngressEndpointTest | 2 | 2 | |
-| JournalRetentionTest, RestartAsNewInvocationTest | 3 | 0 | retention, restarting |
+| JournalRetentionTest, RestartAsNewInvocationTest | 3 | 0 | keeping the history of what has ended, restarting |
 | PauseResumeTest, PauseResumeChangingDeploymentTest | 2 | 0 | pausing |
 | StatePatchingTest | 1 | 0 | editing values from outside |
 | UpgradeTest | 2 | 0 | code versions |
