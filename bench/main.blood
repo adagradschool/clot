@@ -76,13 +76,6 @@ layer LoadgenAccent: server.Accent {
     }
 }
 
-fn several(path: str, options: server.Options, log: clot.Options) needs { server.Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
-    try { server.join_cluster(server.on_its_own(path)?, options, log)? } catch {
-        replica.KeeperError.Io { .. } | replica.KeeperError.NoFile | replica.KeeperError.InUse | replica.KeeperError.Replaced | replica.KeeperError.DiskFailed { .. } | replica.KeeperError.Broken { .. } => fail clot.LogError.Broken
-        _ => ?
-    }
-}
-
 /// What a worker process runs.
 layer Everything: clot.Workflows needs { clot.Journal, clot.Workers, clot.Values, std.sys.Stdio } {
     fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
@@ -131,12 +124,9 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
     let log = clot.Options { report: true }
     if std.sys.Env.var("KEEP_SECONDS") is .Some(n) { log.keep = std.time.Duration { ns: number(n).to_i64() * 1000000000 } }
     if std.sys.Env.var("ENGINES") is .Some(n) { options.engines = number(n) }
-    if options.engines > 1 {
-        provide { std.tasks.PoolTasks, LoadgenAccent } { several(path, options, log)? }
-        return
-    }
     let door = server.open_door(options.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
+    if options.engines > 1 { provide { std.tasks.PoolTasks, LoadgenAccent } { server.serve_parts(options, path, log, door)? }; return }
     provide {
         server.At(server.Share {}), server.Alone, clot.WallClock, clot.FileLog(path, log), clot.Ledger(log)
         clot.DurableWorkers, clot.DurableValues, Workloads, LoadgenApi

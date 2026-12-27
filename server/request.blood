@@ -15,6 +15,13 @@ pub struct Ask {
     pub body: str
     /// The connection can take another request after this one.
     pub again: bool
+    /// With several engines, it may go from one to the next. The engine that should know sent it to this one, so it doesn't go back.
+    pub settled: bool = false
+    /// So many engines had their say already, and this is what they said.
+    pub asked: u64 = 0
+    pub listed: Vec<clot.Listed> = Vec.new()
+    pub versions: Vec<clot.VersionInfo> = Vec.new()
+    pub metrics: str = ""
 }
 
 enum Heard {

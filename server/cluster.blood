@@ -396,20 +396,7 @@ priv layer Elsewhere: Front needs { replica.Office } {
 
 priv layer InCharge: Front needs { Front, Accent, Here, clot.Store, replica.Office } {
     fn plan(a: Ask) -> Plan {
-        let share = Here.share()
-        match Accent.hear(a) {
-            .Run { id, key, kind, input } => {
-                let engine = clot.home_of(id, share.of)
-                if engine != share.me { return .Elsewhere { engine } }
-                let _ = clot.Store.start(id, key, kind, input)
-                return .Follow { id, status: 200, wait_ns: clot.FOREVER / 2, plain: true }
-            }
-            .Values { key } => {
-                let engine = clot.home_of_key(key, share.of)
-                return if engine != share.me { .Elsewhere { engine } } else { .Json { status: 200, body: Accent.show(clot.Store.all_values(key)) } }
-            }
-            .Usual => ()
-        }
+        if in_other_words(a) is .Some(p) { return p }
         if a.path.len() == 1 && a.path[0] == "health" { return health("leader") }
         match Front.plan(a) { .Text { body } if is_for_metrics(a) => .Text { body: "$body${of_cluster(true)}" }, p => p }
     }
@@ -502,6 +489,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
                         clot.LogError.Io { error } => why_log(.Io { error: error.clone() })
                         clot.LogError.Replaced => why_log(.Replaced)
                         clot.LogError.Engines { of } => why_log(.Engines { of })
+                        clot.LogError.Lost { engine } => why_log(.Lost { engine })
                         clot.LogError.Results { id } => {
                             // Then the others give it a good one.
                             let path = clot.box_path(replica.folder_of(member.file), id)
@@ -544,6 +532,7 @@ fn why_log(e: clot.LogError) -> str {
         .Io { error } => "can't use the log: $error"
         .Replaced => "another machine leads now"
         .Engines { of } => "this log was made for $of engine${if of == 1 { "" } else { "s" }}. That can't change, so start it with --engines $of"
+        .Lost { engine } => "the logs of the engines don't belong together: the one of engine $engine, or this one, is older than it should be. They have to be backed up and put back together"
         .Results { id } => "the results in file $id are damaged or missing. Without them, some workflows could run twice"
     }
 }

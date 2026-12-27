@@ -214,7 +214,7 @@ fn handle(mut s: Server, slot: u64) needs { Front, Here, clot.Store } {
             if no is .None && ask.path.len() == 1 && ask.path[0] == "worker" && s.options.guests {
                 let share = Here.share()
                 let engine = engine_for(ask, share)
-                if engine == share.me { take_in(mut s, slot, ask, share.of) } else { carry_out(mut s, slot, ask, .Elsewhere { engine }) }
+                if engine == share.me { take_in(mut s, slot, ask, share.of) } else { carry_out(mut s, slot, ask, .Elsewhere { engine, ask: ask.clone() }) }
                 return
             }
             if no is .None && is_for_people(ask) {
@@ -229,7 +229,7 @@ fn handle(mut s: Server, slot: u64) needs { Front, Here, clot.Store } {
 
 fn carry_out(mut s: Server, slot: u64, a: Ask, p: Plan) needs { clot.Store } {
     match p {
-        .Elsewhere { engine } => { s.conns[slot].leaves = true; s.leaving.push(Leaving { slot, to: engine, ask: a.clone() }) }
+        .Elsewhere { engine, ask } => { s.conns[slot].leaves = true; s.leaving.push(Leaving { slot, to: engine, ask: ask.clone() }) }
         .Json { status, body } => answer(mut s, slot, status, "application/json", body)
         .Moved { to } => point(mut s, slot, to)
         .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
@@ -252,7 +252,7 @@ fn is_for_metrics(a: Ask) -> bool { a.path.len() == 1 && a.path[0] == "metrics" 
 
 /// Answers one of those requests, and then none for 9 times as long as that took. So however many people look,
 /// at least nine tenths of the time are left for the workflows.
-fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Front, clot.Store, std.sys.Clock } {
+fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Front, Here, clot.Store, std.sys.Clock } {
     if s.now < s.rested { return }
     while s.patient.len() > 0 {
         let next = try { s.patient.remove(0)? } catch { _ => return }
@@ -261,7 +261,10 @@ fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Front, clot.S
         s.conns[next.slot].held = .None
         let from = std.sys.Clock.now()
         let plan = match Front.plan(ask) {
-            .Text { body } if is_for_metrics(ask) => Plan.Text { body: with_ours(s, crew, calls, body) }
+            .Text { body } if is_for_metrics(ask) => {
+                let sum = add_metrics(ask.metrics, with_ours(s, crew, calls, body))
+                if next_engine(ask, Here.share()) is .Some(more) { more.metrics = sum; Plan.Elsewhere { engine: more.asked, ask: more } } else { Plan.Text { body: sum } }
+            }
             p => p
         }
         carry_out(mut s, next.slot, ask, plan)
@@ -397,13 +400,24 @@ fn see_off(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys
 /// Takes over connections from other engines, and answers what they came for.
 fn take_over(mut s: Server, mut poll: std.sys.Poller, me: u64) needs { std.sys.Net, std.sys.Poll, Front, Here, Hall, clot.Store } {
     for c in Hall.collect(me) {
+        // It was let in already, so it stays, even if this engine has enough of them.
         let slot = place(mut s, c.fd)
-        if s.open > s.options.connections { close(mut s, slot); continue }
         s.conns[slot].rx = c.rest
         s.conns[slot].last = !c.ask.again
         if (try std.sys.Poll.register(mut poll, c.fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err(_) { close(mut s, slot); continue }
         if c.ask.path.len() == 1 && c.ask.path[0] == "worker" { take_in(mut s, slot, c.ask, Here.share().of); continue }
+        if is_for_people(c.ask) { s.patient.push(Asker { slot, turn: s.conns[slot].turn }); s.conns[slot].held = .Some(c.ask); continue }
         carry_out(mut s, slot, c.ask, Front.plan(c.ask))
+    }
+}
+
+/// Tells the other engines what they have to know, as far as it's saved.
+fn send_mail(me: u64) needs { Hall, clot.Store } fails { clot.LogError } {
+    let _ = clot.Store.landed(false)?
+    let more = true
+    while more {
+        more = false
+        for (to, m) in clot.Store.take_mail() { Hall.post(to, me, m); more = true }
     }
 }
 
@@ -559,6 +573,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
             if e.writable && s.conns[slot].open { transmit(mut s, mut poll, slot); handle(mut s, slot) }
         }
         take_over(mut s, mut poll, share.me)
+        if share.of > 1 { for (from, m) in Hall.letters(share.me) { clot.Store.bring_mail(from, m) } }
         seat_guests(mut s, mut crew)
         look_around(mut s, crew, calls)
         ran = if options.crew.workers == 0 && !options.guests { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
@@ -575,6 +590,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         close_gate(mut s)?
         open_gates(mut s, mut poll)?
         see_off(mut s, mut poll)
+        if share.of > 1 { send_mail(share.me)? }
         clot.observe_time(mut s.rounds, (std.sys.Clock.now() - s.now).to_i64())
     }
 }

@@ -35,7 +35,7 @@ pub enum Plan {
     /// The same request belongs there.
     Moved { to: str }
     /// Another engine in this program has what it's about.
-    Elsewhere { engine: u64 }
+    Elsewhere { engine: u64, ask: Ask }
 }
 
 /// Decides what to do about a request. Whatever it changes is on disk before the answer goes out.
@@ -63,24 +63,49 @@ pub fn quoted(s: str) -> str {
 
 pub fn refuse(status: u64, why: str) -> Plan { .Json { status, body: "{\"error\":${quoted(why)}}" } }
 
-/// Which engine should answer. The position in a list says so too: see `list`.
+/// Which engine should answer first.
 fn engine_for(a: Ask, share: Share) -> u64 {
-    if share.of == 1 || a.path.len() == 0 { return share.me }
+    if share.of == 1 || a.path.len() == 0 || a.settled { return share.me }
     match a.path[0] {
         "workflows" if a.path.len() > 1 => clot.home_of(a.path[1], share.of)
         "keys" if a.path.len() > 1 => clot.home_of_key(a.path[1], share.of)
+        // These go to all of them, one after the other. Commands about versions start at the first, so all see them in the same order.
+        "workflows" => if a.asked > 0 { a.asked } else { std.num.min((count_of(a, "from", 0) ?? 0) / FROM_ENGINE, share.of - 1) }
+        "versions" | "metrics" => a.asked
         "worker" => std.num.min(std.num.parse_u64(a.param("engine") ?? "0") ?? 0, share.of - 1)
         _ => share.me
     }
 }
 
+/// The position in a list says at which engine it is, too.
+const FROM_ENGINE: u64 = 1099511627776
+
+/// What the next engine gets, once this one has had its say.
+fn next_engine(a: Ask, share: Share) -> Option<Ask> {
+    if share.me + 1 >= share.of { return .None }
+    let more = a.clone()
+    more.asked = share.me + 1
+    .Some(more)
+}
+
+/// Who else has to answer something about the workflow `id`, if this engine is the one that should know.
+fn who_knows(a: Ask, id: str) -> Option<Plan> needs { clot.Store, Here } {
+    if Here.share().of == 1 || a.settled { return .None }
+    let is_history = a.path.len() == 3 && a.path[2] == "history"
+    if !is_history && clot.Store.status(id) is .Some(_) { return .None }
+    let .Some(engine) = clot.Store.whereabouts(id) else { return .None }
+    let ask = a.clone()
+    ask.settled = true
+    .Some(.Elsewhere { engine, ask })
+}
+
 pub layer Api: Front needs { clot.Store, clot.Now, Here } {
     fn plan(a: Ask) -> Plan {
         let engine = engine_for(a, Here.share())
-        if engine != Here.share().me { return .Elsewhere { engine } }
+        if engine != Here.share().me { return .Elsewhere { engine, ask: a.clone() } }
         let p = a.path
         match p[0] {
-            "workflows" if p.len() >= 2 && p[1] != "" => workflow(a)
+            "workflows" if p.len() >= 2 && p[1] != "" => who_knows(a, p[1]) ?? workflow(a)
             "workflows" if p.len() == 1 => list(a)
             "keys" if (p.len() == 2 || p.len() == 3) && p[1] != "" => values(a)
             "versions" if p.len() == 1 || p.len() == 3 => versions(a)
@@ -108,11 +133,13 @@ fn length_of(a: Ask, name: str, missing: i64) -> Option<std.time.Duration> {
     if seconds > 3155760000 { .None } else { .Some(std.time.seconds(seconds.to_i64())) }
 }
 
-fn versions(a: Ask) -> Plan needs { clot.Store } {
+fn versions(a: Ask) -> Plan needs { clot.Store, Here } {
     if a.path.len() == 1 {
         if a.method != "GET" { return refuse(405, "only GET works here") }
+        let known = add_versions(a.versions, clot.Store.versions())
+        if next_engine(a, Here.share()) is .Some(ask) { ask.versions = known; return .Elsewhere { engine: ask.asked, ask } }
         let all = ""
-        for v in clot.Store.versions() {
+        for v in known {
             let more = if v.runs_on == "" { "" } else { ",\"runs_on\":${quoted(v.runs_on)}" }
             // Nobody counts the workflows without a version.
             let its = if v.name == "" { "" } else { ",\"unfinished\":${v.unfinished},\"ready\":${v.ready}" }
@@ -121,11 +148,15 @@ fn versions(a: Ask) -> Plan needs { clot.Store } {
         return .Json { status: 200, body: "{\"versions\":[$all]}" }
     }
     if a.method != "POST" { return refuse(405, "only POST works here") }
-    match a.path[2] {
-        "promote" => done(clot.Store.promote(a.path[1]))
-        "move" => done(clot.Store.move_all(a.path[1], a.param("to") ?? return refuse(400, "say which version should run them, with ?to=")))
-        _ => refuse(404, "there's nothing here")
+    let certain = a.asked > 0
+    let wrong = match a.path[2] {
+        "promote" => clot.Store.promote(a.path[1], certain)
+        "move" => clot.Store.move_all(a.path[1], a.param("to") ?? return refuse(400, "say which version should run them, with ?to="), certain)
+        _ => return refuse(404, "there's nothing here")
     }
+    // The answer only comes once all of them know. If one of them can't say so any more, whoever asked has to ask again.
+    if wrong is .None && next_engine(a, Here.share()) is .Some(ask) { return .Elsewhere { engine: ask.asked, ask } }
+    done(wrong)
 }
 
 fn values(a: Ask) -> Plan needs { clot.Store } {
@@ -152,7 +183,64 @@ fn values(a: Ask) -> Plan needs { clot.Store } {
 /// `who` has the key, so it only changes once that one has ended.
 fn changed(who: Option<str>) -> Plan { if who is .Some(id) { .Json { status: 202, body: "{\"ok\":true,\"after\":${quoted(id)}}" } } else { done(.None) } }
 
-fn limits(a: Ask) -> Plan needs { clot.Store } {
+/// Each engine only counts its own workflows. All have the same workers.
+fn add_versions(a: Vec<clot.VersionInfo>, b: Vec<clot.VersionInfo>) -> Vec<clot.VersionInfo> {
+    let all = a.clone()
+    for v in b {
+        let i = 0u64
+        while i < all.len() && all[i].name != v.name { i += 1 }
+        if i == all.len() { all.push(v.clone()); if a.len() > 0 { all[i].current = false }; continue }
+        all[i].unfinished += v.unfinished
+        all[i].ready += v.ready
+        all[i].workers = std.num.max(all[i].workers, v.workers)
+    }
+    all
+}
+
+/// Adds up the numbers of two engines. A line only has one number, at its end.
+fn add_metrics(a: str, b: str) -> str {
+    if a == "" { return b.clone() }
+    let more: std.Map<str, str> = std.Map.new()
+    let order: Vec<str> = Vec.new()
+    for line in b.split("\n") { let (name, number) = halves(line); if name != "" { order.push(name.clone()); let _ = more.insert(name, number) } }
+    let out = std.bytes.Bytes.new()
+    let family = ""
+    for line in a.split("\n") {
+        if line.starts_with("# HELP ") {
+            add_rest(mut out, mut more, order, family)
+            family = (line.split(" ")[2]).clone()
+        }
+        let (name, number) = halves(line)
+        if name == "" { if line != "" { out.push_str("$line\n") }; continue }
+        if name.starts_with("#") { let _ = more.remove(name); out.push_str("$line\n"); continue }
+        let other = more.remove(name) ?? "0"
+        out.push_str("$name ${clot.sum_of(number, other)}\n")
+    }
+    add_rest(mut out, mut more, order, family)
+    // Whole families that only the second has.
+    for name in order { if more.remove(name) is .Some(number) { out.push_str("$name $number\n") } }
+    out.to_str() ?? ""
+}
+
+/// Lines of the same family have to stay together.
+fn add_rest(mut out: std.bytes.Bytes, mut more: std.Map<str, str>, order: Vec<str>, family: str) {
+    if family == "" { return }
+    for name in order {
+        if name.starts_with("#") || !(name.starts_with("$family{") || name == family || name.starts_with("${family}_bucket{") || name.starts_with("${family}_sum") || name.starts_with("${family}_count")) { continue }
+        if more.remove(name) is .Some(number) { out.push_str("$name $number\n") }
+    }
+}
+
+fn halves(line: str) -> (str, str) {
+    if line.starts_with("#") { return (line.clone(), "") }
+    let b = std.bytes.of_str(line)
+    let i = b.len()
+    while i > 0 && b[i - 1] != 32 { i -= 1 }
+    if i == 0 { ("", "") } else { (line[0..i - 1].clone(), line[i..line.len()].clone()) }
+}
+
+fn limits(a: Ask) -> Plan needs { clot.Store, Here } {
+    if Here.share().of > 1 { return refuse(409, "limits don't work with --engines yet") }
     let pool = a.param("pool") ?? ""
     match a.method {
         "GET" => {
@@ -180,23 +268,31 @@ const MOST_LISTED: u64 = 1000
 
 /// `status`, `kind`, `key`, `version` and `prefix` say which ones, and `limit` about how many. If the answer has a
 /// `next`, there may be more: ask again with `from` that. There may be, even if this page is empty.
-fn list(a: Ask) -> Plan needs { clot.Store } {
+fn list(a: Ask) -> Plan needs { clot.Store, Here } {
     if a.method != "GET" { return refuse(405, "only GET works here. To start one, PUT /workflows/ID") }
     let status = a.param("status") ?? ""
     if status != "" && status != "running" && status != "stuck" && status != "done" && status != "failed" && status != "paused" { return refuse(400, "status has to be running, stuck, done, failed or paused") }
     let most = count_of(a, "limit", 100) ?? 0
     if most == 0 || most > MOST_LISTED { return refuse(400, "limit has to be a number from 1 to $MOST_LISTED") }
-    let from = count_of(a, "from", 0) ?? return refuse(400, "from has to be the next of another answer")
+    let given = count_of(a, "from", 0) ?? return refuse(400, "from has to be the next of another answer")
+    let share = Here.share()
+    let from = if a.asked > 0 { 0u64 } else { given % FROM_ENGINE }
     let f = clot.Filter { status, kind: a.param("kind") ?? "", key: a.param("key") ?? "", version: a.param("version") ?? "", prefix: a.param("prefix") ?? "" }
-    let page = match try clot.Store.list(f, from, most) {
+    let page = match try clot.Store.list(f, from, most - a.listed.len()) {
         .Ok(p) => p
         .Err(clot.LogError.Results { id }) => return refuse(500, "the file $id with results is missing or damaged")
         .Err(_) => return refuse(500, "the disk failed")
     }
+    let all = a.listed.clone()
+    for x in page.all { all.push(x.clone()) }
+    let next = if page.next is .Some(n) { Option<u64>.Some(share.me * FROM_ENGINE + n) } else if next_engine(a, share) is .Some(ask) {
+        if all.len() < most { ask.listed = all; return .Elsewhere { engine: ask.asked, ask } }
+        Option<u64>.Some(ask.asked * FROM_ENGINE)
+    } else { Option<u64>.None }
     let b = std.bytes.Bytes.new()
     b.push_str("{\"workflows\":[")
-    for i in 0..page.all.len() { if i > 0 { b.push_str(",") }; b.push_str("{"); write_listed(mut b, page.all[i]); b.push_str("}") }
-    b.push_str(if page.next is .Some(n) { "],\"next\":\"$n\"}" } else { "]}" })
+    for i in 0..all.len() { if i > 0 { b.push_str(",") }; b.push_str("{"); write_listed(mut b, all[i]); b.push_str("}") }
+    b.push_str(if next is .Some(n) { "],\"next\":\"$n\"}" } else { "]}" })
     .Json { status: 200, body: b.to_str() ?? "" }
 }
 

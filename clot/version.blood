@@ -247,17 +247,18 @@ fn meet(mut l: Log, version: str, own: bool) {
 fn is_known_version(l: Log, name: str) -> bool { name != "" && (current(l.state) == name || find_version(l.state, name) is .Some(_) || has_room_for(l, name) || l.callable.contains(name)) }
 
 /// These say what's wrong, or nothing.
-fn promote(mut l: Log, name: str) -> Option<str> {
-    if !is_known_version(l, name) { return .Some("no worker has version $name") }
+fn promote(mut l: Log, name: str, certain: bool) -> Option<str> {
+    if !certain && !is_known_version(l, name) { return .Some("no worker has version $name") }
     if find_version(l.state, name) is .Some(v) && l.state.versions[v].runs_on is .Some(_) { commit(mut l, .Reroute { from: name.clone(), to: name.clone() }) }
     if l.state.current != .Some(name.clone()) { commit(mut l, .Current { version: name.clone(), command: false }) }
     .None
 }
 
-fn move_version(mut l: Log, from: str, to: str) -> Option<str> {
-    if from == "" || find_version(l.state, from) is .None { return .Some("no workflow has version $from") }
-    if !is_known_version(l, to) { return .Some("no worker has version $to") }
-    if from != to && current(l.state) == from { return .Some("version $from is current. Make another one current first") }
+fn move_version(mut l: Log, from: str, to: str, certain: bool) -> Option<str> {
+    // With several engines, workflows of that version may all be at others.
+    if from == "" || l.state.of == 1 && find_version(l.state, from) is .None { return .Some("no workflow has version $from") }
+    if !certain && !is_known_version(l, to) { return .Some("no worker has version $to") }
+    if !certain && from != to && current(l.state) == from { return .Some("version $from is current. Make another one current first") }
     let a = version_of(mut l.state, from)
     let b = version_of(mut l.state, to)
     if a != b && runs_on(l.state, b) == a { return .Some("version $from runs what belongs to version $to") }
@@ -273,7 +274,11 @@ fn move_one(mut l: Log, id: str, to: str) -> Option<str> needs { Paper } {
 /// Someone already made sure that the version is there. An engine that was asked by another one may not have seen it yet.
 fn move_to(mut l: Log, id: str, to: str) -> Option<str> needs { Paper } {
     let who = fetch(mut l, id) ?? return .Some("it isn't running any more")
-    if l.state.all[who].abroad is .Some(a) { send_errand(mut l, a.to, .Move { id: id.clone(), to: to.clone() }); return .None }
+    if abroad_at(l.state, who) is .Some(e) {
+        if l.state.all[who].version is .Some(_) { commit(mut l, .Pin { who, version: to.clone(), back: false }) }
+        send_errand(mut l, e, .Move { id: id.clone(), to: to.clone() })
+        return .None
+    }
     commit(mut l, .Pin { who, version: to.clone(), back: false })
     .None
 }
@@ -303,12 +308,12 @@ fn list_versions(l: Log) -> Vec<VersionInfo> {
 
 /// From now on, new workflows get this version. The ones that began stay with theirs. Gives what's wrong, if
 /// anything is.
-pub fn promote_version(name: str) -> Option<str> needs { Store } fails { LogError } { let why = Store.promote(name); Store.save()?; why }
+pub fn promote_version(name: str) -> Option<str> needs { Store } fails { LogError } { let why = Store.promote(name, false); Store.save()?; why }
 
 /// Has workers of version `to` run the workflows of version `from`, for example because there's a bug
 /// in `from`. Any that did something that `to` wouldn't have done get stuck. To undo it, move
 /// `from` to itself, and then `retry` those.
-pub fn move_versions(from: str, to: str) -> Option<str> needs { Store } fails { LogError } { let why = Store.move_all(from, to); Store.save()?; why }
+pub fn move_versions(from: str, to: str) -> Option<str> needs { Store } fails { LogError } { let why = Store.move_all(from, to, false); Store.save()?; why }
 
 /// The same for one workflow.
 pub fn move_workflow(id: str, to: str) -> Option<str> needs { Store } fails { LogError } { let why = Store.move_one(id, to); Store.save()?; why }

@@ -54,8 +54,6 @@ enum Errand {
     Pause { id: str, on: bool }
     Retry { id: str }
     Move { id: str, to: str }
-    Promote { version: str }
-    MoveAll { from: str, to: str }
 }
 
 fn put_asker(mut b: std.bytes.Bytes, a: Asker) { b.push_u64_le(a.engine); b.push_u64_le(a.ticket) }
@@ -74,8 +72,6 @@ fn write_errand(e: Errand) -> std.bytes.Bytes {
         .Pause { id, on } => { b.push_byte(8); put_text(mut b, id); b.push_byte(if on { 1 } else { 0 }) }
         .Retry { id } => { b.push_byte(9); put_text(mut b, id) }
         .Move { id, to } => { b.push_byte(10); put_text(mut b, id); put_text(mut b, to) }
-        .Promote { version } => { b.push_byte(11); put_text(mut b, version) }
-        .MoveAll { from, to } => { b.push_byte(12); put_text(mut b, from); put_text(mut b, to) }
     }
     move b
 }
@@ -107,8 +103,6 @@ fn read_errand(b: std.bytes.Bytes) -> Errand fails { Unreadable } {
         8 => { let id = get_text(mut r)?; .Pause { id, on: get_byte(mut r)? == 1 } }
         9 => .Retry { id: get_text(mut r)? }
         10 => { let id = get_text(mut r)?; .Move { id, to: get_text(mut r)? } }
-        11 => .Promote { version: get_text(mut r)? }
-        12 => { let from = get_text(mut r)?; .MoveAll { from, to: get_text(mut r)? } }
         _ => fail Unreadable {}
     }
 }
@@ -173,6 +167,8 @@ fn away_for(s: State, key: str) -> Option<u64> {
 fn send_abroad(mut l: Log, who: u64, to: u64, id: str, key: str, kind: str, input: str, at_ns: i64, version: str, pool: str) {
     let asker = asker_for(l.state, to)
     commit(mut l, .Away { who, to, key: key.clone(), ticket: asker.ticket })
+    // As long as this one is here, the workers with that version have to stay.
+    if version != "" { commit(mut l, .Pin { who, version: version.clone(), back: false }) }
     send_errand(mut l, to, .Begin { asker, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, version: version.clone(), pool: pool.clone() })
 }
 
@@ -282,12 +278,6 @@ fn run_errand(mut l: Log, move e: Errand) needs { Paper } {
         .Pause { id, on } => { let _ = pause_by_id(mut l, id, on) }
         .Retry { id } => { let _ = unstick(mut l, id) }
         .Move { id, to } => { let _ = move_to(mut l, id, to) }
-        .Promote { version } => if l.state.current != .Some(version.clone()) { commit(mut l, .Current { version, command: false }) }
-        .MoveAll { from, to } => {
-            let a = version_of(mut l.state, from)
-            let b = version_of(mut l.state, to)
-            if a != b && runs_on(l.state, b) != a { commit(mut l, .Reroute { from, to }) }
-        }
     }
 }
 

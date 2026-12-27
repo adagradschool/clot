@@ -40,9 +40,11 @@ urls = [f"http://127.0.0.1:{p}" for p in ports]
 members = ",".join(f"127.0.0.1:{port()}={u}" for u in urls)
 env = os.environ | {"CLOT_SECRET": "a secret for the test", "CLOT_TOKEN": "a token for the test"}
 logs = [os.path.join(folder, f"{i}.log") for i in range(size)]
+# With several engines, each has its own.
+engines = int(os.environ.get("ENGINES", "1"))
 said = open(os.path.join(folder, "said"), "w")
 def boot(i, first=False):
-    return subprocess.Popen([server, "--log", logs[i], "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--idle", "1s",
+    return subprocess.Popen([server, "--log", logs[i], "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--idle", "1s", *(["--engines", str(engines)] if engines > 1 else []),
                              *(["--members", members, "--member", str(i + 1)] if size > 1 else []), *(["--first-time"] if first and size > 1 else []), "--",
                              sys.executable, os.path.abspath(__file__), "work"], stderr=said, env=env)
 children = [boot(i, True) for i in range(size)]
@@ -80,7 +82,7 @@ def phase(what):
     return threads
 def parks():
     n = 0
-    for l in logs:
+    for l in [l + (f".{e}" if e else "") for l in logs for e in range(engines)]:
         d = l + ".results"
         for f in os.listdir(d) if os.path.isdir(d) else []:
             try:

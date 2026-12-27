@@ -1,0 +1,91 @@
+/// Several engines in one program, on one machine. Each has its own thread, its own log, and some of the workflows: see
+/// `clot/split.blood` for which. What one has to tell another goes through `Hall`, and is in the log of the first until the
+/// second has saved it: see `clot/mail.blood`.
+namespace server
+
+/// Where engine `me` keeps everything. The first one's is where a single engine's would be.
+pub fn log_of(path: str, me: u64) -> str { if me == 0 { path.clone() } else { "$path.$me" } }
+
+fn part_of(log: clot.Options, me: u64, of: u64) -> clot.Options {
+    let mine = log.clone()
+    mine.part = clot.Part { me, of }
+    mine
+}
+
+fn has_log(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len > 0 } catch { _ => false } }
+
+/// The first time, it makes all the logs, and the first engine's last. So if that's there, the others have to be there as well.
+pub fn make_logs(path: str, engines: u64, log: clot.Options) needs { std.sys.Fs, std.sys.Clock } fails { clot.LogError } {
+    if has_log(path) {
+        for i in 1..engines { if !has_log(log_of(path, i)) {
+            // Another number of engines explains it better than a missing file.
+            provide { clot.FileLog(path, log), clot.WallClock } { clot.belongs_to(part_of(log, 0, engines))? }
+            fail clot.LogError.Lost { engine: i }
+        } }
+        return
+    }
+    for i in 0..engines {
+        let me = engines - 1 - i
+        let mine = part_of(log, me, engines)
+        provide { clot.WallClock, clot.FileLog(log_of(path, me), mine) } { provide { clot.Ledger(mine) } { clot.Store.save()? } }
+    }
+}
+
+/// What a request in another way than the API's is about. `.None` if it's one of the API's.
+fn in_other_words(a: Ask) -> Option<Plan> needs { Accent, Here, clot.Store } {
+    let share = Here.share()
+    match Accent.hear(a) {
+        .Run { id, key, kind, input } => {
+            let engine = clot.home_of(id, share.of)
+            if engine != share.me { return .Some(.Elsewhere { engine, ask: a.clone() }) }
+            let _ = clot.Store.start(id, key, kind, input)
+            .Some(.Follow { id, status: 200, wait_ns: clot.FOREVER / 2, plain: true })
+        }
+        .Values { key } => {
+            let engine = clot.home_of_key(key, share.of)
+            .Some(if engine != share.me { .Elsewhere { engine, ask: a.clone() } } else { .Json { status: 200, body: Accent.show(clot.Store.all_values(key)) } })
+        }
+        .Usual => .None
+    }
+}
+
+pub layer Fluent: Front needs { Front, Accent, Here, clot.Store } { fn plan(a: Ask) -> Plan { in_other_words(a) ?? Front.plan(a) } }
+
+/// Serves with `options.engines` of them until one of them can't go on. Then this program ends, because the others can't either.
+pub fn serve_parts(options: Options, path: str, log: clot.Options, door: std.os.Fd) needs { Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { clot.LogError } {
+    let engines = options.engines
+    make_logs(path, engines, log)?
+    let mine = options.clone()
+    // Each has its own workers, at least one.
+    mine.crew.workers = (options.crew.workers + engines - 1) / engines
+    mine.connections = std.num.max(options.connections / engines, 1)
+    provide { SharedHall(engines) } {
+        scope {
+            let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for me in 0..engines {
+                crew.push(fork {
+                    let why = try { take_share(mine, Share { me, of: engines }, door, log_of(path, me), part_of(log, me, engines))?; "it ended" } catch {
+                        clot.LogError.InUse => why_log(.InUse)
+                        clot.LogError.Damaged { at } => why_log(.Damaged { at })
+                        clot.LogError.Broken => why_log(.Broken)
+                        clot.LogError.Io { error } => why_log(.Io { error: error.clone() })
+                        clot.LogError.Replaced => why_log(.Replaced)
+                        clot.LogError.Engines { of } => why_log(.Engines { of })
+                        clot.LogError.Lost { engine } => why_log(.Lost { engine })
+                        clot.LogError.Results { id } => why_log(.Results { id })
+                        clot.WorkersWontStart {} => NO_WORKERS
+                        clot.CourierWontStart {} => NO_COURIER
+                        std.sys.IoError { kind, path: at } => why_io(kind, at)
+                    }
+                    note("engine $me: $why")
+                    std.sys.Process.exit(1)
+                })
+            }
+            for t in move crew { t.join_ok() }
+        }
+    }
+}
+
+fn take_share(options: Options, share: Share, door: std.os.Fd, path: str, log: clot.Options) needs { Hall, Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+    provide { At(share), clot.WallClock, clot.FileLog(path, log), clot.Ledger(log), Api, NoWorkflows } { provide { Fluent } { serve(options, door)? } }
+}

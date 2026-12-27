@@ -1,8 +1,8 @@
 """Rude clients, and the promise that nothing is answered before it's on disk. Needs strace.
 
-    http_check.py CLOT
+    http_check.py CLOT [ENGINES]
 """
-import json, traceback, os, random, re, socket, subprocess, sys, tempfile, threading, time
+import collections, json, traceback, os, random, re, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, f"{HERE}/../sdk/python")
@@ -150,18 +150,24 @@ def polite(n):
 
 
 def in_order(trace):
-    """Between hearing something and telling anyone, there has to be a flush."""
-    heard, news, answers, bad, workers = set(), False, 0, [], set()
-    for line in open(trace):
+    """Between hearing something and telling anyone, there has to be a flush, by the same thread: each engine has its own log.
+    One may hear a request, and leave the connection to another."""
+    heard, dirty, answers, bad, workers, flushes, halves = {}, {}, 0, [], set(), {}, {}
+    for n, line in enumerate(open(trace)):
+        who, line = line.split(" ", 1) if line[0].isdigit() else ("", line)
+        line = line.lstrip()
+        # Another thread came between the two halves of this one.
+        if line.rstrip().endswith("<unfinished ...>"): halves[who] = line.rstrip()[:-len("<unfinished ...>")]; continue
+        if m := re.match(r"<\.\.\. \w+ resumed>", line): line = halves.pop(who, "") + line[m.end():]
         if m := re.match(r'read\((\d+), "(ELLO|PUT|POST|GET)?.*= [1-9]', line):
             if m[2] == "ELLO": workers.add(m[1])
             elif m[2]: workers.discard(m[1])
-            if m[2] in ("PUT", "POST"): heard.add(m[1])
-            if m[1] in workers: news = True
-        elif line.startswith(("fdatasync(", "fsync(")) and line.rstrip().endswith("= 0"): heard, news = set(), False
+            if m[2] in ("PUT", "POST"): heard[m[1]] = n
+            if m[1] in workers: dirty[who] = True
+        elif line.startswith(("fdatasync(", "fsync(")) and line.rstrip().endswith("= 0"): flushes[who], dirty[who] = n, False
         elif m := re.match(r'sendto\((\d+), "HTTP/1.1 (\d+)', line):
             answers += 1
-            if m[2] in ("201", "202") and m[1] in heard or '\\"done\\"' in line and news: bad.append(line[:120])
+            if m[2] in ("201", "202") and heard.pop(m[1], -1) > flushes.get(who, -2) or '\\"done\\"' in line and dirty.get(who): bad.append(line[:120])
     check("the trace has enough in it", answers > 500 and len(workers) >= 2, [answers, workers])
     check(f"{len(bad)} answers before they were saved", not bad, bad[:2])
     return answers
@@ -172,7 +178,7 @@ if sys.argv[1] == "worker":
     sys.exit()
 with tempfile.TemporaryDirectory() as d:
     log = open(f"{d}/out", "w")
-    p = subprocess.Popen(["strace", "-o", f"{d}/trace", "-s", "200", "-e", "trace=sendto,read,fsync,fdatasync", os.path.abspath(sys.argv[1]), "--log", f"{d}/log", "--listen", f"127.0.0.1:{PORT}", "--workers", "2", "--", sys.executable, __file__, "worker"], stdout=log, stderr=log)
+    p = subprocess.Popen(["strace", "-f", "-o", f"{d}/trace", "-s", "200", "-e", "trace=sendto,read,fsync,fdatasync", os.path.abspath(sys.argv[1]), "--log", f"{d}/log", "--listen", f"127.0.0.1:{PORT}", "--engines", (sys.argv[2:] + ["1"])[0], "--workers", "2", "--", sys.executable, __file__, "worker"], stdout=log, stderr=log)
     try:
         clot.Client(f"http://127.0.0.1:{PORT}").status("x")
         def safely(f, *a):

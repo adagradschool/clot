@@ -213,8 +213,10 @@ pub service Store {
     fn meet(version: str, own: bool)
     fn versions() -> Vec<VersionInfo>
     /// These give what's wrong, if anything is.
-    fn promote(version: str) -> Option<str>
-    fn move_all(from: str, to: str) -> Option<str>
+    /// With several engines, all have to hear about the next two. With `certain`, one of them already looked whether it can be done,
+    /// and this one may not have seen those workers yet.
+    fn promote(version: str, certain: bool) -> Option<str>
+    fn move_all(from: str, to: str, certain: bool) -> Option<str>
     fn move_one(id: str, to: str) -> Option<str>
     fn enter(who: u64)
     fn leave(ended: Status)
@@ -379,8 +381,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn has_more() -> bool { std.sync.Shared.with_mutex(log) { mut l => { call_in(mut l.state); waiting_here(l) > 0 } } }
     fn meet(version: str, own: bool) { std.sync.Shared.with_mutex(log) { mut l => meet(mut l, version, own) } }
     fn versions() -> Vec<VersionInfo> { std.sync.Shared.with_mutex(log) { mut l => list_versions(l) } }
-    fn promote(version: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => promote(mut l, version) } }
-    fn move_all(from: str, to: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_version(mut l, from, to) } }
+    fn promote(version: str, certain: bool) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => promote(mut l, version, certain) } }
+    fn move_all(from: str, to: str, certain: bool) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_version(mut l, from, to, certain) } }
     fn move_one(id: str, to: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_one(mut l, id, to) } }
     fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { l.run = Run { who }; l.in_run = true } } }
     fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.in_run = false; leave(mut l, ended); settle_pool(mut l, l.run.who) } } }
@@ -485,6 +487,9 @@ fn open_engine(options: Options) -> Log needs { Paper, Now } fails { LogError } 
     }
     move l
 }
+
+/// Fails if a log was made for another engine, or for another number of them.
+pub fn belongs_to(options: Options) needs { Paper, Now } fails { LogError } { let _ = open_engine(options)? }
 
 /// After loading: which positions are free, and since when what isn't dated has ended.
 fn settle_in(mut l: Log) {

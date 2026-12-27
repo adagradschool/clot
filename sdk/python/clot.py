@@ -957,7 +957,7 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
     hello = _hello(version, workflows if partial else None)
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, no = _threading.Event(), []
-    lines = [_Line(_Where(url, token), token, workflows, leaving, hello, ahead) for _ in range(at_once)]
+    lines, threads, lock = [], [], _threading.Lock()
 
     def stay(line):
         try:
@@ -966,14 +966,23 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
             no.append(e)
             leaving.set()
 
+    def spread(engines):
+        """Each engine only has some of the workflows, so it needs connections to all of them."""
+        with lock:
+            for engine in range(len(lines) // at_once, engines):
+                for _ in range(at_once):
+                    line = _Line(_Where(url, token), token, workflows, leaving, hello, ahead, engine, spread)
+                    t = _threading.Thread(target=stay, args=(line,), daemon=True)
+                    lines.append(line)
+                    t.start()
+                    threads.append(t)
+
     before = [(s, _signal.signal(s, lambda *_: leaving.set())) for s in (_signal.SIGTERM, _signal.SIGINT)]
-    threads = [_threading.Thread(target=stay, args=(line,), daemon=True) for line in lines]
     try:
-        for t in threads:
-            t.start()
-        while any(t.is_alive() for t in threads):
+        spread(1)
+        while any(t.is_alive() for t in list(threads)):
             _time.sleep(0.1)
-            for line in lines:
+            for line in list(lines):
                 line.look()
     finally:
         for s, was in before:
@@ -986,7 +995,8 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
 class _Line:
     """One connection to an engine, and the thread that works for it."""
 
-    def __init__(self, where, token, workflows, leaving, hello, ahead=None):
+    def __init__(self, where, token, workflows, leaving, hello, ahead=None, engine=0, spread=None):
+        self.engine, self.spread = engine, spread
         self.where, self.token, self.workflows, self.leaving, self.hello, self.ahead = where, token, workflows, leaving, hello, ahead
         self.since = self.limit = self.tally = None
         self.nap = 0.5
@@ -1030,7 +1040,7 @@ class _Line:
                 s = _ssl.create_default_context().wrap_socket(s, server_hostname=self.at.hostname)
             auth = f"Authorization: Bearer {self.token}\r\n" if self.token else ""
             ahead = f"Clot-Ahead: {self.ahead}\r\n" if self.ahead else ""
-            s.sendall(f"GET {self.at.path.rstrip('/')}/worker HTTP/1.1\r\nHost: {self.at.netloc}\r\nConnection: Upgrade\r\nUpgrade: {_PROTOCOL}\r\n{auth}{ahead}\r\n".encode())
+            s.sendall(f"GET {self.at.path.rstrip('/')}/worker{f'?engine={self.engine}' if self.engine else ''} HTTP/1.1\r\nHost: {self.at.netloc}\r\nConnection: Upgrade\r\nUpgrade: {_PROTOCOL}\r\n{auth}{ahead}\r\n".encode())
             have = bytearray()
             while (stop := have.find(b"\r\n\r\n")) < 0:
                 if len(have) > 65536 or not (data := s.recv(65536)):
@@ -1048,6 +1058,8 @@ class _Line:
             for name, value in (h.split(":", 1) for h in headers if ":" in h):
                 if name.lower() == "clot-limit-ms":
                     self.limit = int(value) / 1000
+                elif name.lower() == "clot-engines" and self.spread:
+                    self.spread(int(value))
             del have[:stop + 4]
             s.sendall(self.hello)
             if self.tally:

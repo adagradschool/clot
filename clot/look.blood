@@ -370,6 +370,8 @@ fn restart(mut l: Log, id: str, new: str, steps: u64) -> Option<str> needs { Pap
     let kind = s.all[0].kind.clone()
     let input = s.all[0].input.clone()
     if is_known(mut l, new) { return if is_same(mut l, new, p.about.key, kind, input) { .None } else { .Some("there's another workflow called $new") } }
+    if l.state.of > 1 && home_of(new, l.state.of) != l.state.me { return .Some("with several engines, the new one needs a name that begins with ${id.split("/")[0]}/") }
+    if away_for(l.state, p.about.key) is .Some(_) { return .Some("with several engines, one whose key belongs to another engine can't be started again like this") }
     if cannot_keep(s, id, steps) is .Some(why) { return .Some(why) }
     s.all[0].lanes[0].history.truncate(steps)
     let kept: Vec<Record> = Vec.new()

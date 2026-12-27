@@ -467,7 +467,7 @@ test "what waits for a worker that isn't there" {
         assert start("a", "nap", "")? && start("b", "nap", "")?
         // The first one that can be called is current, because nobody said otherwise.
         assert needs_now().map({ n => (n.version.clone(), n.ready) }) == [("v1", 2)]
-        assert Store.promote("v2") is .None && Store.promote("v3") is .Some(_)
+        assert Store.promote("v2", false) is .None && Store.promote("v3", false) is .Some(_)
         assert needs_now()[0].version == "v2" && needs_now()[0].ready == 2
         // One that begins later is noticed when it's time, though nobody is here to take it.
         assert start_after(std.time.seconds(60), "c", "", "nap", "")?

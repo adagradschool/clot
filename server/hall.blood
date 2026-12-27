@@ -1,4 +1,4 @@
-/// Where engines on the same log leave things for each other. Each has its own thread and its own connections. A request
+/// Where the engines of one program leave things for each other: connections, and mail (see `clot/mail.blood`). Each has its own thread and its own connections. A request
 /// that arrives at the wrong one takes its connection along to the right one, and stays there until the next.
 namespace server
 
@@ -15,6 +15,10 @@ pub shareable service Hall {
     fn pass(to: u64, c: Caller)
     /// What the others left for this one. It's awake from now on.
     fn collect(me: u64) -> Vec<Caller>
+    /// A letter arrives once, in order, unless this program ends before.
+    fn post(to: u64, from: u64, m: clot.Mail)
+    /// The letters for this one, and who they are from.
+    fn letters(me: u64) -> Vec<(u64, clot.Mail)>
     /// There's something new for this one, and it knows where.
     fn nudge(me: u64)
     /// Whether others can wake this one up at all.
@@ -28,12 +32,14 @@ pub layer Alone: Hall {
     fn sit(_me: u64, _bell: i32) { }
     fn pass(_to: u64, _c: Caller) { }
     fn collect(_me: u64) -> Vec<Caller> { Vec.new() }
+    fn post(_to: u64, _from: u64, _m: clot.Mail) { }
+    fn letters(_me: u64) -> Vec<(u64, clot.Mail)> { Vec.new() }
     fn nudge(_me: u64) { }
     fn has_bells() -> bool { false }
     fn doze(_me: u64) -> bool { true }
 }
 
-struct Pigeonhole { bell: i32 = -1, dozes: bool = false, nudged: bool = false, callers: Vec<Caller> = Vec.new() }
+struct Pigeonhole { bell: i32 = -1, dozes: bool = false, nudged: bool = false, callers: Vec<Caller> = Vec.new(), letters: Vec<(u64, clot.Mail)> = Vec.new() }
 
 fn holes(engines: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Pigeonhole>>> {
     let all: Vec<Pigeonhole> = Vec.new()
@@ -53,6 +59,16 @@ pub layer SharedHall(engines: u64): Hall needs { std.sys.Net } {
         } }
         if bell >= 0 { ring(bell) }
     }
+    fn post(to: u64, from: u64, m: clot.Mail) {
+        let bell = std.sync.Shared.with_mutex(all) { mut h => {
+            h[to].letters.push((from, m.clone()))
+            let rings = h[to].dozes
+            h[to].dozes = false
+            if rings { h[to].bell } else { -1 }
+        } }
+        if bell >= 0 { ring(bell) }
+    }
+    fn letters(me: u64) -> Vec<(u64, clot.Mail)> { std.sync.Shared.with_mutex(all) { mut h => std.mem.replace<Vec<(u64, clot.Mail)>>(mut h[me].letters, Vec.new()) } }
     fn nudge(me: u64) {
         let bell = std.sync.Shared.with_mutex(all) { mut h => {
             let rings = h[me].dozes
@@ -64,7 +80,7 @@ pub layer SharedHall(engines: u64): Hall needs { std.sys.Net } {
     }
     fn has_bells() -> bool { true }
     fn collect(me: u64) -> Vec<Caller> { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = false; h[me].nudged = false; std.mem.replace<Vec<Caller>>(mut h[me].callers, Vec.new()) } } }
-    fn doze(me: u64) -> bool { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = h[me].callers.len() == 0 && !h[me].nudged; h[me].dozes } } }
+    fn doze(me: u64) -> bool { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = h[me].callers.len() == 0 && h[me].letters.len() == 0 && !h[me].nudged; h[me].dozes } } }
 }
 
 /// If this doesn't fit any more, there are enough of them.
