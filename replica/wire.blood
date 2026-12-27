@@ -11,11 +11,21 @@ pub const BIGGEST: u64 = 1 << 30
 fn put_spot(mut b: std.bytes.Bytes, s: Spot) { b.push_u64_le(s.term); b.push_u64_le(s.index) }
 
 /// `look(data)` gives an entry's contents.
-pub fn put_message(mut out: std.bytes.Bytes, m: Message, look: |u64| -> std.bytes.Bytes) {
+pub fn put_message(mut out: std.bytes.Bytes, m: Message, look: |u64| -> std.bytes.Bytes) { seal(mut out, m.from, m.to, m.term) { mut b => put_body(mut b, m, look) } }
+
+/// Puts what `fill` writes into an envelope.
+fn seal(mut out: std.bytes.Bytes, from: u64, to: u64, term: u64, fill: |mut std.bytes.Bytes| -> ()) {
     let b = std.bytes.Bytes.new()
-    b.push_byte(m.from.to_u8())
-    b.push_byte(m.to.to_u8())
-    b.push_u64_le(m.term)
+    b.push_byte(from.to_u8())
+    b.push_byte(to.to_u8())
+    b.push_u64_le(term)
+    fill(mut b)
+    out.push_u32_le(b.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(b.view_of()))
+    out.push_bytes(b.view_of())
+}
+
+fn put_body(mut b: std.bytes.Bytes, m: Message, look: |u64| -> std.bytes.Bytes) {
     match m.body {
         .AskFirst { last: at } => { b.push_byte(1); put_spot(mut b, at) }
         .WouldVote { yes } => { b.push_byte(2); b.push_byte(if yes { 1 } else { 0 }) }
@@ -43,12 +53,12 @@ pub fn put_message(mut out: std.bytes.Bytes, m: Message, look: |u64| -> std.byte
             b.push_u64_le(round)
         }
     }
-    out.push_u32_le(b.len().to_u32())
-    out.push_u32_le(std.hash.crc32c(b.view_of()))
-    out.push_bytes(b.view_of())
 }
 
 pub struct Garbled {}
+
+/// Most of it is for the node. The rest is about files.
+pub enum Heard { Message { m: Message }, Parcel { from: u64, to: u64, p: Parcel } }
 
 fn u8_of(mut r: std.bytes.Reader) -> u64 fails { Garbled } { if r.u8() is .Some(v) { v.to_u64() } else { fail Garbled {} } }
 fn u32_of(mut r: std.bytes.Reader) -> u64 fails { Garbled } { if r.u32_le() is .Some(v) { v.to_u64() } else { fail Garbled {} } }
@@ -57,7 +67,7 @@ fn spot_of(mut r: std.bytes.Reader) -> Spot fails { Garbled } { let term = u64_o
 
 /// Takes the next whole message out of `have`, if there is one. `keep(contents)` gives the number
 /// that stands for them from now on.
-pub fn take_message(mut have: std.bytes.Bytes, keep: |std.bytes.Bytes| -> u64) -> Option<Message> fails { Garbled } {
+pub fn take_message(mut have: std.bytes.Bytes, keep: |std.bytes.Bytes| -> u64) -> Option<Heard> fails { Garbled } {
     if have.len() < 8 { return .None }
     let head = std.bytes.Reader.new(have.view_of())
     let length = u32_of(mut head)?
@@ -69,13 +79,19 @@ pub fn take_message(mut have: std.bytes.Bytes, keep: |std.bytes.Bytes| -> u64) -
     .Some(m)
 }
 
-fn read_message(bytes: [u8], sum: u32, keep: |std.bytes.Bytes| -> u64) -> Message fails { Garbled } {
+fn read_message(bytes: [u8], sum: u32, keep: |std.bytes.Bytes| -> u64) -> Heard fails { Garbled } {
     if std.hash.crc32c(bytes) != sum { fail Garbled {} }
     let r = std.bytes.Reader.new(bytes)
     let from = u8_of(mut r)?
     let to = u8_of(mut r)?
     let term = u64_of(mut r)?
-    let body: Body = match u8_of(mut r)? {
+    let what = u8_of(mut r)?
+    if what >= 7 {
+        let p = take_parcel(what, mut r)?
+        if !r.is_empty() { fail Garbled {} }
+        return .Parcel { from, to, p }
+    }
+    let body: Body = match what {
         1 => .AskFirst { last: spot_of(mut r)? }
         2 => .WouldVote { yes: u8_of(mut r)? == 1 }
         3 => .AskVote { last: spot_of(mut r)? }
@@ -100,5 +116,5 @@ fn read_message(bytes: [u8], sum: u32, keep: |std.bytes.Bytes| -> u64) -> Messag
         _ => fail Garbled {}
     }
     if !r.is_empty() { fail Garbled {} }
-    Message { from, to, term, body }
+    .Message { m: Message { from, to, term, body } }
 }

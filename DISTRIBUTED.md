@@ -146,6 +146,19 @@ place of the old one in one step. If there's no room for it, the old one stays, 
 **A copy that was never finished means nothing.** The next leader ignores the pieces, and makes its own when the log
 has grown enough. It never makes one before it starts to work, so that taking over stays quick.
 
+## Files next to the log
+
+Results of workflows that have ended are in files, so that they need neither memory nor space in the log. In a cluster, whoever leads next needs them too: without one, it can't tell whether a workflow has run.
+
+**A machine only takes an entry once it has every file that the entry mentions.** So whatever Raft says about entries is true for files as well: once an entry is committed, most machines have its files, and only a machine that has all committed entries can win. The protocol itself doesn't know about files. While something is missing, the keeper tells it only that the leader is still there.
+
+- **The leader offers a new file first.** Each machine fetches it, 256 KB at a time, and says when it's safe on its disk. The leader mentions it once all machines that it hears from have it, or most of them after 10 seconds.
+- **A file's name is a hash of what's in it**, so it doesn't matter who it comes from, and a damaged copy can't spread.
+- **A file goes once nothing in the log on that disk mentions it.** Each machine decides that for itself. A leader rewrites the log early if too much of what it mentions has expired.
+- **If a disk loses a file**, that machine doesn't lead until it has it again from another one. If it finds out while it leads, it stops, and asks the others after it has started again. A disk can also change a file without saying so. Whoever gets that file sees it, and tells
+  the machine that it came from, which then looks at its own again. Otherwise a leader with the only copy of a file, and a damaged one, would
+  go on leading while nobody could take its entries.
+
 ## Telling damage from a write that was cut off
 
 After a power cut, a bad last entry may be one that nobody acknowledged, or a damaged one that was. Dropping

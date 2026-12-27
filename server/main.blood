@@ -150,6 +150,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         clot.LogError.Broken => why_log(.Broken)
         clot.LogError.Io { error } => why_log(.Io { error: error.clone() })
         clot.LogError.Replaced => why_log(.Replaced)
+        clot.LogError.Results { id } => why_log(.Results { id })
         replica.KeeperError.Io { error } => why_keeper(.Io { error: error.clone() })
         replica.KeeperError.NoFile => why_keeper(.NoFile)
         replica.KeeperError.InUse => why_keeper(.InUse)

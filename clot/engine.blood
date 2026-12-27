@@ -169,6 +169,7 @@ pub service Store {
     fn kill_one(id: str) -> bool
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool
     fn retry(id: str) -> bool
+    /// Only believe `.None` after `confirm`: the disk may have failed.
     fn status(id: str) -> Option<Status>
     /// Whether the workflow called `id` was started with exactly this.
     fn is_same(id: str, key: str, kind: str, input: str) -> bool
@@ -216,6 +217,8 @@ pub struct Options {
     pub compact_bytes: u64 = 65536
     /// Whether to do it all at once if it's needed when the log is opened.
     pub compact_first: bool = true
+    /// Once results take more memory than this, or a hundredth of what's on disk already, they go to disk too.
+    pub pack_over: u64 = 4194304
     /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
     pub round: u64 = 1000
     /// Whether to keep a list for `Store.take_finished`.
@@ -269,8 +272,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; kill_by_id(mut l, id) } } }
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
-    fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(l, id) } } }
-    fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; is_same(l, id, key, kind, input) } } }
+    fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(mut l, id) } } }
+    fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; is_same(mut l, id, key, kind, input) } } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l.state) } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
@@ -308,9 +311,14 @@ fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper
     l.keep = options.keep
     l.keep_kinds = options.keep_kinds.clone()
     settle_in(mut l)
+    let ids: Vec<u64> = Vec.new()
+    for note in l.state.boxes { ids.push(note.id) }
+    Paper.box_only(ids)
+    for note in l.state.boxes.clone() { l.boxes.push(open_box(note)?); l.boxed += note.size }
     if options.compact_first && Paper.is_big() {
-        let _ = tidy(mut l, options)?
-        while l.copying || l.joining { let _ = tidy(mut l, options)? }
+        // Something else may have to be tidied first.
+        let tries = 0u64
+        while l.copying || l.joining || (Paper.is_big() && tries < 3) { tries += 1; tidy(mut l, options)?; save(mut l)? }
     }
     std.sync.Shared.new_mutex<Log>(move l)
 }
@@ -320,17 +328,32 @@ fn settle_in(mut l: Log) {
     for who in 0..l.state.all.len() { if has_ended(l.state, who) { l.free.push(who) } }
     let undated: Vec<str> = Vec.new()
     for i in 0..l.state.past.len() { if std.Map.values_view(l.state.past)[i].until_ns == 0 { undated.push(std.Map.keys_view(l.state.past)[i].clone()) } }
-    for id in undated { if l.state.past.remove(id) is .Some(p) { p.until_ns = std.num.max(later(l.now, l.keep), 1); let _ = l.state.past.insert(id.clone(), p) } }
+    for id in undated { if l.state.past.get_cloned(id) is .Some(p) { p.until_ns = std.num.max(later(l.now, l.keep), 1); remember(mut l.state, id, p) } }
 }
 
 fn free_place(mut l: Log) -> u64 { l.free.pop() ?? l.state.all.len() }
 
 /// Whether starting `id` would be a repeat.
-fn is_known(l: Log, id: str) -> bool { l.state.by_id.contains(id) || past_of(l.state, id, l.now) is .Some(_) }
+fn is_known(mut l: Log, id: str) -> bool needs { Paper } { l.state.by_id.contains(id) || find_past(mut l, id) is .Some(_) }
 
-fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64) -> bool {
+/// How `id` ended, if it did and that's still remembered. If a box can't be read, nobody knows. Then nothing can be saved or confirmed any more, so nobody is told anything wrong.
+fn find_past(mut l: Log, id: str) -> Option<Past> needs { Paper } {
+    if past_of(l.state, id) is .Some(p) { return if is_forgotten(l.state, id, p.until_ns, l.now) { .None } else { .Some(p) } }
+    if l.boxes.len() == 0 { return .None }
+    let h = hash_of(id)
+    for i in 0..l.boxes.len() {
+        match try look_in(l.boxes[l.boxes.len() - 1 - i], id, h) {
+            .Ok(.None) => ()
+            .Ok(.Some(p)) => return if p.until_ns > l.now { .Some(p) } else { .None }
+            .Err(e) => { l.broken = true; l.trouble = .Some(e.clone()); return .None }
+        }
+    }
+    .None
+}
+
+fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64) -> bool needs { Paper } {
     l.now = now
-    if is_known(l, id) { return false }
+    if is_known(mut l, id) { return false }
     let who = free_place(mut l)
     commit(mut l, .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })
     if keep_ns >= 0 { commit(mut l, .Hold { who, keep_ns }) }
@@ -356,7 +379,7 @@ fn sweep_past(mut l: Log) {
         if l.broom >= l.state.past.len() { l.broom = 0 }
         if std.Map.values_view(l.state.past)[l.broom].until_ns <= l.now {
             let id = std.Map.keys_view(l.state.past)[l.broom].clone()
-            if is_forgotten(l.state, id, 0, l.now) { let _ = l.state.past.remove(id); continue }
+            if is_forgotten(l.state, id, 0, l.now) { forget_past(mut l.state, id); continue }
         }
         l.broom += 1
     }
@@ -372,14 +395,77 @@ fn tidy(mut l: Log, options: Options) needs { Paper } fails { LogError } {
     }
     if l.copying {
         let all = copy_some(mut l.copy, l.state, l.now, std.num.max(options.compact_bytes, wrote))
-        let good = Paper.add_copy(l.copy.out)
+        // They're all in the last part.
+        let good = Paper.add_copy(l.copy.out, if all { l.state.boxes.clone() } else { Vec.new() })
         l.copy.out.clear()
         if !good || all { l.copying = false; l.copy = Copying {} }
         l.joining = good && all
         return
     }
+    if l.packing { pack(mut l, std.num.max(options.compact_bytes, wrote)); return }
+    // `save` comes first, so the log doesn't need them any more.
+    for id in std.mem.replace<Vec<u64>>(mut l.unboxed, Vec.new()) { Paper.box_drop(id) }
     sweep_past(mut l)
+    drop_boxes(mut l)
+    if l.pending.len() > 0 { return }
+    if l.now >= l.pack_after && (l.state.sealed.len() > 0 || l.state.past_weight > std.num.max(options.pack_over, std.num.max(l.boxed / 100, 2 * l.left_over))) {
+        if l.state.sealed.len() == 0 { commit(mut l, .Seal) }
+        l.pack = Packing {}
+        l.left_over = 0
+        l.packing = true
+        return
+    }
     if Paper.is_big() && Paper.begin_copy(l.end) { l.copy = new_copy(l.state, l.frames); l.copying = true }
+}
+
+/// Forgets the results in boxes that have all expired.
+fn drop_boxes(mut l: Log) {
+    let old: Vec<BoxNote> = Vec.new()
+    for note in l.state.boxes { if note.until_ns <= l.now { old.push(note) } }
+    for note in old {
+        commit(mut l, .Unbox { id: note.id })
+        l.boxes.retain({ b => b.id != note.id })
+        l.boxed -= note.size
+        l.unboxed.push(note.id)
+    }
+}
+
+/// Puts a bit more of what's sealed into boxes. Until they're all there, it's still in memory and in the log.
+fn pack(mut l: Log, most: u64) needs { Paper } {
+    if !l.pack.sorted { let _ = sort_some(mut l.pack, l.state, l.now, 1 + most / 32); return }
+    if l.pack.crate < l.pack.crates.len() {
+        if !pack_some(mut l.pack, l.state.sealed, most) { stop_packing(mut l) }
+        return
+    }
+    while l.pack.kept < l.pack.keep.len() {
+        if l.pending.len() >= most { return }
+        let i = l.pack.keep[l.pack.kept]
+        let id = std.Map.keys_view(l.state.sealed)[i].clone()
+        let p = std.Map.values_view(l.state.sealed)[i].clone()
+        l.pack.kept += 1
+        // It may have run again since.
+        if l.state.past.contains(id) || is_forgotten(l.state, id, p.until_ns, l.now) { continue }
+        l.left_over += weigh(id, p)
+        commit(mut l, .Past { id, mark: p.mark, status: p.status, until_ns: p.until_ns })
+    }
+    let new: Vec<Box> = Vec.new()
+    for note in l.pack.notes { new.push(try { open_box(note)? } catch { _ => { stop_packing(mut l); return } }) }
+    for b in move new { l.boxes.push(move b) }
+    for note in l.pack.notes.clone() {
+        commit(mut l, .Box { note })
+        l.mentions.push(note)
+        l.boxed += note.size
+    }
+    commit(mut l, .Emptied)
+    l.packing = false
+    l.pack = Packing {}
+}
+
+/// Everything is still as it was, so the engine can go on. It tries again in a minute.
+fn stop_packing(mut l: Log) {
+    l.packing = false
+    l.pack = Packing {}
+    l.pack_after = later(l.now, std.time.Duration { ns: 60000000000 })
 }
 
 /// Nobody knows which file is the log if this fails.
@@ -425,17 +511,17 @@ fn unstick(mut l: Log, id: str) -> bool {
     true
 }
 
-fn status_of(l: Log, id: str) -> Option<Status> {
+fn status_of(mut l: Log, id: str) -> Option<Status> needs { Paper } {
     if l.state.by_id.get_cloned(id) is .Some(who) { return .Some(l.state.all[who].status.clone()) }
-    if past_of(l.state, id, l.now) is .Some(p) { .Some(p.status.clone()) } else { .None }
+    if find_past(mut l, id) is .Some(p) { .Some(p.status.clone()) } else { .None }
 }
 
-fn is_same(l: Log, id: str, key: str, kind: str, input: str) -> bool {
+fn is_same(mut l: Log, id: str, key: str, kind: str, input: str) -> bool needs { Paper } {
     if l.state.by_id.get_cloned(id) is .Some(who) {
         let its = if l.state.all[who].key is .Some(k) { l.state.keys[k].name.clone() } else { "" }
         return its == key && l.state.all[who].kind == kind && l.state.all[who].input == input
     }
-    if past_of(l.state, id, l.now) is .Some(p) { p.mark == mark_of(key, kind, input) } else { false }
+    if find_past(mut l, id) is .Some(p) { p.mark == mark_of(key, kind, input) } else { false }
 }
 
 /// Drops alarms that no longer matter, then says when the next one is.
@@ -510,7 +596,7 @@ fn came_back(mut s: State, who: u64) {
     if s.all[who].missed { s.all[who].missed = false; wake(mut s, who) }
 }
 
-fn hand_in(mut l: Log, who: u64, reply: [u8]) {
+fn hand_in(mut l: Log, who: u64, reply: [u8]) needs { Paper } {
     let missed = l.state.all[who].missed
     l.state.all[who].away = false
     l.state.all[who].missed = false
@@ -620,7 +706,9 @@ pub fn reject(id: str, name: str, reason: str) -> bool needs { Store } fails { L
 pub fn status(id: str) -> Option<Status> needs { Store } fails { LogError } {
     // Never report something that a crash could still undo.
     Store.save()?
-    Store.status(id)
+    let how = Store.status(id)
+    Store.confirm(false)?
+    how
 }
 
 /// Runs a stuck workflow again, for example after deploying a fix.

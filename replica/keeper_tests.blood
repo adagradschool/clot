@@ -20,6 +20,8 @@ layer ByHand: Office, Hand {
     fn written() -> Written { std.sync.Shared.with_mutex(s) { mut n => Written { jobs: n.done } } }
     fn next_job() -> Option<Job> { .None }
     fn did_write(_r: Outcome) { }
+    fn did_file(_w: FileWritten) { }
+    fn files_written() -> Vec<FileWritten> { Vec.new() }
     fn close() { }
 }
 
@@ -32,7 +34,7 @@ fn first_of_three() -> KeeperOptions {
 fn new_keeper() -> Keeper {
     let found = read_shelf([])
     let Found { disk, shelf, places, next, .. } = move found
-    let k = Keeper { options: first_of_three(), node: open(1, 3, disk, 0, 7), shelf: move shelf, places: move places, next_key: next }
+    let k = Keeper { options: first_of_three(), stock: Stock { folder: "/k.log.results" }, node: open(1, 3, disk, 0, 7), shelf: move shelf, places: move places, next_key: next }
     for _ in 0..4u64 { k.lines.push(Line {}) }
     move k
 }
@@ -127,6 +129,8 @@ layer AtOnce(path: str, raw: i32): Office, Hand needs { std.sys.Fs } {
     fn written() -> Written { std.sync.Shared.with_mutex(w) { mut w => w.clone() } }
     fn next_job() -> Option<Job> { .None }
     fn did_write(_r: Outcome) { }
+    fn did_file(_w: FileWritten) { }
+    fn files_written() -> Vec<FileWritten> { Vec.new() }
     fn close() { }
 }
 

@@ -14,7 +14,8 @@ struct Copying {
     keys: u64 = 0
     at_key: u64 = 0
     keys_done: Vec<bool> = Vec.new()
-    /// These never change, and none is taken away until the copy is done.
+    sealed: u64 = 0
+    at_sealed: u64 = 0
     past: u64 = 0
     at_past: u64 = 0
     /// Which moment it is.
@@ -23,7 +24,7 @@ struct Copying {
 }
 
 fn new_copy(s: State, frames: u64) -> Copying {
-    Copying { all: s.all.len(), done: Vec.filled<bool>(s.all.len(), false), keys: s.keys.len(), keys_done: Vec.filled<bool>(s.keys.len(), false), past: s.past.len(), frames }
+    Copying { all: s.all.len(), done: Vec.filled<bool>(s.all.len(), false), keys: s.keys.len(), keys_done: Vec.filled<bool>(s.keys.len(), false), sealed: s.sealed.len(), past: s.past.len(), frames }
 }
 
 /// Call this before `r` changes anything.
@@ -37,7 +38,8 @@ fn before_change(mut c: Copying, s: State, r: Record) {
             if s.all[who].key is .Some(k) { copy_key(mut c, s, k) }
         }
         .Keep { key, .. } => if s.by_key.get_cloned(key) is .Some(k) { copy_key(mut c, s, k) }
-        .Past { .. } | .Sorted { .. } => ()
+        // Results never change. None goes into a box, and no box is dropped, until the copy is done.
+        .Past { .. } | .Sorted { .. } | .Seal | .Box { .. } | .Emptied | .Unbox { .. } => ()
     }
 }
 
@@ -66,17 +68,24 @@ fn copy_key(mut c: Copying, s: State, k: u64) {
     for (name, value) in s.keys[k].values { encode(mut c.out, .Keep { key: s.keys[k].name.clone(), name: name.clone(), value: value.clone() }) }
 }
 
+fn copy_past(mut c: Copying, s: State, from: std.Map<str, Past>, i: u64, now: i64) {
+    let id = std.Map.keys_view(from)[i].clone()
+    let p = std.Map.values_view(from)[i].clone()
+    if !is_forgotten(s, id, p.until_ns, now) { encode(mut c.out, .Past { id, mark: p.mark, status: p.status, until_ns: p.until_ns }) }
+}
+
 /// Goes on until there are `most` bytes to write. `true` if that was all.
 fn copy_some(mut c: Copying, s: State, now: i64, most: u64) -> bool {
     while c.at < c.all { if c.out.len() >= most { return false }; copy_workflow(mut c, s, c.at); c.at += 1 }
     while c.at_key < c.keys { if c.out.len() >= most { return false }; copy_key(mut c, s, c.at_key); c.at_key += 1 }
-    while c.at_past < c.past {
+    while c.at_sealed < c.sealed {
         if c.out.len() >= most { return false }
-        let id = std.Map.keys_view(s.past)[c.at_past].clone()
-        let p = std.Map.values_view(s.past)[c.at_past].clone()
-        c.at_past += 1
-        if !is_forgotten(s, id, p.until_ns, now) { encode(mut c.out, .Past { id, mark: p.mark, status: p.status, until_ns: p.until_ns }) }
+        copy_past(mut c, s, s.sealed, c.at_sealed, now)
+        c.at_sealed += 1
+        if c.at_sealed == c.sealed { encode(mut c.out, .Seal) }
     }
+    while c.at_past < c.past { if c.out.len() >= most { return false }; copy_past(mut c, s, s.past, c.at_past, now); c.at_past += 1 }
+    for note in s.boxes { encode(mut c.out, .Box { note }) }
     encode(mut c.out, .Sorted { frames: c.frames })
     true
 }

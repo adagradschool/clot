@@ -1,0 +1,432 @@
+/// Where results go once there are too many for memory: into files that never change.
+///
+/// Nearly every question is about a workflow that isn't in there. So all that stays in memory is a filter, about
+/// 2.5 bytes for each result, that says "certainly not" without looking at the disk. It's wrong once in 65,536
+/// times, and then the file has the last word.
+///
+///     part | part | ... | table | trailer
+///
+///     a part:       where each of its 32 groups ends, u32 each | crc32c u32 | group | group | ...
+///     a group:      crc32c u32 | id, mark u64, until u64, how it ended | ...
+///     the table:    for each part: where it starts u64 | n u32 | seed u32 | its filter, 3n times u16
+///     the trailer:  magic u32 | parts u32 | count u64 | until u64 | where the table starts u64 | its crc32c u32 | crc32c u32
+///
+/// An id's hash says which part and group it's in. The file's name is a hash of what's in it, so whoever
+/// gets it from someone else can tell whether it's right.
+namespace clot
+
+const BOX_MAGIC: u32 = 0x584F4243
+const TRAILER: u64 = 40
+
+/// What the log says about a box: that it's there, and what can be known without opening it.
+@derive(Copy, Eq, Show) pub struct BoxNote { pub id: u64, pub size: u64, pub until_ns: i64, pub count: u64 }
+
+/// About how many results are in a part.
+const PART_SIZE: u64 = 512
+const GROUPS: u64 = 32
+const PART_HEAD: u64 = 132
+/// How much is written, sent or checked at a time.
+pub const CHUNK: u64 = 262144
+
+/// What's in memory of one part. With `n` 0 there's no filter, so it may have anything.
+@derive(Copy) struct PartRef { at: u64, n: u64, seed: u64, filter: u64 }
+
+struct Box { id: u64, until_ns: i64, parts: Vec<PartRef> = Vec.new(), table: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn hash_of(id: str) -> u64 { std.hash.xxh64(std.bytes.of_str(id), 0) }
+
+/// Which of `parts` a hash belongs to.
+fn part_of(h: u64, parts: u64) -> u64 { ((h >> 32) * parts) >> 32 }
+
+const LOW: u64 = 4294967295
+
+/// The three places in a filter that together say what's expected of `h`, and what that is.
+fn spots(h: u64, seed: u64, n: u64) -> (u64, u64, u64, u64) {
+    let x = h.wrapping_add(seed.wrapping_mul(11400714819323198485))
+    x = (x ^ (x >> 33)).wrapping_mul(18397679294719823053)
+    x = (x ^ (x >> 33)).wrapping_mul(14181476777654086739)
+    x = x ^ (x >> 33)
+    (((x & LOW) * n) >> 32, n + ((((x >> 21) & LOW) * n) >> 32), 2 * n + (((((x >> 42) | (x << 22)) & LOW) * n) >> 32), (x ^ (x >> 32)) & 65535)
+}
+
+/// A filter that knows all of `keys`: for each, what's in its three places adds up to what's expected. To find
+/// one, take away keys that have a place to themselves until none is left, and fill those places in backwards.
+fn make_filter(keys: Vec<u64>) -> (u64, u64, Vec<u64>) {
+    let keys = keys.clone()
+    keys.sort_u64()
+    keys.dedup()
+    let n = (keys.len() * 123 / 100 + 32) / 3 + 1
+    for seed in 0..64u64 {
+        let users = Vec.filled<u64>(3 * n, 0)
+        let mixed = Vec.filled<u64>(3 * n, 0)
+        for k in keys {
+            let (a, b, c, _) = spots(k, seed, n)
+            for i in [a, b, c] { users[i] += 1; mixed[i] = mixed[i] ^ k }
+        }
+        let alone: Vec<u64> = Vec.new()
+        for i in 0..3 * n { if users[i] == 1 { alone.push(i) } }
+        let order: Vec<(u64, u64)> = Vec.new()
+        while alone.len() > 0 {
+            let i = alone.pop() ?? break
+            if users[i] != 1 { continue }
+            let k = mixed[i]
+            order.push((k, i))
+            let (a, b, c, _) = spots(k, seed, n)
+            for j in [a, b, c] {
+                users[j] -= 1
+                mixed[j] = mixed[j] ^ k
+                if users[j] == 1 { alone.push(j) }
+            }
+        }
+        if order.len() != keys.len() { continue }
+        let slots = Vec.filled<u64>(3 * n, 0)
+        for at in 0..order.len() {
+            let (k, i) = order[order.len() - 1 - at]
+            let (a, b, c, print) = spots(k, seed, n)
+            slots[i] = print ^ slots[a] ^ slots[b] ^ slots[c]
+        }
+        return (n, seed, slots)
+    }
+    (0, 0, Vec.new())
+}
+
+fn slot_of(b: Box, p: PartRef, i: u64) -> u64 { let t = b.table.view_of(); t[p.filter + 2 * i].to_u64() | (t[p.filter + 2 * i + 1].to_u64() << 8) }
+
+/// `false` only if it's certainly not in there.
+fn may_have(b: Box, h: u64) -> bool {
+    if b.parts.len() == 0 { return false }
+    let p = b.parts[part_of(h, b.parts.len())]
+    if p.n == 0 { return true }
+    let (x, y, z, print) = spots(h, p.seed, p.n)
+    slot_of(b, p, x) ^ slot_of(b, p, y) ^ slot_of(b, p, z) == print
+}
+
+/// The position is in it too, so that the right bytes from the wrong place don't pass.
+fn sum_at(at: u64, body: [u8]) -> u32 { let b = std.bytes.Bytes.new(); b.push_u64_le(at); std.hash.crc32c_from(std.hash.crc32c(b.view_of()), body) }
+
+/// What makes a file's name: the hashes of its chunks, and its size.
+pub fn name_of(sums: std.bytes.Bytes, size: u64) -> u64 {
+    let b = sums.clone()
+    b.push_u64_le(size)
+    let id = std.hash.xxh64(b.view_of(), 0)
+    // 0 stands for none.
+    if id == 0 { 1 } else { id }
+}
+
+/// Results with about as long to go. A file can only be deleted once all of them have expired.
+struct Crate { class: u64, weight: u64 = 0, all: Vec<(u64, u64)> = Vec.new() }
+
+/// The sealed results on their way into boxes, a bit at a time while the engine carries on. Results are
+/// known by their hash and their position among the sealed ones.
+struct Packing {
+    /// How many have been looked at, and what they weigh.
+    at: u64 = 0
+    weight: u64 = 0
+    crates: Vec<Crate> = Vec.new()
+    sorted: bool = false
+    /// Those that stay in memory: too few to be worth a file, or someone may still need them once they've expired.
+    keep: Vec<u64> = Vec.new()
+    kept: u64 = 0
+    /// Which crate is being packed.
+    crate: u64 = 0
+    open: bool = false
+    /// How many of its results have been sorted into parts, and how many parts are done.
+    dealt: u64 = 0
+    parts: Vec<Vec<(u64, u64)>> = Vec.new()
+    done: u64 = 0
+    /// What hasn't been written yet, and where that goes.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    size: u64 = 0
+    sums: std.bytes.Bytes = std.bytes.Bytes.new()
+    table: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u64 = 0
+    until_ns: i64 = 0
+    whole: bool = false
+    /// Its name once it's on disk.
+    id: u64 = 0
+    notes: Vec<BoxNote> = Vec.new()
+}
+
+/// Doubles with the time that's left.
+fn class_of(until_ns: i64, now: i64) -> u64 {
+    let left = ((until_ns - now) / 60000000000).to_u64() + 1
+    let class = 0u64
+    while left > 1 { left = left / 2; class += 1 }
+    class
+}
+
+/// A crate that weighs less than this can stay in memory if it's also a small part of all.
+const LIGHT: u64 = 1048576
+
+/// Looks at up to `most` results. `true` once that was all.
+fn sort_some(mut p: Packing, s: State, now: i64, most: u64) -> bool {
+    let left = most
+    while p.at < s.sealed.len() {
+        if left == 0 { return false }
+        left -= 1
+        let i = p.at
+        p.at += 1
+        let id = std.Map.keys_view(s.sealed)[i]
+        let past = std.Map.values_view(s.sealed)[i]
+        if is_forgotten(s, id, past.until_ns, now) { continue }
+        if past.until_ns <= now || has_parent(s, id) { p.keep.push(i); continue }
+        let class = class_of(past.until_ns, now)
+        let c = p.crates.len()
+        for j in 0..p.crates.len() { if p.crates[j].class == class { c = j; break } }
+        if c == p.crates.len() { p.crates.push(Crate { class }) }
+        let weight = weigh(id, past)
+        p.crates[c].weight += weight
+        p.weight += weight
+        p.crates[c].all.push((hash_of(id), i))
+    }
+    let good: Vec<Crate> = Vec.new()
+    for c in std.mem.replace<Vec<Crate>>(mut p.crates, Vec.new()) {
+        if c.weight < LIGHT && c.weight < p.weight / 8 { for (_, i) in c.all { p.keep.push(i) } } else { good.push(c.clone()) }
+    }
+    p.crates = move good
+    p.sorted = true
+    true
+}
+
+/// Does a bit of the current crate. `false` if there's no room for it, or the disk fails.
+fn pack_some(mut p: Packing, g: std.Map<str, Past>, most: u64) -> bool needs { Paper } {
+    if !p.open {
+        if !Paper.box_new() { return false }
+        p.open = true
+        p.dealt = 0
+        p.done = 0
+        p.size = 0
+        p.count = 0
+        p.until_ns = 0
+        p.whole = false
+        p.sums.clear()
+        p.table.clear()
+        p.out.clear()
+        p.parts = Vec.new()
+        for _ in 0..p.crates[p.crate].all.len() / PART_SIZE + 1 { p.parts.push(Vec.new()) }
+    }
+    if p.id != 0 {
+        if Paper.box_ready(p.id) {
+            p.notes.push(BoxNote { id: p.id, size: p.size, until_ns: p.until_ns, count: p.count })
+            p.id = 0
+            p.open = false
+            p.crates[p.crate].all = Vec.new()
+            p.crate += 1
+        }
+        return true
+    }
+    if !p.whole { fill_box(mut p, g, most) }
+    while next_chunk(mut p) is .Some(b) { if !Paper.box_add(b) { return false } }
+    if p.whole {
+        let id = name_of(p.sums, p.size)
+        if !Paper.box_done(id, p.size) { return false }
+        p.id = id
+    }
+    true
+}
+
+/// Goes on until there are about `most` more bytes to write.
+fn fill_box(mut p: Packing, g: std.Map<str, Past>, most: u64) {
+    let n = p.crates[p.crate].all.len()
+    let to = std.num.min(n, p.dealt + 1 + most / 16)
+    while p.dealt < to {
+        let one = p.crates[p.crate].all[p.dealt]
+        p.parts[part_of(one.0, p.parts.len())].push(one)
+        p.dealt += 1
+    }
+    if p.dealt < n { return }
+    let begun = p.size + p.out.len()
+    while p.done < p.parts.len() {
+        if p.size + p.out.len() - begun >= most { return }
+        pack_part(mut p, g)
+        p.done += 1
+    }
+    let table_at = p.size + p.out.len()
+    p.out.push_bytes(p.table.view_of())
+    let t = std.bytes.Bytes.new()
+    t.push_u32_le(BOX_MAGIC)
+    t.push_u32_le(p.parts.len().to_u32())
+    t.push_u64_le(p.count)
+    t.push_u64_le(p.until_ns.to_u64())
+    t.push_u64_le(table_at)
+    t.push_u32_le(std.hash.crc32c(p.table.view_of()))
+    t.push_u32_le(std.hash.crc32c(t.view_of()))
+    p.out.push_bytes(t.view_of())
+    p.whole = true
+}
+
+fn pack_part(mut p: Packing, g: std.Map<str, Past>) {
+    let at = p.size + p.out.len()
+    let all = std.mem.replace<Vec<(u64, u64)>>(mut p.parts[p.done], Vec.new())
+    let groups: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..GROUPS { groups.push(Vec.new()) }
+    let keys: Vec<u64> = Vec.new()
+    for (h, i) in all { groups[h % GROUPS].push(i); keys.push(h) }
+    let head = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    for group in groups {
+        if group.len() > 0 {
+            let b = std.bytes.Bytes.new()
+            for i in group {
+                let past = std.Map.values_view(g)[i]
+                put_text(mut b, std.Map.keys_view(g)[i])
+                b.push_u64_le(past.mark)
+                b.push_u64_le(past.until_ns.to_u64())
+                put_status(mut b, past.status)
+                p.until_ns = std.num.max(p.until_ns, past.until_ns)
+                p.count += 1
+            }
+            body.push_u32_le(sum_at(at + PART_HEAD + body.len(), b.view_of()))
+            body.push_bytes(b.view_of())
+        }
+        head.push_u32_le(body.len().to_u32())
+    }
+    head.push_u32_le(sum_at(at, head.view_of()))
+    p.out.push_bytes(head.view_of())
+    p.out.push_bytes(body.view_of())
+    let (n, seed, slots) = make_filter(keys)
+    p.table.push_u64_le(at)
+    p.table.push_u32_le(n.to_u32())
+    p.table.push_u32_le(seed.to_u32())
+    for s in slots { p.table.push_u16_le(s.to_u16()) }
+}
+
+/// The next chunk to write, once there's a whole one, or what's left at the end.
+fn next_chunk(mut p: Packing) -> Option<std.bytes.Bytes> {
+    if p.out.len() == 0 || !p.whole && p.out.len() < CHUNK { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(p.out.view_of()[0..std.num.min(CHUNK, p.out.len())])
+    p.out.consume(b.len())
+    p.size += b.len()
+    p.sums.push_u64_le(std.hash.xxh64(b.view_of(), 0))
+    .Some(b)
+}
+
+/// Reads what has to be in memory.
+fn open_box(note: BoxNote) -> Box needs { Paper } fails { LogError } {
+    let bad = LogError.Results { id: note.id }
+    if note.size < TRAILER { fail bad }
+    let t = Paper.box_read(note.id, note.size - TRAILER, TRAILER)?
+    let r = std.bytes.Reader.new(t.view_of())
+    let magic = r.u32_le() ?? 0
+    let parts = (r.u32_le() ?? 0).to_u64()
+    let _ = r.u64_le()
+    let _ = r.u64_le()
+    let table_at = r.u64_le() ?? 0
+    let sum = r.u32_le() ?? 0
+    if magic != BOX_MAGIC || r.u32_le() != .Some(std.hash.crc32c(t.view_of()[0..TRAILER - 4])) || table_at > note.size - TRAILER { fail bad }
+    let b = Box { id: note.id, until_ns: note.until_ns, table: Paper.box_read(note.id, table_at, note.size - TRAILER - table_at)? }
+    if std.hash.crc32c(b.table.view_of()) != sum { fail bad }
+    let r = std.bytes.Reader.new(b.table.view_of())
+    let filter = 0u64
+    for _ in 0..parts {
+        let at = r.u64_le() ?? 0
+        let n = (r.u32_le() ?? 0).to_u64()
+        let seed = (r.u32_le() ?? 0).to_u64()
+        filter += 16
+        if r.take(6 * n) is .None { fail bad }
+        b.parts.push(PartRef { at, n, seed, filter })
+        filter += 6 * n
+    }
+    move b
+}
+
+/// How `id` ended, if that's in there. Only looks at the disk if the filter says so.
+fn look_in(b: Box, id: str, h: u64) -> Option<Past> needs { Paper } fails { LogError } {
+    if !may_have(b, h) { return .None }
+    let at = b.parts[part_of(h, b.parts.len())].at
+    let head = Paper.box_read(b.id, at, PART_HEAD)?
+    let r = std.bytes.Reader.new(head.view_of())
+    let from = 0u64
+    let to = 0u64
+    for i in 0..GROUPS { let end = (r.u32_le() ?? 0).to_u64(); if i < h % GROUPS { from = end } else if i == h % GROUPS { to = end } }
+    if r.u32_le() != .Some(sum_at(at, head.view_of()[0..PART_HEAD - 4])) { fail LogError.Results { id: b.id } }
+    if to == from { return .None }
+    let start = at + PART_HEAD + from
+    let group = Paper.box_read(b.id, start, to - from)?
+    let r = std.bytes.Reader.new(group.view_of())
+    if r.u32_le() != .Some(sum_at(start, group.view_of()[4..group.len()])) { fail LogError.Results { id: b.id } }
+    try {
+        while !r.is_empty() {
+            let name = get_text(mut r)?
+            let mark = get_u64(mut r)?
+            let until_ns = get_u64(mut r)?.to_i64()
+            let status = get_status(mut r)?
+            if name == id { return .Some(Past { mark, status, until_ns }) }
+        }
+        Option<Past>.None
+    } catch { Unreadable {} => fail LogError.Results { id: b.id } }
+}
+
+/// The folder with the boxes, and the one that's being written. As a number, because it stays open meanwhile.
+pub struct Cabinet { pub folder: str, now: Option<i32> = .None, at: u64 = 0, flushed: u64 = 0 }
+
+pub fn box_path(folder: str, id: u64) -> str { "$folder/$id" }
+
+/// Whatever goes wrong here, nothing depended on it yet.
+fn put_away(mut c: Cabinet) needs { std.sys.Fs } {
+    if c.now is .Some(raw) { close_file(std.os.from_raw(raw)) }
+    c.now = .None
+    try { std.sys.Fs.remove("${c.folder}/new")? } catch { _ => () }
+}
+
+pub fn box_new(mut c: Cabinet) -> bool needs { std.sys.Fs } {
+    put_away(mut c)
+    try {
+        std.sys.Fs.make_dir_all(c.folder)?
+        folder_is_safe(c.folder)?
+        let fd = open_file("${c.folder}/new", .ReadWriteCreateTrunc)?
+        c.now = .Some(std.os.into_raw(move fd))
+        c.at = 0
+        c.flushed = 0
+        true
+    } catch { _ => { put_away(mut c); false } }
+}
+
+/// How much to write between flushes, so that none of them takes long.
+const FLUSH_BOX: u64 = 1048576
+
+pub fn box_add(mut c: Cabinet, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(raw) = c.now else { return false }
+    let good = try {
+        let fd = std.os.from_raw(raw)
+        defer { let _ = std.os.into_raw(move fd) }
+        if std.sys.Fs.write_at(fd, c.at, bytes)? != bytes.len { fail LogError.Broken }
+        c.at += bytes.len
+        if c.at - c.flushed >= FLUSH_BOX { std.sys.Fs.sync(fd, .Stable)?; c.flushed = c.at }
+        true
+    } catch { _ => false }
+    if !good { put_away(mut c) }
+    good
+}
+
+/// Gives it its name. After this it's there for good.
+pub fn box_done(mut c: Cabinet, id: u64) -> bool needs { std.sys.Fs } {
+    let .Some(raw) = c.now else { return false }
+    let good = try {
+        {
+            let fd = std.os.from_raw(raw)
+            defer { let _ = std.os.into_raw(move fd) }
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        std.sys.Fs.rename("${c.folder}/new", box_path(c.folder, id))?
+        folder_is_safe(box_path(c.folder, id))?
+        true
+    } catch { _ => false }
+    if good { close_file(std.os.from_raw(raw)); c.now = .None } else { put_away(mut c) }
+    good
+}
+
+pub fn box_read(c: Cabinet, id: u64, at: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { LogError } {
+    let fd = open_file(box_path(c.folder, id), .Read)?
+    defer close_file(move fd)
+    std.bytes.Bytes.from_vec(io(try { std.sys.Fs.read_exact_at(fd, at, size)? })?)
+}
+
+pub fn box_drop(c: Cabinet, id: u64) needs { std.sys.Fs } { try { std.sys.Fs.remove(box_path(c.folder, id))? } catch { _ => () } }
+
+/// Deletes all the others. Nothing on disk may refer to them any more.
+pub fn box_only(c: Cabinet, ids: Vec<u64>) needs { std.sys.Fs } {
+    let files = try { std.sys.Fs.list(c.folder)? } catch { _ => return }
+    for f in files { if !ids.contains(std.num.parse_u64(f.name) ?? 0) { try { std.sys.Fs.remove("${c.folder}/${f.name}")? } catch { _ => () } } }
+}

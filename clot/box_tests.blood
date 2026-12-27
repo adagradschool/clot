@@ -1,0 +1,227 @@
+/// Results that are in files instead of memory.
+namespace clot
+
+/// As in a file that's read back: whole, or with one byte changed.
+fn sealed(count: u64, until_ns: i64) -> State {
+    let s = State {}
+    for i in 0..count { apply(mut s, .Past { id: "w$i", mark: i, status: if i % 7 == 0 { .Failed { reason: "no $i" } } else { .Done { result: "r$i${"x".repeat(i % 50)}" } }, until_ns: until_ns + i.to_i64() }) }
+    apply(mut s, .Seal)
+    move s
+}
+
+/// Packs everything that's sealed.
+fn pack_all(s: State, most: u64) -> Vec<BoxNote> needs { Paper, Dice } {
+    let p = Packing {}
+    while !sort_some(mut p, s, 0, 1 + Dice.roll(500)) { }
+    while p.crate < p.crates.len() { assert pack_some(mut p, s.sealed, 1 + Dice.roll(most)) }
+    p.notes.clone()
+}
+
+test "everything in a box is found, and nothing else is" (seed: u64) {
+    provide { Seeded(seed), std.sys.MemFs, FileLog("/clot.log", Options {}) } {
+        let count = 1 + Dice.roll(if Dice.roll(5) == 0 { 9000 } else { 60 })
+        let s = sealed(count, HOUR)
+        let notes = pack_all(s, 200000)
+        assert notes.len() == 1 && notes[0].count == count && notes[0].until_ns == HOUR + count.to_i64() - 1
+        let b = open_box(notes[0])?
+        for i in 0..count {
+            let .Some(p) = look_in(b, "w$i", hash_of("w$i"))? else { assert false; return }
+            assert p.mark == i && p.until_ns == HOUR + i.to_i64() && p.status == (past_of(s, "w$i") ?? Past { mark: 0, status: .Running, until_ns: 0 }).status
+        }
+        // The filter says no to nearly all the others.
+        let maybe = 0u64
+        for i in count..count + 3000 {
+            assert look_in(b, "w$i", hash_of("w$i"))? is .None
+            if may_have(b, hash_of("w$i")) { maybe += 1 }
+        }
+        assert maybe < 5
+    }
+}
+
+test "a box that something changed is noticed, wherever that is" (seed: u64) {
+    provide { Seeded(seed), std.sys.MemFs, FileLog("/clot.log", Options {}) } {
+        let count = 1 + Dice.roll(200)
+        let s = sealed(count, HOUR)
+        let note = pack_all(s, 5000)[0]
+        let path = box_path("/clot.log.results", note.id)
+        let good = std.sys.Fs.read(path)?
+        for try_no in 0..40u64 {
+            let bytes = good.clone()
+            // The filters are at the end, and small.
+            let at = if try_no % 2 == 0 { Dice.roll(bytes.len()) } else { bytes.len() - 1 - Dice.roll(std.num.min(bytes.len(), 500)) }
+            bytes[at] = bytes[at] ^ (1 + Dice.roll(255)).to_u8()
+            std.sys.Fs.write(path, bytes)?
+            // It may only concern a few of them. But no one is ever told anything wrong.
+            let noticed = false
+            match try open_box(note) {
+                .Err(LogError.Results { id }) => { assert id == note.id; noticed = true }
+                .Err(_) => assert false
+                .Ok(b) => for i in 0..count {
+                    match try look_in(b, "w$i", hash_of("w$i")) {
+                        .Ok(.Some(p)) => assert p.mark == i && p.until_ns == HOUR + i.to_i64() && past_of(s, "w$i") is .Some(q) && q.status == p.status
+                        .Ok(.None) => assert false
+                        .Err(e) => { assert e == LogError.Results { id: note.id }; noticed = true }
+                    }
+                }
+            }
+            assert noticed
+        }
+    }
+}
+
+fn boxing() -> Options { Options { keep_kinds: [("quick", hours(1)), ("long", hours(720))].to_vec(), compact_over: 0, compact_bytes: 3000, pack_over: 2000, compact_first: false } }
+
+fn settle_down() needs { Store } fails { LogError } { for _ in 0..200u64 { Store.save()? } }
+
+fn files_in(folder: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.list(folder)?.len() } catch { _ => 0 } }
+
+/// Starts and finishes `count` workflows a few at a time.
+fn finish_many(name: str, count: u64) needs { Store, Workflows } fails { LogError } {
+    for i in 0..count { assert start("$name$i", "x", "$name$i")?; if i % 9 == 0 { run_until_idle()? } }
+    run_until_idle()?
+}
+
+test "results on disk are there after a restart, until they're forgotten, and then so is the file" {
+    provide { std.sys.MemFs, TestTime } {
+        for life in 0..3u64 {
+            provide { FileLog("/clot.log", boxing()), Ledger(boxing()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+                finish_many("w$life.", 300)?
+                settle_down()?
+                assert files_in("/clot.log.results") > 0
+                for l in 0..life + 1 { for i in 0..300u64 {
+                    assert status("w$l.$i")? == .Some(.Done { result: "did w$l.$i" }) && !start("w$l.$i", "x", "")?
+                    assert Store.is_same("w$l.$i", "", "x", "w$l.$i") && !Store.is_same("w$l.$i", "", "x", "y")
+                } }
+                assert status("other")? is .None
+            }
+        }
+        // Only the workflows that are left take space in the log.
+        assert std.sys.Fs.read("/clot.log")?.len() < 20000
+        provide { FileLog("/clot.log", boxing()), Ledger(boxing()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+            Calendar.pass(24 * HOUR)
+            assert status("w1.7")? is .None && start("w1.7", "x", "again")?
+            settle_down()?
+            assert files_in("/clot.log.results") == 0
+            run_until_idle()?
+            assert status("w1.7")? == .Some(.Done { result: "did again" })
+        }
+    }
+}
+
+test "what's kept for a long time doesn't hold on to what isn't" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", boxing()), Ledger(boxing()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+        for i in 0..400u64 { assert start("w$i", if i % 2 == 0 { "long" } else { "x" }, "")?; if i % 40 == 0 { run_until_idle()? } }
+        run_until_idle()?
+        settle_down()?
+        let before = files_in("/clot.log.results")
+        Calendar.pass(24 * HOUR)
+        settle_down()?
+        let after = files_in("/clot.log.results")
+        assert after > 0 && after < before
+        for i in 0..400u64 { assert (status("w$i")? is .Some(_)) == (i % 2 == 0) }
+    }
+}
+
+/// The child ends, and its result goes to disk. Then its parent runs again and asks for it, for longer than
+/// that would have been kept.
+layer Family: Workflows needs { Timers, Workers } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        if kind != "parent" { return "did $input" }
+        let kid = Workers.start("kid", "", "x", input)?
+        if input == "slow" { Timers.sleep(hours(60))? }
+        Workers.answer(kid)?
+    }
+}
+
+test "a workflow can ask how one of its own ended, even if that was on disk and would have been deleted" {
+    let options = boxing()
+    options.keep_kinds = [("parent", hours(1))].to_vec()
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableWorkers, Family } {
+        assert start("p", "parent", "quick")?
+        run_until_idle()?
+        finish_many("w", 100)?
+        Calendar.pass(2 * HOUR)
+        settle_down()?
+        assert start("p", "parent", "slow")?
+        run_until_idle()?
+        settle_down()?
+        Calendar.pass(30 * HOUR)
+        settle_down()?
+        finish_many("v", 100)?
+        settle_down()?
+        // Nobody else can tell any more.
+        assert status("w1")? is .None
+        Calendar.pass(30 * HOUR)
+        run_until_idle()?
+        assert status("p")? == .Some(.Done { result: "did quick" })
+    }
+}
+
+test "without room for files, everything goes on in memory, and later they're made" {
+    provide { std.sys.MemFs, TestTime } {
+        // Something is in the way of the folder.
+        std.sys.Fs.write("/clot.log.results", [1u8])?
+        provide { FileLog("/clot.log", boxing()), Ledger(boxing()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+            finish_many("w", 100)?
+            settle_down()?
+            for i in 0..100u64 { assert status("w$i")? is .Some(_) }
+        }
+        provide { FileLog("/clot.log", boxing()), Ledger(boxing()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+            finish_many("v", 100)?
+            settle_down()?
+            std.sys.Fs.remove("/clot.log.results")?
+            Calendar.pass(2 * 60000000000)
+            settle_down()?
+            assert files_in("/clot.log.results") > 0
+            for i in 0..100u64 { assert status("w$i")? is .Some(_) && status("v$i")? is .Some(_) }
+        }
+    }
+}
+
+test "with a file missing, nobody is told that a workflow never ran" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", boxing()), Ledger(boxing()), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+            finish_many("w", 100)?
+            settle_down()?
+            for f in std.sys.Fs.list("/clot.log.results")? { std.sys.Fs.remove("/clot.log.results/${f.name}")? }
+            assert (try status("w1")) is .Err(_)
+            assert (try start("w1", "x", "")) is .Err(_)
+            assert (try Store.confirm(false)) is .Err(_)
+        }
+        assert (try opens()) is .Err(_)
+    }
+}
+
+fn opens() needs { std.sys.Fs, Now } fails { LogError } { provide { FileLog("/clot.log", boxing()), Ledger(boxing()) } { } }
+
+test "files that the log doesn't know of are removed, and only those" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", boxing()), Ledger(boxing()), DurableTimers, DurableWorkers, DurableValues, Kinds } { finish_many("w", 100)?; settle_down()? }
+        let n = files_in("/clot.log.results")
+        std.sys.Fs.write("/clot.log.results/new", [1u8])?
+        std.sys.Fs.write("/clot.log.results/12345", [1u8])?
+        opens()?
+        assert n > 0 && files_in("/clot.log.results") == n
+    }
+}
+
+test "one that ran again counts, not what's still in an older file" {
+    let options = boxing()
+    options.keep_kinds = [("shorter", std.time.seconds(4200)), ("longer", std.time.seconds(7200))].to_vec()
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableWorkers, DurableValues, Kinds } {
+        // They're in the same file, so it stays until all of them have expired.
+        for i in 0..100u64 { assert start("s$i", "shorter", "first")? && start("l$i", "longer", "")? }
+        run_until_idle()?
+        settle_down()?
+        let before = files_in("/clot.log.results")
+        assert before > 0
+        Calendar.pass(80 * HOUR / 60)
+        settle_down()?
+        assert files_in("/clot.log.results") == before
+        for i in 0..100u64 { assert status("s$i")? is .None && start("s$i", "shorter", "second")? }
+        run_until_idle()?
+        settle_down()?
+        assert files_in("/clot.log.results") > before
+        for i in 0..100u64 { assert status("s$i")? == .Some(.Done { result: "did second" }) && !start("s$i", "shorter", "second")? }
+    }
+}

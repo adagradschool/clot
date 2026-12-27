@@ -255,10 +255,14 @@ fn running(s: State, id: str) -> Option<u64> {
     if is_running(s, who) { .Some(who) } else { .None }
 }
 
-fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) fails { Stop, Failure } {
+fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) needs { Paper } fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { return }
-    if is_known(l, id) { set(mut l, what, "", .Done) } else {
+    if l.state.by_id.contains(id) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
+        // This workflow may ask how it ended for as long as it runs. A box doesn't wait for that.
+        if !l.state.past.contains(id) { commit(mut l, .Past { id: id.clone(), mark: p.mark, status: p.status.clone(), until_ns: p.until_ns }) }
+        set(mut l, what, "", .Done)
+    } else {
         commit(mut l, .Call {
             who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: free_place(mut l)
             id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns
@@ -289,7 +293,7 @@ fn cancel_one(mut l: Log, who: u64) {
 }
 
 /// The answer starts with how it ended: `+` for done, `-` for failed, `?` for no such workflow.
-fn result(mut l: Log, id: str) -> Status fails { Stop, Failure } {
+fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure } {
     let what = "result $id"
     if !advance(mut l, what)? {
         if l.state.by_id.get_cloned(id) is .Some(other) {
@@ -303,7 +307,7 @@ fn result(mut l: Log, id: str) -> Status fails { Stop, Failure } {
             if !l.state.all[other].watchers.contains(me) { l.state.all[other].watchers.push(me) }
             halt<()>(mut l, .Suspended { until_ns: FOREVER })?
         }
-        match status_of(l, id) ?? Status.Running {
+        match status_of(mut l, id) ?? Status.Running {
             .Done { result } => set(mut l, what, "+$result", .Done)
             .Failed { reason } => set(mut l, what, "-$reason", .Done)
             _ => set(mut l, what, "?", .Done)

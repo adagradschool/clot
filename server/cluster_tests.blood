@@ -1,8 +1,8 @@
 /// The engine on a log that several machines share, with a stand-in for the other machines.
 namespace server
 
-shareable service Puppet { fn elect(term: Option<u64>); fn elect_quietly(term: Option<u64>); fn date_last(ns: i64); fn room() -> (u64, u64); fn lose_last() }
-struct Strings { term: Option<u64> = .Some(1), seems: Option<u64> = .Some(1), base: u64 = 0, safe: u64 = 1, drops: u64 = 0, log: Vec<std.bytes.Bytes> = Vec.new() }
+shareable service Puppet { fn elect(term: Option<u64>); fn elect_quietly(term: Option<u64>); fn date_last(ns: i64); fn room() -> (u64, u64); fn mentioned() -> Vec<u64>; fn lose_last() }
+struct Strings { term: Option<u64> = .Some(1), seems: Option<u64> = .Some(1), base: u64 = 0, safe: u64 = 1, drops: u64 = 0, asked: u64 = 0, has: Vec<u64> = Vec.new(), log: Vec<std.bytes.Bytes> = Vec.new() }
 
 layer Pretend: replica.Office, Puppet {
     let s: std.sync.Shared<std.sync.Mutex<Strings>> = std.sync.Shared.new_mutex<Strings>(first_strings())
@@ -26,6 +26,7 @@ layer Pretend: replica.Office, Puppet {
         } }
     }
     fn room() -> (u64, u64) { std.sync.Shared.with_mutex(s) { mut x => { let n = 0u64; for e in x.log { n += e.len() }; (x.base, n) } } }
+    fn mentioned() -> Vec<u64> { std.sync.Shared.with_mutex(s) { mut x => { let out: Vec<u64> = Vec.new(); for e in x.log { for f in replica.files_in(e.view_of()).0 { out.push(f.id) } }; out } } }
     fn ask(move o: replica.Order) -> replica.Answer { std.sync.Shared.with_mutex(s) { mut x => reply(mut x, o) } }
     fn lead() -> replica.Lead { std.sync.Shared.with_mutex(s) { mut x => replica.Lead { term: x.seems, url: .Some("http://leader") } } }
     fn take_orders() -> Vec<replica.Order> { Vec.new() }
@@ -35,6 +36,8 @@ layer Pretend: replica.Office, Puppet {
     fn written() -> replica.Written { replica.Written {} }
     fn next_job() -> Option<replica.Job> { .None }
     fn did_write(_r: replica.Outcome) { }
+    fn did_file(_w: replica.FileWritten) { }
+    fn files_written() -> Vec<replica.FileWritten> { Vec.new() }
     fn close() { }
 }
 
@@ -43,13 +46,17 @@ fn first_strings() -> Strings { let x = Strings {}; x.log.push(std.bytes.Bytes.n
 
 fn reply(mut x: Strings, o: replica.Order) -> replica.Answer {
     match o {
-        .Add { term, contents } => { if x.term != .Some(term) { return .Replaced }; x.log.push(contents.clone()); x.safe = x.base + x.log.len(); drop_start(mut x); .Yes { index: x.safe } }
+        .Add { term, contents } => { if x.term != .Some(term) { return .Replaced }; check_stock(x, contents); x.log.push(contents.clone()); x.safe = x.base + x.log.len(); drop_start(mut x); .Yes { index: x.safe } }
         .Slip { term, contents, drops } => {
             if x.term != .Some(term) { return .Replaced }
+            check_stock(x, contents)
             x.log.push(contents.clone())
             x.drops = std.num.max(x.drops, drops)
             .Yes { index: x.base + x.log.len() }
         }
+        // The others are always slow to say that they have it.
+        .Offer { term, .. } => if x.term == .Some(term) { x.asked = 0; .Yes { index: 0 } } else { .Replaced }
+        .IsStocked { term, id } => { x.asked += 1; if x.asked > 3 && !x.has.contains(id) { x.has.push(id) }; if x.term == .Some(term) { .Yes { index: if x.asked > 3 { 1 } else { 0 } } } else { .Replaced } }
         .Vouch { term } => if x.term == .Some(term) { .Yes { index: 0 } } else { .Replaced }
         // Two at a time.
         .Fetch { term, from } => {
@@ -63,6 +70,9 @@ fn reply(mut x: Strings, o: replica.Order) -> replica.Answer {
     }
 }
 
+/// Nothing may be mentioned before the others have it.
+fn check_stock(x: Strings, contents: std.bytes.Bytes) { for f in replica.files_in(contents.view_of()).0 { assert x.has.contains(f.id) } }
+
 /// Only once the entry that says so is safe.
 fn drop_start(mut x: Strings) {
     if x.drops <= x.base { return }
@@ -73,15 +83,15 @@ fn drop_start(mut x: Strings) {
 }
 
 /// Makes a log that starts with a copy, and nothing after it.
-fn fill_until_copied() needs { std.sys.Clock, replica.Office, Puppet } fails { clot.LogError } {
+fn fill_until_copied() needs { std.sys.Clock, std.sys.Fs, replica.Office, Puppet } fails { clot.LogError } {
     let options = clot.Options { compact_over: 0, compact_bytes: 100 }
-    provide { ClusterClock, ClusterLog(1, options), clot.Ledger(options) } {
+    provide { ClusterClock, ClusterLog(1, "/c.log", options), clot.Ledger(options) } {
         for i in 0..40u64 { if Puppet.room().0 == 0 { let _ = clot.start("w$i", "order", "")? } }
     }
 }
 
 test "a log that starts with half a copy isn't used" {
-    provide { std.sys.Clock.Fixed, Pretend } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
         fill_until_copied()?
         assert Puppet.room().0 > 0
         let r = Room {}
@@ -96,7 +106,7 @@ test "a log that starts with half a copy isn't used" {
 }
 
 test "a new leader's clock doesn't go back to before the copy" {
-    provide { std.sys.Clock.Fixed, Pretend } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
         fill_until_copied()?
         Puppet.lose_last()
         let ahead = std.sys.Clock.wall().ns + 3600000000000
@@ -111,7 +121,7 @@ test "a new leader's clock doesn't go back to before the copy" {
 
 /// Each leader is replaced after a while, often in the middle of a copy.
 test "the log stays short, and every new leader starts from a copy without missing anything" (seed: u64) {
-    provide { std.sys.Clock.Fixed, Pretend } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
         let g = std.rand.seeded(seed)
         let n = 0u64
         let gone: Vec<u64> = Vec.new()
@@ -119,7 +129,7 @@ test "the log stays short, and every new leader starts from a copy without missi
         for term in 1..12u64 {
             Puppet.elect(.Some(term))
             let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(300), compact_first: g.below(4) == 0 }
-            provide { ClusterClock, ClusterLog(term, options), clot.Ledger(options) } {
+            provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options) } {
                 for i in 0..n {
                     let how = clot.status("w$i")?
                     assert how == .Some(if gone.contains(i) { clot.Status.Failed { reason: clot.KILLED } } else { clot.Status.Running })
@@ -143,10 +153,10 @@ test "the log stays short, and every new leader starts from a copy without missi
 }
 
 test "the next leader has everything the last one saved, and the last one can't save any more" {
-    provide { std.sys.Clock.Fixed, Pretend } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
         for term in 1..6u64 {
             Puppet.elect(.Some(term))
-            provide { ClusterClock, ClusterLog(term, clot.Options {}), clot.Ledger(clot.Options {}) } {
+            provide { ClusterClock, ClusterLog(term, "/c.log", clot.Options {}), clot.Ledger(clot.Options {}) } {
                 for i in 1..term { assert clot.status("w$i")? == .Some(clot.Status.Running) }
                 assert clot.start("w$term", "order", "")?
                 Puppet.elect(if term % 2 == 0 { .None } else { .Some(term + 1) })
@@ -158,13 +168,13 @@ test "the next leader has everything the last one saved, and the last one can't 
             }
         }
         Puppet.elect(.Some(9))
-        provide { ClusterClock, ClusterLog(9, clot.Options {}), clot.Ledger(clot.Options {}) } { assert clot.status("w5")? is .Some(_) && clot.status("lost")? is .None }
+        provide { ClusterClock, ClusterLog(9, "/c.log", clot.Options {}), clot.Ledger(clot.Options {}) } { assert clot.status("w5")? is .Some(_) && clot.status("lost")? is .None }
     }
 }
 
 test "a leader that doesn't know it was replaced gives no answers" {
-    provide { std.sys.Clock.Fixed, Pretend } {
-        provide { ClusterClock, ClusterLog(1, clot.Options {}), clot.Ledger(clot.Options {}) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
+        provide { ClusterClock, ClusterLog(1, "/c.log", clot.Options {}), clot.Ledger(clot.Options {}) } {
             assert clot.start("w", "order", "")?
             assert (try clot.Store.confirm(true)) is .Ok(_)
             Puppet.elect_quietly(.Some(2))
@@ -174,11 +184,11 @@ test "a leader that doesn't know it was replaced gives no answers" {
 }
 
 test "a new leader's clock doesn't go back" {
-    provide { std.sys.Clock.Fixed, Pretend } {
-        provide { ClusterClock, ClusterLog(1, clot.Options {}), clot.Ledger(clot.Options {}) } { let _ = clot.start("w", "order", "")? }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
+        provide { ClusterClock, ClusterLog(1, "/c.log", clot.Options {}), clot.Ledger(clot.Options {}) } { let _ = clot.start("w", "order", "")? }
         let ahead = std.sys.Clock.wall().ns + 3600000000000
         Puppet.date_last(ahead)
-        provide { ClusterClock, ClusterLog(1, clot.Options {}), clot.Ledger(clot.Options {}) } { assert clot.Now.ns() >= ahead }
+        provide { ClusterClock, ClusterLog(1, "/c.log", clot.Options {}), clot.Ledger(clot.Options {}) } { assert clot.Now.ns() >= ahead }
     }
 }
 
@@ -186,5 +196,81 @@ test "a machine that doesn't lead sends everyone on, with their whole request" {
     provide { Pretend, Elsewhere } {
         let .Whole { ask, .. } = hear(std.bytes.of_str("PUT /workflows/a%2Fb?kind=x&key=%20 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"), 100) else { assert false; return }
         assert Front.plan(ask) is .Moved { to } && to == "http://leader/workflows/a%2Fb?kind=x&key=%20"
+    }
+}
+
+/// Every workflow ends right away, and results go to files as soon as there are a few. Each leader finds what
+/// all the earlier ones had.
+test "results in files are there for every new leader" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
+        let g = std.rand.seeded(seed)
+        let n = 0u64
+        for term in 1..8u64 {
+            Puppet.elect(.Some(term))
+            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(3000), compact_first: g.below(4) == 0, pack_over: 1 + g.below(1500) }
+            provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options) } {
+                for i in 0..n { assert clot.status("w$i")? == .Some(clot.Status.Failed { reason: clot.KILLED }) && !clot.start("w$i", "order", "")? }
+                for _ in 0..g.below(80) { assert clot.start("w$n", "order", "")? && clot.kill("w$n")?; n += 1 }
+                for _ in 0..g.below(60) { clot.Store.save()? }
+            }
+        }
+        assert n < 100 || std.sys.Fs.list("/c.log.results")?.len() > 0
+    }
+}
+
+test "a leader that was replaced doesn't blame the disk for what the next one deleted" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
+        let options = clot.Options { compact_over: 0, compact_bytes: 3000, pack_over: 1 }
+        provide { ClusterClock, ClusterLog(1, "/c.log", options), clot.Ledger(options) } {
+            for i in 0..20u64 { assert clot.start("w$i", "order", "")? && clot.kill("w$i")? }
+            for _ in 0..60u64 { clot.Store.save()? }
+            let files = std.sys.Fs.list("/c.log.results")?
+            assert files.len() > 0
+            for f in files { std.sys.Fs.remove("/c.log.results/${f.name}")? }
+            Puppet.elect(.Some(2))
+            assert (try clot.status("w0")) == .Err(clot.LogError.Replaced)
+        }
+    }
+}
+
+test "files that nobody needs any more make the log worth rewriting" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
+        for id in [5u64, 6] { for _ in 0..5u64 { let _ = replica.Office.ask(.IsStocked { term: 1, id }) } }
+        let note = clot.BoxNote { id: 5, size: 5000, until_ns: 1, count: 1 }
+        let other = clot.BoxNote { id: 6, size: 9000, until_ns: 1, count: 1 }
+        provide { ClusterClock, ClusterLog(1, "/c.log", clot.Options { compact_over: 1000 }) } {
+            let _ = clot.Paper.add(1, 0, std.bytes.Bytes.new(), [note, other].to_vec())?
+            assert !clot.Paper.is_big()
+            clot.Paper.box_drop(5)
+            assert clot.Paper.is_big()
+            assert clot.Paper.begin_copy(0) && clot.Paper.add_copy(std.bytes.Bytes.new(), [other].to_vec())
+            let _ = clot.Paper.end_copy()?
+            assert !clot.Paper.is_big()
+        }
+        // The next leader sees which of them are needed from the log.
+        provide { ClusterClock, ClusterLog(1, "/c.log", clot.Options { compact_over: 1000 }) } {
+            let _ = try { let _ = clot.Paper.load()?; 0u64 }
+            clot.Paper.box_only(Vec.new())
+            assert clot.Paper.is_big()
+        }
+    }
+}
+
+/// Otherwise the machines wouldn't know that they need them, and would delete them.
+test "the log always says which files it needs, with and without a copy" {
+    for over in [0u64, 1000000] {
+        provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
+            let options = clot.Options { compact_over: over, compact_bytes: 3000, pack_over: 1 }
+            provide { ClusterClock, ClusterLog(1, "/c.log", options), clot.Ledger(options) } {
+                for i in 0..60u64 {
+                    assert clot.start("w$i", "order", "")? && clot.kill("w$i")?
+                    if i % 20 == 19 { for _ in 0..100u64 { clot.Store.save()? } }
+                }
+                assert (Puppet.room().0 > 0) == (over == 0)
+                let files = std.sys.Fs.list("/c.log.results")?
+                assert files.len() > 0
+                for f in files { assert Puppet.mentioned().contains(std.num.parse_u64(f.name) ?? 0) }
+            }
+        }
     }
 }

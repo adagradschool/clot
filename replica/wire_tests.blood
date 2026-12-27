@@ -26,7 +26,11 @@ fn three_times(data: u64) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); fo
 fn hear(mut have: std.bytes.Bytes) -> Option<str> {
     try {
         let got = take_message(mut have, { b => if b.len() == 0 { 99 } else { b.view_of()[0].to_u64() } })?
-        if got is .Some(m) { Option<str>.Some("$m") } else { Option<str>.None }
+        match got {
+            .Some(.Message { m }) => Option<str>.Some("$m")
+            .Some(.Parcel { from, to, p }) => { let b = std.bytes.Bytes.new(); put_parcel(mut b, p); Option<str>.Some("$from $to ${b.view_of().to_vec()}") }
+            .None => Option<str>.None
+        }
     } catch { _ => Option<str>.Some("garbled") }
 }
 

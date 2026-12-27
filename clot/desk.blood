@@ -280,7 +280,7 @@ fn admit(s: State, who: u64, r: Record) -> Option<Record> {
 }
 
 /// Believes a reply, as far as it's allowed to be true.
-fn take_reply(mut l: Log, who: u64, bytes: [u8]) fails { Unreadable } {
+fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreadable } {
     let r = std.bytes.Reader.new(bytes)
     let how = get_byte(mut r)?
     let detail = get_u64(mut r)?

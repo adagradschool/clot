@@ -1,0 +1,377 @@
+/// Files that go with the log. They're too big to be in it, and never change.
+///
+/// An entry can mention files, and a machine only takes it once it has them all. So whoever has an entry has its
+/// files, and whoever leads has all that matter. The protocol doesn't know: as long as something is missing, it
+/// only hears that the leader is still there. A file can go once nothing in the log on this disk mentions it.
+///
+/// The leader offers a new file to the others first, and only mentions it when enough of them have it. Each
+/// fetches it a chunk at a time. A file's name is a hash of what's in it, so it doesn't matter who gives it.
+namespace replica
+
+@derive(Copy, Eq, Show) pub struct File { pub id: u64, pub size: u64 }
+
+/// How much is sent at a time.
+pub const CHUNK: u64 = 262144
+
+/// What the name is made from: the hashes of all its chunks, and its size.
+pub fn name_of(sums: std.bytes.Bytes, size: u64) -> u64 {
+    let b = sums.clone()
+    b.push_u64_le(size)
+    let id = std.hash.xxh64(b.view_of(), 0)
+    if id == 0 { 1 } else { id }
+}
+
+pub fn folder_of(log: str) -> str { "$log.results" }
+
+const FILES: u64 = std.u64.MAX - 1
+
+/// An entry's contents start with this if it mentions any.
+pub fn put_files(mut b: std.bytes.Bytes, files: Vec<File>) {
+    if files.len() == 0 { return }
+    b.push_u64_le(FILES)
+    b.push_u32_le(files.len().to_u32())
+    for f in files { b.push_u64_le(f.id); b.push_u64_le(f.size) }
+}
+
+/// The files that an entry mentions, and where the rest of it starts.
+pub fn files_in(contents: [u8]) -> (Vec<File>, u64) {
+    let files: Vec<File> = Vec.new()
+    let r = std.bytes.Reader.new(contents)
+    if r.u64_le() != .Some(FILES) { return (files, 0) }
+    let n = (r.u32_le() ?? 0).to_u64()
+    for _ in 0..n {
+        let id = r.u64_le() ?? return (files, contents.len)
+        let size = r.u64_le() ?? return (files, contents.len)
+        files.push(File { id, size })
+    }
+    (files, 12 + 16 * n)
+}
+
+/// What machines tell each other about files.
+pub enum Parcel {
+    Offer { file: File }
+    /// Asks for the chunk at `at`.
+    Want { id: u64, at: u64 }
+    Piece { id: u64, at: u64, bytes: std.bytes.Bytes }
+    Have { id: u64 }
+    /// "I don't have it."
+    Gone { id: u64 }
+    /// "What you gave me isn't right."
+    Bad { id: u64 }
+}
+
+pub fn put_parcel(mut b: std.bytes.Bytes, p: Parcel) {
+    match p {
+        .Offer { file } => { b.push_byte(7); b.push_u64_le(file.id); b.push_u64_le(file.size) }
+        .Want { id, at } => { b.push_byte(8); b.push_u64_le(id); b.push_u64_le(at) }
+        .Piece { id, at, bytes } => { b.push_byte(9); b.push_u64_le(id); b.push_u64_le(at); b.push_u32_le(bytes.len().to_u32()); b.push_bytes(bytes.view_of()) }
+        .Have { id } => { b.push_byte(10); b.push_u64_le(id) }
+        .Gone { id } => { b.push_byte(11); b.push_u64_le(id) }
+        .Bad { id } => { b.push_byte(12); b.push_u64_le(id) }
+    }
+}
+
+fn take_parcel(what: u64, mut r: std.bytes.Reader) -> Parcel fails { Garbled } {
+    let id = u64_of(mut r)?
+    match what {
+        7 => .Offer { file: File { id, size: u64_of(mut r)? } }
+        8 => .Want { id, at: u64_of(mut r)? }
+        9 => {
+            let at = u64_of(mut r)?
+            let .Some(what) = r.take(u32_of(mut r)?) else { fail Garbled {} }
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(what)
+            .Piece { id, at, bytes }
+        }
+        10 => .Have { id }
+        11 => .Gone { id }
+        12 => .Bad { id }
+        _ => fail Garbled {}
+    }
+}
+
+/// For the writer: part of a file that's arriving. With `done`, it's the last.
+pub struct FileJob { pub file: File, pub at: u64, pub bytes: std.bytes.Bytes, pub done: bool }
+
+/// One that the leader wants to mention.
+struct Offered { file: File, since: u64, said_at: u64 = 0, has: Vec<bool> }
+
+/// The one that's being fetched. `got` is how much has arrived. The writer still has `unwritten` of it, or of an earlier try.
+struct Fetching { file: File, from: u64, got: u64 = 0, asked: Option<u64> = .None, unwritten: u64 = 0, heard: u64, tries: u64 = 0, sums: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// One that may be damaged here, and how much of it has been looked at.
+struct Checking { id: u64, at: u64 = 0, sums: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub struct Stock {
+    folder: str
+    /// What's here, and since when, or since anyone last asked for it.
+    have: std.Map<u64, u64> = std.Map.new()
+    /// Which entries on this disk mention files. The key is their `data`.
+    mentions: std.Map<u64, Vec<File>> = std.Map.new()
+    offers: Vec<Offered> = Vec.new()
+    offered_in: u64 = 0
+    wanted: Vec<File> = Vec.new()
+    fetching: Option<Fetching> = .None
+    fetch_after: u64 = 0
+    checking: Option<Checking> = .None
+    /// Something that this machine's own log mentions isn't here. Until it is, it can't lead.
+    lacking: bool = false
+    /// The leader sent something that needs files. Until they're here, it's no use taking what comes after.
+    blocked: bool = false
+    looked_at: u64 = 0
+}
+
+fn is_mentioned(s: Stock, file: File) -> bool {
+    for i in 0..s.mentions.len() { for f in std.Map.values_view(s.mentions)[i] { if f == file { return true } } }
+    false
+}
+
+/// At the start: what's here, and what isn't. Whatever the log doesn't know of can go, and so can what's cut short.
+fn take_stock(mut s: Stock, now: u64) needs { std.sys.Fs } {
+    let files = try { std.sys.Fs.list(s.folder)? } catch { _ => Vec.new() }
+    let known: std.Set<u64> = std.Set.new()
+    for f in files {
+        let path = "${s.folder}/${f.name}"
+        let file = File { id: std.num.parse_u64(f.name) ?? 0, size: try { std.sys.Fs.stat(path)?.len } catch { _ => 0 } }
+        if is_mentioned(s, file) { let _ = known.insert(file.id) } else { try { std.sys.Fs.remove(path)? } catch { _ => () } }
+    }
+    for i in 0..s.mentions.len() {
+        for f in std.Map.values_view(s.mentions)[i] {
+            if known.contains(f.id) { let _ = s.have.insert(f.id, now) } else if !s.wanted.contains(f) { s.wanted.push(f) }
+        }
+    }
+    s.lacking = s.wanted.len() > 0
+}
+
+/// Whether these entries need files that aren't here. If so, it starts fetching them.
+fn missing(mut s: Stock, entries: Vec<std.bytes.Bytes>, now: u64) -> bool {
+    let any = false
+    for b in entries {
+        for f in files_in(b.view_of()).0 {
+            if s.have.contains(f.id) { let _ = s.have.insert(f.id, now); continue }
+            any = true
+            if !s.wanted.contains(f) { s.wanted.push(f) }
+        }
+    }
+    if any { s.blocked = true }
+    any
+}
+
+/// What the node hears instead of what it can't take yet: its leader is there, and has nothing new.
+fn only_a_beat(n: Node, m: Message) -> Message {
+    let round = match m.body { .Append { round, .. } => round, _ => 0 }
+    Message { from: m.from, to: m.to, term: m.term, body: .Append { prev: n.base, entries: Vec.new(), commit: 0, round, first: false } }
+}
+
+fn send_parcel(mut k: Keeper, to: u64, p: Parcel) {
+    if to == 0 || to == k.options.me || k.lines[to].fd is .None || k.lines[to].tx.len() - k.lines[to].sent > BACKLOG { return }
+    seal(mut k.lines[to].tx, k.options.me, to, 0) { mut b => put_parcel(mut b, p) }
+}
+
+/// The engine made a file and wants to mention it. `false` if it isn't there after all.
+fn offer_file(mut k: Keeper, f: File) -> bool needs { std.sys.Fs } {
+    let size = try { std.sys.Fs.stat("${k.stock.folder}/${f.id}")?.len } catch { _ => return false }
+    if size != f.size { return false }
+    let _ = k.stock.have.insert(f.id, k.now)
+    let has = Vec.filled<bool>(k.options.members.len() + 1, false)
+    has[k.options.me] = true
+    k.stock.offers.push(Offered { file: f, since: k.now, has: move has })
+    true
+}
+
+/// Whether the leader may mention it now. Those that are near should all have it, or they'd fall behind. But one
+/// that's slow can't hold it up forever.
+fn is_stocked(k: Keeper, id: u64) -> bool {
+    for o in k.stock.offers {
+        if o.file.id != id { continue }
+        let count = 0u64
+        let late = false
+        for p in 1..o.has.len() { if o.has[p] { count += 1 } else if k.now - k.node.heard_from[p] < PATIENCE { late = true } }
+        return count >= majority(k.node) && (!late || k.now > o.since + 10000)
+    }
+    false
+}
+
+fn hear_parcel(mut k: Keeper, from: u64, p: Parcel) needs { Office, std.sys.Fs } {
+    match p {
+        .Offer { file } => {
+            if k.stock.have.contains(file.id) { let _ = k.stock.have.insert(file.id, k.now); send_parcel(mut k, from, .Have { id: file.id }) }
+            else if !k.stock.wanted.contains(file) { k.stock.wanted.push(file) }
+        }
+        .Have { id } => for i in 0..k.stock.offers.len() { if k.stock.offers[i].file.id == id { k.stock.offers[i].has[from] = true } }
+        .Want { id, at } => {
+            let path = "${k.stock.folder}/$id"
+            let bytes = if k.stock.have.contains(id) { let _ = k.stock.have.insert(id, k.now); read_chunk(path, at) } else { Option<std.bytes.Bytes>.None }
+            if bytes is .None { doubt(mut k, id) }
+            send_parcel(mut k, from, if bytes is .Some(b) { .Piece { id, at, bytes: b.clone() } } else { .Gone { id } })
+        }
+        .Bad { id } => doubt(mut k, id)
+        .Gone { id } => if k.stock.fetching.clone() is .Some(f) { if f.file.id == id && f.from == from { ask_another(mut k) } }
+        .Piece { id, at, bytes } => {
+            let .Some(f) = k.stock.fetching.clone() else { return }
+            if f.file.id != id || f.from != from || at != f.got || f.asked != .Some(at) || bytes.len() != std.num.min(CHUNK, f.file.size - at) { return }
+            f.sums.push_u64_le(std.hash.xxh64(bytes.view_of(), 0))
+            f.got += bytes.len()
+            f.asked = .None
+            f.heard = k.now
+            let done = f.got == f.file.size
+            if done && name_of(f.sums, f.file.size) != id {
+                // Someone has a damaged one, and may not know. The next one may be good.
+                send_parcel(mut k, from, .Bad { id })
+                f.got = 0
+                f.sums.clear()
+                k.stock.fetching = .Some(f)
+                ask_another(mut k)
+                return
+            }
+            f.unwritten += bytes.len()
+            Office.write(Job { ops: Vec.new(), file: .Some(FileJob { file: f.file, at, bytes: bytes.clone(), done }) })
+            k.stock.fetching = .Some(f)
+            ask_more(mut k)
+        }
+    }
+}
+
+/// Looks at one of its own files again, a chunk at a time, if it's here at all.
+fn doubt(mut k: Keeper, id: u64) { if k.stock.checking is .None && k.stock.have.contains(id) { k.stock.checking = .Some(Checking { id }) } }
+
+/// If the file is damaged, this machine gets a good one from the others. Nobody can take an entry that needs a
+/// file that only the leader has, and has wrong. So a leader stops, and another machine goes on without that entry.
+fn check_own(mut k: Keeper) needs { std.sys.Fs } fails { KeeperError } {
+    let .Some(c) = k.stock.checking.clone() else { return }
+    if !k.stock.have.contains(c.id) { k.stock.checking = .None; return }
+    let path = "${k.stock.folder}/${c.id}"
+    let size = try { std.sys.Fs.stat(path)?.len } catch { _ => 0 }
+    if c.at < size && read_chunk(path, c.at) is .Some(b) {
+        c.sums.push_u64_le(std.hash.xxh64(b.view_of(), 0))
+        c.at += b.len()
+        if c.at < size { k.stock.checking = .Some(c); return }
+    }
+    k.stock.checking = .None
+    if c.at > 0 && c.at == size && name_of(c.sums, size) == c.id { return }
+    try { std.sys.Fs.rename(path, "$path.bad")? } catch { _ => () }
+    let _ = k.stock.have.remove(c.id)
+    let what = "the file $path was damaged"
+    if k.node.role == .Leader { fail KeeperError.Broken { why: what } }
+    k.news.push("$what. It gets another one")
+    for f in not_here(k) { if !k.stock.wanted.contains(f) { k.stock.wanted.push(f) }; k.stock.lacking = true }
+}
+
+fn read_chunk(path: str, at: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { try { std.sys.Fs.close(move fd)? } catch { _ => () } }
+        let size = std.sys.Fs.size(fd)?
+        if at >= size { return .None }
+        Option<std.bytes.Bytes>.Some(std.bytes.Bytes.from_vec(std.sys.Fs.read_exact_at(fd, at, std.num.min(CHUNK, size - at))?))
+    } catch { _ => .None }
+}
+
+/// The writer shouldn't fall far behind.
+fn ask_more(mut k: Keeper) {
+    let .Some(f) = k.stock.fetching.clone() else { return }
+    if f.asked is .Some(_) || f.got == f.file.size || f.unwritten > 4 * CHUNK { return }
+    f.asked = .Some(f.got)
+    f.heard = k.now
+    let want = Parcel.Want { id: f.file.id, at: f.got }
+    let from = f.from
+    k.stock.fetching = .Some(f)
+    send_parcel(mut k, from, want)
+}
+
+fn after(k: Keeper, p: u64) -> u64 {
+    let next = if p >= k.options.members.len() { 1 } else { p + 1 }
+    if next == k.options.me { if next >= k.options.members.len() { 1 } else { next + 1 } } else { next }
+}
+
+/// Goes on with the next machine. They'd all give the same.
+fn ask_another(mut k: Keeper) {
+    let .Some(f) = k.stock.fetching.clone() else { return }
+    f.tries += 1
+    if f.tries >= 2 * k.options.members.len() {
+        // Nobody has it. If only this machine's own log mentions it, that may be too old for the others to know.
+        // They still have all that the leader's mentions. Whoever needs it asks again.
+        k.stock.fetching = .None
+        k.stock.fetch_after = k.now + 50
+        k.stock.wanted.retain({ w => w != f.file })
+        return
+    }
+    f.from = after(k, f.from)
+    f.asked = .None
+    k.stock.fetching = .Some(f)
+    ask_more(mut k)
+}
+
+/// Whatever has to happen by itself. Call this every time around.
+fn mind_files(mut k: Keeper) needs { Office, std.sys.Fs } fails { KeeperError } {
+    check_own(mut k)?
+    for w in Office.files_written() {
+        let .Some(f) = k.stock.fetching.clone() else { continue }
+        if f.file.id != w.id { continue }
+        f.unwritten -= std.num.min(f.unwritten, w.size)
+        k.stock.fetching = .Some(f)
+        if !w.good { k.stock.fetching = .None; k.stock.fetch_after = k.now + 10000; continue }
+        if w.done {
+            k.stock.fetching = .None
+            let _ = k.stock.have.insert(w.id, k.now)
+            k.stock.wanted.retain({ o => o.id != w.id })
+            send_parcel(mut k, k.node.leader, .Have { id: w.id })
+        } else { ask_more(mut k) }
+    }
+    if k.node.role != .Leader || k.node.term != k.stock.offered_in { k.stock.offers.clear() }
+    k.stock.offered_in = k.node.term
+    for i in 0..k.stock.offers.len() {
+        if k.now < k.stock.offers[i].said_at + 500 && k.stock.offers[i].said_at > 0 { continue }
+        k.stock.offers[i].said_at = k.now
+        let o = k.stock.offers[i].clone()
+        for p in 1..o.has.len() { if !o.has[p] { send_parcel(mut k, p, .Offer { file: o.file }) } }
+    }
+    if k.stock.fetching.clone() is .Some(f) {
+        // Not while it only waits for the writer.
+        if f.asked is .Some(_) && k.now > f.heard + 1000 { ask_another(mut k) }
+    } else if k.stock.wanted.len() > 0 && k.now >= k.stock.fetch_after && k.options.members.len() > 1 {
+        let from = if k.node.leader != 0 && k.node.leader != k.options.me { k.node.leader } else { after(k, k.options.me) }
+        k.stock.fetching = .Some(Fetching { file: k.stock.wanted[0], from, heard: k.now })
+        ask_more(mut k)
+    }
+    if k.stock.wanted.len() == 0 { k.stock.blocked = false }
+    if k.stock.lacking { hold_back(mut k.node) }
+    if k.now > k.stock.looked_at + 5000 {
+        k.stock.looked_at = k.now
+        if k.stock.lacking && k.stock.wanted.len() == 0 {
+            k.stock.wanted = not_here(k)
+            if k.stock.wanted.len() == 0 { k.stock.lacking = false; k.news.push("has all its files again") }
+        }
+        clear_out(mut k)
+    }
+}
+
+/// What the log mentions that's missing. What has been replaced in the log since doesn't count.
+fn not_here(k: Keeper) -> Vec<File> {
+    let out: Vec<File> = Vec.new()
+    for e in k.node.log { if k.stock.mentions.get_cloned(e.data) is .Some(files) { for f in files { if !k.stock.have.contains(f.id) && !out.contains(f) { out.push(f) } } } }
+    out
+}
+
+/// How long to keep one that nothing mentions. Something may be about to.
+const GRACE: u64 = 60000
+
+/// Deletes what nothing on this disk mentions any more.
+fn clear_out(mut k: Keeper) needs { std.sys.Fs } {
+    let used: std.Set<u64> = std.Set.new()
+    for i in 0..k.stock.mentions.len() { for f in std.Map.values_view(k.stock.mentions)[i] { let _ = used.insert(f.id) } }
+    // Once the log mentions it, everyone who gets that asks for it. If it doesn't for this long, the engine gave up.
+    let open: Vec<Offered> = Vec.new()
+    for o in k.stock.offers { if !used.contains(o.file.id) && k.now < o.since + 600000 { open.push(o.clone()) } }
+    k.stock.offers = move open
+    for o in k.stock.offers { let _ = used.insert(o.file.id) }
+    let old: Vec<u64> = Vec.new()
+    for i in 0..k.stock.have.len() {
+        let id = std.Map.keys_view(k.stock.have)[i]
+        if !used.contains(id) && k.now > std.Map.values_view(k.stock.have)[i] + GRACE { old.push(id) }
+    }
+    for id in old {
+        let _ = k.stock.have.remove(id)
+        try { std.sys.Fs.remove("${k.stock.folder}/$id")? } catch { _ => () }
+    }
+}

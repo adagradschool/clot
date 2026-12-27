@@ -52,6 +52,13 @@ enum Record {
     Lined { who: u64, turn: u64 }
     /// That was all. It stands for the first `frames` frames.
     Sorted { frames: u64 }
+    /// From here on, results go somewhere else than those before, which are on their way into boxes.
+    Seal
+    /// These are there now. Then the ones that were sealed aren't needed.
+    Box { note: BoxNote }
+    Emptied
+    /// It's not needed any more.
+    Unbox { id: u64 }
     Retry { who: u64 }
     Cancel { who: u64 }
 }
@@ -135,7 +142,12 @@ struct State {
     all: Vec<Workflow> = Vec.new()
     /// Those that haven't ended.
     by_id: std.Map<str, u64> = std.Map.new()
+    /// Those that have, unless they're in a box by now. Only what's in `past` can get more.
     past: std.Map<str, Past> = std.Map.new()
+    past_weight: u64 = 0
+    /// What's being put into boxes, and the boxes, oldest first.
+    sealed: std.Map<str, Past> = std.Map.new()
+    boxes: Vec<BoxNote> = Vec.new()
     keys: Vec<Key> = Vec.new()
     by_key: std.Map<str, u64> = std.Map.new()
     free_keys: Vec<u64> = Vec.new()
@@ -155,17 +167,34 @@ fn nobody() -> Workflow { Workflow { id: "", kind: "", input: "", status: .Done 
 /// Whether nobody remembers how this one ended. Nobody can ask any more once it's too long ago, except
 /// the workflows that it worked for: those with the first part of its id.
 fn is_forgotten(s: State, id: str, until_ns: i64, now: i64) -> bool {
-    if until_ns > now { return false }
-    let b = std.bytes.of_str(id)
-    for i in 0..b.len() { if b[i] == 47 && s.by_id.contains(id[0..i].clone()) { return false } }
-    true
+    until_ns <= now && !has_parent(s, id)
 }
 
-/// How `id` ended, if it did and that's still remembered.
-fn past_of(s: State, id: str, now: i64) -> Option<Past> {
-    let .Some(p) = s.past.get_view(id) else { return .None }
-    if is_forgotten(s, id, p.until_ns, now) { .None } else { .Some(p.to_owned()) }
+/// Whether one that it worked for hasn't ended.
+fn has_parent(s: State, id: str) -> bool {
+    let b = std.bytes.of_str(id)
+    for i in 0..b.len() { if b[i] == 47 && s.by_id.contains(id[0..i].clone()) { return true } }
+    false
 }
+
+/// How `id` ended, if that's in memory. The last time counts, if there were more.
+fn past_of(s: State, id: str) -> Option<Past> {
+    if s.past.get_cloned(id) is .Some(p) { return .Some(p) }
+    s.sealed.get_cloned(id)
+}
+
+/// About how much memory it takes.
+fn weigh(id: str, p: Past) -> u64 {
+    let text = match p.status { .Done { result } => result.len(), .Failed { reason } | .Stuck { reason } => reason.len(), .Running => 0 }
+    100 + id.len() + text
+}
+
+fn remember(mut s: State, id: str, p: Past) {
+    s.past_weight += weigh(id, p)
+    if s.past.replace(id.clone(), p.clone()) is .Some(old) { s.past_weight -= weigh(id, old) }
+}
+
+fn forget_past(mut s: State, id: str) { if s.past.remove(id) is .Some(old) { s.past_weight -= weigh(id, old) } }
 
 fn is_running(s: State, who: u64) -> bool { s.all[who].status is .Running }
 
@@ -269,7 +298,7 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     // Logs that were rewritten by an earlier version only have the inner half of the mark.
     let mark = if s.all[who].kind == "" { std.hash.xxh64(std.bytes.of_str("${s.all[who].input} $key"), 0) } else { mark_of(key, s.all[who].kind, s.all[who].input) }
     let _ = s.by_id.remove(id)
-    let _ = s.past.insert(id.clone(), Past { mark, status: status.clone(), until_ns })
+    remember(mut s, id, Past { mark, status: status.clone(), until_ns })
     let old = std.mem.replace<Workflow>(mut s.all[who], nobody())
     // Someone may still hold on to the position, so this much stays until nobody does.
     s.all[who].id = id
@@ -326,7 +355,14 @@ fn apply(mut s: State, r: Record) {
     match r {
         .Start { who, id, key, kind, input, at_ns } => begin_workflow(mut s, who, id, key, kind, input, at_ns)
         .Hold { who, keep_ns } => s.all[who].keep_ns = keep_ns
-        .Past { id, mark, status, until_ns } => { let _ = s.past.insert(id.clone(), Past { mark, status: status.clone(), until_ns }) }
+        .Past { id, mark, status, until_ns } => remember(mut s, id, Past { mark, status: status.clone(), until_ns })
+        .Seal => {
+            s.sealed = std.mem.replace<std.Map<str, Past>>(mut s.past, std.Map.new())
+            s.past_weight = 0
+        }
+        .Box { note } => s.boxes.push(note)
+        .Emptied => s.sealed = std.Map.new()
+        .Unbox { id } => s.boxes.retain({ b => b.id != id })
         .Lined { who, turn } => {
             s.all[who].due_ns = 0
             s.all[who].wake_ns = 0
@@ -433,9 +469,14 @@ fn fits(s: State, r: Record) -> bool {
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
         .Close { who, .. } | .Retry { who } | .Cancel { who } | .Hold { who, .. } => is_there(s, who)
         .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0
-        .Keep { .. } | .Past { .. } | .Sorted { .. } => true
+        .Keep { .. } | .Past { .. } | .Sorted { .. } | .Emptied => true
+        .Seal => s.sealed.len() == 0
+        .Box { note } => !has_box(s, note.id)
+        .Unbox { id } => has_box(s, id)
     }
 }
+
+fn has_box(s: State, id: u64) -> bool { for b in s.boxes { if b.id == id { return true } }; false }
 
 fn has_place(s: State, who: u64, lane: u64, step: u64) -> bool {
     is_there(s, who) && lane < s.all[who].lanes.len() && step >= 1 && step <= s.all[who].lanes[lane].history.len() + 1

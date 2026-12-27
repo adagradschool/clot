@@ -333,16 +333,23 @@ layer Watched: Paper needs { Paper, Outside } {
         std.sync.Shared.with_mutex(state) { mut s => s = l.state.clone() }
         move l
     }
-    fn add(number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError } {
+    fn add(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError } {
         Outside.may_drop(number, std.sync.Shared.with_mutex(state) { mut s => letters_dropped(mut s, records.view_of()) })
-        let end = Paper.add(number, at, records)?
+        let end = Paper.add(number, at, records, boxes)?
         Outside.has_frames(number)
         end
     }
     fn confirm(certain: bool) fails { LogError } { Paper.confirm(certain)? }
     fn is_big() -> bool { Paper.is_big() }
     fn begin_copy(end: u64) -> bool { Paper.begin_copy(end) }
-    fn add_copy(records: std.bytes.Bytes) -> bool { Paper.add_copy(records) }
+    fn add_copy(records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> bool { Paper.add_copy(records, boxes) }
+    fn box_new() -> bool { Paper.box_new() }
+    fn box_add(bytes: std.bytes.Bytes) -> bool { Paper.box_add(bytes) }
+    fn box_done(id: u64, size: u64) -> bool { Paper.box_done(id, size) }
+    fn box_ready(id: u64) -> bool { Paper.box_ready(id) }
+    fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { LogError } { Paper.box_read(id, at, size)? }
+    fn box_drop(id: u64) { Paper.box_drop(id) }
+    fn box_only(ids: Vec<u64>) { Paper.box_only(ids) }
     fn end_copy() -> Option<u64> fails { LogError } { Paper.end_copy()? }
 }
 
@@ -362,7 +369,7 @@ fn letters_dropped(mut s: State, records: [u8]) -> Vec<str> {
 fn rough_options() -> Options needs { Dice } {
     let short = std.time.Duration { ns: Dice.roll(3).to_i64() * HOUR }
     Options {
-        compact_over: if Dice.roll(3) > 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), compact_first: Dice.roll(3) == 0, round: 1 + Dice.roll(4)
+        compact_over: if Dice.roll(3) > 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), compact_first: Dice.roll(3) == 0, pack_over: if Dice.roll(3) == 0 { 4194304 } else { Dice.roll(400) }, round: 1 + Dice.roll(4)
         keep: ALWAYS, keep_kinds: if Dice.roll(2) == 0 { Vec.new() } else { [("child", short), ("count", short)].to_vec() }
     }
 }
@@ -383,7 +390,10 @@ fn visit(x: u64) needs { Outside, Store, Dice, Calendar } fails { LogError } {
     if new && !earlier && now < v.until { Outside.complain("v$x was let in again too early") }
     if new { v.accepted += 1; v.until = now + keep; v.unsure = false } else if !earlier { v.tried -= 1; v.unsure = false } else { v.tried -= 1 }
     Outside.set_visits(x, v)
-    if !new && Store.status("v$x") is .None { Outside.complain("v$x was turned away, but nobody remembers it") }
+    let gone = Store.status("v$x") is .None
+    // The file it's in may be unreadable. Then it doesn't say, and nor may anyone else.
+    Store.confirm(false)?
+    if !new && gone { Outside.complain("v$x was turned away, but nobody remembers it") }
 }
 
 /// One process, from opening the database until it ends or something breaks it.

@@ -7,6 +7,7 @@ Keeps one log on several machines, for clot's [clusters](../README.md#running-a-
 - `shelf.blood`: where everything goes in the file, and what a file still says after a crash.
 - `wire.blood`: messages as bytes.
 - `keeper.blood`: the real thing around those three: connections, clocks, the file, and an `Office` where the engine leaves its orders.
+- `stock.blood`: files that go with the log and are too big for it. A machine only takes an entry once it has the files that it mentions.
 - `cluster_tests.blood`: a whole cluster in one thread, where one seed decides everything.
 - `tla/`: a model of the same rules, for TLC.
 
@@ -32,6 +33,12 @@ It checks all the time that:
 
 A second test tries all 64 ways to cut the links between 3 machines, with each machine leading. If any two
 can still talk both ways, work has to go on.
+
+`stock_tests.blood` runs three whole keepers, with real files, that make, fetch and delete files while messages get lost, machines crash and one disk loses or damages a file. Whoever has an entry must have its files.
+
+```
+blood test 'replica.whoever has an entry has its files, and in the end everyone has the same' --release --seeds 0:1000
+```
 
 `keeper_tests.blood` plays the other machines and the disk by hand. `shelf_tests.blood` crashes the file alone, thousands of times a second:
 

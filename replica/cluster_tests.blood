@@ -611,14 +611,14 @@ test "nothing acknowledged is lost, whatever goes wrong" (seed: u64) {
 
 test "the simulated cluster is rough enough to mean something" {
     let c = Counts {}
-    for seed in 5000..5060u64 {
+    for seed in 5000..5120u64 {
         let x = play(seed).counts
         c.commits += x.commits; c.acked += x.acked; c.reads += x.reads; c.elections += x.elections; c.crashes += x.crashes
         c.power_cuts += x.power_cuts; c.blackouts += x.blackouts; c.failed_flushes += x.failed_flushes; c.damaged += x.damaged
         c.found_damage += x.found_damage; c.links_cut += x.links_cut; c.freezes += x.freezes; c.torn += x.torn
         c.copies += x.copies; c.resets += x.resets; c.carries += x.carries; c.swaps += x.swaps; c.undone += x.undone
     }
-    let _ = dbg("60 seeds: ${c.commits} commits, ${c.acked} acknowledged, ${c.reads} reads, ${c.elections} leaders, ${c.crashes} crashes, ${c.power_cuts} power cuts, ${c.blackouts} blackouts, ${c.torn} torn writes, ${c.failed_flushes} failed flushes, ${c.damaged} damaged slots, ${c.found_damage} starts with damage, ${c.links_cut} links cut, ${c.freezes} freezes, ${c.copies} copies, ${c.resets} fresh starts, ${c.carries} pieces carried, ${c.swaps} new files, ${c.undone} of them undone")
+    let _ = dbg("120 seeds: ${c.commits} commits, ${c.acked} acknowledged, ${c.reads} reads, ${c.elections} leaders, ${c.crashes} crashes, ${c.power_cuts} power cuts, ${c.blackouts} blackouts, ${c.torn} torn writes, ${c.failed_flushes} failed flushes, ${c.damaged} damaged slots, ${c.found_damage} starts with damage, ${c.links_cut} links cut, ${c.freezes} freezes, ${c.copies} copies, ${c.resets} fresh starts, ${c.carries} pieces carried, ${c.swaps} new files, ${c.undone} of them undone")
     assert c.acked > 1000 && c.reads > 300 && c.elections > 150 && c.blackouts > 20 && c.torn > 20 && c.failed_flushes > 10 && c.found_damage > 20
     assert c.copies > 200 && c.resets > 20 && c.carries > 200 && c.swaps > 200 && c.undone > 10
 }

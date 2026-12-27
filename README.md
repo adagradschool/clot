@@ -26,7 +26,7 @@ This is a prototype, on a pre-alpha language. Don't trust it with anything real.
 
 ## How it works
 
-The only storage is one append-only log file. What the engine knows is in memory, and is rebuilt from the log on start. The log is [rewritten](#how-long-workflows-are-remembered) when most of it is about the past.
+The storage is one append-only log file, and a folder next to it with the [results](#how-long-workflows-are-remembered) of workflows that have ended. What the engine knows about all others is in memory, and is rebuilt from the log on start. The log is [rewritten](#how-long-workflows-are-remembered) when most of it is about the past.
 
 A workflow runs again from the top whenever there's something to do, and past effects are answered from its history. Before a workflow touches the outside world, everything that led to it must be on disk. So it stops, waits for the next flush, and replays. All the workflows in a round share that flush.
 
@@ -131,7 +131,9 @@ In Blood, that's `Options { keep, keep_kinds }` and `start_kept`.
 - **It counts from when the workflow ended.** Stuck ones haven't, so they stay.
 - **A child is remembered for as long as its parent runs**, so the parent can always ask how it ended.
 - **What a key keeps is never forgotten.** Those values stay until a workflow removes them.
-- **Results are in memory.** One takes a few hundred bytes, so at 1,000 workflows a second, a day of them is tens of gigabytes. Keep those for minutes.
+- **Results are on disk.** In memory, each takes about 5 bytes, so clot can tell almost always without the disk that it has never seen an id. Only real repeats read a file.
+
+The results are in `shop.log.results`, in files that never change. Every few megabytes, clot writes the ones it still has in memory to new files, sorted by how long they have left, and deletes each file once everything in it has expired. The files belong to the log: **back up and move both together**. If one is damaged or missing, clot stops and says so, because it could no longer tell whether a workflow has run.
 
 The log is rewritten once it has doubled, while everything goes on: each round writes some of what's still needed to a new file, which replaces the old one in the end. If the disk is too full for that, clot carries on with the old one.
 
@@ -346,6 +348,7 @@ python3 conformance/api_check.py ./clot-server bun python              # clients
 python3 conformance/cluster_check.py ./clot-server typescript python 5000 60   # three machines: kills, freezes and cut links
 python3 conformance/forget_check.py ./clot-server                      # results kept for 3 seconds, with `kill -9`
 CLUSTER=3 python3 conformance/forget_check.py ./clot-server            # and with machines that are away for long
+python3 conformance/results_check.py ./clot-server                     # results on disk, with `kill -9`. With CLUSTER=3, disks damage files too
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
 ```
 
@@ -363,7 +366,7 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 ## Limits
 
 - The engine is one thread, also in a [cluster](#running-a-cluster): more machines make it safer, not faster. A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
-- All that runs, and every result that's still remembered, is in memory.
+- Everything that hasn't ended is in memory, workflows that wait for weeks included, and so are the values that keys keep. The results of a workflow's children stay in memory until it ends.
 - Changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
 

@@ -157,7 +157,7 @@ fn held(o: Office, lane: u64) -> bool { o.desks[1].log.state.all[0].lanes[lane].
 /// but the next one only has what the engine says.
 test "branches that follow branches wait for what those did" {
     let l = Log {}
-    let _ = add(mut l, "a", "", "order", "tea", 0, -1, 0)
+    commit(mut l, .Start { who: 0, id: "a", key: "", kind: "order", input: "tea", at_ns: 0 })
     let split = "${SPLIT}2"
     commit(mut l, .Fork { who: 0, lane: 0, step: 1, what: split.clone(), count: 2 })
     commit(mut l, .Set { who: 0, lane: 1, step: 1, what: "charge", answer: "1", state: .Done })

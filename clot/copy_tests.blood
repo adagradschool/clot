@@ -5,14 +5,22 @@ namespace clot
 struct Two { whole: Vec<std.bytes.Bytes> = Vec.new(), parts: Vec<std.bytes.Bytes> = Vec.new(), from: u64 = 0, copies: u64 = 0, wrong: Option<str> = .None }
 shareable service Both { fn look() -> Two }
 
-layer TwoLogs: Paper, Both needs { Dice, Now } {
+layer TwoLogs: Paper, Both needs { Dice, Now, std.sys.Fs } {
     let two: std.sync.Shared<std.sync.Mutex<Two>> = std.sync.Shared.new_mutex<Two>(Two {})
+    let cabinet: std.sync.Shared<std.sync.Mutex<Cabinet>> = new_cabinet("/two")
+    fn box_new() -> bool { std.sync.Shared.with_mutex(cabinet) { mut c => box_new(mut c) } }
+    fn box_add(bytes: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(cabinet) { mut c => box_add(mut c, bytes.view_of()) } }
+    fn box_done(id: u64, _size: u64) -> bool { std.sync.Shared.with_mutex(cabinet) { mut c => box_done(mut c, id) } }
+    fn box_ready(_id: u64) -> bool { Dice.roll(3) > 0 }
+    fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { LogError } { std.sync.Shared.with_mutex(cabinet) { mut c => box_read(c, id, at, size)? } }
+    fn box_drop(id: u64) { std.sync.Shared.with_mutex(cabinet) { mut c => box_drop(c, id) } }
+    fn box_only(ids: Vec<u64>) { std.sync.Shared.with_mutex(cabinet) { mut c => box_only(c, ids) } }
     fn load() -> Log fails { LogError } { empty_log() }
-    fn add(_number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError } { std.sync.Shared.with_mutex(two) { mut t => t.whole.push(records.clone()) }; at + 1 }
+    fn add(_number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } { std.sync.Shared.with_mutex(two) { mut t => t.whole.push(records.clone()) }; at + 1 }
     fn confirm(_certain: bool) fails { LogError } { }
     fn is_big() -> bool { Dice.roll(3) == 0 }
     fn begin_copy(_end: u64) -> bool { std.sync.Shared.with_mutex(two) { mut t => { t.parts = Vec.new(); t.from = t.whole.len() } }; true }
-    fn add_copy(records: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(two) { mut t => t.parts.push(records.clone()) }; Dice.roll(40) > 0 }
+    fn add_copy(records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> bool { std.sync.Shared.with_mutex(two) { mut t => t.parts.push(records.clone()) }; Dice.roll(40) > 0 }
     fn end_copy() -> Option<u64> fails { LogError } {
         if Dice.roll(3) > 0 { return .None }
         let now = Now.ns()
@@ -60,11 +68,19 @@ fn difference(a: State, b: State, now: i64) -> Option<str> {
     for k in b.keys { if values_of(b, k.name) != values_of(a, k.name) { return .Some("${k.name} is only in the copy") } }
     for i in 0..a.past.len() {
         let id = std.Map.keys_view(a.past)[i].clone()
-        let mine = past_of(a, id, now)
-        if (if mine is .Some(p) { "${p.mark} ${p.status} ${p.until_ns}" } else { "" }) != (if past_of(b, id, now) is .Some(p) { "${p.mark} ${p.status} ${p.until_ns}" } else { "" }) { return .Some("$id is remembered differently") }
+        if remembered(a, id, now) != remembered(b, id, now) { return .Some("$id is remembered differently") }
     }
+    for i in 0..a.sealed.len() { let id = std.Map.keys_view(a.sealed)[i].clone(); if remembered(a, id, now) != remembered(b, id, now) { return .Some("$id is remembered differently") } }
+    // What's sealed goes away all at once, so it has to be sealed in both.
+    for i in 0..b.sealed.len() { let id = std.Map.keys_view(b.sealed)[i]; if !a.sealed.contains(id) { return .Some("$id was never sealed") } }
+    if a.boxes != b.boxes { return .Some("they don't have the same boxes") }
     for i in 0..b.past.len() { let id = std.Map.keys_view(b.past)[i]; if !a.past.contains(id) { return .Some("$id was never there") } }
     .None
+}
+
+fn remembered(s: State, id: str, now: i64) -> str {
+    let .Some(p) = past_of(s, id) else { return "" }
+    if is_forgotten(s, id, p.until_ns, now) { "" } else { "${p.mark} ${p.status} ${p.until_ns}" }
 }
 
 /// Its values and who is in line for it.

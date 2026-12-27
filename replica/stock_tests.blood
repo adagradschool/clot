@@ -1,0 +1,403 @@
+/// Whole machines in one thread: the real keepers and what they write, with the test as the network, the
+/// writers' threads and the engine.
+namespace replica
+
+shareable service Rack { fn turn(to: u64); fn work(); fn restart(raw: i32) }
+struct Bench { path: str, shelves: Shelves, jobs: Vec<Job> = Vec.new(), written: Written = Written {}, files: Vec<FileWritten> = Vec.new() }
+struct Benches { now: u64 = 1, all: Vec<Bench> = Vec.new() }
+
+fn three_benches() -> std.sync.Shared<std.sync.Mutex<Benches>> {
+    let b = Benches {}
+    for i in 0..4u64 { b.all.push(Bench { path: log_of(i), shelves: Shelves { path: log_of(i), now: 0 } }) }
+    std.sync.Shared.new_mutex<Benches>(move b)
+}
+
+fn log_of(i: u64) -> str { "/m$i/clot.log" }
+
+layer Writers: Office, Rack needs { std.sys.Fs } {
+    let s: std.sync.Shared<std.sync.Mutex<Benches>> = three_benches()
+    fn turn(to: u64) { std.sync.Shared.with_mutex(s) { mut b => b.now = to } }
+    /// Does one job, like the writer's thread.
+    fn work() {
+        std.sync.Shared.with_mutex(s) { mut b => {
+            let i = b.now
+            if b.all[i].jobs.len() == 0 { return }
+            let j = b.all[i].jobs.remove(0) ?? Job { ops: Vec.new() }
+            if j.file is .Some(f) {
+                let good = try { write_file(mut b.all[i].shelves, f)?; true } catch { _ => false }
+                b.all[i].files.push(FileWritten { id: f.file.id, size: f.bytes.len(), done: f.done, good })
+            } else {
+                let r = try { do_all(mut b.all[i].shelves, j.ops)? } catch { e => Outcome { failed: .Some(e.clone()) } }
+                b.all[i].written.jobs += 1
+                b.all[i].written.last = r
+            }
+        } }
+    }
+    fn restart(raw: i32) { std.sync.Shared.with_mutex(s) { mut b => { let i = b.now; b.all[i] = Bench { path: log_of(i), shelves: Shelves { path: log_of(i), now: raw } } } } }
+    fn write(move j: Job) { std.sync.Shared.with_mutex(s) { mut b => { let i = b.now; b.all[i].jobs.push(j.clone()) } } }
+    fn written() -> Written { std.sync.Shared.with_mutex(s) { mut b => b.all[b.now].written.clone() } }
+    fn files_written() -> Vec<FileWritten> { std.sync.Shared.with_mutex(s) { mut b => { let i = b.now; std.mem.replace<Vec<FileWritten>>(mut b.all[i].files, Vec.new()) } } }
+    fn ask(move _o: Order) -> Answer { .Replaced }
+    fn lead() -> Lead { Lead {} }
+    fn take_orders() -> Vec<Order> { Vec.new() }
+    fn answer(move _a: Answer) { }
+    fn announce(_l: Lead) { }
+    fn next_job() -> Option<Job> { .None }
+    fn did_write(_r: Outcome) { }
+    fn did_file(_w: FileWritten) { }
+    fn close() { }
+}
+
+/// What `from` said to `to` is in `wires[from * 4 + to]`.
+struct Site { g: std.rand.Rng, now: u64 = 1000, k: Vec<Keeper> = Vec.new(), up: Vec<bool> = Vec.new(), wires: Vec<std.bytes.Bytes> = Vec.new(), cut: Vec<bool> = Vec.new(), made: std.Map<u64, u64> = std.Map.new(), offered: Vec<File> = Vec.new(), live: Vec<File> = Vec.new(), added: u64 = 0, lost_one: bool = false, bad_at: u64 = 0, bad: u64 = 0 }
+
+fn options_of(i: u64) -> KeeperOptions { let o = first_of_three(); o.me = i; o.file = log_of(i); o }
+
+fn boot(mut w: Site, i: u64) needs { Rack, Office, std.sys.Fs } fails { KeeperError, std.sys.IoError } {
+    let raw = std.os.into_raw(std.sys.Fs.open(log_of(i), .ReadWrite)?)
+    Rack.turn(i)
+    Rack.restart(raw)
+    let k = wake_up(options_of(i), raw, w.now, w.g.below(1 << 60))?
+    // Something may be on its way to it, but it talks to no one yet.
+    for p in 0..4u64 { k.lines[p].fd = .Some(1); w.wires[i * 4 + p].clear() }
+    k.shelf.piece = 100 + w.g.below(3000)
+    w.k[i] = move k
+    w.up[i] = true
+}
+
+/// What's in a file can be told from its size and a number.
+fn some_file(mut w: Site, i: u64) -> File needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = 1 + w.g.below(if w.g.below(6) == 0 { 700000 } else { 3000 })
+    let b = std.bytes.Bytes.new()
+    let seed = w.g.below(1 << 40)
+    for x in 0..size / 8 + 1 { b.push_u64_le(seed + x) }
+    let bytes = b.view_of()[0..size]
+    let sums = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < size { let to = std.num.min(size, at + CHUNK); sums.push_u64_le(std.hash.xxh64(bytes[at..to], 0)); at = to }
+    let id = name_of(sums, size)
+    std.sys.Fs.make_dir_all(folder_of(log_of(i)))?
+    std.sys.Fs.write("${folder_of(log_of(i))}/$id", bytes.to_vec())?
+    let _ = w.made.insert(id, std.hash.xxh64(bytes, 1))
+    File { id, size }
+}
+
+fn is_there(w: Site, i: u64, f: File) -> bool needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read("${folder_of(log_of(i))}/${f.id}")? } catch { _ => return false }
+    std.Map.get_cloned(w.made, f.id) == .Some(std.hash.xxh64(bytes, 1))
+}
+
+/// All the files that machine `i`'s log mentions, going by what's in it.
+fn needs_files(mut w: Site, i: u64) -> Vec<File> needs { std.sys.Fs } {
+    let all: Vec<File> = Vec.new()
+    for e in w.k[i].node.log.clone() {
+        if e.data == 0 { continue }
+        let b = try { contents(w.k[i], e.data)? } catch { _ => { assert false; return all } }
+        for f in files_in(b.view_of()).0 { if !all.contains(f) { all.push(f) } }
+    }
+    all
+}
+
+fn leader(w: Site) -> u64 {
+    let best = 0u64
+    for i in 1..4u64 { if w.up[i] && w.k[i].node.role == .Leader && (best == 0 || w.k[i].node.term > w.k[best].node.term) { best = i } }
+    best
+}
+
+fn entry_with(files: Vec<File>, size: u64) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); put_files(mut b, files); for _ in 0..size { b.push_byte(1) }; move b }
+
+/// The engine on whichever machine leads.
+fn engine(mut w: Site) needs { Rack, Office, std.sys.Fs } fails { KeeperError, std.sys.IoError } {
+    let i = leader(w)
+    if i == 0 { return }
+    Rack.turn(i)
+    let term = w.k[i].node.term
+    let node = w.k[i].node.base.index
+    match w.g.below(12) {
+        0 => { let f = some_file(mut w, i)?; if offer_file(mut w.k[i], f) { w.offered.push(f) } }
+        1 | 2 => {
+            let ready: Vec<File> = Vec.new()
+            for f in w.offered { if is_stocked(w.k[i], f.id) { ready.push(f) } }
+            if ready.len() == 0 { return }
+            take_order(mut w.k[i], .Add { term, contents: entry_with(ready, w.g.below(50)) })?
+            w.added += 1
+            for f in ready { w.offered.retain({ o => o != f }) }
+        }
+        3 => {
+            // A copy. It mentions some of the files. The others aren't needed any more.
+            let last = w.k[i].node.commit
+            if last <= node + 3 || w.g.below(4) > 0 { return }
+            let files: Vec<File> = Vec.new()
+            for f in needs_files(mut w, i) { if w.g.below(3) > 0 { files.push(f) } }
+            take_order(mut w.k[i], .Slip { term, contents: entry_with(files, 40), drops: last })?
+        }
+        4 | 5 => take_order(mut w.k[i], .Add { term, contents: entry_with(Vec.new(), 1 + w.g.below(300)) })?
+        _ => ()
+    }
+}
+
+fn deliver(mut w: Site, from: u64, to: u64) needs { Rack, Office, std.sys.Fs } {
+    if !w.up[to] || w.cut[from * 4 + to] { w.wires[from * 4 + to].clear(); return }
+    Rack.turn(to)
+    while w.up[to] {
+        let kept: Vec<std.bytes.Bytes> = Vec.new()
+        let first = w.k[to].next_key
+        let got = try take_message(mut w.wires[from * 4 + to]) { b => { kept.push(b.clone()); first + kept.len() - 1 } }
+        match got {
+            .Ok(.Some(.Parcel { from: who, p, .. })) => hear_parcel(mut w.k[to], who, p)
+            .Ok(.Some(.Message { m })) => hear_message(mut w.k[to], m, move kept)
+            .Ok(.None) => return
+            .Err(_) => { assert false; return }
+        }
+    }
+}
+
+fn turn_of(mut w: Site, i: u64) needs { Rack, Office, std.sys.Fs } fails { KeeperError } {
+    if !w.up[i] { return }
+    Rack.turn(i)
+    w.k[i].now = w.now
+    w.k[i].node.now = w.now
+    end_flush(mut w.k[i])?
+    // A leader stops if it hears that it has a damaged file. Nothing else may stop it.
+    try { mind_files(mut w.k[i])? } catch { _ => { assert w.bad_at == i; crash(mut w, i); return } }
+    tick(mut w.k[i].node, w.now)
+    arrange_all(mut w.k[i])
+    start_flush(mut w.k[i])
+    stamp(mut w.k[i])?
+    for p in 1..4u64 {
+        if p == i { continue }
+        let out = w.k[i].lines[p].tx.view_of().to_vec()
+        w.k[i].lines[p].tx.clear()
+        w.wires[i * 4 + p].push_bytes(out.view_of())
+    }
+    assert w.k[i].node.broken is .None
+}
+
+/// Whether the disk changed it and the machine still thinks that it's fine.
+fn is_unknown(w: Site, i: u64, f: File) -> bool { w.bad_at == i && w.bad == f.id && w.k[i].stock.have.contains(f.id) }
+
+/// Whoever has an entry has its files, whatever happened. Unless a disk lost one, and then it can't lead.
+fn check_files(mut w: Site) needs { std.sys.Fs } {
+    for i in 1..4u64 {
+        if !w.up[i] { continue }
+        for f in needs_files(mut w, i) { assert w.k[i].stock.lacking || is_unknown(w, i, f) || is_there(w, i, f) }
+        assert !w.k[i].stock.lacking || w.k[i].node.role != .Leader
+    }
+}
+
+fn begin(seed: u64) -> Site needs { Rack, Office, std.sys.Fs } fails { KeeperError, std.sys.IoError } {
+    let w = Site { g: std.rand.seeded(seed) }
+    for _ in 0..16u64 { w.wires.push(std.bytes.Bytes.new()); w.cut.push(false) }
+    for i in 0..4u64 {
+        w.up.push(false)
+        w.k.push(new_keeper())
+        if i == 0 { continue }
+        std.sys.Fs.make_dir_all("/m$i")?
+        std.sys.Fs.close(open_shelf(options_of(i))?)?
+        boot(mut w, i)?
+    }
+    move w
+}
+
+fn tell_all(w: Site) -> str {
+    let out = ""
+    for i in 1..4u64 {
+        let k = w.k[i]
+        if k.node.role == .Leader { out = "$out${k.node.base.index}-${end(k.node)} next ${k.node.next}"; continue }
+        if !k.stock.lacking && !k.stock.blocked && k.node.commit == end(k.node) { continue }
+        let f = if k.stock.fetching is .Some(f) { "${f.file.id} from ${f.from}: ${f.got} of ${f.file.size}, tries ${f.tries}" } else { "nothing" }
+        out = "$out\n$i ${k.node.role} term ${k.node.term} leader ${k.node.leader} base ${k.node.base.index} commit ${k.node.commit} end ${end(k.node)} durable ${k.node.durable} lacking ${k.stock.lacking} blocked ${k.stock.blocked} wanted ${k.stock.wanted.len()} fetching $f safe ${k.node.safe} written ${k.node.written} repair ${k.node.repair_after} busy ${k.busy} jobs ${k.jobs}"
+    }
+    out
+}
+
+fn crash(mut w: Site, i: u64) { w.up[i] = false; for p in 0..4u64 { w.wires[i * 4 + p].clear(); w.wires[p * 4 + i].clear() } }
+
+test "whoever has an entry has its files, and in the end everyone has the same" (seed: u64) {
+    provide { std.sys.MemFs, Writers } {
+        let w = begin(seed)?
+        let rough = w.g.below(12)
+        for step in 0..3000u64 {
+            w.now += 1 + w.g.below(12)
+            for i in 1..4u64 {
+                turn_of(mut w, i)?
+                if w.g.below(3) > 0 { Rack.turn(i); Rack.work() }
+            }
+            for from in 1..4u64 { for to in 1..4u64 { if from != to && w.g.below(3) > 0 { if w.g.below(400) < rough { w.wires[from * 4 + to].clear() } else { deliver(mut w, from, to) } } } }
+            engine(mut w)?
+            if w.g.below(1500) < rough {
+                let i = 1 + w.g.below(3)
+                if w.up[i] { crash(mut w, i) } else {
+                    // Once per run, a disk loses a file, or its end, or changes something in it.
+                    let files = needs_files(mut w, i)
+                    if !w.lost_one && files.len() > 0 && w.g.below(2) == 0 {
+                        w.lost_one = true
+                        let which = files[w.g.below(files.len())]
+                        let path = "${folder_of(log_of(i))}/${which.id}"
+                        let b = std.sys.Fs.read(path)?
+                        match w.g.below(4) {
+                            0 => std.sys.Fs.remove(path)?
+                            1 => { let _ = try b.pop(); std.sys.Fs.write(path, b)? }
+                            _ => {
+                                // It only finds out when it reads it. But no one else may take that from it.
+                                let at = w.g.below(b.len())
+                                b[at] = b[at] ^ 1
+                                std.sys.Fs.write(path, b)?
+                                w.bad_at = i; w.bad = which.id
+                            }
+                        }
+                    }
+                    boot(mut w, i)?
+                }
+            }
+            if w.g.below(1500) < rough { let at = w.g.below(16); w.cut[at] = !w.cut[at] }
+            // One that's away for long misses more than the log goes back.
+            if step % 50 == 0 { check_files(mut w) }
+        }
+        check_files(mut w)
+        // Everything works again. That it takes long is fine.
+        for i in 0..16u64 { w.cut[i] = false }
+        for i in 1..4u64 { if !w.up[i] { boot(mut w, i)? } }
+        let settled = 0u64
+        for _ in 0..30000u64 {
+            w.now += 5
+            for i in 1..4u64 { if !w.up[i] { boot(mut w, i)? }; turn_of(mut w, i)?; Rack.turn(i); Rack.work() }
+            for from in 1..4u64 { for to in 1..4u64 { if from != to { deliver(mut w, from, to) } } }
+            let l = leader(w)
+            if l == 0 { continue }
+            let same = true
+            for i in 1..4u64 { if w.k[i].node.commit != end(w.k[l].node) || w.k[i].stock.lacking || w.k[i].stock.wanted.len() > 0 { same = false } }
+            if same { settled += 1 }
+            if settled == 200 { break }
+        }
+        if settled < 200 { assert tell_all(w) == "all the same" }
+        check_files(mut w)
+        for i in 1..4u64 { for f in needs_files(mut w, i) { assert is_unknown(w, i, f) || is_there(w, i, f) } }
+        // The files that nothing mentions go, and only those.
+        w.now += 700000
+        for i in 1..4u64 {
+            w.k[i].now = w.now
+            Rack.turn(i)
+            clear_out(mut w.k[i])
+            let used = needs_files(mut w, i)
+            assert w.k[i].stock.have.len() >= used.len()
+            // Entries that were replaced may still be on the disk, and mention some.
+            for j in 0..w.k[i].stock.have.len() {
+                let id = std.Map.keys_view(w.k[i].stock.have)[j]
+                let known = false
+                for m in 0..w.k[i].stock.mentions.len() { for f in std.Map.values_view(w.k[i].stock.mentions)[m] { if f.id == id { known = true } } }
+                assert known
+            }
+            let count = 0u64
+            let files = try { std.sys.Fs.list(folder_of(log_of(i)))? } catch { _ => Vec.new() }
+            for f in files { if f.name != "arriving" { count += 1 } }
+            assert count == w.k[i].stock.have.len()
+        }
+    }
+}
+
+/// A file arrives in chunks, and the power goes at some point.
+test "a file that arrives has its name only once it's safe" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let g = std.rand.seeded(seed)
+        let whole = std.bytes.Bytes.new()
+        for i in 0..(4 * CHUNK + 1000) / 8 { whole.push_u64_le(i * 7) }
+        let size = whole.len()
+        for at in 1..30u64 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/m1")?
+            let _ = std.sim.Disk.run(.Cut { at, before: g.below(2) == 0 })?
+            let s = Shelves { path: "/m1/clot.log", now: 0 }
+            // The others are told once this is true.
+            let told = try {
+                let from = 0u64
+                while from < size {
+                    let to = std.num.min(size, from + CHUNK)
+                    let b = std.bytes.Bytes.new()
+                    b.push_bytes(whole.view_of()[from..to])
+                    write_file(mut s, FileJob { file: File { id: 77, size }, at: from, bytes: b, done: to == size })?
+                    from = to
+                }
+                true
+            } catch { _ => false }
+            let _ = std.sim.Disk.run(.CutCrash { seed: seed * 100 + at })?
+            let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+            let now = try { std.sys.Fs.read("/m1/clot.log.results/77")? } catch { _ => { assert !told; continue } }
+            assert now.view_of() == whole.view_of()
+        }
+    }
+}
+
+test "whoever doesn't have a file isn't asked twice in a row, and what's left of an old try does no harm" {
+    provide { std.sys.MemFs, Writers } {
+        Rack.turn(1)
+        let k = new_keeper()
+        k.now = 1000
+        let f = File { id: 77, size: 3 * CHUNK }
+        k.stock.wanted.push(f)
+        mind_files(mut k)?
+        assert k.stock.fetching.clone() is .Some(a) && a.from == 2
+        hear_parcel(mut k, 2, .Gone { id: 77 })
+        assert k.stock.fetching.clone() is .Some(b) && b.from == 3
+        // The writer is slow. By the time that it's done, this has been given up and started again.
+        hear_parcel(mut k, 3, .Piece { id: 77, at: 0, bytes: std.bytes.Bytes.from_vec(Vec.filled<u8>(CHUNK, 1)) })
+        for _ in 0..10u64 { if k.stock.fetching.clone() is .Some(g) { hear_parcel(mut k, g.from, .Gone { id: 77 }) } }
+        assert k.stock.fetching is .None
+        k.now += 100
+        k.stock.wanted.push(f)
+        mind_files(mut k)?
+        Rack.work()
+        mind_files(mut k)?
+        assert k.stock.fetching.clone() is .Some(h) && h.unwritten == 0 && h.got == 0
+    }
+}
+
+test "a file is only mentioned once most machines have it, however long that takes" {
+    let k = new_keeper()
+    k.now = 1000000
+    k.node.heard_from = Vec.filled<u64>(4, 0)
+    k.stock.offers.push(Offered { file: File { id: 77, size: 1 }, since: 0, has: [false, true, false, false].to_vec() })
+    assert !is_stocked(k, 77)
+    k.stock.offers[0].has[2] = true
+    assert is_stocked(k, 77)
+    // One that's near may just need a moment.
+    k.node.heard_from[3] = k.now
+    k.stock.offers[0].since = k.now - 1000
+    assert !is_stocked(k, 77)
+}
+
+test "a whole term that nobody else kept is stepped over at once" {
+    let k = new_keeper()
+    for i in 0..500u64 { k.node.log.push(Entry { term: if i < 2 { 1 } else { 2 }, data: i + 1 }) }
+    assert agrees_to(k.node, Spot { term: 3, index: 500 }) == 2
+    assert agrees_to(k.node, Spot { term: 3, index: 900 }) == 500
+    assert agrees_to(k.node, Spot { term: 3, index: 2 }) == 0
+}
+
+test "a machine that hears that its file is damaged looks, and only then gets another one" {
+    provide { std.sys.MemFs, Writers } {
+        let bytes = std.bytes.of_str("what's in it")
+        let sums = std.bytes.Bytes.new()
+        sums.push_u64_le(std.hash.xxh64(bytes.view_of(), 0))
+        let f = File { id: name_of(sums, bytes.len()), size: bytes.len() }
+        for leads in [false, true] {
+            let k = new_keeper()
+            let path = "${k.stock.folder}/${f.id}"
+            std.sys.Fs.make_dir_all(k.stock.folder)?
+            std.sys.Fs.write(path, bytes.clone())?
+            k.node.log.push(Entry { term: 1, data: 1 })
+            let _ = k.stock.mentions.insert(1, [f].to_vec())
+            let _ = k.stock.have.insert(f.id, 0)
+            if leads { k.node.role = .Leader }
+            // It's fine, whatever the other one says.
+            hear_parcel(mut k, 2, .Bad { id: f.id })
+            check_own(mut k)?
+            assert k.stock.have.contains(f.id) && !k.stock.lacking && k.stock.checking is .None
+            std.sys.Fs.write(path, std.bytes.of_str("what's in id"))?
+            hear_parcel(mut k, 2, .Bad { id: f.id })
+            assert (try check_own(mut k)) is .Err(_) == leads
+            assert !k.stock.have.contains(f.id) && !std.sys.Fs.exists(path)?
+            assert leads || k.stock.lacking && k.stock.wanted.contains(f)
+        }
+    }
+}

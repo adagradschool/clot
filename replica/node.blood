@@ -132,6 +132,8 @@ pub struct Node {
     noted_at: u64 = 0
     /// Nothing may be added to the log before this many writes are flushed.
     repair_after: u64 = 0
+    /// What the note vouches for isn't what the leader has. It mustn't go up again until that's replaced.
+    replacing: bool = false
     held: Vec<Held> = Vec.new()
 
     pub writes: Vec<Write> = Vec.new()
@@ -283,7 +285,7 @@ pub fn tick(mut n: Node, now: u64) {
     } else if now >= n.deadline { ask_first(mut n) }
     // A note about the last flush. It tells a later start whether a bad last slot was damaged or
     // just never finished, and nothing has to wait for it.
-    if now - n.noted_at >= NOTE_EVERY {
+    if now - n.noted_at >= NOTE_EVERY && !n.replacing {
         n.noted_at = now
         let at = Spot { term: term_at(n, n.durable), index: n.durable }
         // Never backwards. During a repair the log looks whole before it's flushed, and the old
@@ -295,6 +297,9 @@ pub fn tick(mut n: Node, now: u64) {
     }
 }
 
+/// For a machine that couldn't do the work if it won.
+pub fn hold_back(mut n: Node) { if n.role != .Leader { n.deadline = std.num.max(n.deadline, n.now + PATIENCE) } }
+
 fn follow(mut n: Node, leader: u64) {
     if n.role == .Leader { n.reads.clear() }
     n.role = .Follower
@@ -305,6 +310,7 @@ fn follow(mut n: Node, leader: u64) {
 fn enter_term(mut n: Node, term: u64) {
     n.term = term
     n.vote = 0
+    n.replacing = false
     write(mut n, .Vote { term, vote: 0 })
     follow(mut n, 0)
 }
@@ -512,7 +518,7 @@ fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, 
     if prev.index >= n.base.index && (prev.index > end(n) || term_at(n, prev.index) != prev.term) {
         if prev.index <= n.commit { n.broken = .Some("told that ${prev.index} is something else, but it's committed"); return }
         if first { start_over(mut n, prev); return }
-        post(mut n, leader, n.term, .Answer { ok: false, upto: std.num.min(end(n), prev.index - 1), round })
+        post(mut n, leader, n.term, .Answer { ok: false, upto: agrees_to(n, prev), round })
         return
     }
     let at = prev.index
@@ -525,7 +531,7 @@ fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, 
             if at <= n.commit { n.broken = .Some("told to replace entry $at, which is committed"); return }
             // The note says that what's replaced here was safe. If it still said so after a power cut in the
             // middle of replacing it, that would look like damage. So the note goes first, and the leader asks again.
-            if n.mark.index >= at && !is_damaged(n) { lower_note(mut n, at - 1); return }
+            if n.mark.index >= at && !is_damaged(n) { lower_note(mut n, at - 1); n.replacing = true; return }
             // The old entries say it too. If they were still there next to half of the new ones, that would
             // look the same. So they have to be gone before the first new one is written.
             let was_safe = at <= n.durable
@@ -541,6 +547,16 @@ fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, 
     post(mut n, leader, n.term, .Answer { ok: true, upto: at, round })
 }
 
+/// Where the leader should go on from. If the entry there is from another term, so may be all others from that
+/// term. One at a time would take a round trip each.
+fn agrees_to(n: Node, prev: Spot) -> u64 {
+    if prev.index > end(n) { return end(n) }
+    let wrong = term_at(n, prev.index)
+    let at = prev.index - 1
+    while at > n.base.index && term_at(n, at) == wrong { at -= 1 }
+    at
+}
+
 /// This log ends before the leader's starts, or went another way. What the leader has from `base` on stands for
 /// everything before it too, and all of that was committed. So whatever is here isn't needed.
 ///
@@ -549,6 +565,7 @@ fn take(mut n: Node, leader: u64, prev: Spot, entries: Vec<Entry>, commit: u64, 
 fn start_over(mut n: Node, base: Spot) {
     if !is_damaged(n) { lower_note_to(mut n, base) }
     n.log.clear()
+    n.replacing = false
     n.base = base
     n.commit = base.index
     n.unneeded = 0
@@ -571,6 +588,7 @@ fn lower_note_to(mut n: Node, at: Spot) {
 }
 
 fn cut(mut n: Node, len: u64) {
+    n.replacing = false
     while end(n) > len { let _ = try n.log.pop() }
     n.durable = std.num.min(n.durable, len)
     n.flushing_to = std.num.min(n.flushing_to, len)

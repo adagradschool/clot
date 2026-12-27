@@ -43,6 +43,7 @@ W1b, 10 steps in a row:
 |---|---|---|---|---|---|
 | Clot, 10 minutes | 6,000 a second | 8.1 ms | 23 ms | 86 ms | 1.3 |
 | Clot, 10 minutes, keeping results for a minute | 6,000 a second | 4.3 ms | 23 ms | 86 ms | 1.0 |
+| Clot, 10 minutes, results on disk for 24 hours | 6,000 a second | 10.8 ms | 46 ms | 186 ms | 1.5 |
 | Restate, 10 minutes | 540 a second | 36 ms | 117 ms | 307 ms | 2.4 |
 | Clot, 1 minute | 500 a second | 3.4 ms | 6.6 ms | 23 ms | 0.5 |
 | Restate, 1 minute | 500 a second | 32 ms | 95 ms | 170 ms | 2.3 |
@@ -51,8 +52,22 @@ Neither fell behind. In the first of these, clot couldn't forget a workflow yet:
 6 GB of disk, and both were still growing. Restate's memory levelled off at about 2.5 GB.
 
 The second is newer. With `KEEP_SECONDS=60`, clot's memory levelled off at 133 MB and its log stayed under 135 MB, while the log was
-rewritten again and again. That's 360,000 results at a time. Each takes about 300 bytes of memory, so **with the default of 24 hours, this
-rate would need about 150 GB**. Restate keeps results on disk, so it doesn't have that limit.
+rewritten again and again. That's 360,000 results at a time, and each took about 300 bytes of memory.
+
+In the third, results are on disk, and none was forgotten. After 3.6 million of them, clot used 51 MB of memory, its log was never over 7 MB when sampled every 10 s,
+and the results took 635 MB. That's about 5 bytes of memory and 176 bytes of disk for each, so 24 hours at this rate would need about 2.7 GB of
+memory and 90 GB of disk. It ran on another day, when the machine was slower. In runs of 40 s right after each other, the version before had
+a p99 of 73 and 67 ms, and this one 79 and 61 ms.
+
+Starting a workflow again that ended long ago has to read its file. With 2,000,000 results in 63 files:
+
+| | One client | p50 | p99 |
+|---|---|---|---|
+| Asked about one that never was | 17,800 a second | 52 µs | 90 µs |
+| Started again | 15,500 a second | 60 µs | 110 µs |
+| Started again, and the file isn't in the page cache | 5,600 a second | 158 µs | 649 µs |
+
+The engine does nothing else while it reads, so many repeats at once on a slow disk hold up the others.
 
 ```sh
 bench/setup.sh
@@ -97,7 +112,8 @@ takes longer the more there is to remember:
 | After 2,000,000 workflows, one step each | Log | Something new done after |
 |---|---|---|
 | Before clot could forget | 1,344 MB | 2.7 s |
-| Results kept for 24 hours | 508 MB | 1.2–1.4 s |
+| Results kept for 24 hours, in memory | 508 MB | 1.2–1.4 s |
+| Results kept for 24 hours, on disk | 1 MB | 0.3–1.2 s |
 | Results kept for 10 seconds | 82 MB | 0.4–1.3 s |
 
 That's four kills each, with little else going on. When a machine loses power or its network, nobody hears that

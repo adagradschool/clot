@@ -140,6 +140,8 @@ pub struct Found { pub disk: Disk, pub shelf: Shelf, pub places: std.Map<u64, Pl
     pub again: Vec<Op>
     /// Nobody can tell any more where this log starts. So nobody knows what this machine had vouched for.
     pub lost: bool = false
+    /// Which entries mention files.
+    pub mentions: std.Map<u64, Vec<File>> = std.Map.new()
 }
 
 fn put_note(number: u64, a: u64, b: u64) -> std.bytes.Bytes {
@@ -223,6 +225,8 @@ pub fn read_shelf(bytes: [u8]) -> Found {
         while f.disk.slots.len() + 1 < nth { f.disk.slots.push(.None); whole = false }
         let data = if s.size == 0 { 0 } else { f.next }
         if s.size > 0 { let _ = f.places.insert(data, Place { at: at + s.head, size: s.size, sum: std.hash.crc32c(bytes[at + s.head..at + s.head + s.size]) }); f.next += 1 }
+        let files = files_in(bytes[at + s.head..at + s.head + s.size]).0
+        if files.len() > 0 { let _ = f.mentions.insert(data, files) }
         f.disk.slots.push(.Some(Slot { term: s.term, prev_term: s.prev_term, flushed: s.flushed, data, size: s.size, drops: s.drops }))
         at += s.head + s.size
         end = at

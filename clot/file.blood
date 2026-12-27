@@ -19,23 +19,38 @@ pub enum LogError {
     Broken
     /// Another machine leads the cluster now. Whatever wasn't saved yet may still happen there.
     Replaced
+    /// The file with these results is damaged. Until it's back, nobody can tell whether some workflows have run.
+    Results { id: u64 }
 }
 
 /// Where the log is kept: in a file, or on several machines.
 pub service Paper {
     fn load() -> Log fails { LogError }
     /// Adds a frame, and returns once nothing can take it away. `at` is where the last one ended.
-    /// Gives where this one does.
-    fn add(number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError }
+    /// Gives where this one does. `boxes` are those that `records` mention.
+    fn add(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError }
     /// Whether it's much bigger than it has to be.
     fn is_big() -> bool
     /// Starts a copy that stands for everything up to `end`. `false` if that isn't possible now. Whatever
     /// is added meanwhile comes after the copy.
     fn begin_copy(end: u64) -> bool
     /// Adds a part. `false` if that didn't work, and then there's no copy any more. The log is as before.
-    fn add_copy(records: std.bytes.Bytes) -> bool
+    fn add_copy(records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> bool
     /// After the last part, until this gives where the log ends now.
     fn end_copy() -> Option<u64> fails { LogError }
+    /// Starts a file for results that don't fit into memory. There's only one at a time. These three give `false` if
+    /// that didn't work, and then it's as if it had never been started.
+    fn box_new() -> bool
+    fn box_add(bytes: std.bytes.Bytes) -> bool
+    /// It's whole. After this it's there for good, under this name.
+    fn box_done(id: u64, size: u64) -> bool
+    /// Whether the log may say that it's there. In a cluster, others need it first.
+    fn box_ready(id: u64) -> bool
+    fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { LogError }
+    /// The log says that nobody needs it.
+    fn box_drop(id: u64)
+    /// Right after loading: these are all that the log knows of.
+    fn box_only(ids: Vec<u64>)
     /// Fails if someone else may be adding to it. With `certain`, nobody was when this was called.
     fn confirm(certain: bool) fails { LogError }
 }
@@ -46,17 +61,26 @@ pub layer FileLog(path: str, options: Options): Paper needs { std.sys.Fs } fails
     defer close_file(move lock)
     let files: std.sync.Shared<std.sync.Mutex<Files>> = open_files(path)?
     defer close_files(files)
+    let cabinet: std.sync.Shared<std.sync.Mutex<Cabinet>> = new_cabinet(path)
+    defer close_cabinet(cabinet)
 
     fn load() -> Log fails { LogError } { std.sync.Shared.with_mutex(files) { mut f => load(mut f)? } }
-    fn add(number: u64, at: u64, records: std.bytes.Bytes) -> u64 fails { LogError } {
+    fn add(number: u64, at: u64, records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> u64 fails { LogError } {
         let out = std.bytes.Bytes.new()
         frame(mut out, MAGIC, number, records.view_of())
         std.sync.Shared.with_mutex(files) { mut f => { write_and_flush(f.log, at, out.view_of())?; f.end = at + out.len(); f.end } }
     }
     fn is_big() -> bool { std.sync.Shared.with_mutex(files) { mut f => f.end > options.compact_over && f.end / 2 >= f.base } }
     fn begin_copy(end: u64) -> bool { std.sync.Shared.with_mutex(files) { mut f => begin_copy(mut f, path, end) } }
-    fn add_copy(records: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(files) { mut f => add_copy(mut f, path, records.view_of()) } }
+    fn add_copy(records: std.bytes.Bytes, _boxes: Vec<BoxNote>) -> bool { std.sync.Shared.with_mutex(files) { mut f => add_copy(mut f, path, records.view_of()) } }
     fn end_copy() -> Option<u64> fails { LogError } { std.sync.Shared.with_mutex(files) { mut f => end_copy(mut f, path, options.compact_bytes)? } }
+    fn box_new() -> bool { std.sync.Shared.with_mutex(cabinet) { mut c => box_new(mut c) } }
+    fn box_add(bytes: std.bytes.Bytes) -> bool { std.sync.Shared.with_mutex(cabinet) { mut c => box_add(mut c, bytes.view_of()) } }
+    fn box_done(id: u64, _size: u64) -> bool { std.sync.Shared.with_mutex(cabinet) { mut c => box_done(mut c, id) } }
+    fn box_ready(_id: u64) -> bool { true }
+    fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { LogError } { std.sync.Shared.with_mutex(cabinet) { mut c => box_read(c, id, at, size)? } }
+    fn box_drop(id: u64) { std.sync.Shared.with_mutex(cabinet) { mut c => box_drop(c, id) } }
+    fn box_only(ids: Vec<u64>) { std.sync.Shared.with_mutex(cabinet) { mut c => box_only(c, ids) } }
     // The lock sees to it.
     fn confirm(_certain: bool) fails { LogError } { }
 }
@@ -147,6 +171,19 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             b.push_u64_le(until_ns.to_u64())
             put_status(mut b, status)
         }
+        .Box { note } => {
+            b.push_byte(25)
+            b.push_u64_le(note.id)
+            b.push_u64_le(note.size)
+            b.push_u64_le(note.until_ns.to_u64())
+            b.push_u64_le(note.count)
+        }
+        .Unbox { id } => {
+            b.push_byte(26)
+            b.push_u64_le(id)
+        }
+        .Seal => b.push_byte(27)
+        .Emptied => b.push_byte(28)
         .Lined { who, turn } => {
             b.push_byte(23)
             b.push_u64_le(who)
@@ -265,6 +302,15 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let who = get_u64(mut r)?
             .Lined { who, turn: get_u64(mut r)? }
         }
+        25 => {
+            let id = get_u64(mut r)?
+            let size = get_u64(mut r)?
+            let until_ns = get_u64(mut r)?.to_i64()
+            .Box { note: BoxNote { id, size, until_ns, count: get_u64(mut r)? } }
+        }
+        26 => .Unbox { id: get_u64(mut r)? }
+        27 => .Seal
+        28 => .Emptied
         24 => .Sorted { frames: get_u64(mut r)? }
         7 => .Retry { who: get_u64(mut r)? }
         15 => .Due { who: get_u64(mut r)? }
@@ -418,6 +464,8 @@ pub struct Log {
     /// Records known to be on disk.
     saved: u64 = 0
     broken: bool = false
+    /// Why, if it wasn't a write.
+    trouble: Option<LogError> = .None
     /// Something was saved since the last `confirm`, which proves as much.
     proved: bool = false
     run: Run = Run {}
@@ -440,6 +488,19 @@ pub struct Log {
     copying: bool = false
     copy: Copying = Copying {}
     joining: bool = false
+    /// The boxes in `state`, opened, and how big they are.
+    boxes: Vec<Box> = Vec.new()
+    boxed: u64 = 0
+    /// Results are on their way into boxes. If there's no room, not again until then.
+    packing: bool = false
+    pack: Packing = Packing {}
+    pack_after: i64 = 0
+    /// What stayed in memory the last time.
+    left_over: u64 = 0
+    /// Boxes that nobody needs once what's pending is saved.
+    unboxed: Vec<u64> = Vec.new()
+    /// Boxes that what's pending mentions.
+    mentions: Vec<BoxNote> = Vec.new()
 }
 
 /// Makes a change. It isn't on disk until `save`.
@@ -451,21 +512,27 @@ fn commit(mut l: Log, r: Record) {
 
 /// Writes everything pending as one frame, and waits until it's safely on disk.
 fn save(mut l: Log) needs { Paper } fails { LogError } {
-    if l.broken { fail LogError.Broken }
+    check(l)?
     if l.pending.len() == 0 { return }
     // Until this works, assume it didn't. After a failed flush, a second one proves nothing.
     l.broken = true
     l.wrote += l.pending.len()
-    l.end = Paper.add(l.frames + 1, l.end, l.pending)?
+    l.end = Paper.add(l.frames + 1, l.end, l.pending, l.mentions)?
     l.broken = false
     l.proved = true
     l.frames += 1
     l.saved = l.state.count
     l.pending.clear()
+    l.mentions.clear()
+}
+
+fn check(l: Log) fails { LogError } {
+    if l.trouble is .Some(e) { fail e.clone() }
+    if l.broken { fail LogError.Broken }
 }
 
 fn confirm(mut l: Log, certain: bool) needs { Paper } fails { LogError } {
-    if l.broken { fail LogError.Broken }
+    check(l)?
     Paper.confirm(certain && !l.proved)?
     l.proved = false
 }
@@ -617,3 +684,7 @@ fn end_copy(mut f: Files, path: str, most: u64) -> Option<u64> needs { std.sys.F
 }
 
 fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { try { std.sys.Fs.close(move fd)? } catch { _ => () } }
+
+/// Next to the log.
+fn new_cabinet(path: str) -> std.sync.Shared<std.sync.Mutex<Cabinet>> { std.sync.Shared.new_mutex<Cabinet>(Cabinet { folder: "$path.results" }) }
+fn close_cabinet(c: std.sync.Shared<std.sync.Mutex<Cabinet>>) needs { std.sys.Fs } { std.sync.Shared.with_mutex(c) { mut c => put_away(mut c) } }
