@@ -22,6 +22,7 @@ struct Copying {
     parks: Vec<u64> = Vec.new()
     /// Which moment it is.
     frames: u64 = 0
+    clock: i64 = 0
     out: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -30,13 +31,13 @@ fn new_copy(s: State, frames: u64) -> Copying {
     for p in s.parks { parks.push(p.note.id) }
     let out = std.bytes.Bytes.new()
     for r in tell_versions(s) { encode(mut out, r) }
-    Copying { out: move out, all: s.all.len(), done: Vec.filled<bool>(s.all.len(), false), keys: s.keys.len(), keys_done: Vec.filled<bool>(s.keys.len(), false), sealed: s.sealed.len(), past: s.past.len(), parks, frames }
+    Copying { out: move out, all: s.all.len(), done: Vec.filled<bool>(s.all.len(), false), keys: s.keys.len(), keys_done: Vec.filled<bool>(s.keys.len(), false), sealed: s.sealed.len(), past: s.past.len(), parks, frames, clock: s.clock }
 }
 
 /// Call this before `r` changes anything.
 fn before_change(mut c: Copying, s: State, r: Record) {
     match r {
-        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } => copy_workflow(mut c, s, who)
+        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } => copy_workflow(mut c, s, who)
         .Signal { to, .. } => copy_workflow(mut c, s, to)
         .Send { who, to, .. } | .Call { who, to, .. } => { copy_workflow(mut c, s, who); copy_workflow(mut c, s, to) }
         .Put { who, .. } => {
@@ -55,7 +56,7 @@ fn before_change(mut c: Copying, s: State, r: Record) {
         }
         .Wake { park, .. } | .Unpark { park } => copy_park(mut c, s, park)
         // Results never change. None goes into a box, and no box is dropped, until the copy is done.
-        .Past { .. } | .Sorted { .. } | .Seal | .Box { .. } | .Emptied | .Unbox { .. } | .Park { .. } | .There { .. } => ()
+        .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Seal | .Box { .. } | .Emptied | .Unbox { .. } | .Park { .. } | .There { .. } => ()
         // The copy begins with these.
         .Parked { .. } | .Current { .. } | .Reroute { .. } => ()
     }
@@ -75,11 +76,12 @@ fn tell_workflow(s: State, who: u64) -> Vec<Record> {
     let key = if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
     // Those with a key get in line only once the line is known.
     let in_line = w.due_ns == 0 && w.key is .Some(_)
+    out.push(.At { ns: w.began_ns })
     out.push(.Start { who, id: w.id.clone(), key, kind: w.kind.clone(), input: w.input.clone(), at_ns: if in_line { 1 } else { w.due_ns } })
     if w.version is .Some(v) { out.push(.Pin { who, version: s.versions[v].name.clone(), back: false }) }
     if in_line { out.push(.Lined { who, turn: w.turn }) }
     if w.keep_ns >= 0 { out.push(.Hold { who, keep_ns: w.keep_ns }) }
-    write_lanes(s, who, who, mut out)
+    write_lanes(s, who, who, .Some(w.began_ns), mut out)
     for m in w.inbox { out.push(.Signal { to: who, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
     if w.cancelled { out.push(.Cancel { who }) }
     if !is_running(s, who) { out.push(.Close { who, status: w.status.clone(), until_ns: 0 }) }
@@ -110,7 +112,7 @@ fn tell_key(s: State, k: u64) -> Vec<Record> {
 fn copy_past(mut c: Copying, s: State, from: std.Map<str, Past>, i: u64, now: i64) {
     let id = std.Map.keys_view(from)[i].clone()
     let p = std.Map.values_view(from)[i].clone()
-    if !is_forgotten(s, id, p.until_ns, now) { encode(mut c.out, .Past { id, mark: p.mark, status: p.status, until_ns: p.until_ns }) }
+    if !is_forgotten(s, id, p.until_ns, now) { encode(mut c.out, .Recall { id, past: p }) }
 }
 
 /// Goes on until there are `most` bytes to write. `true` if that was all.
@@ -126,6 +128,8 @@ fn copy_some(mut c: Copying, s: State, now: i64, most: u64) -> bool {
     while c.at_past < c.past { if c.out.len() >= most { return false }; copy_past(mut c, s, s.past, c.at_past, now); c.at_past += 1 }
     while c.parks.len() > 0 { copy_park(mut c, s, c.parks[0]) }
     for note in s.boxes { encode(mut c.out, .Box { note }) }
+    // Whatever comes next only says when that's another time.
+    encode(mut c.out, .At { ns: c.clock })
     encode(mut c.out, .Sorted { frames: c.frames })
     true
 }

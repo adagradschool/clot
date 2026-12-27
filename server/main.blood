@@ -15,6 +15,8 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --keep TIME          how long to remember a workflow that has ended (24h). Until then, starting
                          it again does nothing. After that, it runs again. KIND=TIME is only for
                          one kind of workflow, and can be repeated: --keep 6h --keep payment=30d
+    --history WHICH      whose steps to keep for as long as their result: failed (what you get without
+                         this), all or none. KIND=WHICH is only for one kind of workflow, like above
     --idle TIME          how long a workflow waits in memory, before it only waits on disk (1m)
     --memory MB          how much memory a copy may use (512)
     --member N           which machine of a cluster this is, from 1
@@ -52,7 +54,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--idle" | "--member" | "--members" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--history" | "--idle" | "--member" | "--members" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -65,6 +67,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--member" => g.member = count(name, value, 7)?
             "--members" => g.members = everyone(value)?
             "--keep" => keep_what(value, mut g.keep)?
+            "--history" => history_of(value, mut g.keep)?
             "--idle" => g.keep.park_after = length(value)?
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
@@ -91,6 +94,14 @@ fn keep_what(value: str, mut o: clot.Options) fails { Usage } {
     if parts.len() == 1 { o.keep = length(value)?; return }
     if parts.len() != 2 || parts[0] == "" { fail Usage { why: "$value isn't like payment=30d" } }
     o.keep_kinds.push((parts[0].clone(), length(parts[1])?))
+}
+
+fn history_of(value: str, mut o: clot.Options) fails { Usage } {
+    let parts = value.split("=")
+    let which = match parts[parts.len() - 1] { "all" => clot.History.All, "failed" => clot.History.Failed, "none" => clot.History.None, _ => fail Usage { why: "$value isn't all, failed or none, or like payment=all" } }
+    if parts.len() == 1 { o.history = which; return }
+    if parts.len() != 2 || parts[0] == "" { fail Usage { why: "$value isn't like payment=all" } }
+    o.history_kinds.push((parts[0].clone(), which))
 }
 
 fn everyone(list: str) -> Vec<replica.Member> fails { Usage } {

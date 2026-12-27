@@ -37,6 +37,8 @@ struct Conn {
     wants_write: bool = false
     /// The workflow whose end it waits for. Until then, its next request has to wait.
     wait: Option<Wait> = .None
+    /// What it asked for, if that has to wait its turn. See `look_around`.
+    held: Option<Ask> = .None
     /// It has been told to send the body.
     told: bool = false
     /// It ends after this answer.
@@ -61,6 +63,11 @@ struct Server {
     workers: Vec<Asker> = Vec.new()
     /// Connections that want to be workers.
     guests: Vec<u64> = Vec.new()
+    /// Connections with something `held`, the longest first.
+    patient: Vec<Asker> = Vec.new()
+    /// When the next of them may have its turn.
+    rested: u64 = 0
+    rounds: clot.Histogram = clot.Histogram {}
     /// Connections with an answer to send.
     ready: Vec<u64> = Vec.new()
     now: u64 = 0
@@ -129,6 +136,7 @@ fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
     forget_wait(mut s, slot)
     if s.conns[slot].tray is .Some(tray) { s.left.push(tray); s.conns[slot].tray = .None }
     s.conns[slot].open = false
+    s.conns[slot].held = .None
     s.conns[slot].rx = std.bytes.Bytes.new()
     s.conns[slot].tx = std.bytes.Bytes.new()
     s.free.push(slot)
@@ -152,7 +160,7 @@ fn take_in(mut s: Server, slot: u64, a: Ask) {
 /// Handles the next request, if it's all there and the one before it is answered.
 fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
     if s.conns[slot].tray is .Some(_) || s.guests.contains(slot) { return }
-    if !s.conns[slot].open || s.conns[slot].wait is .Some(_) || s.conns[slot].tx.len() > 0 || s.conns[slot].rx.len() == 0 { return }
+    if !s.conns[slot].open || s.conns[slot].wait is .Some(_) || s.conns[slot].held is .Some(_) || s.conns[slot].tx.len() > 0 || s.conns[slot].rx.len() == 0 { return }
     match hear(s.conns[slot].rx.view_of(), s.options.biggest_body) {
         .More { go_on } => if go_on && !s.conns[slot].told { s.conns[slot].told = true; s.conns[slot].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n"); s.ready.push(slot) }
         .Bad { status, why } => {
@@ -166,22 +174,56 @@ fn handle(mut s: Server, slot: u64) needs { Front, clot.Store } {
             s.conns[slot].last = !ask.again
             let no = turned_away(s.options, ask)
             if no is .None && ask.path.len() == 1 && ask.path[0] == "worker" && s.options.guests { take_in(mut s, slot, ask); return }
-            match no ?? Front.plan(ask) {
-                .Json { status, body } => answer(mut s, slot, status, "application/json", body)
-                .Moved { to } => point(mut s, slot, to)
-                .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
-                .Follow { id, status, wait_ns, plain } => {
-                    let w = Wait { id: id.clone(), until: s.now + wait_ns.to_u64(), status, plain }
-                    let how = clot.Store.status(id) ?? clot.Status.Running
-                    if wait_ns == 0 || !(how is .Running) { tell(mut s, slot, w, how); return }
-                    let list = s.askers.get_cloned(id) ?? Vec.new()
-                    list.push(Asker { slot, turn: s.conns[slot].turn })
-                    let _ = s.askers.insert(id.clone(), list)
-                    s.conns[slot].wait = .Some(w)
-                    s.waiting += 1
-                }
+            if no is .None && is_for_people(ask) {
+                s.patient.push(Asker { slot, turn: s.conns[slot].turn })
+                s.conns[slot].held = .Some(ask)
+                return
             }
+            carry_out(mut s, slot, no ?? Front.plan(ask))
         }
+    }
+}
+
+fn carry_out(mut s: Server, slot: u64, p: Plan) needs { clot.Store } {
+    match p {
+        .Json { status, body } => answer(mut s, slot, status, "application/json", body)
+        .Moved { to } => point(mut s, slot, to)
+        .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
+        .Follow { id, status, wait_ns, plain } => {
+            let w = Wait { id: id.clone(), until: s.now + wait_ns.to_u64(), status, plain }
+            let how = clot.Store.status(id) ?? clot.Status.Running
+            if wait_ns == 0 || !(how is .Running) { tell(mut s, slot, w, how); return }
+            let list = s.askers.get_cloned(id) ?? Vec.new()
+            list.push(Asker { slot, turn: s.conns[slot].turn })
+            let _ = s.askers.insert(id.clone(), list)
+            s.conns[slot].wait = .Some(w)
+            s.waiting += 1
+        }
+    }
+}
+
+/// What takes a while and isn't needed for any workflow to go on.
+fn is_for_people(a: Ask) -> bool { a.path.len() == 1 && (a.path[0] == "workflows" || is_for_metrics(a)) }
+fn is_for_metrics(a: Ask) -> bool { a.path.len() == 1 && a.path[0] == "metrics" }
+
+/// Answers one of those requests, and then none for 9 times as long as that took. So however many people look,
+/// at least nine tenths of the time are left for the workflows.
+fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Front, clot.Store, std.sys.Clock } {
+    if s.now < s.rested { return }
+    while s.patient.len() > 0 {
+        let next = try { s.patient.remove(0)? } catch { _ => return }
+        if s.conns[next.slot].turn != next.turn { continue }
+        let .Some(ask) = s.conns[next.slot].held.clone() else { continue }
+        s.conns[next.slot].held = .None
+        let from = std.sys.Clock.now()
+        let plan = match Front.plan(ask) {
+            .Text { body } if is_for_metrics(ask) => Plan.Text { body: with_ours(s, crew, calls, body) }
+            p => p
+        }
+        carry_out(mut s, next.slot, plan)
+        let now = std.sys.Clock.now()
+        s.rested = now + 9 * (now - from)
+        return
     }
 }
 
@@ -308,6 +350,7 @@ fn sweep(mut s: Server, crew: clot.Crew) needs { std.sys.Net, clot.Store } {
 /// How long there's nothing to do unless something arrives.
 fn idle_ns(s: Server) -> u64 needs { clot.Store, std.sys.Clock } {
     let most: i64 = std.num.min(s.options.longest_nap.ns, if s.waiting > 0 || s.workers.len() > 0 { 100000000 } else { 1000000000 })
+    if s.patient.len() > 0 { return std.num.min(s.rested - std.num.min(s.rested, s.now), 1000000) }
     if clot.is_tidying() { return 1000000 }
     let .Some(due) = clot.next_wake() else { return most.to_u64() }
     std.num.max(std.num.min(due - std.sys.Clock.wall().ns, most), 0).to_u64()
@@ -350,6 +393,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Net, std.sys
             if e.writable { s.ready.push(slot) }
         }
         seat_guests(mut s, mut crew)
+        look_around(mut s, crew, calls)
         ran = if options.crew.workers == 0 && !options.guests { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
         if couriers.len() > 0 { calls = clot.exchange(mut couriers[0], 0)? }
         brief(mut s, mut crew)
@@ -363,5 +407,6 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Net, std.sys
             // The next one may have come along with it.
             handle(mut s, slot)
         }
+        clot.observe_time(mut s.rounds, (std.sys.Clock.now() - s.now).to_i64())
     }
 }

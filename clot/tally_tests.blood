@@ -1,0 +1,58 @@
+/// The numbers for graphs.
+namespace clot
+
+fn value_in(text: str, line: str) -> str {
+    for l in text.split("\n") { if l.starts_with("$line ") { return l[line.len() + 1..l.len()].clone() } }
+    "none"
+}
+
+test "everything is counted once, also what goes to disk and comes back" {
+    let options = looking(.Failed)
+    provide { std.sys.MemFs, TestTime } {
+        Calendar.pass(HOUR)
+        provide { FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Clerks } {
+            for i in 0..50u64 { assert start("n$i", "nap", "")? && start("f$i", "fails", "")? && start("p$i", "parent", "")? && start("o$i", "order", "")? }
+            run_until_idle()?
+            settle_down()?
+            let m = Store.metrics()
+            assert value_in(m, "clot_waiting_on_disk") == "100" && value_in(m, "clot_workflows_in_memory") == "100"
+            assert value_in(m, "clot_results_in_memory") == "0" && value_in(m, "clot_results_on_disk") == "50" && value_in(m, "clot_files_bytes") != "0"
+            assert value_in(m, "clot_workflows_ended_total{kind=\"nap\",how=\"done\"}") == "0"
+            Calendar.pass(30 * HOUR)
+            for i in 0..50u64 { assert signal("p$i/kid", "msg", "x")? }
+            run_until_idle()?
+            for i in 0..50u64 { assert signal("o$i", "approval", "yes")? }
+            run_until_idle()?
+            settle_down()?
+            let m = Store.metrics()
+            for (kind, done, failed) in [("nap", "50", "0"), ("fails", "0", "50"), ("parent", "50", "0"), ("letter", "50", "0"), ("order", "50", "0")] {
+                assert value_in(m, "clot_workflows_started_total{kind=\"$kind\"}") == "50"
+                assert "$kind ${value_in(m, "clot_workflows_ended_total{kind=\"$kind\",how=\"done\"}")}" == "$kind $done"
+                assert value_in(m, "clot_workflows_ended_total{kind=\"$kind\",how=\"failed\"}") == failed
+                assert value_in(m, "clot_workflow_seconds_count{kind=\"$kind\"}") == "50"
+            }
+            assert value_in(m, "clot_workflow_seconds_sum{kind=\"nap\"}") == "5400000" && value_in(m, "clot_workflow_seconds_bucket{kind=\"nap\",le=\"86400\"}") == "0" && value_in(m, "clot_workflow_seconds_bucket{kind=\"nap\",le=\"+Inf\"}") == "50"
+            assert value_in(m, "clot_workflow_seconds_bucket{kind=\"fails\",le=\"0.001\"}") == "50"
+            // Every bucket has those of the smaller ones too.
+            assert value_in(m, "clot_workflow_seconds_bucket{kind=\"fails\",le=\"86400\"}") == "50"
+            assert value_in(m, "clot_signals_total") == "100" && value_in(m, "clot_flush_seconds_count") != "0" && value_in(m, "clot_steps_total") != "0"
+            assert value_in(m, "clot_waiting_on_disk") == "0" && value_in(m, "clot_workflows_in_memory") == "0"
+        }
+        provide { FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Clerks } {
+            // What an old engine did isn't counted again.
+            let m = Store.metrics()
+            assert value_in(m, "clot_steps_total") == "0" && value_in(m, "clot_workflows_started_total{kind=\"nap\"}") == "none"
+        }
+    }
+}
+
+test "names can be anything, and too many of them are counted together" {
+    provide { std.sys.MemFs, TestTime, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        assert start("a", "a \"b\" \\ c\nd", "")?
+        for i in 0..250u64 { assert start("w$i", "kind $i", "")? }
+        let m = Store.metrics()
+        assert value_in(m, "clot_workflows_started_total{kind=\"a \\\"b\\\" \\\\ c\\nd\"}") == "1"
+        assert value_in(m, "clot_workflows_started_total{kind=\"kind 98\"}") == "1" && value_in(m, "clot_workflows_started_total{kind=\"kind 99\"}") == "none"
+        assert value_in(m, "clot_workflows_started_total{kind=\"$OTHERS\"}") == "151"
+    }
+}

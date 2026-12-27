@@ -64,6 +64,23 @@ test "a box that something changed is noticed, wherever that is" (seed: u64) {
                     }
                 }
             }
+            // Lists read whole parts, and notice the same.
+            let whole = try { Option<Box>.Some(open_box(note, BOX_MAGIC)?) } catch { _ => .None }
+            if whole is .Some(b) {
+                let bad = false
+                let there = 0u64
+                for part in 0..b.parts.len() {
+                    let groups = match try read_part(b, part) { .Ok(g) => g, .Err(_) => { bad = true; continue } }
+                    for g in groups {
+                        let r = std.bytes.Reader.new(g.view_of())
+                        let _ = r.u32_le()
+                        while !r.is_empty() {
+                            if next_past(mut r, false, 0, SPACE)? is .Some((id, p)) { assert past_of(s, id) is .Some(q) && q.mark == p.mark && q.until_ns == p.until_ns && q.status == p.status && q.about == p.about; there += 1 }
+                        }
+                    }
+                }
+                assert bad == noticed && (bad || there == count)
+            }
             assert noticed
         }
     }
@@ -223,5 +240,30 @@ test "one that ran again counts, not what's still in an older file" {
         settle_down()?
         assert files_in("/clot.log.results") > before
         for i in 0..100u64 { assert status("s$i")? == .Some(.Done { result: "did second" }) && !start("s$i", "shorter", "second")? }
+    }
+}
+
+/// The bytes that aren't 0 in a file with one result, as they were written before results said when they were. It's from
+/// a file with two of them that end at different times.
+const OLD_FILE: [(u64, u8); 49] = [(108, 34), (112, 34), (116, 34), (120, 34), (124, 34), (128, 104), (129, 103), (130, 84), (131, 107), (132, 197), (133, 171), (134, 222), (135, 161), (136, 1), (140, 97), (141, 7), (150, 160), (151, 184), (152, 48), (153, 70), (154, 3), (158, 4), (162, 102), (163, 105), (164, 110), (165, 101), (174, 12), (244, 28), (245, 12), (254, 67), (255, 66), (256, 79), (257, 88), (258, 1), (262, 1), (271, 160), (272, 184), (273, 48), (274, 70), (275, 3), (278, 166), (286, 65), (287, 149), (288, 237), (289, 229), (290, 149), (291, 155), (292, 193), (293, 93)]
+
+test "a file from before results had times can still be read, and is packed again as a new one" {
+    provide { Seeded(1), std.sys.MemFs, FileLog("/clot.log", Options {}) } {
+        let note = BoxNote { id: 4414837384640731767, size: 294, until_ns: HOUR, count: 1 }
+        let bytes = Vec.filled<u8>(note.size, 0)
+        for (at, b) in OLD_FILE { bytes[at] = b }
+        std.sys.Fs.make_dir_all("/clot.log.results")?
+        std.sys.Fs.write(box_path("/clot.log.results", note.id), bytes)?
+        let b = open_box(note, BOX_MAGIC)?
+        assert look_in(b, "a", hash_of("a"))? is .Some(p) && p.mark == 7 && p.until_ns == HOUR && p.status == .Done { result: "fine" } && p.about == About {} && p.story.len() == 0
+        let l = Log {}
+        l.state.boxes.push(note)
+        l.boxes.push(b)
+        let page = list_page(mut l, Filter {}, 0, 10)?
+        assert page.next is .None && page.all.len() == 1 && page.all[0].id == "a" && page.all[0].status == .Done { result: "fine" } && page.all[0].kind == "" && page.all[0].ended_ns == 0
+        // Pages without it get past it.
+        let found: Vec<(u64, Listed)> = Vec.new()
+        assert look_past(l, Filter {}, 0, place_in("a"), mut found)? == 0 && look_past(l, Filter {}, place_in("a") + 1, SPACE, mut found)? == 0 && found.len() == 0
+        assert look_past(l, Filter {}, place_in("a"), place_in("a") + 1, mut found)? == 1 && found.len() == 1
     }
 }

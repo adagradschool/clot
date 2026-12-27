@@ -619,6 +619,40 @@ fn finish_revisions() needs { Store } fails { LogError } {
     }
 }
 
+/// Fails or doesn't, as someone outside says, and says who told it.
+layer Unlucky(from: str, fails_: bool): Workflows needs { Journal } {
+    fn run(_kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        let who = Journal.record("from", from)?
+        if fails_ { fail Failure { reason: "Sorry, can't make any progress" } }
+        "$input from $who"
+    }
+}
+
+test "RestartAsNewInvocationTest: restartCompletedWithTerminalException, restartFromPrefix" {
+    for (steps, want) in [(0u64, "my-input from new"), (1, "my-input from old")] {
+        provide { std.sys.MemFs, TestTime, FileLog(LOG, Options {}), Ledger(Options {}) } {
+            provide { Unlucky("old", true) } { let _ = start("first", "echo", "my-input")?; run_until_idle()? }
+            assert status("first")? == .Some(.Failed { reason: "Sorry, can't make any progress" })
+            provide { Unlucky("new", false) } { assert restart_as("first", "second", steps)? is .None; run_until_idle()? }
+            assert result_of("second")? == want
+            assert status("first")? == .Some(.Failed { reason: "Sorry, can't make any progress" })
+        }
+    }
+}
+
+layer Greeter: Workflows needs { Timers } { fn run(_kind: str, input: str) -> str fails { Stop, Interrupted, Failure } { Timers.sleep(std.time.millis(100))?; input.clone() } }
+
+test "JournalRetentionTest: journalShouldBeRetained" {
+    let options = Options { history: .All }
+    provide { std.sys.MemFs, TestTime, FileLog(LOG, options), Ledger(options), DurableTimers, Greeter } {
+        let _ = start("it", "greet", "Francesco")?
+        run_until_idle()?
+        Calendar.pass(100000000)
+        run_until_idle()?
+        assert inspect("it") is .Some(t) && t.about.status == .Done { result: "Francesco" } && t.told && t.input == "Francesco" && t.steps.len() == 1 && t.steps[0].what == "sleep" && t.steps[0].until_ns == 100000000
+    }
+}
+
 test "UpgradeTest: executesNewInvocationWithLatestServiceRevisions" {
     provide { std.sys.MemFs, TestTime, FileLog(LOG, Options {}), Ledger(Options {}) } {
         Store.meet("v1", false)

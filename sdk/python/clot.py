@@ -1071,6 +1071,28 @@ class Client:
         """Runs a stuck workflow again."""
         self._call("POST", ["workflows", id, "retry"], {}, "")
 
+    def list(self, *, status="", kind="", key="", version="", prefix=""):
+        """Every workflow that fits, one after the other: `{"id": ..., "status": ..., "kind": ..., "began": ...}`, with
+        `ended` or `wakes`, and times in milliseconds since 1970. `status` is `running`, `stuck`, `done` or
+        `failed`, and `prefix` is what the id begins with. They come in no useful order, and one that ends
+        meanwhile can come twice."""
+        query = {k: v for k, v in dict(status=status, kind=kind, key=key, version=version, prefix=prefix).items() if v}
+        while query is not None:
+            page = _json.loads(self._call("GET", ["workflows"], query, "")[1])
+            yield from page["workflows"]
+            query = {**query, "from": page["next"]} if "next" in page else None
+
+    def history(self, id):
+        """What a workflow did and what it waits for, or `None` if there's no such workflow. Once it has ended, it only
+        has `steps` if it failed, or if the server was told to keep them."""
+        status, body = self._call("GET", ["workflows", id, "history"], {}, "", 404)
+        return None if status == 404 else _json.loads(body)
+
+    def restart(self, id, new, *, steps=0):
+        """Starts a workflow that has ended once more, as another one called `new`. It doesn't do the first `steps`
+        steps again, but takes them from the old one. It's safe to repeat."""
+        self._call("POST", ["workflows", id, "restart"], {"as": new, **({"steps": str(steps)} if steps else {})}, "")
+
     def versions(self):
         """Every version that has workers or unfinished workflows: `{"version": ..., "current": ..., "workers": ...,
         "unfinished": ..., "ready": ...}`. Once nothing is unfinished and it isn't current, its workers can go."""

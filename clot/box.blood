@@ -7,7 +7,7 @@
 ///     part | part | ... | table | trailer
 ///
 ///     a part:       where each of its 32 groups ends, u32 each | crc32c u32 | group | group | ...
-///     a group:      crc32c u32 | id, mark u64, until u64, how it ended | ...
+///     a group:      crc32c u32 | id, mark u64, until u64, how it ended, and what `put_past` says about it | ...
 ///     the table:    for each part: where it starts u64 | n u32 | seed u32 | its filter, 3n times u16
 ///     the trailer:  magic u32 | parts u32 | count u64 | until u64 | where the table starts u64 | its crc32c u32 | crc32c u32
 ///
@@ -15,7 +15,9 @@
 /// gets it from someone else can tell whether it's right.
 namespace clot
 
-const BOX_MAGIC: u32 = 0x584F4243
+const BOX_MAGIC: u32 = 0x324F4243
+/// Those from before only have how it ended.
+const OLD_BOX_MAGIC: u32 = 0x584F4243
 const TRAILER: u64 = 40
 
 /// What the log says about a box: that it's there, and what can be known without opening it.
@@ -34,7 +36,7 @@ pub const CHUNK: u64 = 262144
 /// For `park.blood`: where a part has the list of who's due when, how long that is, and when the first one is.
 @derive(Copy) struct Times { at: u64, n: u64, first_ns: i64 }
 
-struct Box { id: u64, until_ns: i64, parts: Vec<PartRef> = Vec.new(), table: std.bytes.Bytes = std.bytes.Bytes.new(), times: Vec<Times> = Vec.new() }
+struct Box { id: u64, until_ns: i64, parts: Vec<PartRef> = Vec.new(), table: std.bytes.Bytes = std.bytes.Bytes.new(), times: Vec<Times> = Vec.new(), old: bool = false }
 
 fn hash_of(id: str) -> u64 { std.hash.xxh64(std.bytes.of_str(id), 0) }
 
@@ -283,9 +285,7 @@ fn pack_part(mut p: Packing, s: State) {
                 }
                 let past = std.Map.values_view(s.sealed)[i]
                 put_text(mut b, std.Map.keys_view(s.sealed)[i])
-                b.push_u64_le(past.mark)
-                b.push_u64_le(past.until_ns.to_u64())
-                put_status(mut b, past.status)
+                put_past(mut b, past)
                 p.until_ns = std.num.max(p.until_ns, past.until_ns)
                 p.count += 1
             }
@@ -340,8 +340,9 @@ fn open_box(note: BoxNote, its_magic: u32) -> Box needs { Paper } fails { LogErr
     let _ = r.u64_le()
     let table_at = r.u64_le() ?? 0
     let sum = r.u32_le() ?? 0
-    if magic != its_magic || r.u32_le() != .Some(std.hash.crc32c(t.view_of()[0..TRAILER - 4])) || table_at > note.size - TRAILER { fail bad }
-    let b = Box { id: note.id, until_ns: note.until_ns, table: Paper.box_read(note.id, table_at, note.size - TRAILER - table_at)? }
+    let old = its_magic == BOX_MAGIC && magic == OLD_BOX_MAGIC
+    if magic != its_magic && !old || r.u32_le() != .Some(std.hash.crc32c(t.view_of()[0..TRAILER - 4])) || table_at > note.size - TRAILER { fail bad }
+    let b = Box { id: note.id, until_ns: note.until_ns, old, table: Paper.box_read(note.id, table_at, note.size - TRAILER - table_at)? }
     if std.hash.crc32c(b.table.view_of()) != sum { fail bad }
     let r = std.bytes.Reader.new(b.table.view_of())
     let filter = 0u64
@@ -361,6 +362,29 @@ fn open_box(note: BoxNote, its_magic: u32) -> Box needs { Paper } fails { LogErr
         filter += 6 * n
     }
     move b
+}
+
+/// All groups of a part, as `read_group` gives them, but with less reading.
+fn read_part(b: Box, part: u64) -> Vec<std.bytes.Bytes> needs { Paper } fails { LogError } {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    let at = b.parts[part].at
+    let head = Paper.box_read(b.id, at, PART_HEAD)?
+    let r = std.bytes.Reader.new(head.view_of())
+    let ends: Vec<u64> = Vec.new()
+    for _ in 0..GROUPS { ends.push((r.u32_le() ?? 0).to_u64()) }
+    if r.u32_le() != .Some(sum_at(at, head.view_of()[0..PART_HEAD - 4])) { fail LogError.Results { id: b.id } }
+    let body = Paper.box_read(b.id, at + PART_HEAD, ends[GROUPS - 1])?
+    let from = 0u64
+    for to in ends {
+        if to == from { continue }
+        let group = std.bytes.Bytes.new()
+        group.push_bytes(body.view_of()[from..to])
+        let r = std.bytes.Reader.new(group.view_of())
+        if r.u32_le() != .Some(sum_at(at + PART_HEAD + from, group.view_of()[4..group.len()])) { fail LogError.Results { id: b.id } }
+        out.push(move group)
+        from = to
+    }
+    move out
 }
 
 /// A group with its checksum in front, or nothing if it's empty.
@@ -389,10 +413,8 @@ fn look_in(b: Box, id: str, h: u64) -> Option<Past> needs { Paper } fails { LogE
     try {
         while !r.is_empty() {
             let name = get_text(mut r)?
-            let mark = get_u64(mut r)?
-            let until_ns = get_u64(mut r)?.to_i64()
-            let status = get_status(mut r)?
-            if name == id { return .Some(Past { mark, status, until_ns }) }
+            let past = get_past(mut r, b.old)?
+            if name == id { return .Some(past) }
         }
         Option<Past>.None
     } catch { Unreadable {} => fail LogError.Results { id: b.id } }

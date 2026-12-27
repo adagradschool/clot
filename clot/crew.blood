@@ -57,6 +57,20 @@ const PLACES: u64 = 65536
 fn place_of(who: u64) -> u64 { who % PLACES }
 fn has_it(t: Tray, who: u64) -> bool { place_of(who) < t.keeps.len() && t.keeps[place_of(who)] == who }
 
+/// How many are ready for work, for each version.
+pub fn workers_here(crew: Crew) -> Vec<Room> {
+    let out: Vec<Room> = Vec.new()
+    for t in crew.trays {
+        if !takes_work(t) { continue }
+        let new = true
+        for r in 0..out.len() { if out[r].version == t.version { out[r].workers += 1; new = false } }
+        if new { out.push(Room { version: t.version.clone(), places: 0, workers: 1 }) }
+    }
+    out
+}
+
+pub fn jobs_given(crew: Crew) -> u64 { let n = 0u64; for t in crew.trays { n += t.jobs.len() }; n }
+
 /// Whether it can be given anything. It first has to say hello, because only then it's clear what it can run.
 fn takes_work(t: Tray) -> bool { t.here && !t.empty && !t.dismissed && !t.gone }
 

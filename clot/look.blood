@@ -1,0 +1,413 @@
+/// For people who want to know what's going on: lists of workflows, what one of them did, and running it again.
+///
+/// A list comes in pages. Workflows are in no useful order, but in one that never changes: by the hash of their
+/// id, which is also how they're sorted into files. A page is everything whose hash is in some range, taken at one
+/// moment, so nobody is left out because they went to a file or came back meanwhile. First come those that haven't
+/// ended, then those that have. One that ends between two pages can be in both, but never in none.
+///
+/// A page looks at a few thousand workflows at most, because the engine does nothing else meanwhile. So with a
+/// filter it may have few of them, or none, and still not be the last.
+namespace clot
+
+/// Whose history is kept once they've ended.
+@derive(Copy, Eq, Show) pub enum History { None, Failed, All }
+
+/// Everything that isn't empty has to be true of a workflow.
+pub struct Filter {
+    /// `running`, `stuck`, `done` or `failed`.
+    pub status: str = ""
+    pub kind: str = ""
+    pub key: str = ""
+    pub version: str = ""
+    /// What its id begins with.
+    pub prefix: str = ""
+}
+
+/// One workflow in a list. A time is 0 if there's none, or if nobody wrote it down.
+@derive(Eq, Show)
+pub struct Listed {
+    pub id: str
+    pub status: Status
+    pub kind: str
+    pub key: str
+    pub version: str
+    pub began_ns: i64
+    pub ended_ns: i64
+    /// When it goes on by itself, or `FOREVER` if only something else can make it.
+    pub wakes_ns: i64
+}
+
+/// Without `next`, that was the last page.
+pub struct Page { pub all: Vec<Listed>, pub next: Option<u64> }
+
+/// One step of a workflow. `lane` is 0, or the number of a branch.
+@derive(Eq, Show)
+pub struct Told { pub lane: u64, pub step: u64, pub what: str, pub state: Step, pub answer: str, pub tries: u64, pub at_ns: i64, pub until_ns: i64 }
+
+/// What a workflow is doing.
+@derive(Copy, Eq, Show) pub enum Doing { Nothing, Working, Ready, Waiting, Later, InLine }
+
+pub struct Story {
+    pub about: Listed
+    /// Without `told`, only `about` is known. That's how it is once it has ended, unless its history is kept.
+    pub told: bool = false
+    pub input: str = ""
+    pub cancelled: bool = false
+    pub steps: Vec<Told> = Vec.new()
+    /// Signals it hasn't read: the name, what's in it, and whether it's a rejection.
+    pub unread: Vec<(str, str, bool)> = Vec.new()
+    pub doing: Doing = .Nothing
+    /// What it waits for: steps, and workflows as `result ID`.
+    pub waits_for: Vec<str> = Vec.new()
+    /// Who has its key now, if it's in line for that.
+    pub behind: str = ""
+}
+
+/// How many different places there are in the order.
+const SPACE: u64 = 4294967296
+/// A page ends once it looked at this many.
+const LOOK_AT: u64 = 1000
+
+fn place_in(name: str) -> u64 { hash_of(name) >> 32 }
+
+/// The next name in a file, or `.None` if its place isn't from `from` up to `to`. Most of what's in a part of a
+/// file is for other pages, so it's worth not reading more of those than this.
+fn name_within(mut r: std.bytes.Reader, from: u64, to: u64) -> Option<str> fails { Unreadable } {
+    let size = get_u32(mut r)?
+    let .Some(bytes) = r.take(size) else { fail Unreadable {} }
+    let place = std.hash.xxh64(bytes, 0) >> 32
+    if place < from || place >= to { return .None }
+    try { Option<str>.Some(std.text.from_utf8(std.slice.to_vec(bytes))?) } catch { _ => fail Unreadable {} }
+}
+
+fn skip(mut r: std.bytes.Reader, n: u64) fails { Unreadable } { if r.take(n) is .None { fail Unreadable {} } }
+fn skip_text(mut r: std.bytes.Reader) fails { Unreadable } { let n = get_u32(mut r)?; skip(mut r, n)? }
+
+/// What `get_past` reads.
+fn skip_past(mut r: std.bytes.Reader, short: bool) fails { Unreadable } {
+    skip(mut r, 17)?
+    skip_text(mut r)?
+    if short { return }
+    for _ in 0..3u64 { skip_text(mut r)? }
+    skip(mut r, 16)?
+    skip_text(mut r)?
+}
+
+/// What `get_item` reads after the name.
+fn skip_item(mut r: std.bytes.Reader) fails { Unreadable } {
+    skip(mut r, 22)?
+    skip_text(mut r)?
+    skip_text(mut r)?
+}
+
+fn fits_filter(f: Filter, w: Listed) -> bool {
+    let how = match w.status { .Running => "running", .Stuck { .. } => "stuck", .Done { .. } => "done", .Failed { .. } => "failed" }
+    (f.status == "" || f.status == how) && (f.kind == "" || f.kind == w.kind) && (f.key == "" || f.key == w.key) && (f.version == "" || f.version == w.version) && w.id.starts_with(f.prefix)
+}
+
+/// `from` is 0 or the last page's `next`. Up to about `most` of them.
+fn list_page(mut l: Log, f: Filter, from: u64, most: u64) -> Page needs { Paper } fails { LogError } {
+    let all: Vec<Listed> = Vec.new()
+    let any = f.status == "" && f.kind == "" && f.key == "" && f.version == "" && f.prefix == ""
+    let alive = f.status == "" || f.status == "running" || f.status == "stuck"
+    let ended = f.status == "" || f.status == "done" || f.status == "failed"
+    let at = if !alive { std.num.max(from, SPACE) } else { from }
+    let end = if ended { 2 * SPACE } else { SPACE }
+    let looked = 0u64
+    while at < end && looked < LOOK_AT && all.len() < most {
+        let past = at >= SPACE
+        let here = if past { at - SPACE } else { at }
+        // As wide as it takes to find about enough.
+        let there = std.num.max(if past { count_past(l) } else { count_alive(l) }, 1)
+        let goal = if any { most - all.len() } else { LOOK_AT }
+        let to = std.num.min(SPACE, here + std.num.max(SPACE / there * goal, 1))
+        let found: Vec<(u64, Listed)> = Vec.new()
+        looked += 1 + if past { look_past(l, f, here, to, mut found)? } else { look_alive(l, f, here, to, mut found)? }
+        let order: Vec<(u64, u64)> = Vec.new()
+        for i in 0..found.len() { order.push((found[i].0, i)) }
+        order.sort()
+        let next = to
+        let last = SPACE
+        for (place, i) in order {
+            // Those in one place stay together.
+            if all.len() >= most && place != last { next = place; break }
+            // The first one counts: what's in memory, then what's in newer files.
+            if has_same(all, found[i].1.id) { continue }
+            last = place
+            all.push(found[i].1.clone())
+        }
+        at = next + if past { SPACE } else { 0 }
+        if !past && at == SPACE && !ended { break }
+    }
+    Page { all, next: if at < end { .Some(at) } else { .None } }
+}
+
+/// Only the last few can be in the same place.
+fn has_same(all: Vec<Listed>, id: str) -> bool {
+    let i = all.len()
+    while i > 0 && all.len() - i < 8 { i -= 1; if all[i].id == id { return true } }
+    false
+}
+
+fn count_alive(l: Log) -> u64 {
+    let n = l.state.by_id.len()
+    for p in l.state.parks { n += p.left }
+    n
+}
+
+fn count_past(l: Log) -> u64 {
+    let n = l.state.past.len() + l.state.sealed.len()
+    for b in l.state.boxes { n += b.count }
+    n
+}
+
+/// Which parts of a file have the places from `from` up to `to`.
+fn parts_with(b: Box, from: u64, to: u64) -> (u64, u64) {
+    let n = b.parts.len()
+    if n == 0 { return (0, 0) }
+    ((from * n) >> 32, (((to - 1) * n) >> 32) + 1)
+}
+
+/// Gives how many it looked at.
+fn look_alive(l: Log, f: Filter, from: u64, to: u64, mut found: Vec<(u64, Listed)>) -> u64 needs { Paper } fails { LogError } {
+    let looked = 0u64
+    for who in 0..l.state.places.len() {
+        let place = l.state.places[who]
+        if place < from || place >= to || has_ended(l.state, who) { continue }
+        looked += 1
+        let w = about_workflow(l.state, who)
+        if fits_filter(f, w) { found.push((place, w)) }
+    }
+    for i in 0..l.garages.len() {
+        let (a, b) = parts_with(l.garages[i].box, from, to)
+        for part in a..b { for bytes in read_part(l.garages[i].box, part)? {
+            let r = std.bytes.Reader.new(bytes.view_of())
+            let _ = r.u32_le()
+            while !r.is_empty() {
+                let item = try { next_parked(mut r, from, to)? } catch { _ => fail LogError.Results { id: l.garages[i].box.id } }
+                let Some(item) = item else { continue }
+                if item.what != A_WORKFLOW || !is_parked(l.state.parks[i], item.n) { continue }
+                looked += 1
+                if !item.name.starts_with("w${f.prefix}") { continue }
+                let w = try { about_parked(item)? } catch { _ => fail LogError.Results { id: l.garages[i].box.id } }
+                if fits_filter(f, w) { found.push((place_in(item.name), w)) }
+            }
+        } }
+    }
+    looked
+}
+
+fn look_past(l: Log, f: Filter, from: u64, to: u64, mut found: Vec<(u64, Listed)>) -> u64 needs { Paper } fails { LogError } {
+    let looked = look_through(l, l.state.past, l.state.past_places, f, from, to, mut found) + look_through(l, l.state.sealed, l.state.sealed_places, f, from, to, mut found)
+    for i in 0..l.boxes.len() {
+        // Newer ones first.
+        let k = l.boxes.len() - 1 - i
+        let (a, b) = parts_with(l.boxes[k], from, to)
+        for part in a..b { for bytes in read_part(l.boxes[k], part)? {
+            let r = std.bytes.Reader.new(bytes.view_of())
+            let _ = r.u32_le()
+            while !r.is_empty() {
+                let next = try { next_past(mut r, l.boxes[k].old, from, to)? } catch { _ => fail LogError.Results { id: l.boxes[k].id } }
+                let Some((id, p)) = next else { continue }
+                looked += 1
+                if p.until_ns <= l.now { continue }
+                let w = about_past(id, p)
+                if fits_filter(f, w) { found.push((place_in(id), w)) }
+            }
+        } }
+    }
+    looked
+}
+
+fn next_parked(mut r: std.bytes.Reader, from: u64, to: u64) -> Option<Found> fails { Unreadable } {
+    let Some(name) = name_within(mut r, from, to)? else { skip_item(mut r)?; return .None }
+    .Some(get_item(mut r, name)?)
+}
+
+fn next_past(mut r: std.bytes.Reader, short: bool, from: u64, to: u64) -> Option<(str, Past)> fails { Unreadable } {
+    let Some(id) = name_within(mut r, from, to)? else { skip_past(mut r, short)?; return .None }
+    .Some((id, get_past(mut r, short)?))
+}
+
+fn look_through(l: Log, all: std.Map<str, Past>, places: Vec<u64>, f: Filter, from: u64, to: u64, mut found: Vec<(u64, Listed)>) -> u64 {
+    let looked = 0u64
+    for i in 0..places.len() {
+        let place = places[i]
+        if place < from || place >= to { continue }
+        looked += 1
+        let id = std.Map.keys_view(all)[i].clone()
+        if is_forgotten(l.state, id, std.Map.values_view(all)[i].until_ns, l.now) { continue }
+        let w = about_past(id, std.Map.values_view(all)[i])
+        if fits_filter(f, w) { found.push((place, w)) }
+    }
+    looked
+}
+
+fn about_workflow(s: State, who: u64) -> Listed {
+    let w = s.all[who]
+    Listed {
+        id: w.id.clone(), status: w.status.clone(), kind: w.kind.clone()
+        key: if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
+        version: if w.version is .Some(v) { s.versions[v].name.clone() } else { "" }
+        began_ns: w.began_ns, ended_ns: 0, wakes_ns: due_of(w)
+    }
+}
+
+/// Reads only as far as it has to.
+fn about_parked(item: Found) -> Listed fails { Unreadable } {
+    let w = Listed { id: item.name[1..item.name.len()].clone(), status: item.status.clone(), kind: "", key: "", version: "", began_ns: 0, ended_ns: 0, wakes_ns: item.due_ns }
+    let r = std.bytes.Reader.new(item.body.view_of())
+    let now = 0i64
+    let started = false
+    while !r.is_empty() {
+        match decode(mut r)? {
+            .At { ns } => { if started { return w }; now = ns }
+            .Start { key, kind, .. } => { w.key = key.clone(); w.kind = kind.clone(); w.began_ns = now; started = true }
+            .Pin { version, .. } => { w.version = version.clone(); return w }
+            _ => if started { return w }
+        }
+    }
+    w
+}
+
+fn about_past(id: str, p: Past) -> Listed {
+    Listed { id: id.clone(), status: p.status.clone(), kind: p.about.kind.clone(), key: p.about.key.clone(), version: p.about.version.clone(), began_ns: p.about.began_ns, ended_ns: p.about.ended_ns, wakes_ns: 0 }
+}
+
+/// Makes a workflow again, with nobody else around. It's at 0.
+fn retell(story: std.bytes.Bytes) -> State fails { Unreadable } {
+    let s = State {}
+    let r = std.bytes.Reader.new(story.view_of())
+    while !r.is_empty() {
+        let it = at_place(decode(mut r)?, 0)
+        if !fits(s, it) { fail Unreadable {} }
+        apply(mut s, it)
+    }
+    if s.all.len() != 1 { fail Unreadable {} }
+    move s
+}
+
+/// Everything that's known about `id`. It stays where it is.
+fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
+    if l.state.by_id.get_cloned(id) is .Some(who) {
+        let t = tell_story(l.state, who, l.now)
+        let w = l.state.all[who]
+        // Nobody writes down that it waits for another one. But the other one knows.
+        if w.watching { for other in l.state.all { if other.watchers.contains(Watcher { who, born: w.born }) { t.waits_for.push("result ${other.id}") } } }
+        t.doing = if w.status is .Stuck { .. } { .Nothing } else if w.away || l.in_run && l.run.who == who { .Working } else if w.due_ns != 0 { .Later } else if !has_turn(l.state, who) { .InLine } else if w.queued { .Ready } else { .Waiting }
+        if t.doing == .InLine && w.key is .Some(k) && next_in_line(l.state, k) is .Some(first) { t.behind = l.state.all[first].id.clone() }
+        return .Some(t)
+    }
+    if find_parked(mut l, "w$id") is .Some(f) {
+        let garage = l.state.parks[f.garage].note.id
+        let s = try { retell(f.body)? } catch { _ => { give_up(mut l, .Results { id: garage }); return .None } }
+        let t = tell_story(s, 0, l.now)
+        t.doing = if f.status is .Stuck { .. } { .Nothing } else if s.all[0].due_ns != 0 { .Later } else { .Waiting }
+        t.about.wakes_ns = f.due_ns
+        return .Some(t)
+    }
+    let p = find_past(mut l, id) ?? return .None
+    let about = about_past(id, p)
+    if p.story.len() == 0 { return .Some(Story { about }) }
+    // Whoever wrote it had a checksum on it, so this only fails if there's a bug.
+    let s = try { retell(p.story)? } catch { _ => return .Some(Story { about }) }
+    let t = tell_story(s, 0, l.now)
+    t.about = about
+    t.waits_for = Vec.new()
+    .Some(t)
+}
+
+fn tell_story(s: State, who: u64, now: i64) -> Story {
+    let w = s.all[who]
+    let t = Story { about: about_workflow(s, who), told: true, input: w.input.clone(), cancelled: w.cancelled }
+    for lane in 0..w.lanes.len() {
+        for i in 0..w.lanes[lane].history.len() {
+            let e = w.lanes[lane].history[i]
+            let until_ns = until_of(e)
+            t.steps.push(Told { lane, step: i + 1, what: plainly(e.what), state: e.state, answer: e.answer.clone(), tries: e.tries, at_ns: e.at_ns, until_ns })
+            if i + 1 < w.lanes[lane].history.len() || w.lanes[lane].lost { continue }
+            if e.state == .Asked || until_ns > now { t.waits_for.push(plainly(e.what)) }
+        }
+    }
+    for m in w.inbox { t.unread.push((m.name.clone(), m.payload.clone(), m.bad)) }
+    move t
+}
+
+/// Without how many nanoseconds. Until when it waits is easier to read.
+fn plainly(what: str) -> str {
+    if !what.starts_with("wait ") && !what.starts_with("sleep ") { return what.clone() }
+    let end = what.len()
+    while what[end - 1..end] != " " { end -= 1 }
+    what[0..end - 1].clone()
+}
+
+/// How long a step waits, or 0 if it doesn't.
+fn until_of(e: Entry) -> i64 {
+    match e.state {
+        .Waiting => due_again(e.answer)
+        // An effect has no answer yet, but a wait has its deadline there.
+        .Begun => std.num.parse_i64(e.answer) ?? 0
+        .Done => if e.what.starts_with("sleep ") { std.num.parse_i64(e.answer) ?? 0 } else { 0 }
+        _ => 0
+    }
+}
+
+/// Starts a workflow that has ended once more, as another one called `new`. It gets the first `steps` steps, so it
+/// doesn't do those again. For the rest it has other keys than the first one had, so nobody takes
+/// them for repeats.
+fn restart(mut l: Log, id: str, new: str, steps: u64) -> Option<str> needs { Paper } {
+    if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { return .Some("it hasn't ended") }
+    let Some(p) = find_past(mut l, id) else { return .Some("there's no workflow with this id") }
+    if p.story.len() == 0 { return .Some("its history wasn't kept, so nobody knows what it was started with") }
+    let s = try { retell(p.story)? } catch { _ => return .Some("its history makes no sense") }
+    let kind = s.all[0].kind.clone()
+    let input = s.all[0].input.clone()
+    if is_known(mut l, new) { return if is_same(mut l, new, p.about.key, kind, input) { .None } else { .Some("there's another workflow called $new") } }
+    if cannot_keep(s, id, steps) is .Some(why) { return .Some(why) }
+    s.all[0].lanes[0].history.truncate(steps)
+    let kept: Vec<Record> = Vec.new()
+    write_lanes(s, 0, 0, .Some(0), mut kept)
+    let _ = add(mut l, new, p.about.key, kind, input, 0, -1, l.now)
+    let .Some(who) = l.state.by_id.get_cloned(new) else { return .Some("it can't start") }
+    for r in kept { commit_as_is(mut l, at_place(r, who)) }
+    .None
+}
+
+/// Why the first `steps` steps can't be used again, if so.
+fn cannot_keep(s: State, id: str, steps: u64) -> Option<str> {
+    let main = s.all[0].lanes[0].history
+    if steps > main.len() { return .Some("it only got to step ${main.len()}") }
+    if steps > 0 && steps < main.len() && split_size(main[steps - 1].what) is .Some(_) && main[steps].what.starts_with(RACE) { return .Some("step $steps and ${steps + 1} belong together") }
+    let lanes = [0u64].to_vec()
+    while (try lanes.pop()) is .Ok(lane) {
+        if s.all[0].lanes[lane].lost { continue }
+        let n = if lane == 0 { steps } else { s.all[0].lanes[lane].history.len() }
+        for i in 0..n {
+            let e = s.all[0].lanes[lane].history[i]
+            let where_ = if lane == 0 { "step ${i + 1}" } else { "step ${i + 1} of branch $lane" }
+            match e.state {
+                .Begun | .Asked | .Waiting => return .Some("$where_ hadn't ended")
+                .Cancelled => return .Some("it was cancelled at $where_")
+                _ => ()
+            }
+            // The new one would have other names for them.
+            if e.what.starts_with("call $id/") { return .Some("$where_ started a workflow whose name begins with $id/") }
+            if split_size(e.what) is .Some(count) { let first = std.num.parse_u64(e.answer) ?? 0; for b in 0..count { lanes.push(first + b) } }
+        }
+    }
+    .None
+}
+
+/// Lists workflows, a page at a time. Give 0 first, and then what the last page had as `next`.
+pub fn list(f: Filter, from: u64) -> Page needs { Store } fails { LogError } { Store.list(f, from, 100)? }
+
+/// What `id` did so far, or `.None` if there's no such workflow.
+pub fn inspect(id: str) -> Option<Story> needs { Store } { Store.inspect(id) }
+
+/// Starts a workflow that has ended once more, under another id. The new one doesn't do the first `steps` steps
+/// again, but takes them from the old one. Gives what's wrong, if anything is. Repeating this is safe.
+pub fn restart_as(id: str, new: str, steps: u64) -> Option<str> needs { Store } fails { LogError } {
+    let wrong = Store.restart(id, new, steps)
+    Store.save()?
+    wrong
+}

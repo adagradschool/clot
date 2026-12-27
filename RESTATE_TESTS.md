@@ -36,7 +36,7 @@ Counted per test in the original (`@Test`, not per parameter).
 |---|---|---|---|
 | IngressTest | 5 | 4 | private handlers |
 | AwakeableIngressEndpointTest | 2 | 2 | |
-| JournalRetentionTest, RestartAsNewInvocationTest | 3 | 0 | keeping the history of what has ended, restarting |
+| JournalRetentionTest, RestartAsNewInvocationTest | 3 | 3 | |
 | PauseResumeTest, PauseResumeChangingDeploymentTest | 2 | 1 | pausing. clot doesn't pause the second one, and moves it while it keeps failing |
 | StatePatchingTest | 1 | 0 | editing values from outside |
 | UpgradeTest | 2 | 2 | clot has to be told which version is current. Restate takes the latest |

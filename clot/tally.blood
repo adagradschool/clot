@@ -1,0 +1,136 @@
+/// Numbers about how things go, for programs that draw graphs and wake people up. They're in the text format of
+/// Prometheus, which most of those read. Whatever only counts up starts at 0 again with the engine.
+namespace clot
+
+/// The most that a bucket holds, in ms.
+const BOUNDS: [i64; 15] = [1, 2, 5, 10, 20, 50, 100, 250, 500, 1000, 5000, 30000, 300000, 3600000, 86400000]
+
+/// How often something took how long.
+pub struct Histogram { buckets: Vec<u64> = Vec.new(), count: u64 = 0, sum_ns: i64 = 0 }
+
+pub fn observe_time(mut h: Histogram, took_ns: i64) {
+    let ns = std.num.max(took_ns, 0)
+    if h.buckets.len() == 0 { h.buckets = Vec.filled<u64>(BOUNDS.len, 0) }
+    h.count += 1
+    h.sum_ns = h.sum_ns.saturating_add(ns)
+    for i in 0..BOUNDS.len { if ns <= BOUNDS[i] * 1000000 { h.buckets[i] += 1; return } }
+}
+
+struct KindTally { name: str, started: u64 = 0, done: u64 = 0, failed: u64 = 0, stuck: u64 = 0, took: Histogram = Histogram {} }
+
+struct Tally {
+    kinds: Vec<KindTally> = Vec.new()
+    /// Where each kind is in there.
+    places: std.Map<str, u64> = std.Map.new()
+    steps: u64 = 0
+    retries: u64 = 0
+    signals: u64 = 0
+    flushes: Histogram = Histogram {}
+    bytes: u64 = 0
+}
+
+/// Every kind has lines of its own, so there shouldn't be too many. The ones after this are counted together.
+const MOST_KINDS: u64 = 100
+const OTHERS: str = "(others)"
+
+/// Where this kind is counted.
+fn kind_at(mut t: Tally, kind: str) -> u64 {
+    if t.places.get_cloned(kind) is .Some(at) { return at }
+    if t.kinds.len() >= MOST_KINDS && kind != OTHERS { return kind_at(mut t, OTHERS) }
+    t.kinds.push(KindTally { name: kind.clone() })
+    let _ = t.places.insert(kind.clone(), t.kinds.len() - 1)
+    t.kinds.len() - 1
+}
+
+/// Takes note of a change that's about to be made. Not when a log is read, so everything is counted once.
+fn take_note(mut t: Tally, s: State, r: Record, now: i64) {
+    match r {
+        .Start { kind, .. } => { let k = kind_at(mut t, kind); t.kinds[k].started += 1 }
+        .Call { kind, .. } => { let k = kind_at(mut t, kind); t.kinds[k].started += 1; t.steps += 1 }
+        .Set { state, .. } => if state == .Done || state == .Failed || state == .Lost { t.steps += 1 }
+        .Take { .. } | .Put { .. } | .Fork { .. } => t.steps += 1
+        .Send { .. } => { t.steps += 1; t.signals += 1 }
+        .Signal { .. } => t.signals += 1
+        .Again { .. } => t.retries += 1
+        .Close { who, status, .. } => {
+            let k = kind_at(mut t, s.all[who].kind)
+            match status {
+                .Done { .. } => t.kinds[k].done += 1
+                .Failed { .. } => t.kinds[k].failed += 1
+                .Stuck { .. } => t.kinds[k].stuck += 1
+                .Running => ()
+            }
+            if !(status is .Stuck { .. }) && s.all[who].began_ns > 0 { observe_time(mut t.kinds[k].took, now - s.all[who].began_ns) }
+        }
+        _ => ()
+    }
+}
+
+/// One metric in the text: first what it is, then a line for every value. `labels` is empty or like `kind="x"`.
+pub fn head(mut b: std.bytes.Bytes, name: str, kind: str, help: str) { b.push_str("# HELP $name $help\n# TYPE $name $kind\n") }
+pub fn line(mut b: std.bytes.Bytes, name: str, labels: str, value: str) { b.push_str(if labels == "" { "$name $value\n" } else { "$name{$labels} $value\n" }) }
+pub fn gauge(mut b: std.bytes.Bytes, name: str, help: str, value: u64) { head(mut b, name, "gauge", help); line(mut b, name, "", "$value") }
+pub fn counter(mut b: std.bytes.Bytes, name: str, help: str, value: u64) { head(mut b, name, "counter", help); line(mut b, name, "", "$value") }
+
+/// A label whose value can be anything.
+pub fn label(name: str, value: str) -> str { "$name=\"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\"" }
+
+/// In seconds.
+fn seconds_of(ns: i64) -> str {
+    let part = ns % 1000000000
+    if part == 0 { return "${ns / 1000000000}" }
+    let digits = "${part + 1000000000}"
+    let end = digits.len()
+    while digits[end - 1..end] == "0" { end -= 1 }
+    "${ns / 1000000000}.${digits[1..end]}"
+}
+
+/// The lines of a histogram, without its head.
+pub fn spread(mut b: std.bytes.Bytes, name: str, labels: str, h: Histogram) {
+    let more = if labels == "" { "" } else { "$labels," }
+    let sum = 0u64
+    for i in 0..BOUNDS.len {
+        if i < h.buckets.len() { sum += h.buckets[i] }
+        line(mut b, "${name}_bucket", "${more}le=\"${seconds_of(BOUNDS[i] * 1000000)}\"", "$sum")
+    }
+    line(mut b, "${name}_bucket", "${more}le=\"+Inf\"", "${h.count}")
+    line(mut b, "${name}_sum", labels, seconds_of(h.sum_ns))
+    line(mut b, "${name}_count", labels, "${h.count}")
+}
+
+fn metrics_of(l: Log) -> str {
+    let b = std.bytes.Bytes.new()
+    head(mut b, "clot_workflows_started_total", "counter", "Workflows that were started.")
+    for k in l.tally.kinds { line(mut b, "clot_workflows_started_total", label("kind", k.name), "${k.started}") }
+    head(mut b, "clot_workflows_ended_total", "counter", "Workflows that ended, and how. Cancelled and killed ones failed.")
+    for k in l.tally.kinds {
+        line(mut b, "clot_workflows_ended_total", "${label("kind", k.name)},how=\"done\"", "${k.done}")
+        line(mut b, "clot_workflows_ended_total", "${label("kind", k.name)},how=\"failed\"", "${k.failed}")
+    }
+    head(mut b, "clot_workflows_stuck_total", "counter", "How often a workflow got stuck. GET /workflows?status=stuck says which ones are.")
+    for k in l.tally.kinds { line(mut b, "clot_workflows_stuck_total", label("kind", k.name), "${k.stuck}") }
+    head(mut b, "clot_workflow_seconds", "histogram", "From the start of a workflow to its end, waiting included.")
+    for k in l.tally.kinds { spread(mut b, "clot_workflow_seconds", label("kind", k.name), k.took) }
+    counter(mut b, "clot_steps_total", "Steps that ended.", l.tally.steps)
+    counter(mut b, "clot_retries_total", "Steps that failed and will be tried again.", l.tally.retries)
+    counter(mut b, "clot_signals_total", "Signals that were sent to workflows.", l.tally.signals)
+    head(mut b, "clot_flush_seconds", "histogram", "How long it took to make changes certain, on this disk or on most of the cluster's.")
+    spread(mut b, "clot_flush_seconds", "", l.tally.flushes)
+    counter(mut b, "clot_written_bytes_total", "What was added to the log.", l.tally.bytes)
+    let parked = 0u64
+    let bytes = 0u64
+    for p in l.state.parks { parked += p.left; bytes += p.note.size }
+    let kept = l.state.past.len() + l.state.sealed.len()
+    let packed = 0u64
+    for x in l.state.boxes { packed += x.count; bytes += x.size }
+    let ready = l.state.ready.len()
+    for v in l.state.versions { ready += v.ready.len() }
+    gauge(mut b, "clot_workflows_in_memory", "Workflows that haven't ended and are in memory.", l.state.by_id.len())
+    gauge(mut b, "clot_waiting_on_disk", "Workflows that haven't ended, and keys that no workflow has, that are only on disk.", parked)
+    gauge(mut b, "clot_workflows_ready", "Workflows that could go on but have no worker yet. If this keeps growing, there are too few.", ready)
+    gauge(mut b, "clot_results_in_memory", "Workflows that have ended, and are remembered in memory.", kept)
+    gauge(mut b, "clot_results_on_disk", "The same, only on disk. Some may be forgotten already.", packed)
+    gauge(mut b, "clot_files_bytes", "How big the files next to the log are.", bytes)
+    gauge(mut b, "clot_calls_waiting", "Slow calls that wait for their turn.", l.calls.len())
+    b.to_str() ?? ""
+}

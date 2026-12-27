@@ -189,12 +189,17 @@ fn health(role: str) -> Plan needs { replica.Office } {
 priv layer Elsewhere: Front needs { replica.Office } {
     fn plan(a: Ask) -> Plan {
         if a.path.len() == 1 && a.path[0] == "health" { return health("follower") }
+        // Every machine speaks for itself.
+        if is_for_metrics(a) { return .Text { body: of_cluster(false) } }
         if replica.Office.lead().url is .Some(url) { .Moved { to: "$url${a.target}" } } else { .Json { status: 503, body: "{\"error\":\"the cluster is choosing a leader\",\"again\":true}" } }
     }
 }
 
 priv layer InCharge: Front needs { Front, replica.Office } {
-    fn plan(a: Ask) -> Plan { if a.path.len() == 1 && a.path[0] == "health" { health("leader") } else { Front.plan(a) } }
+    fn plan(a: Ask) -> Plan {
+        if a.path.len() == 1 && a.path[0] == "health" { return health("leader") }
+        match Front.plan(a) { .Text { body } if is_for_metrics(a) => .Text { body: "$body${of_cluster(true)}" }, p => p }
+    }
 }
 
 /// Leads whenever the others agree to it, and otherwise points to whoever does.
@@ -202,7 +207,7 @@ fn take_part(options: Options, file: str, log: clot.Options) needs { replica.Off
     let door = open_door(options.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     // Whoever takes over has to be quick. It can make the log shorter while it works.
-    let log = clot.Options { report: log.report, keep: log.keep, keep_kinds: log.keep_kinds.clone(), compact_over: log.compact_over, compact_bytes: log.compact_bytes, compact_first: false, round: log.round, pack_over: log.pack_over, park_over: log.park_over, park_after: log.park_after }
+    let log = clot.Options { report: log.report, keep: log.keep, keep_kinds: log.keep_kinds.clone(), history: log.history, history_kinds: log.history_kinds.clone(), compact_over: log.compact_over, compact_bytes: log.compact_bytes, compact_first: false, round: log.round, pack_over: log.pack_over, park_over: log.park_over, park_after: log.park_after }
     let engine = options.clone()
     engine.longest_nap = std.time.millis(10)
     let idle = engine.clone()

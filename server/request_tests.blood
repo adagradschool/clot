@@ -108,7 +108,26 @@ test "every route" {
             (201u64, "PUT", "/workflows/a?kind=k&key=q"), (200, "PUT", "/workflows/a?kind=k&key=q"), (409, "PUT", "/workflows/a?kind=k"), (409, "PUT", "/workflows/a?kind=j&key=q")
             (400, "PUT", "/workflows/b"), (404, "GET", "/workflows/b"), (200, "GET", "/workflows/a?wait=3"), (400, "GET", "/workflows/a?wait=soon"), (405, "DELETE", "/workflows/a")
             (202, "POST", "/workflows/a/signals/s"), (202, "POST", "/workflows/a/rejections/s"), (404, "POST", "/workflows/b/signals/s"), (405, "GET", "/workflows/a/signals/s")
-            (200, "POST", "/workflows/a/retry"), (404, "POST", "/workflows/b/retry"), (404, "GET", "/keys/q/v"), (404, "GET", "/keys/q"), (404, "GET", "/"), (404, "GET", "/workflows/"), (200, "GET", "/health")
+            (200, "POST", "/workflows/a/retry"), (404, "POST", "/workflows/b/retry"), (404, "GET", "/keys/q/v"), (404, "GET", "/keys/q"), (404, "GET", "/"), (404, "GET", "/workflows/"), (200, "GET", "/health"), (200, "GET", "/metrics"), (405, "POST", "/metrics")
+            (200, "GET", "/workflows"), (200, "GET", "/workflows?status=running&kind=k&key=q&version=v&prefix=a&limit=1000&from=0"), (405, "POST", "/workflows"), (400, "GET", "/workflows?status=lost")
+            (400, "GET", "/workflows?limit=0"), (400, "GET", "/workflows?limit=1001"), (400, "GET", "/workflows?limit=-1"), (400, "GET", "/workflows?from=x"), (200, "GET", "/workflows?from=999999999999999999")
+            (200, "GET", "/workflows/a/history"), (404, "GET", "/workflows/b/history"), (405, "POST", "/workflows/a/history")
+            (405, "GET", "/workflows/a/restart?as=c"), (400, "POST", "/workflows/a/restart"), (400, "POST", "/workflows/a/restart?as=c&steps=x"), (404, "POST", "/workflows/b/restart?as=c"), (409, "POST", "/workflows/a/restart?as=c")
         ] { assert code(Front.plan(ask(method, target, "Host: h")?)) == status }
+    }
+}
+
+fn body_of(p: Plan) -> str { match p { .Json { body, .. } => body.clone(), _ => "" } }
+
+layer Refuses: clot.Workflows { fn run(_kind: str, _input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { fail clot.Failure { reason: "a \"bad\" day" } } }
+
+test "a list and a history are JSON, whatever is in them" {
+    provide { std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Refuses, Api } {
+        assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[]}"
+        assert put("/workflows/a%22b?kind=k&key=q")? == 201
+        assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[{\"id\":\"a\\\"b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\"}]}"
+        clot.run_until_idle()?
+        assert body_of(Front.plan(ask("GET", "/workflows/a%22b/history", "Host: h")?)) == "{\"id\":\"a\\\"b\",\"status\":\"failed\",\"reason\":\"a \\\"bad\\\" day\",\"kind\":\"k\",\"key\":\"q\",\"input\":\"\",\"steps\":[],\"signals\":[]}"
+        assert code(Front.plan(ask("POST", "/workflows/a%22b/restart?as=c", "Host: h")?)) == 200 && clot.status("c")? == .Some(.Running)
     }
 }

@@ -43,11 +43,11 @@ fn describe(s: State, who: u64) -> str {
     let w = s.all[who]
     let key = if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
     let version = if w.version is .Some(v) { s.versions[v].name.clone() } else { "" }
-    let out = "${w.id} $key ${w.kind} ${w.input} ${w.status} ${w.due_ns} ${w.cancelled} ${w.keep_ns} $version"
+    let out = "${w.id} $key ${w.kind} ${w.input} ${w.status} ${w.due_ns} ${w.cancelled} ${w.keep_ns} $version ${w.began_ns}"
     for lane in w.lanes {
         // The engine finds out again which branches lost, so that needn't be the same.
         out = "$out |"
-        for e in lane.history { out = "$out ${e.what}=${e.answer}:${e.state}:${e.tries}" }
+        for e in lane.history { out = "$out ${e.what}=${e.answer}:${e.state}:${e.tries}@${e.at_ns}" }
     }
     for m in w.inbox { out = "$out <${m.name} ${m.payload} ${m.bad}>" }
     out
@@ -70,11 +70,13 @@ fn difference(a: State, b: State, now: i64) -> Option<str> {
     for k in b.keys { if values_of(b, k.name) != values_of(a, k.name) { return .Some("${k.name} is only in the copy") } }
     for i in 0..a.past.len() {
         let id = std.Map.keys_view(a.past)[i].clone()
-        if remembered(a, id, now) != remembered(b, id, now) { return .Some("$id is remembered differently") }
+        if remembered(a, id, now) != remembered(b, id, now) { return .Some("$id is remembered differently\n${remembered(a, id, now)}\n${remembered(b, id, now)}") }
     }
     for i in 0..a.sealed.len() { let id = std.Map.keys_view(a.sealed)[i].clone(); if remembered(a, id, now) != remembered(b, id, now) { return .Some("$id is remembered differently") } }
     // What's sealed goes away all at once, so it has to be sealed in both.
     for i in 0..b.sealed.len() { let id = std.Map.keys_view(b.sealed)[i]; if !a.sealed.contains(id) { return .Some("$id was never sealed") } }
+    assert has_places(a) && has_places(b)
+    if a.clock != b.clock { return .Some("it's ${a.clock} and ${b.clock}") }
     if a.boxes != b.boxes { return .Some("they don't have the same boxes") }
     for i in 0..b.past.len() { let id = std.Map.keys_view(b.past)[i]; if !a.past.contains(id) { return .Some("$id was never there") } }
     .None
@@ -98,9 +100,23 @@ fn shuffle_versions(count: u64) needs { Store, Dice } fails { LogError } {
     let _ = move_workflow("p${Dice.roll(count)}", "v${1 + Dice.roll(3)}")?
 }
 
+/// Whether lists can find everyone.
+fn has_places(s: State) -> bool {
+    if s.places.len() != s.all.len() || s.past_places.len() != s.past.len() || s.sealed_places.len() != s.sealed.len() { return false }
+    for i in 0..s.past.len() { if s.past_places[i] != place_in(std.Map.keys_view(s.past)[i]) { return false } }
+    for i in 0..s.sealed.len() { if s.sealed_places[i] != place_in(std.Map.keys_view(s.sealed)[i]) { return false } }
+    true
+}
+
+fn told_in(p: Past) -> str {
+    if p.story.len() == 0 { return "-" }
+    let s = try { retell(p.story)? } catch { _ => return "broken" }
+    describe(s, 0)
+}
+
 fn remembered(s: State, id: str, now: i64) -> str {
     let .Some(p) = past_of(s, id) else { return "" }
-    if is_forgotten(s, id, p.until_ns, now) { "" } else { "${p.mark} ${p.status} ${p.until_ns}" }
+    if is_forgotten(s, id, p.until_ns, now) { "" } else { "${p.mark} ${p.status} ${p.until_ns} ${about_past(id, p)} ${told_in(p)}" }
 }
 
 /// Its values and who is in line for it.

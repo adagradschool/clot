@@ -282,7 +282,7 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64) needs 
     if advance(mut l, what)? { return }
     if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
         // This workflow may ask how it ended for as long as it runs. A box doesn't wait for that.
-        if !l.state.past.contains(id) { commit(mut l, .Past { id: id.clone(), mark: p.mark, status: p.status.clone(), until_ns: p.until_ns }) }
+        if !l.state.past.contains(id) { commit(mut l, .Recall { id: id.clone(), past: p }) }
         set(mut l, what, "", .Done)
     } else {
         fetch_key(mut l, key)

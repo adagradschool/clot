@@ -1,0 +1,33 @@
+/// What only the server knows, for `/metrics`. The rest is in `clot/tally.blood`.
+namespace server
+
+/// Puts the server's own numbers behind the others.
+fn with_ours(s: Server, crew: clot.Crew, calls: u64, theirs: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(theirs)
+    clot.head(mut b, "clot_workers", "gauge", "Workers that are ready for work, and the version they have.")
+    for r in clot.workers_here(crew) { clot.line(mut b, "clot_workers", clot.label("version", r.version), "${r.workers}") }
+    clot.gauge(mut b, "clot_workflows_under_way", "Workflows that a worker has been given.", clot.jobs_given(crew))
+    clot.counter(mut b, "clot_workers_replaced_total", "Workers of the server's own that crashed or took too long.", crew.replaced)
+    clot.gauge(mut b, "clot_calls_under_way", "Slow calls that wait for an answer.", calls)
+    clot.gauge(mut b, "clot_connections", "Open connections, connected workers included.", s.open)
+    clot.gauge(mut b, "clot_waiting_clients", "Requests that wait for a workflow to end.", s.waiting)
+    clot.head(mut b, "clot_round_seconds", "histogram", "How long everyone has to wait while the server does one thing after the other. Everything goes through this.")
+    clot.spread(mut b, "clot_round_seconds", "", s.rounds)
+    b.to_str() ?? ""
+}
+
+/// What the cluster knows. `leads` says whether this machine has workflows at all.
+fn of_cluster(leads: bool) -> str needs { replica.Office } {
+    let b = std.bytes.Bytes.new()
+    clot.gauge(mut b, "clot_leader", "1 on the machine that leads, and 0 on the others. If it's 0 everywhere, nothing works.", if leads { 1 } else { 0 })
+    let now = replica.Office.standing()
+    clot.gauge(mut b, "clot_term", "Goes up whenever there may be another leader.", now.term)
+    if leads {
+        clot.head(mut b, "clot_member_silent_seconds", "gauge", "How long ago another machine last said something to the leader.")
+        for m in now.members { clot.line(mut b, "clot_member_silent_seconds", "member=\"${m.member}\"", "${m.silent_ms / 1000}.${(m.silent_ms % 1000) / 100}") }
+        clot.head(mut b, "clot_member_behind", "gauge", "How many entries of the leader's log another machine doesn't have for certain.")
+        for m in now.members { clot.line(mut b, "clot_member_behind", "member=\"${m.member}\"", "${m.behind}") }
+    }
+    b.to_str() ?? ""
+}

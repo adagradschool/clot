@@ -31,6 +31,8 @@ layer Pretend: replica.Office, Puppet {
     fn lead() -> replica.Lead { std.sync.Shared.with_mutex(s) { mut x => replica.Lead { term: x.seems, url: .Some("http://leader") } } }
     fn take_orders() -> Vec<replica.Order> { Vec.new() }
     fn answer(move _a: replica.Answer) { }
+    fn standing() -> replica.Standing { replica.Standing {} }
+    fn stand(move _s: replica.Standing) { }
     fn announce(_l: replica.Lead) { }
     fn write(move _j: replica.Job) { }
     fn written() -> replica.Written { replica.Written {} }

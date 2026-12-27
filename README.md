@@ -289,6 +289,10 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `POST /workflows/ID/kill` | End it at once |
 | `POST /workflows/ID/retry` | Run a stuck one again |
 | `POST /workflows/ID/move?to=VERSION` | Run it on another [version](#changing-the-code) of the code |
+| `GET /workflows/ID/history` | What it did, step by step, and what it waits for. See [Looking into it](#looking-into-it) |
+| `POST /workflows/ID/restart?as=NEWID&steps=N` | Start one that has ended once more, as `NEWID`. It doesn't do the first `N` steps again |
+| `GET /workflows` | List workflows, a page at a time: `?status=`, `kind=`, `key=`, `version=`, `prefix=`, `limit=` |
+| `GET /metrics` | Numbers for Prometheus and the like |
 | `GET /versions` | Every version with workers or unfinished workflows, how many of each, and which is current |
 | `POST /versions/VERSION/promote` | New workflows get this version |
 | `POST /versions/VERSION/move?to=OTHER` | Workers with `OTHER` run what began on `VERSION` |
@@ -308,6 +312,36 @@ console.log(await clot.result("order-1"));
 - **Signals aren't.** Two are two. If the connection breaks while one is sent, the client raises `Unsure` rather than guess.
 - **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
 - **The engine is one thread.** Slow requests don't hold it up, but it can't use more than one core. Workers can be [anywhere](#workers-on-other-machines).
+
+## Looking into it
+
+```ts
+for await (const w of client.list({ status: "failed", kind: "order" })) console.log(w.id, w.reason);
+
+const h = await client.history("order-1");
+h.waits_for;    // ["wait approval"]
+h.steps;        // [{ step: 1, what: "charge", state: "done", answer: "\"txn-7\"", at: 1798349493109 }, …]
+
+await client.restart("order-1", "order-1b", { steps: 1 });    // once the bug is fixed. It isn't charged again
+```
+
+- **A list has everyone who's there the whole time**, in memory or on disk, in no useful order. One that ends meanwhile can come twice. A page with a filter can be empty and still have a `next`, because a page only looks at about 1,000 workflows.
+- **`history` works while a workflow runs**, and doesn't wake it if it's on disk. Once it has ended, only those that failed keep their steps, for as long as their result. `--history all` keeps everyone's, `--history none` nobody's, and `--history payment=all` is for one kind. They're on disk, but they can be much bigger than results.
+- **`restart` needs the steps**, because the input is with them. The new workflow has the same kind, key and input, and runs on the current version. It has keys of its own, so **everything you don't keep really happens again**. Steps that hadn't ended, or that started a child with a name of its own, can't be kept.
+- **Times are from the first engine that wrote them down.** Older workflows don't have any.
+- **Looking doesn't slow the workflows down.** Lists and metrics get at most a tenth of the engine's time, and wait their turn if there are many.
+
+**What to watch in `/metrics`:**
+
+| | |
+|---|---|
+| `clot_workflows_stuck_total` | Goes up when a workflow needs someone to look at it |
+| `clot_workflows_ready` | Keeps growing when there are too few workers |
+| `clot_workflow_seconds`, `clot_workflows_ended_total` | How long each kind of workflow takes, and how many fail |
+| `clot_flush_seconds`, `clot_round_seconds` | A slow disk, or an engine that's too busy |
+| `clot_leader`, `clot_member_behind`, `clot_member_silent_seconds` | In a cluster: whether anyone leads, and whether the others keep up. Ask every machine, because each one answers for itself |
+
+Counters start at 0 again when the engine does, or when another machine leads. At most 100 kinds of workflow get numbers of their own.
 
 ## Running a cluster
 
@@ -398,6 +432,8 @@ python3 conformance/results_check.py ./clot-server                     # results
 python3 conformance/park_check.py ./clot-server                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
 python3 conformance/rolling_check.py ./clot-server                     # one new version after the other, with `kill -9`. Also with CLUSTER=3
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
+python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
+python3 conformance/upgrade_check.py OLD_SERVER ./clot-server          # going on where an older version of clot stopped
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
 ```
 
@@ -421,7 +457,6 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Next, towards what Restate can do
 
-1. Listing and inspecting workflows, keeping their history, and starting a finished one over
+1. Concurrency limits
 2. Workers that only have some of the workflows, and serverless ones that the engine calls
-3. Concurrency limits
-4. Clusters: replacing a machine, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)
+3. Clusters: replacing a machine, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)

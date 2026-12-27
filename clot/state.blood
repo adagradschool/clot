@@ -3,7 +3,7 @@
 namespace clot
 
 @derive(Copy, Eq, Show)
-enum Step {
+pub enum Step {
     /// A call that waits for its turn. It certainly hasn't been sent.
     Asked
     /// Started, and no answer yet.
@@ -83,6 +83,12 @@ enum Record {
     Reroute { from: str, to: str }
     Retry { who: u64 }
     Cancel { who: u64 }
+    /// What comes next happens at this time.
+    At { ns: i64 }
+    /// Its `Close` comes next, and its history is kept with its result.
+    Tell { who: u64 }
+    /// A workflow that has ended, like `Past`, with everything that's known about it. Only `Past` is in older logs.
+    Recall { id: str, past: Past }
 }
 
 struct Entry {
@@ -95,6 +101,8 @@ struct Entry {
     out: bool = false
     /// How many attempts have failed.
     tries: u64 = 0
+    /// When it got to be like this, or 0 if that's from before the log said so.
+    at_ns: i64 = 0
 }
 
 /// In place of a position: the first one that has never been used.
@@ -150,10 +158,19 @@ struct Workflow {
     watching: bool = false
     /// How long to keep its result, or less than 0 for as long as usual.
     keep_ns: i64 = -1
+    /// When it was started, or 0 if the log doesn't say.
+    began_ns: i64 = 0
+    /// Its history will be kept.
+    told: bool = false
 }
 
-/// What's left of a workflow that has ended. `mark` stands for what it was started with.
-struct Past { mark: u64, status: Status, until_ns: i64 }
+/// What's left of a workflow that has ended. `mark` stands for what it was started with. `story` is empty, or the
+/// records that would make it again as it was right before it ended.
+struct Past { mark: u64, status: Status, until_ns: i64, about: About = About {}, story: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// What's worth knowing about any workflow that has ended. All empty if it did before the log said so.
+@derive(Eq, Show)
+struct About { kind: str = "", key: str = "", version: str = "", began_ns: i64 = 0, ended_ns: i64 = 0 }
 
 /// A key's lasting values, and the unfinished workflows that share it. Only the first may run.
 struct Key {
@@ -192,6 +209,12 @@ struct State {
     alarms: std.BinaryHeap<std.Reverse<Alarm>> = std.BinaryHeap.new()
     /// Records applied so far.
     count: u64 = 0
+    /// For `look.blood`: `place_in` of everyone in `all`, `past` and `sealed`, in the same order.
+    places: Vec<u64> = Vec.new()
+    past_places: Vec<u64> = Vec.new()
+    sealed_places: Vec<u64> = Vec.new()
+    /// What time it is, as far as the log says.
+    clock: i64 = 0
     /// The last turn that anyone got.
     turns: u64 = 0
     /// How many frames the rewritten log that this began with stands for.
@@ -223,15 +246,20 @@ fn past_of(s: State, id: str) -> Option<Past> {
 /// About how much memory it takes.
 fn weigh(id: str, p: Past) -> u64 {
     let text = match p.status { .Done { result } => result.len(), .Failed { reason } | .Stuck { reason } => reason.len(), .Running => 0 }
-    100 + id.len() + text
+    180 + id.len() + text + p.about.kind.len() + p.about.key.len() + p.about.version.len() + p.story.len()
 }
 
 fn remember(mut s: State, id: str, p: Past) {
     s.past_weight += weigh(id, p)
-    if s.past.replace(id.clone(), p.clone()) is .Some(old) { s.past_weight -= weigh(id, old) }
+    if s.past.replace(id.clone(), p.clone()) is .Some(old) { s.past_weight -= weigh(id, old) } else { s.past_places.push(place_in(id)) }
 }
 
-fn forget_past(mut s: State, id: str) { if s.past.remove(id) is .Some(old) { s.past_weight -= weigh(id, old) } }
+fn forget_past(mut s: State, id: str) {
+    let at = try { std.Map.index_of(s.past, id)? } catch { std.NotFound {} => return }
+    // The map does the same: the last one comes to where this was.
+    let _ = try s.past_places.swap_remove(at)
+    if s.past.remove(id) is .Some(old) { s.past_weight -= weigh(id, old) }
+}
 
 fn is_running(s: State, who: u64) -> bool { s.all[who].status is .Running }
 
@@ -271,7 +299,7 @@ fn deliver(mut s: State, to: u64, name: str, payload: str, bad: bool) {
 }
 
 fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: str, state: Step) {
-    let entry = Entry { what: what.clone(), answer: answer.clone(), state }
+    let entry = Entry { what: what.clone(), answer: answer.clone(), state, at_ns: s.clock }
     if step <= s.all[who].lanes[lane].history.len() {
         entry.tries = s.all[who].lanes[lane].history[step - 1].tries
         s.all[who].lanes[lane].history[step - 1] = move entry
@@ -309,12 +337,13 @@ fn put(mut s: State, k: u64, name: str, value: str) {
 
 fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: str, at_ns: i64, version: Option<u64>) {
     let who = if at == NEXT { s.all.len() } else { at }
-    while s.all.len() <= who { s.all.push(nobody()) }
+    while s.all.len() <= who { s.all.push(nobody()); s.places.push(0) }
+    s.places[who] = place_in("w$id")
     let _ = s.by_id.insert(id.clone(), who)
     let k: Option<u64> = if key == "" { .None } else { .Some(key_of(mut s, key)) }
     let lanes: Vec<Lane> = Vec.new()
     lanes.push(Lane { last: s.count })
-    s.all[who] = Workflow { id: id.clone(), born: s.count, key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns, version, stamp: s.count }
+    s.all[who] = Workflow { id: id.clone(), born: s.count, key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns, version, stamp: s.count, began_ns: s.clock }
     if version is .Some(v) { s.versions[v].here += 1 }
     if k is .Some(i) { s.keys[i].users += 1 }
     if at_ns != 0 { s.alarms.push(std.Reverse { value: Alarm { at_ns, who } }); return }
@@ -335,7 +364,11 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     // Logs that were rewritten by an earlier version only have the inner half of the mark.
     let mark = if s.all[who].kind == "" { std.hash.xxh64(std.bytes.of_str("${s.all[who].input} $key"), 0) } else { mark_of(key, s.all[who].kind, s.all[who].input) }
     let _ = s.by_id.remove(id)
-    remember(mut s, id, Past { mark, status: status.clone(), until_ns })
+    let story = std.bytes.Bytes.new()
+    if s.all[who].told { for r in tell_workflow(s, who) { encode(mut story, r) } }
+    let version = if s.all[who].version is .Some(v) { s.versions[v].name.clone() } else { "" }
+    let about = About { kind: s.all[who].kind.clone(), key, version, began_ns: s.all[who].began_ns, ended_ns: s.clock }
+    remember(mut s, id, Past { mark, status: status.clone(), until_ns, about, story: move story })
     let old = std.mem.replace<Workflow>(mut s.all[who], nobody())
     // Someone may still hold on to the position, so this much stays until nobody does.
     s.all[who].id = id
@@ -392,7 +425,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -405,12 +438,16 @@ fn apply(mut s: State, r: Record) {
         .Start { who, id, key, kind, input, at_ns } => begin_workflow(mut s, who, id, key, kind, input, at_ns, .None)
         .Hold { who, keep_ns } => s.all[who].keep_ns = keep_ns
         .Past { id, mark, status, until_ns } => remember(mut s, id, Past { mark, status: status.clone(), until_ns })
+        .Recall { id, past } => remember(mut s, id, past)
+        .At { ns } => s.clock = ns
+        .Tell { who } => s.all[who].told = true
         .Seal => {
             s.sealed = std.mem.replace<std.Map<str, Past>>(mut s.past, std.Map.new())
+            s.sealed_places = std.mem.replace<Vec<u64>>(mut s.past_places, Vec.new())
             s.past_weight = 0
         }
         .Box { note } => s.boxes.push(note)
-        .Emptied => s.sealed = std.Map.new()
+        .Emptied => { s.sealed = std.Map.new(); s.sealed_places = Vec.new() }
         .Unbox { id } => s.boxes.retain({ b => b.id != id })
         .Lined { who, turn } => {
             s.all[who].due_ns = 0
@@ -522,9 +559,9 @@ fn fits(s: State, r: Record) -> bool {
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
-        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Hold { who, .. } | .Pin { who, .. } => is_there(s, who)
+        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Hold { who, .. } | .Pin { who, .. } => is_there(s, who)
         .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0
-        .Keep { .. } | .Past { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } => true
+        .Keep { .. } | .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } => true
         .Seal => s.sealed.len() == 0
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)
@@ -547,8 +584,9 @@ fn has_place(s: State, who: u64, lane: u64, step: u64) -> bool {
 
 /// Splits number their branches in the order they happened, so they have to be written in that
 /// order too, each after the steps before it in its own lane.
-/// `to` is the number it gets in `out`.
-fn write_lanes(s: State, who: u64, to: u64, mut out: Vec<Record>) {
+/// `to` is the number it gets in `out`. With `clock`, it also says when they happened, if that's another time.
+fn write_lanes(s: State, who: u64, to: u64, clock: Option<i64>, mut out: Vec<Record>) {
+    let now = clock ?? 0
     let written = Vec.filled<u64>(s.all[who].lanes.len(), 0)
     let known = 1u64
     let moved = true
@@ -559,8 +597,11 @@ fn write_lanes(s: State, who: u64, to: u64, mut out: Vec<Record>) {
                 let i = written[lane]
                 let what = s.all[who].lanes[lane].history[i].what.clone()
                 let answer = s.all[who].lanes[lane].history[i].answer.clone()
-                if split_size(what) is .Some(count) {
-                    if answer != "$known" { break }
+                let at_ns = s.all[who].lanes[lane].history[i].at_ns
+                let size = split_size(what)
+                if size is .Some(_) && answer != "$known" { break }
+                if clock is .Some(_) && at_ns != now { now = at_ns; out.push(.At { ns: now }) }
+                if size is .Some(count) {
                     out.push(.Fork { who: to, lane, step: i + 1, what, count })
                     known += count
                 } else {

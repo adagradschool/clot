@@ -125,6 +125,37 @@ fn get_status(mut r: std.bytes.Reader) -> Status fails { Unreadable } {
     match tag { 0 => .Done { result: text }, 1 => .Failed { reason: text }, 2 => .Stuck { reason: text }, _ => .Running }
 }
 
+/// All of it but the id.
+fn put_past(mut b: std.bytes.Bytes, p: Past) {
+    b.push_u64_le(p.mark)
+    b.push_u64_le(p.until_ns.to_u64())
+    put_status(mut b, p.status)
+    put_text(mut b, p.about.kind)
+    put_text(mut b, p.about.key)
+    put_text(mut b, p.about.version)
+    b.push_u64_le(p.about.began_ns.to_u64())
+    b.push_u64_le(p.about.ended_ns.to_u64())
+    b.push_u32_le(p.story.len().to_u32())
+    b.push_bytes(p.story.view_of())
+}
+
+/// `short` if it's from before there was more to say.
+fn get_past(mut r: std.bytes.Reader, short: bool) -> Past fails { Unreadable } {
+    let mark = get_u64(mut r)?
+    let until_ns = get_u64(mut r)?.to_i64()
+    let status = get_status(mut r)?
+    if short { return Past { mark, status, until_ns } }
+    let kind = get_text(mut r)?
+    let key = get_text(mut r)?
+    let version = get_text(mut r)?
+    let began_ns = get_u64(mut r)?.to_i64()
+    let about = About { kind, key, version, began_ns, ended_ns: get_u64(mut r)?.to_i64() }
+    let .Some(bytes) = r.take(get_u32(mut r)?) else { fail Unreadable {} }
+    let story = std.bytes.Bytes.new()
+    story.push_bytes(bytes)
+    Past { mark, status, until_ns, about, story: move story }
+}
+
 fn encode(mut b: std.bytes.Bytes, r: Record) {
     match r {
         .Start { who, id, key, kind, input, at_ns } => {
@@ -286,6 +317,19 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             put_text(mut b, name)
             put_text(mut b, value)
         }
+        .At { ns } => {
+            b.push_byte(39)
+            b.push_u64_le(ns.to_u64())
+        }
+        .Tell { who } => {
+            b.push_byte(40)
+            b.push_u64_le(who)
+        }
+        .Recall { id, past } => {
+            b.push_byte(41)
+            put_text(mut b, id)
+            put_past(mut b, past)
+        }
         .Keep { key, name, value } => {
             b.push_byte(11)
             put_text(mut b, key)
@@ -410,6 +454,12 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
         38 => {
             let from = get_text(mut r)?
             .Reroute { from, to: get_text(mut r)? }
+        }
+        39 => .At { ns: get_u64(mut r)?.to_i64() }
+        40 => .Tell { who: get_u64(mut r)? }
+        41 => {
+            let id = get_text(mut r)?
+            .Recall { id, past: get_past(mut r, false)? }
         }
         26 => .Unbox { id: get_u64(mut r)? }
         27 => .Seal
@@ -562,6 +612,7 @@ pub struct Log {
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
     /// How many bytes of them were since the last `tidy`.
     wrote: u64 = 0
+    tally: Tally = Tally {}
     frames: u64 = 0
     end: u64 = 0
     /// Records known to be on disk.
@@ -585,6 +636,8 @@ pub struct Log {
     in_run: bool = false
     keep: std.time.Duration = ONE_DAY
     keep_kinds: Vec<(str, std.time.Duration)> = Vec.new()
+    history: History = .Failed
+    history_kinds: Vec<(str, History)> = Vec.new()
     /// Positions that can be used again, and those that someone may still have in hand.
     free: Vec<u64> = Vec.new()
     leaving: Vec<u64> = Vec.new()
@@ -621,6 +674,19 @@ pub struct Log {
 
 /// Makes a change. It isn't on disk until `save`.
 fn commit(mut l: Log, r: Record) {
+    // A millisecond is close enough. Clocks can also go back.
+    if l.now < l.state.clock || l.now - l.state.clock >= 1000000 { commit_as_is(mut l, .At { ns: l.now }) }
+    commit_as_is(mut l, r)
+}
+
+/// The same, if what time it is has been said already.
+fn commit_as_is(mut l: Log, r: Record) {
+    take_note(mut l.tally, l.state, r, l.now)
+    commit_quietly(mut l, r)
+}
+
+/// The same, for what already happened once and only comes back.
+fn commit_quietly(mut l: Log, r: Record) {
     if l.copying { before_change(mut l.copy, l.state, r) }
     encode(mut l.pending, r)
     apply(mut l.state, r)
@@ -633,6 +699,7 @@ fn save(mut l: Log) needs { Paper } fails { LogError } {
     // Until this works, assume it didn't. After a failed flush, a second one proves nothing.
     l.broken = true
     l.wrote += l.pending.len()
+    l.tally.bytes += l.pending.len()
     l.end = Paper.add(l.frames + 1, l.end, l.pending, l.mentions)?
     l.broken = false
     l.proved = true

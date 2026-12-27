@@ -74,6 +74,10 @@ pub struct Outcome {
 pub struct Written { pub jobs: u64 = 0, pub last: Outcome = Outcome {} }
 
 /// How the threads talk to each other.
+/// How another machine is doing, as far as the leader knows.
+@derive(Copy) pub struct Contact { pub member: u64, pub silent_ms: u64, pub behind: u64 }
+pub struct Standing { pub term: u64 = 0, pub members: Vec<Contact> = Vec.new() }
+
 pub shareable service Office {
     /// For the engine. Waits for the answer.
     fn ask(move o: Order) -> Answer
@@ -82,6 +86,9 @@ pub shareable service Office {
     fn take_orders() -> Vec<Order>
     fn answer(move a: Answer)
     fn announce(l: Lead)
+    /// For whoever watches the cluster. It's a little old.
+    fn standing() -> Standing
+    fn stand(move s: Standing)
     fn write(move j: Job)
     fn written() -> Written
     /// For the writer. `.None` when it's over.
@@ -92,7 +99,7 @@ pub shareable service Office {
     fn close()
 }
 
-struct Desk { orders: Vec<Order> = Vec.new(), lead: Lead = Lead {}, written: Written = Written {}, files: Vec<FileWritten> = Vec.new() }
+struct Desk { standing: Standing = Standing {}, orders: Vec<Order> = Vec.new(), lead: Lead = Lead {}, written: Written = Written {}, files: Vec<FileWritten> = Vec.new() }
 
 pub layer OpenOffice(waker: std.sys.Waker, answers: std.sync.Channel<Answer>, jobs: std.sync.Channel<Job>): Office {
     let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex<Desk>(Desk {})
@@ -105,6 +112,8 @@ pub layer OpenOffice(waker: std.sys.Waker, answers: std.sync.Channel<Answer>, jo
     fn lead() -> Lead { std.sync.Shared.with_mutex(desk) { mut d => d.lead.clone() } }
     fn take_orders() -> Vec<Order> { std.sync.Shared.with_mutex(desk) { mut d => std.mem.replace<Vec<Order>>(mut d.orders, Vec.new()) } }
     fn answer(move a: Answer) { let _ = answers.send(move a) }
+    fn standing() -> Standing { std.sync.Shared.with_mutex(desk) { mut d => d.standing.clone() } }
+    fn stand(move s: Standing) { std.sync.Shared.with_mutex(desk) { mut d => d.standing = move s } }
     fn announce(l: Lead) { std.sync.Shared.with_mutex(desk) { mut d => d.lead = l.clone() } }
     fn write(move j: Job) { let _ = jobs.send(move j) }
     fn written() -> Written { std.sync.Shared.with_mutex(desk) { mut d => d.written.clone() } }
@@ -279,6 +288,7 @@ struct Keeper {
     vouching: Option<(u64, u64)> = .None
     reads: u64 = 0
     said: Lead = Lead {}
+    stood: u64 = 0
     now: u64 = 0
 }
 
@@ -625,6 +635,19 @@ fn report(mut k: Keeper) needs { Office } {
     let url = if k.node.leader == 0 { Option<str>.None } else { Option<str>.Some(k.options.members[k.node.leader - 1].url.clone()) }
     let now = Lead { term: if is_in_charge(k.node) { .Some(k.node.term) } else { .None }, url }
     if now != k.said { k.said = now.clone(); Office.announce(now) }
+    if k.now >= k.stood + 200 {
+        k.stood = k.now
+        Office.stand(Standing { term: k.node.term, members: if k.node.role == .Leader { members_of(k.node) } else { Vec.new() } })
+    }
+}
+
+fn members_of(n: Node) -> Vec<Contact> {
+    let out: Vec<Contact> = Vec.new()
+    for p in 1..n.count + 1 {
+        if p == n.me { continue }
+        out.push(Contact { member: p, silent_ms: n.now - std.num.min(n.heard_from[p], n.now), behind: end(n) - std.num.min(n.matched[p], end(n)) })
+    }
+    out
 }
 
 pub fn open_shelf(o: KeeperOptions) -> std.os.Fd needs { std.sys.Fs } fails { KeeperError } {

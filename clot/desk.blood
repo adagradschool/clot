@@ -70,7 +70,7 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     encode(mut b, .Start { who: NEXT, id: w.id.clone(), key: key.clone(), kind: w.kind.clone(), input: w.input.clone(), at_ns: 0 })
     if w.key is .Some(k) { for (name, value) in l.state.keys[k].values { encode(mut b, .Keep { key: key.clone(), name: name.clone(), value: value.clone() }) } }
     let steps: Vec<Record> = Vec.new()
-    write_lanes(l.state, who, 0, mut steps)
+    write_lanes(l.state, who, 0, .None, mut steps)
     for r in steps { encode(mut b, r) }
     for m in w.inbox { encode(mut b, .Signal { to: 0, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
     if w.cancelled { encode(mut b, .Cancel { who: 0 }) }

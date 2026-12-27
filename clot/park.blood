@@ -239,20 +239,20 @@ fn put_item(mut b: std.bytes.Bytes, s: State, items: Vec<Item>, n: u64, key: boo
 }
 
 /// What a file has under a name.
-struct Found { garage: u64 = 0, name: str, n: u64, what: u8, mark: u64, status: Status, body: std.bytes.Bytes }
+struct Found { garage: u64 = 0, name: str, n: u64, what: u8, due_ns: i64, mark: u64, status: Status, body: std.bytes.Bytes }
 
-fn get_item(mut r: std.bytes.Reader) -> Found fails { Unreadable } {
-    let name = get_text(mut r)?
+/// All of it but the name.
+fn get_item(mut r: std.bytes.Reader, name: str) -> Found fails { Unreadable } {
     let n = get_u32(mut r)?
     let what = get_byte(mut r)?
-    let _ = get_u64(mut r)?
+    let due_ns = get_u64(mut r)?.to_i64()
     let mark = get_u64(mut r)?
     let status = get_status(mut r)?
     let size = get_u32(mut r)?
     let .Some(bytes) = r.take(size) else { fail Unreadable {} }
     let body = std.bytes.Bytes.new()
     body.push_bytes(bytes)
-    Found { name, n, what, mark, status, body: move body }
+    Found { name: name.clone(), n, what, due_ns, mark, status, body: move body }
 }
 
 /// Everything in one group.
@@ -261,7 +261,7 @@ fn items_in(b: Box, part: u64, group: u64) -> Vec<Found> needs { Paper } fails {
     let .Some(bytes) = read_group(b, part, group)? else { return move out }
     let r = std.bytes.Reader.new(bytes.view_of())
     let _ = r.u32_le()
-    while !r.is_empty() { out.push(try { get_item(mut r)? } catch { _ => fail LogError.Results { id: b.id } }) }
+    while !r.is_empty() { out.push(try { let name = get_text(mut r)?; get_item(mut r, name)? } catch { _ => fail LogError.Results { id: b.id } }) }
     move out
 }
 
@@ -303,7 +303,8 @@ fn unpark(mut l: Log, f: Found) needs { Paper } {
     while !r.is_empty() { all.push(try { decode(mut r)? } catch { _ => { give_up(mut l, .Results { id: park }); return } }) }
     commit(mut l, .Wake { park, n: f.n })
     let who = if f.what == A_WORKFLOW { free_place(mut l) } else { NEXT }
-    for r in all { commit(mut l, at_place(r, who)) }
+    // They say when they happened, and that was a while ago.
+    for r in all { commit_quietly(mut l, at_place(r, who)) }
 }
 
 /// The records of a workflow, for another position.

@@ -221,6 +221,13 @@ pub service Store {
     /// Those that finished or got stuck since the last call. Only tell anyone after `save`.
     fn take_finished() -> Vec<(str, Status)>
     fn value(key: str, name: str) -> Option<str>
+    /// These only read. See `look.blood`.
+    fn list(f: Filter, from: u64, most: u64) -> Page fails { LogError }
+    fn inspect(id: str) -> Option<Story>
+    /// Gives what's wrong, if anything is.
+    fn restart(id: str, new: str, steps: u64) -> Option<str>
+    /// See `tally.blood`.
+    fn metrics() -> str
 }
 
 pub struct Options {
@@ -229,6 +236,9 @@ pub struct Options {
     pub keep: std.time.Duration = ONE_DAY
     /// The same, for some kinds of workflow.
     pub keep_kinds: Vec<(str, std.time.Duration)> = Vec.new()
+    /// Which workflows keep their history for as long as their result, to look into and to start again.
+    pub history: History = .Failed
+    pub history_kinds: Vec<(str, History)> = Vec.new()
     /// A log bigger than this many bytes is rewritten each time it has doubled.
     pub compact_over: u64 = 1048576
     /// How much of that to do in one go, or as much as was just added to the log if that's more. The engine works
@@ -318,7 +328,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { l.run = Run { who }; l.in_run = true } } }
     fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.in_run = false; leave(mut l, ended) } } }
     fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => confirm(mut l, certain)? } }
-    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); save(mut l)? } }
+    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); timed_save(mut l)? } }
         // What waits for a round shouldn't wait for this every time.
         let from = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => {
@@ -335,7 +345,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => lost(mut l, who, why, most) } }
     fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who) } } }
     fn take_calls(most: u64) -> Vec<Call> fails { LogError } {
-        std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { save(mut l)? }; calls } }
+        std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { timed_save(mut l)? }; calls } }
     }
     fn calls_waiting() -> u64 { std.sync.Shared.with_mutex(log) { mut l => l.calls.len() } }
     fn call_done(c: Call, answer: str) {
@@ -345,7 +355,18 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => call_lost(mut l, c, began) } }
     fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(mut l) } }
     fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
+    fn list(f: Filter, from: u64, most: u64) -> Page fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; list_page(mut l, f, from, most)? } } }
+    fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut l => metrics_of(l) } }
+    fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_of(mut l, id) } } }
+    fn restart(id: str, new: str, steps: u64) -> Option<str> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; restart(mut l, id, new, steps) } } }
     fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); lasting(l.state, key, name) } } }
+}
+
+fn timed_save(mut l: Log) needs { Paper, Now } fails { LogError } {
+    let from = Now.ns()
+    let frames = l.frames
+    save(mut l)?
+    if l.frames != frames { observe_time(mut l.tally.flushes, Now.ns() - from) }
 }
 
 fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper, Now } fails { LogError } {
@@ -354,6 +375,8 @@ fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper
     l.now = Now.ns()
     l.keep = options.keep
     l.keep_kinds = options.keep_kinds.clone()
+    l.history = options.history
+    l.history_kinds = options.history_kinds.clone()
     settle_in(mut l)
     let ids: Vec<u64> = Vec.new()
     for note in l.state.boxes { ids.push(note.id) }
@@ -507,7 +530,7 @@ fn pack(mut l: Log, most: u64) needs { Paper } {
         // It may have run again since.
         if l.state.past.contains(id) || is_forgotten(l.state, id, p.until_ns, l.now) { continue }
         l.left_over += weigh(id, p)
-        commit(mut l, .Past { id, mark: p.mark, status: p.status, until_ns: p.until_ns })
+        commit(mut l, .Recall { id, past: p })
     }
     let new: Vec<Box> = Vec.new()
     for note in l.pack.notes { new.push(try { open_box(note, BOX_MAGIC)? } catch { _ => { stop_packing(mut l); return } }) }
@@ -642,6 +665,7 @@ fn leave(mut l: Log, ended: Status) {
 fn close(mut l: Log, who: u64, status: Status) {
     let ends = !(status is .Stuck { .. })
     let until_ns = if ends { std.num.max(later(l.now, keep_of(l, who)), 1) } else { 0 }
+    if ends && keeps_history(l, who, status) { commit(mut l, .Tell { who }) }
     commit(mut l, .Close { who, status: status.clone(), until_ns })
     if ends { l.leaving.push(who) }
     if l.report { l.finished.push((l.state.all[who].id.clone(), status.clone())) }
@@ -651,6 +675,12 @@ fn keep_of(l: Log, who: u64) -> std.time.Duration {
     if l.state.all[who].keep_ns >= 0 { return std.time.Duration { ns: l.state.all[who].keep_ns } }
     for (kind, keep) in l.keep_kinds { if kind == l.state.all[who].kind { return keep } }
     l.keep
+}
+
+fn keeps_history(l: Log, who: u64, status: Status) -> bool {
+    let which = l.history
+    for (kind, its) in l.history_kinds { if kind == l.state.all[who].kind { which = its } }
+    which == .All || which == .Failed && status is .Failed { .. }
 }
 
 fn came_back(mut s: State, who: u64) {

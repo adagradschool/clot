@@ -1283,6 +1283,37 @@ export interface ClientOptions {
  *
  * For a cluster, give the addresses of all its machines.
  */
+/** Which workflows to list. `prefix` is what their id begins with. */
+export type Which = { status?: Status["status"]; kind?: string; key?: string; version?: string; prefix?: string };
+
+/** Times are in milliseconds since 1970. `wakes` is when it goes on by itself. */
+export type Listed = Status & { id: string; kind?: string; key?: string; version?: string; began?: number; ended?: number; wakes?: number };
+
+/** One step. `until` is how long it waits. Answers are as the engine keeps them: that of a `wait` begins with `+`, or
+ * `!` if it was rejected, or is `-` if the time was up. */
+export type Step = {
+  step: number;
+  branch?: number;
+  what: string;
+  state: "begun" | "done" | "waiting" | "calling" | "retrying" | "failed" | "unsure" | "cancelled" | "patched";
+  answer?: string;
+  tries?: number;
+  at?: number;
+  until?: number;
+};
+
+export type History = Listed & {
+  /** `behind` is who has its key, if it's in line for that. */
+  doing?: "working" | "ready" | "waiting" | "later" | "in line";
+  behind?: string;
+  waits_for?: string[];
+  cancelled?: boolean;
+  input?: string;
+  steps?: Step[];
+  /** Those it hasn't read. */
+  signals?: { name: string; payload: string; rejected?: boolean }[];
+};
+
 export class Client {
   #where: Where;
   #headers: Record<string, string>;
@@ -1351,6 +1382,31 @@ export class Client {
   /** Runs a stuck workflow again. */
   async retry(id: string): Promise<void> {
     await this.#call("POST", ["workflows", id, "retry"], {});
+  }
+
+  /** Every workflow that fits, one after the other. They come in no useful order, and one that ends meanwhile can
+   * come twice. */
+  async *list(which: Which = {}): AsyncGenerator<Listed> {
+    const query = Object.fromEntries(Object.entries(which).filter(([, v]) => v));
+    for (;;) {
+      const page: { workflows: Listed[]; next?: string } = JSON.parse((await this.#call("GET", ["workflows"], query)).text);
+      yield* page.workflows;
+      if (page.next === undefined) return;
+      query.from = page.next;
+    }
+  }
+
+  /** What a workflow did and what it waits for, or `undefined` if there's no such workflow. Once it has ended, it
+   * only has `steps` if it failed, or if the server was told to keep them. */
+  async history(id: string): Promise<History | undefined> {
+    const got = await this.#call("GET", ["workflows", id, "history"], {}, undefined, 404);
+    return got.status === 404 ? undefined : JSON.parse(got.text);
+  }
+
+  /** Starts a workflow that has ended once more, as another one called `as`. It doesn't do the first `steps` steps
+   * again, but takes them from the old one. It's safe to repeat. */
+  async restart(id: string, as: string, { steps = 0 } = {}): Promise<void> {
+    await this.#call("POST", ["workflows", id, "restart"], { as, ...(steps > 0 && { steps: `${steps}` }) });
   }
 
   /** Every version that has workers or unfinished workflows. Once nothing is unfinished and it isn't current, its
