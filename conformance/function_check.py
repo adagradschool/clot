@@ -116,15 +116,32 @@ def orderly(name, path):
         return not w.wrong
 
 
+def limited(name, path):
+    """What takes longer than a function may run goes on in the next one, and no step gets cut off."""
+    with tempfile.TemporaryDirectory() as d:
+        w = World(name, d, path, MOST="600")
+        w.platform(); w.engine()
+        try:
+            w.client.start("long", "steps", "50 50")
+            w.client.result("long", timeout=30)
+            w.quiet()
+            began, calls = w.lines("began"), len(w.lines("calls"))
+            w.check("several calls", 4 <= calls <= 8, calls)
+            w.check("each step once, none cut off", len(began) == len(set(began)) == 50 and not w.lines("told"), len(began))
+        finally: w.stop()
+        print(f"{name} {path}: 2.5 s of work in {calls} calls of 0.6 s:", "ok" if not w.wrong else f"WRONG {w.wrong}", flush=True)
+        return not w.wrong
+
+
 def killed(name):
     """Each function may only run for a moment, and they and the engine get killed."""
-    dice, count, steps = random.Random(SEED), 60, 12
+    dice, count, steps = random.Random(SEED), 60, 40
     with tempfile.TemporaryDirectory() as d:
         w = World(name, d, MOST="400", IDLE="100")
         w.platform(); w.engine()
         c = w.client
         try:
-            for i in range(count): c.start(f"w{i}", "steps", f"{steps} 15")
+            for i in range(count): c.start(f"w{i}", "steps", f"{steps} 30")
             for _ in range(8):
                 time.sleep(dice.uniform(0.1, 0.5))
                 if dice.random() < 0.5:
@@ -210,5 +227,5 @@ def cluster(name):
 if __name__ == "__main__":
     print("SEED", SEED)
     only = os.environ.get("ONLY")
-    ok = [f(n, *more) for n in sys.argv[2:] or ["python", "node", "bun"] for f, *more in ((orderly, "/web"), (orderly, "/lambda"), (killed,), (versions,), (cluster,)) if not only or f.__name__ == only]
+    ok = [f(n, *more) for n in sys.argv[2:] or ["python", "node", "bun"] for f, *more in ((orderly, "/web"), (orderly, "/lambda"), (limited, "/web"), (limited, "/lambda"), (killed,), (versions,), (cluster,)) if not only or f.__name__ == only]
     sys.exit(not all(ok))
