@@ -478,7 +478,7 @@ const clot = new Client([...]);
 - **`--first-time` is only for the first machines of a new cluster.** Without it, a machine whose log is missing refuses to start. If it started with an empty one, it could forget what it had promised, and that can lose data. It has to be [replaced](#replacing-a-machine) instead.
 - **A `never` step may still be happening when its workflow hears `Interrupted`.** On one machine, the program that did it is dead by then. In a cluster, the old leader's workers may only be cut off.
 - **What the machines tell each other is encrypted**, with a new key for each connection. Only a machine with the secret gets in, and whoever finds out the secret later can't read what they recorded before. This is [Noise](https://noiseprotocol.org), on Blood's own cryptography, which nobody has audited yet. What clients and workers say isn't encrypted: put a proxy with HTTPS in front.
-- **It runs on addresses, not names.** It has been tried with [real network stacks between the machines](bench/README.md#with-a-network-in-between), slow and lossy ones too, but all on one computer. Try it with your own network before you trust it.
+- **It runs on addresses, not names.** It has been tried with [real network stacks between the machines](bench/README.md#with-a-network-in-between), slow and lossy ones too, and for an afternoon on [real servers in three cities](bench/README.md#on-real-servers-27-december-2026). Try it with your own network before you trust it.
 - **All machines need the same version of clot.** Different ones may refuse to talk to each other.
 
 ### Replacing a machine

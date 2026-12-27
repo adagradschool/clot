@@ -1,0 +1,24 @@
+17:20:39 setup: ready, 4 cores, clot 6f443cac7d11
+17:20:40 machine 1: 6f443cac7d11 6.8.0-155-generic 4 ext4   rw,relatime 
+17:20:41 machine 2: 6f443cac7d11 6.8.0-155-generic 4 ext4   rw,relatime 
+17:20:43 machine 3: 6f443cac7d11 6.8.0-155-generic 4 ext4   rw,relatime 
+17:20:46 cluster: machine 1 leads, everyone has everything after 11 ms
+17:20:46 PHASE start done
+17:20:46 == speed, cities
+17:20:50   machine 1: a flush takes (typical, p99) 0.27 0.61 ms; round trips to 2: 2.609 ms to 3: 25.072 ms to 4: 0.475 ms
+17:20:55   machine 2: a flush takes (typical, p99) 0.24 0.35 ms; round trips to 1: 2.565 ms to 3: 23.569 ms to 4: 2.714 ms
+17:21:00   machine 3: a flush takes (typical, p99) 0.22 0.32 ms; round trips to 1: 25.087 ms to 2: 23.454 ms to 4: 25.175 ms
+17:21:18   three machines, 1 leads: one at a time 13.4 ms each (p99 18.3); 200 at a time 6,845 a second, half within 28.5 ms, 99% within 36.3 ms, the client used 42% of a core
+17:23:22   3,422 a second for 120 s, with the leader killed 6 times and losing power once: 410,640 asked, 0 not done; new work done after 1746 ms 2212 ms 889 ms 2009 ms 1334 ms 1433 ms 3460 ms; slowest of all 7142 ms
+17:23:22 PHASE speed:cities done
+17:33:48   chaos, seed 388473: isolated no_pair killed no_pair killed one_way reset isolated one_way killed one_way frozen reset killed frozen frozen killed frozen no_pair one_way killed no_pair isolated reset one_way frozen frozen
+17:38:42   trouble at random [1/1]: machine 1 led; longest gap 760 ms, all caught up 357 ms after it was mended, 27 new terms; 42254 workflows, 71 signals and 23 steps unsure, 128313 acknowledged starts all there
+17:38:42     clients that keep their connection: 128313 acknowledged, longest gap 2181 ms, 504.1 s in
+17:38:42 PHASE chaos:cities done
+17:38:45 READY to replace machine 3
+17:39:39 machine 3: 6f443cac7d11 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+17:39:48   machine 3 has been replaced: it had everything 8104 ms after it started, which was 180 MB; longest gap 513 ms, 1 new terms
+17:46:11   meanwhile: 59163 workflows, 2 signals and 1 steps unsure, 117638 acknowledged starts all there
+17:46:11 PHASE move3 done
+17:46:11 FINISHED: ok
+17:46:11 setup: END

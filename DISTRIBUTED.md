@@ -10,14 +10,14 @@ With 3 machines in 3 zones:
 
 | | Promise | Checked by |
 |---|---|---|
-| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation, and real processes that lose their disk and are replaced |
-| 2 | Anything acknowledged survives all machines losing power at once | simulation |
-| 3 | A recorded step never runs again, and its answer never changes | real processes |
+| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation, and [real servers](bench/README.md#on-real-servers-27-december-2026) that are deleted and replaced |
+| 2 | Anything acknowledged survives all machines losing power at once | simulation, and real servers |
+| 3 | A recorded step never runs again, and its answer never changes | real processes, and real servers |
 | 4 | Two machines never both get to decide what happened | simulation, and a model of the protocol |
 | 5 | An answer to "how is my workflow doing?" is never older than one already given | simulation |
 | 6 | One damaged disk loses nothing and is repaired from the others. Damage that can't be repaired stops the machine and says so | simulation |
-| 7 | With any two machines able to talk, work goes on, whatever the third can or can't reach | simulation, and real network stacks |
-| 8 | After losing a zone at half load: no failed requests, and new work accepted within 15 s | Restate's F2 test, not run yet |
+| 7 | With any two machines able to talk, work goes on, whatever the third can or can't reach | simulation, real network stacks, and real servers |
+| 8 | After losing a zone at half load: no failed requests, and new work accepted within 15 s | a smaller test on real servers: all done, and new work after 3.5 s. Restate's F2 test isn't run yet |
 | 9 | Overload ends when the load does | Restate's S3 test, not run yet |
 
 For 8, Restate's published result is no failures in 3.5 million requests, and up to 13 to 16 s before
@@ -116,7 +116,7 @@ saved something, that already proves it.
 2. ~~The protocol, in that simulation, with planted bugs to test the tests~~ Done
 3. ~~A TLA+ model~~ Done. Checking the real code's traces against it isn't.
 4. ~~Damaged disks, slow disks and partly broken networks~~ Done, but a slow leader doesn't hand over yet
-5. ~~A real network, then real `kill -9` and cut links on 3 processes~~ Done, on one computer, with a network stack for each. The engine on top of the
+5. ~~A real network, then real `kill -9` and cut links on 3 processes~~ Done, on one computer with a network stack for each, and on real servers in three cities. The engine on top of the
    simulated cluster isn't
 6. Fencing numbers for effects
 7. ~~Shrinking the log, and helping a machine that was away for longer than it goes back~~ Done, see [below](#dropping-the-start-of-the-log)

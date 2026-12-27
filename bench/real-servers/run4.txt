@@ -1,0 +1,63 @@
+16:55:35 setup: ready, 4 cores, clot 2a7765c36f4e
+16:55:36 machine 1: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime 
+16:55:37 machine 2: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+16:55:39 machine 3: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+16:55:42 cluster: machine 2 leads, everyone has everything after 25 ms
+16:55:42 PHASE start done
+16:55:42 == what stalls, seed 218804
+16:57:26   nothing broken [1/1]: machine 2 led; longest gap 49 ms, all caught up 4707 ms after it was mended, 0 new terms; 11606 workflows, 0 signals and 0 steps unsure, 26617 acknowledged starts all there
+16:57:26     clients that keep their connection: 26617 acknowledged, longest gap 49 ms, 0.1 s in
+16:58:54   the leader loses power [1/2]: machine 2 led; something new after 523 ms, longest gap 587 ms, all caught up 353 ms after it was mended, 1 new terms; 1224 workflows, 3 signals and 2 steps unsure, 9054 acknowledged starts all there
+16:58:54     clients that keep their connection: 9054 acknowledged, longest gap 2155 ms, 3.0 s in
+17:00:05   the leader loses power [2/2]: machine 3 led; something new after 455 ms, longest gap 520 ms, all caught up 51609 ms after it was mended, 1 new terms; 7326 workflows, 1 signals and 1 steps unsure, 17219 acknowledged starts all there
+17:00:05     clients that keep their connection: 17219 acknowledged, longest gap 2112 ms, 3.4 s in
+17:00:05 PHASE gaps:cities done
+17:00:05 == speed, cities
+17:00:09   machine 1: a flush takes (typical, p99) 0.24 0.39 ms; round trips to 2: 2.613 ms to 3: 25.438 ms to 4: 0.333 ms
+17:00:14   machine 2: a flush takes (typical, p99) 0.23 0.34 ms; round trips to 1: 2.579 ms to 3: 23.542 ms to 4: 2.574 ms
+17:00:19   machine 3: a flush takes (typical, p99) 0.24 0.47 ms; round trips to 1: 25.095 ms to 2: 23.419 ms to 4: 25.065 ms
+17:00:38   three machines, 2 leads: one at a time 22.8 ms each (p99 26.5); 200 at a time 5,853 a second, half within 33.2 ms, 99% within 47.4 ms, the client used 29% of a core
+17:03:01   2,926 a second for 120 s, with the leader killed 6 times and losing power once: 351,120 asked, 0 not done; new work done after 1675 ms 1521 ms 1458 ms 1510 ms 1579 ms 1437 ms never; slowest of all 3503 ms
+17:03:01 PHASE speed:cities done
+17:03:01 == faults, cities, seed 218804
+17:04:28   nothing broken [1/1]: machine 3 led; longest gap 147 ms, all caught up 375 ms after it was mended, 0 new terms; 916 workflows, 0 signals and 0 steps unsure, 8672 acknowledged starts all there
+17:04:28     clients that keep their connection: 8672 acknowledged, longest gap 127 ms, 0.1 s in
+17:04:43   the leader's process is killed [1/3]: machine 3 led; something new after 350 ms, longest gap 448 ms, all caught up 7270 ms after it was mended, 1 new terms; 1599 workflows, 3 signals and 1 steps unsure, 3464 acknowledged starts all there
+17:04:43     clients that keep their connection: 3464 acknowledged, longest gap 458 ms, 2.9 s in
+17:04:59   the leader's process is killed [2/3]: machine 1 led; something new after 484 ms, longest gap 487 ms, all caught up 7700 ms after it was mended, 1 new terms; 1375 workflows, 4 signals and 1 steps unsure, 3396 acknowledged starts all there
+17:04:59     clients that keep their connection: 3396 acknowledged, longest gap 500 ms, 2.6 s in
+17:05:19   the leader's process is killed [3/3]: machine 2 led; something new after 433 ms, longest gap 441 ms, all caught up 353 ms after it was mended, 1 new terms; 464 workflows, 5 signals and 1 steps unsure, 2224 acknowledged starts all there
+17:05:19     clients that keep their connection: 2224 acknowledged, longest gap 436 ms, 2.5 s in
+17:06:09   the leader loses power [1/3]: machine 3 led; something new after 453 ms, longest gap 537 ms, all caught up 32918 ms after it was mended, 1 new terms; 5923 workflows, 2 signals and 1 steps unsure, 12165 acknowledged starts all there
+17:06:09     clients that keep their connection: 12165 acknowledged, longest gap 2120 ms, 3.1 s in
+17:06:58   the leader loses power [2/3]: machine 1 led; something new after 491 ms, longest gap 538 ms, all caught up 13642 ms after it was mended, 1 new terms; 4526 workflows, 3 signals and 1 steps unsure, 11172 acknowledged starts all there
+17:06:58     clients that keep their connection: 11172 acknowledged, longest gap 2156 ms, 3.1 s in
+17:07:47   the leader loses power [3/3]: machine 2 led; something new after 535 ms, longest gap 587 ms, all caught up 34681 ms after it was mended, 1 new terms; 5669 workflows, 2 signals and 1 steps unsure, 12067 acknowledged starts all there
+17:07:47     clients that keep their connection: 12067 acknowledged, longest gap 2192 ms, 3.0 s in
+17:08:37   all three lose power at once [1/3]: machine 1 led; longest gap 18035 ms, all caught up 26410 ms after it was mended, 1 new terms; 2383 workflows, 2 signals and 1 steps unsure, 5406 acknowledged starts all there
+17:08:37     nothing new from 3.1 to 21.1 s (270 x machine 3 connecting: ConnectionRefusedError 111, 263 x machine 2 connecting: ConnectionRefusedError 111, 227 x machine 1 connecting: ConnectionRefusedError 111, 40 x machine 1 says 503, 7 x machine 1 connecting: TimeoutError)
+17:08:37     clients that keep their connection: 5406 acknowledged, longest gap 18009 ms, 3.1 s in
+17:09:25   all three lose power at once [2/3]: machine 1 led; longest gap 12005 ms, all caught up 30175 ms after it was mended, 1 new terms; 4852 workflows, 0 signals and 1 steps unsure, 8826 acknowledged starts all there
+17:09:25     nothing new from 2.8 to 14.8 s (122 x machine 3 connecting: ConnectionRefusedError 111, 119 x machine 2 connecting: ConnectionRefusedError 111, 96 x machine 1 connecting: ConnectionRefusedError 111, 26 x machine 1 says 503, 5 x machine 1 connecting: TimeoutError)
+17:09:25     clients that keep their connection: 8826 acknowledged, longest gap 13403 ms, 2.7 s in
+17:10:14   all three lose power at once [3/3]: machine 1 led; longest gap 11190 ms, all caught up 27865 ms after it was mended, 2 new terms; 4186 workflows, 1 signals and 1 steps unsure, 9659 acknowledged starts all there
+17:10:14     nothing new from 2.8 to 14.0 s (82 x machine 3 connecting: ConnectionRefusedError 111, 68 x machine 2 connecting: ConnectionRefusedError 111, 45 x machine 1 says 503, 37 x machine 1 connecting: ConnectionRefusedError 111, 13 x machine 2 says 503)
+17:10:14     clients that keep their connection: 9659 acknowledged, longest gap 11389 ms, 2.7 s in
+17:10:36   the leader is cut off [1/1]: machine 2 led; something new after 553 ms, longest gap 589 ms, all caught up 12514 ms after it was mended, 1 new terms; 1829 workflows, 3 signals and 1 steps unsure, 4194 acknowledged starts all there
+17:10:36     clients that keep their connection: 4194 acknowledged, longest gap 2173 ms, 2.3 s in
+17:12:10   the leader is cut off for a minute [1/1]: machine 1 led; something new after 551 ms, longest gap 590 ms, all caught up 1149 ms after it was mended, 1 new terms; 1313 workflows, 2 signals and 1 steps unsure, 9542 acknowledged starts all there
+17:12:10     clients that keep their connection: 9542 acknowledged, longest gap 2192 ms, 2.5 s in
+17:12:32   nobody hears the leader [1/1]: machine 3 led; something new after 451 ms, longest gap 488 ms, all caught up 8174 ms after it was mended, 1 new terms; 2575 workflows, 0 signals and 1 steps unsure, 5171 acknowledged starts all there
+17:12:32     clients that keep their connection: 5171 acknowledged, longest gap 534 ms, 3.0 s in
+17:13:00   the leader hears nobody [1/1]: machine 1 led; something new after 660 ms, longest gap 674 ms, all caught up 1128 ms after it was mended, 1 new terms; 586 workflows, 2 signals and 1 steps unsure, 2896 acknowledged starts all there
+17:13:00     clients that keep their connection: 2896 acknowledged, longest gap 1020 ms, 2.2 s in
+17:13:35   the leader and one other don't reach each other [1/1]: machine 3 led; something new after 189 ms, longest gap 128 ms, all caught up 1536 ms after it was mended, 0 new terms; 370 workflows, 0 signals and 0 steps unsure, 3450 acknowledged starts all there
+17:13:35     clients that keep their connection: 3450 acknowledged, longest gap 125 ms, 6.1 s in
+17:14:00   only one is left [1/1]: machine 3 led; something new after 722 ms, longest gap 10356 ms, all caught up 355 ms after it was mended, 1 new terms; 127 workflows, 2 signals and 3 steps unsure, 1296 acknowledged starts all there
+17:14:00     nothing new from 3.0 to 13.3 s (167 x machine 2 connecting: ConnectionRefusedError 111, 164 x machine 3 says 503, 157 x machine 1 connecting: ConnectionRefusedError 111, 8 x machine 1 says 503, 2 x machine 1 says 307)
+17:14:00     clients that keep their connection: 1296 acknowledged, longest gap 10444 ms, 3.0 s in
+17:14:24   the leader freezes for 10 s [1/1]: machine 3 led; something new after 565 ms, longest gap 605 ms, all caught up 6749 ms after it was mended, 1 new terms; 2631 workflows, 2 signals and 1 steps unsure, 5373 acknowledged starts all there
+17:14:24     clients that keep their connection: 5373 acknowledged, longest gap 2110 ms, 2.7 s in
+17:18:27 STOPPED: SystemExit one of them doesn't catch up
+17:18:29 FINISHED: 2 WRONG: ['steady: not all done, or not in time', "one of them doesn't catch up"]
+17:18:29 setup: END

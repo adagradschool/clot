@@ -1,0 +1,62 @@
+15:43:59 setup: ready, 4 cores, clot 2a7765c36f4e
+15:44:01 machine 1: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+15:44:02 machine 2: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+15:44:03 machine 3: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+15:44:04 cluster: machine 1 leads, everyone has everything after 2 ms
+15:44:04 PHASE start done
+15:44:09 checks, nothing broken: 1000 workflows, 0 signals and 0 steps unsure, 944 acknowledged starts all there
+15:44:09 checks, with a step done twice and one lost start planted: both noticed
+15:44:09 PHASE check done
+15:44:09 == faults, one place, seed 175868
+15:45:17   nothing broken [1/1]: machine 1 led; longest gap 27765 ms, all caught up 4 ms after it was mended, 0 new terms; 10147 workflows, 0 signals and 0 steps unsure, 20579 acknowledged starts all there
+15:45:32   the leader's process is killed [1/10]: machine 1 led; something new after 249 ms, longest gap 251 ms, all caught up 86 ms after it was mended, 1 new terms; 4313 workflows, 1 signals and 1 steps unsure, 4141 acknowledged starts all there
+15:45:47   the leader's process is killed [2/10]: machine 3 led; something new after 203 ms, longest gap 214 ms, all caught up 224 ms after it was mended, 1 new terms; 4167 workflows, 3 signals and 4 steps unsure, 4288 acknowledged starts all there
+15:46:01   the leader's process is killed [3/10]: machine 1 led; something new after 284 ms, longest gap 291 ms, all caught up 75 ms after it was mended, 1 new terms; 4294 workflows, 6 signals and 1 steps unsure, 4245 acknowledged starts all there
+15:46:16   the leader's process is killed [4/10]: machine 2 led; something new after 341 ms, longest gap 348 ms, all caught up 288 ms after it was mended, 1 new terms; 3881 workflows, 4 signals and 1 steps unsure, 4226 acknowledged starts all there
+15:46:31   the leader's process is killed [5/10]: machine 3 led; something new after 276 ms, longest gap 285 ms, all caught up 133 ms after it was mended, 1 new terms; 4093 workflows, 8 signals and 1 steps unsure, 4267 acknowledged starts all there
+15:46:46   the leader's process is killed [6/10]: machine 1 led; something new after 331 ms, longest gap 337 ms, all caught up 263 ms after it was mended, 1 new terms; 4055 workflows, 6 signals and 0 steps unsure, 4123 acknowledged starts all there
+15:47:01   the leader's process is killed [7/10]: machine 3 led; something new after 321 ms, longest gap 335 ms, all caught up 4 ms after it was mended, 1 new terms; 4089 workflows, 7 signals and 3 steps unsure, 4240 acknowledged starts all there
+15:47:15   the leader's process is killed [8/10]: machine 1 led; something new after 399 ms, longest gap 405 ms, all caught up 88 ms after it was mended, 1 new terms; 4272 workflows, 6 signals and 1 steps unsure, 4225 acknowledged starts all there
+15:47:30   the leader's process is killed [9/10]: machine 2 led; something new after 276 ms, longest gap 281 ms, all caught up 136 ms after it was mended, 1 new terms; 4177 workflows, 6 signals and 2 steps unsure, 4273 acknowledged starts all there
+15:47:45   the leader's process is killed [10/10]: machine 3 led; something new after 458 ms, longest gap 464 ms, all caught up 17 ms after it was mended, 1 new terms; 3543 workflows, 7 signals and 1 steps unsure, 4089 acknowledged starts all there
+15:48:32   the leader loses power [1/3]: machine 2 led; something new after 460 ms, longest gap 3247 ms, all caught up 292 ms after it was mended, 1 new terms; 8272 workflows, 0 signals and 1 steps unsure, 10188 acknowledged starts all there
+15:49:21   the leader loses power [2/3]: machine 3 led; something new after 455 ms, longest gap 7568 ms, all caught up 201 ms after it was mended, 1 new terms; 9821 workflows, 0 signals and 1 steps unsure, 10234 acknowledged starts all there
+15:50:19   the leader loses power [3/3]: machine 1 led; something new after 460 ms, longest gap 11264 ms, all caught up 186 ms after it was mended, 1 new terms; 8726 workflows, 1 signals and 0 steps unsure, 12318 acknowledged starts all there
+15:51:09   all three lose power at once [1/5]: machine 3 led; longest gap 12443 ms, all caught up 172 ms after it was mended, 1 new terms; 9047 workflows, 0 signals and 0 steps unsure, 9715 acknowledged starts all there
+15:52:10   all three lose power at once [2/5]: machine 2 led; longest gap 15382 ms, all caught up 148 ms after it was mended, 1 new terms; 8885 workflows, 1 signals and 1 steps unsure, 10260 acknowledged starts all there
+15:52:57   all three lose power at once [3/5]: machine 1 led; longest gap 12402 ms, all caught up 4 ms after it was mended, 1 new terms; 8847 workflows, 0 signals and 0 steps unsure, 9721 acknowledged starts all there
+15:53:44   all three lose power at once [4/5]: machine 1 led; longest gap 18892 ms, all caught up 8 ms after it was mended, 1 new terms; 7936 workflows, 0 signals and 0 steps unsure, 8403 acknowledged starts all there
+15:54:31   all three lose power at once [5/5]: machine 2 led; longest gap 18529 ms, all caught up 80 ms after it was mended, 1 new terms; 4419 workflows, 1 signals and 0 steps unsure, 8561 acknowledged starts all there
+15:54:50   the leader is cut off [1/3]: machine 2 led; something new after 645 ms, longest gap 674 ms, all caught up 169 ms after it was mended, 1 new terms; 3482 workflows, 0 signals and 0 steps unsure, 3616 acknowledged starts all there
+15:55:09   the leader is cut off [2/3]: machine 3 led; something new after 687 ms, longest gap 718 ms, all caught up 1040 ms after it was mended, 1 new terms; 3175 workflows, 1 signals and 0 steps unsure, 3594 acknowledged starts all there
+15:55:27   the leader is cut off [3/3]: machine 2 led; something new after 731 ms, longest gap 758 ms, all caught up 1214 ms after it was mended, 1 new terms; 3543 workflows, 0 signals and 3 steps unsure, 3608 acknowledged starts all there
+15:56:42   the leader is cut off for a minute [1/3]: machine 1 led; something new after 655 ms, longest gap 8150 ms, all caught up 3347 ms after it was mended, 1 new terms; 9702 workflows, 1 signals and 0 steps unsure, 17335 acknowledged starts all there
+15:57:55   the leader is cut off for a minute [2/3]: machine 2 led; something new after 477 ms, longest gap 3265 ms, all caught up 4 ms after it was mended, 1 new terms; 6443 workflows, 4 signals and 2 steps unsure, 17423 acknowledged starts all there
+15:59:08   the leader is cut off for a minute [3/3]: machine 1 led; something new after 575 ms, longest gap 10182 ms, all caught up 3281 ms after it was mended, 1 new terms; 9559 workflows, 3 signals and 0 steps unsure, 17358 acknowledged starts all there
+15:59:29   nobody hears the leader [1/3]: machine 2 led; something new after 608 ms, longest gap 1295 ms, all caught up 2123 ms after it was mended, 1 new terms; 5421 workflows, 0 signals and 0 steps unsure, 5977 acknowledged starts all there
+15:59:50   nobody hears the leader [2/3]: machine 3 led; something new after 615 ms, longest gap 625 ms, all caught up 1134 ms after it was mended, 1 new terms; 5773 workflows, 1 signals and 2 steps unsure, 6020 acknowledged starts all there
+16:00:17   nobody hears the leader [3/3]: machine 2 led; something new after 665 ms, longest gap 3390 ms, all caught up 588 ms after it was mended, 1 new terms; 4198 workflows, 1 signals and 4 steps unsure, 5994 acknowledged starts all there
+16:00:38   the leader hears nobody [1/3]: machine 3 led; something new after 946 ms, longest gap 3145 ms, all caught up 388 ms after it was mended, 1 new terms; 4367 workflows, 0 signals and 0 steps unsure, 5913 acknowledged starts all there
+16:00:59   the leader hears nobody [2/3]: machine 2 led; something new after 893 ms, longest gap 899 ms, all caught up 1538 ms after it was mended, 1 new terms; 5874 workflows, 0 signals and 1 steps unsure, 5920 acknowledged starts all there
+16:01:22   the leader hears nobody [3/3]: machine 1 led; something new after 714 ms, longest gap 2579 ms, all caught up 773 ms after it was mended, 1 new terms; 5748 workflows, 0 signals and 1 steps unsure, 5993 acknowledged starts all there
+16:02:08   the leader and one other don't reach each other [1/3]: machine 2 led; something new after 6 ms, longest gap 16384 ms, all caught up 1144 ms after it was mended, 0 new terms; 4483 workflows, 0 signals and 0 steps unsure, 8075 acknowledged starts all there
+16:02:35   the leader and one other don't reach each other [2/3]: machine 2 led; something new after 5 ms, longest gap 2182 ms, all caught up 768 ms after it was mended, 0 new terms; 6396 workflows, 0 signals and 0 steps unsure, 8055 acknowledged starts all there
+16:03:09   the leader and one other don't reach each other [3/3]: machine 2 led; something new after 12 ms, longest gap 12188 ms, all caught up 10198 ms after it was mended, 0 new terms; 2948 workflows, 0 signals and 0 steps unsure, 8083 acknowledged starts all there
+16:03:33   only one is left [1/3]: machine 2 led; something new after 963 ms, longest gap 10309 ms, all caught up 225 ms after it was mended, 1 new terms; 2732 workflows, 1 signals and 1 steps unsure, 3010 acknowledged starts all there
+16:03:54   only one is left [2/3]: machine 2 led; something new after 921 ms, longest gap 10266 ms, all caught up 130 ms after it was mended, 1 new terms; 2204 workflows, 0 signals and 0 steps unsure, 3037 acknowledged starts all there
+16:04:19   only one is left [3/3]: machine 2 led; something new after 2211 ms, longest gap 11878 ms, all caught up 271 ms after it was mended, 1 new terms; 32 workflows, 0 signals and 0 steps unsure, 3537 acknowledged starts all there
+16:04:42   the leader freezes for 10 s [1/3]: machine 2 led; something new after 1505 ms, longest gap 1510 ms, all caught up 5 ms after it was mended, 1 new terms; 3070 workflows, 0 signals and 0 steps unsure, 2865 acknowledged starts all there
+16:05:04   the leader freezes for 10 s [2/3]: machine 1 led; something new after 872 ms, longest gap 876 ms, all caught up 7 ms after it was mended, 1 new terms; 3220 workflows, 0 signals and 2 steps unsure, 3072 acknowledged starts all there
+16:05:27   the leader freezes for 10 s [3/3]: machine 2 led; something new after 1506 ms, longest gap 1516 ms, all caught up 6 ms after it was mended, 1 new terms; 2999 workflows, 1 signals and 1 steps unsure, 2872 acknowledged starts all there
+16:15:39   chaos, seed 175868: frozen one_way no_pair killed one_way reset killed killed one_way isolated isolated isolated reset one_way reset reset reset isolated one_way killed one_way isolated one_way one_way frozen no_pair
+16:16:11   trouble at random [1/1]: machine 3 led; longest gap 16251 ms, all caught up 2212 ms after it was mended, 25 new terms; 127812 workflows, 38 signals and 19 steps unsure, 152605 acknowledged starts all there
+16:16:11 PHASE faults done
+16:16:11 == speed, one place
+16:16:16   machine 1: a flush takes (typical, p99) 0.26 0.39 ms; round trips to 2: 0.459 ms to 3: 0.189 ms to 4: 0.296 ms
+16:16:20   machine 2: a flush takes (typical, p99) 0.23 0.39 ms; round trips to 1: 0.194 ms to 3: 0.372 ms to 4: 0.269 ms
+16:16:24   machine 3: a flush takes (typical, p99) 0.24 0.38 ms; round trips to 1: 0.110 ms to 2: 0.296 ms to 4: 0.331 ms
+16:16:42   three machines, 1 leads: one at a time 2.2 ms each (p99 4.0); 200 at a time 16,016 a second, half within 12.1 ms, 99% within 21.8 ms, the client used 89% of a core
+16:18:48   8,008 a second for 120 s, with the leader killed 6 times and losing power once: 960,960 asked, 0 not done; new work done after 801 ms 832 ms 689 ms 867 ms 756 ms 819 ms 9241 ms; slowest of all 9267 ms
+16:19:10   one machine: one at a time 1.0 ms each (p99 2.0); 200 at a time 18,616 a second, half within 10.3 ms, 99% within 17.5 ms, the client used 93% of a core
+16:19:12 PHASE speed done
+16:19:14 READY to replace machine 2

@@ -1,0 +1,31 @@
+16:23:20 setup: ready, 4 cores, clot 2a7765c36f4e
+16:23:21 machine 1: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime 
+16:23:22 machine 2: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime 
+16:23:24 machine 3: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime 
+16:23:26 cluster: machine 2 leads, everyone has everything after 3 ms
+16:23:26 PHASE start done
+16:23:26 == what stalls, seed 281305
+16:25:06   nothing broken [1/1]: machine 2 led; longest gap 28322 ms, all caught up 20 ms after it was mended, 0 new terms; 18648 workflows, 0 signals and 0 steps unsure, 29825 acknowledged starts all there
+16:25:06     nothing new from 34.1 to 62.4 s (2099 x machine 2 connecting: OSError, 2099 x machine 3 says 307, 2099 x machine 1 says 307)
+16:25:06     nothing new from 65.2 to 66.5 s (92 x machine 2 connecting: OSError, 92 x machine 3 says 307, 92 x machine 1 says 307)
+16:25:06     clients that keep their connection: 29825 acknowledged, longest gap 46 ms, 57.3 s in
+16:26:17   the leader loses power [1/2]: machine 2 led; something new after 199 ms, longest gap 8433 ms, all caught up 129 ms after it was mended, 1 new terms; 9668 workflows, 0 signals and 0 steps unsure, 16416 acknowledged starts all there
+16:26:17     nothing new from 2.1 to 3.3 s (82 x machine 2 connecting: OSError, 82 x machine 3 says 307, 80 x machine 1 says 307, 1 x machine 1 answering: RemoteDisconnected)
+16:26:17     nothing new from 43.7 to 52.2 s (602 x machine 1 connecting: OSError, 602 x machine 2 says 307, 602 x machine 3 says 307)
+16:26:17     nothing new from 52.2 to 56.3 s (287 x machine 1 connecting: OSError, 287 x machine 2 says 307, 287 x machine 3 says 307)
+16:26:17     nothing new from 56.4 to 60.3 s (277 x machine 1 connecting: OSError, 277 x machine 2 says 307, 277 x machine 3 says 307)
+16:26:17     nothing new from 60.5 to 64.4 s (279 x machine 1 connecting: OSError, 279 x machine 2 says 307, 279 x machine 3 says 307)
+16:26:17     nothing new from 65.1 to 68.5 s (242 x machine 1 connecting: OSError, 242 x machine 2 says 307, 242 x machine 3 says 307)
+16:26:17     clients that keep their connection: 16416 acknowledged, longest gap 13323 ms, 2.9 s in
+16:27:28   the leader loses power [2/2]: machine 1 led; something new after 289 ms, longest gap 3803 ms, all caught up 237 ms after it was mended, 1 new terms; 9392 workflows, 0 signals and 0 steps unsure, 16484 acknowledged starts all there
+16:27:28     nothing new from 0.1 to 1.2 s (69 x machine 1 connecting: OSError, 69 x machine 2 says 307, 69 x machine 3 says 307)
+16:27:28     nothing new from 43.5 to 46.2 s (193 x machine 2 connecting: OSError, 193 x machine 3 says 307, 193 x machine 1 says 307)
+16:27:28     nothing new from 47.3 to 50.3 s (209 x machine 2 connecting: OSError, 209 x machine 3 says 307, 209 x machine 1 says 307)
+16:27:28     nothing new from 51.1 to 54.4 s (230 x machine 2 connecting: OSError, 230 x machine 3 says 307, 230 x machine 1 says 307)
+16:27:28     nothing new from 55.0 to 58.5 s (256 x machine 2 connecting: OSError, 256 x machine 3 says 307, 256 x machine 1 says 307)
+16:27:28     nothing new from 58.8 to 62.6 s (274 x machine 2 connecting: OSError, 274 x machine 3 says 307, 274 x machine 1 says 307)
+16:27:28     nothing new from 63.2 to 66.7 s (250 x machine 2 connecting: OSError, 250 x machine 3 says 307, 250 x machine 1 says 307)
+16:27:28     clients that keep their connection: 16484 acknowledged, longest gap 13013 ms, 3.0 s in
+16:27:28 PHASE gaps done
+16:27:28 FINISHED: ok
+16:27:28 setup: END

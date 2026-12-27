@@ -205,3 +205,48 @@ That's three round trips: one to connect, one for the request, and one from the 
 - **The leader's network goes away:** another one works after 0.2 to 0.4 s, with 1–2 ms of delay.
 - **It comes back:** after 4 s or 25 s, the machine that was cut off has everything again within about a second.
 - **Loss alone never changed the leader.**
+
+## On real servers, 27 December 2026
+
+Four servers at Hetzner (CCX23: 4 dedicated vCPUs, 16 GB, Ubuntu 24.04), three for the cluster and one that creates the work and breaks things.
+First all in Falkenstein, then with one machine each in Falkenstein, Nuremberg and Helsinki. `conformance/servers/` has the scripts, and
+[real-servers/](real-servers) all that they printed.
+
+**Nothing was lost.** Over all runs, 1.2 million starts were acknowledged while things were being broken, and every one was still there. No step that mustn't be
+repeated ran twice in 820,000 workflows, with more than 100 changes of the leader. The checks were tried first with a lost start and a doubled step, and noticed both.
+
+| What was broken | New work accepted after, in one place | In three cities |
+|---|---|---|
+| The leader's process killed | 0.2–0.5 s | 0.35–0.5 s |
+| The leader loses power | 0.2–0.5 s | 0.45–0.55 s |
+| The leader cut off, completely or in one direction | 0.5–0.95 s | 0.45–0.66 s |
+| The leader freezes | 0.9–1.5 s | 0.6 s |
+| Only one machine is left, so everything waits until a second one is back | 0.9–2.2 s after that | 0.7 s |
+| All three lose power at once | 12–19 s, most of it for starting the machines again | 11–18 s |
+| Ten minutes of all that at random | | never more than 0.8 s without |
+
+"Loses power" is a reset of the virtual machine without warning, and without writing anything first. The disk behind it kept its power.
+
+| Three steps for each workflow | One machine | Three in one place | Three cities |
+|---|---|---|---|
+| Round trip between the machines | | 0.1–0.5 ms | 2.6 and 25 ms |
+| One workflow at a time | 1.0 ms | 2.1–2.2 ms | 13 ms, or 23 ms (see below) |
+| 200 at a time | 18,600–20,400 a second | 16,000–16,700 a second | 5,900–6,800 a second |
+
+The load came from one Python process that was close to its limit on one machine and in one place, so clot may do more there. Which machine leads made a difference
+in the cities: 13 ms was with Falkenstein, where the load came from, and 23 ms with Nuremberg.
+
+Then half of that load for two minutes, with six kills and one loss of power. All 2,700,000 workflows of the four runs were done. New work was *done* (not only accepted)
+after 0.4–1.0 s in one place and 0.9–2.2 s in the cities when the leader was killed. When it lost power, that took 9 and 13 s with the old SDKs, and 3.5 s with the new ones (see below).
+
+### What it found
+
+- **Clients and workers stayed with a machine that had lost its power** for up to 15 and 20 s, though another one had taken over after half a second. It can't close its connections. Now they ask whether it's still there, and leave after about 3 and 5 s. On the servers it was a second faster: clients were
+  back after 2.1 s. Then the time to answer went from one second to two, for leaders that are far away. That was only tried on one computer.
+- **A new machine far away got its files slowly**, because it waited for each piece before it asked for the next. In Helsinki it took 39 s, and 8 s after the change, though maybe not for the same amount of data.
+- **Mistakes in the test itself:** in run 1 it ran out of ports, so the "longest gap" there is too long. Until run 4, "caught up" was too strict for a distance, so those times are too long, one loss of power came too late to count ("never"), and the run stopped early. Run 5 repeated what was missing.
+
+### What it doesn't show
+
+It was one afternoon, on one kind of server, with small workflows. No disk was damaged there, and the network didn't lose packets by itself: that's only been simulated.
+It isn't Restate's failover test either, which is much larger.

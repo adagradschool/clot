@@ -1,0 +1,34 @@
+16:29:57 setup: ready, 4 cores, clot 2a7765c36f4e
+16:29:58 machine 1: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime 
+16:29:59 machine 2: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime 
+16:30:00 machine 3: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime 
+16:30:02 cluster: machine 1 leads, everyone has everything after 2 ms
+16:30:02 PHASE start done
+16:30:02 == what stalls, seed 741742
+16:31:43   nothing broken [1/1]: machine 1 led; longest gap 114 ms, all caught up 33 ms after it was mended, 0 new terms; 31544 workflows, 0 signals and 0 steps unsure, 30031 acknowledged starts all there
+16:31:43     clients that keep their connection: 30031 acknowledged, longest gap 38 ms, 93.4 s in
+16:32:52   the leader loses power [1/2]: machine 1 led; something new after 460 ms, longest gap 510 ms, all caught up 109 ms after it was mended, 1 new terms; 18446 workflows, 1 signals and 2 steps unsure, 18578 acknowledged starts all there
+16:32:52     clients that keep their connection: 18578 acknowledged, longest gap 6498 ms, 3.0 s in
+16:34:00   the leader loses power [2/2]: machine 2 led; something new after 458 ms, longest gap 509 ms, all caught up 32 ms after it was mended, 1 new terms; 17012 workflows, 2 signals and 1 steps unsure, 16599 acknowledged starts all there
+16:34:00     clients that keep their connection: 16599 acknowledged, longest gap 12927 ms, 3.0 s in
+16:34:00 PHASE gaps done
+16:34:00 == speed, one place
+16:34:05   machine 1: a flush takes (typical, p99) 0.23 0.33 ms; round trips to 2: 0.291 ms to 3: 0.199 ms to 4: 0.201 ms
+16:34:09   machine 2: a flush takes (typical, p99) 0.21 0.36 ms; round trips to 1: 0.370 ms to 3: 0.323 ms to 4: 0.272 ms
+16:34:14   machine 3: a flush takes (typical, p99) 0.24 0.33 ms; round trips to 1: 0.132 ms to 2: 0.193 ms to 4: 0.216 ms
+16:34:32   three machines, 3 leads: one at a time 2.1 ms each (p99 4.9); 200 at a time 16,668 a second, half within 11.4 ms, 99% within 25.3 ms, the client used 83% of a core
+16:36:37   8,334 a second for 120 s, with the leader killed 6 times and losing power once: 1,000,080 asked, 0 not done; new work done after 443 ms 908 ms 422 ms 435 ms 931 ms 1045 ms 13235 ms; slowest of all 13268 ms
+16:36:59   one machine: one at a time 1.0 ms each (p99 2.5); 200 at a time 20,438 a second, half within 9.4 ms, 99% within 16.5 ms, the client used 93% of a core
+16:37:01 PHASE speed done
+16:37:03 READY to replace machine 2
+16:38:33 machine 2: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+16:38:38   machine 2 has been replaced: it had everything 4482 ms after it started; longest gap 510 ms, 1 new terms
+16:44:19   meanwhile: 131444 workflows, 1 signals and 1 steps unsure, 126495 acknowledged starts all there
+16:44:19 PHASE move2 done
+16:44:21 READY to replace machine 3
+16:46:35 machine 3: 2a7765c36f4e 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+16:47:15   machine 3 has been replaced: it had everything 39444 ms after it started; longest gap 514 ms, 1 new terms
+16:51:44   meanwhile: 78654 workflows, 1 signals and 0 steps unsure, 119679 acknowledged starts all there
+16:51:44 PHASE move3 done
+16:51:44 FINISHED: ok
+16:51:44 setup: END
