@@ -1,6 +1,7 @@
 """Both ends of the API check: `worker` runs the workflows, `client URL COUNT` starts them and talks to them.
-Prints a JSON line for each workflow: what it sent, and what came of it."""
-import json, os, random, sys, threading, time
+Prints a JSON line for each workflow: what it sent, and what came of it. COUNT can be a time, like 30s: then it says on stderr
+how many it began. RUN goes in front of all ids, for several runs on the same engine."""
+import itertools, json, os, random, sys, threading, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../sdk/python"))
 import clot
@@ -44,11 +45,14 @@ def big(ctx, two):
 
 
 def client(url, count):
-    c, say, names = clot.Client(url.split(","), token=os.environ.get("CLOT_TOKEN", "")), threading.Lock(), iter(range(count))
+    c = clot.Client(url.split(","), token=os.environ.get("CLOT_TOKEN", ""), patience=int(os.environ.get("PATIENCE", 30)))
+    say, run, began = threading.Lock(), os.environ.get("RUN", ""), []
+    end = time.monotonic() + int(count[:-1]) if count.endswith("s") else None
+    names = itertools.takewhile(lambda _: time.monotonic() < end, itertools.count()) if end else iter(range(int(count)))
 
     def one(n):
-        id, sent = f"w/{n} é", []
-        c.start(id, "collect", str(n), key=f"k{n}")
+        id, key, sent = f"{run}w/{n} é", f"{run}k{n}", []
+        c.start(id, "collect", str(n), key=key)
         for i in range(random.randrange(4)):
             time.sleep(random.random() / 20)
             try:
@@ -65,9 +69,9 @@ def client(url, count):
             out = json.loads(c.result(id))
         except clot.Failure as e:
             out = e.reason
-        again = c.start(id, "collect", str(n), key=f"k{n}")
+        again = c.start(id, "collect", str(n), key=key)
         with say:
-            print(json.dumps([n, sent, out, json.loads(c.value(f"k{n}", "got")), again]), flush=True)
+            print(json.dumps([n, sent, out, json.loads(c.value(key, "got")), again]), flush=True)
 
     def work():
         for n in names_safely():
@@ -77,6 +81,7 @@ def client(url, count):
         while True:
             with say:
                 n = next(names, None)
+                if n is not None: began.append(n)
             if n is None:
                 return
             yield n
@@ -84,6 +89,7 @@ def client(url, count):
     threads = [threading.Thread(target=work) for _ in range(16)]
     for t in threads: t.start()
     for t in threads: t.join()
+    if end: print(f"began {len(began)}", file=sys.stderr)
 
 
 if sys.argv[1] == "worker":
@@ -91,4 +97,4 @@ if sys.argv[1] == "worker":
 elif sys.argv[1] == "far":
     clot.connect({"collect": collect, "spin": spin, "nap": nap, "once": once, "big": big}, sys.argv[2].split(","), at_once=int(sys.argv[3]))
 else:
-    client(sys.argv[2], int(sys.argv[3]))
+    client(sys.argv[2], sys.argv[3])
