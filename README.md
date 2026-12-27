@@ -233,8 +233,41 @@ CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command:
 - **They connect again by themselves**, after the engine or the network was away.
 - **Let something restart them**, like systemd or Kubernetes. If a workflow never pauses for longer than `--limit`, its worker ends itself.
 - **`atOnce` (`at_once`) runs several workflows at once in one process**, for steps that wait a lot. Then a crash takes down as many, and after three in a row the engine may set aside one that did nothing wrong. `ctx.fetch` doesn't need it.
-- **All workers have to have all the workflows.** The engine doesn't look at which one has what.
+- **All workers of a [version](#changing-the-code) have to have all its workflows.** The engine doesn't look at which one has what.
 - **The engine speaks no TLS.** Put a proxy that does in front of it, one that lets `Upgrade` through, or use a private network. The token lets workers and clients in alike.
+
+## Changing the code
+
+A workflow runs again from the top whenever it carries on, so its code has to stay what it was when it began. There are two ways to
+change it anyway.
+
+**Keep the old workers until their workflows are done.** Give every version of your code a name, such as its commit:
+
+```ts
+await connect(workflows, url, { token, version: "2026-05-01" });     // version="2026-05-01" in Python, or CLOT_VERSION
+```
+
+1. Start workers with the new version, next to the old ones. Nothing changes yet.
+2. `client.promote("2026-05-01")`. From now on, new workflows get it. Those that began stay with theirs.
+3. Stop the old workers once `client.versions()` says that none of theirs are `unfinished`.
+
+- **If the new one is no good, promote the old one again.** What began on the new one stays there.
+- **To fix a bug in running workflows**, have a new version take them over: `moveVersion(from, to)` (`move_version`), or `move(id, to)` for one. Any that already did something the new code wouldn't have done get stuck, and nothing is lost: move them back and `retry`.
+- **Without workers of its version, a workflow waits.** It isn't stuck, and `versions()` shows it as `ready`.
+- **Children get their parent's version**, except those that begin later (`after`). Those get what's current by then.
+- **The first version is current by itself.** So is that of `-- COMMAND`, whenever you start the engine with another one than the last time. The old version then needs workers that connect.
+- **Without versions, nothing changes:** any worker gets any workflow. When you add them, workflows that began without one go to the current version.
+
+**Or let the code ask**, for workflows that run for months:
+
+```ts
+if (await ctx.patched("ask first")) await newWay(ctx); else await oldWay(ctx);
+```
+
+It's `true` for workflows that hadn't come this far when the code changed, and `false` for the others. The answer stays the same for as long
+as they run. Once none from before are left, take out the call and the old way. In Blood it's `clot.patched("ask first")`.
+
+In a [cluster](#running-a-cluster) it's all the same. Restate keeps old workers too; Temporal has both ways.
 
 ## Running it as a server
 
@@ -255,6 +288,10 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `POST /workflows/ID/cancel` | Ask it to stop. It can undo what it did |
 | `POST /workflows/ID/kill` | End it at once |
 | `POST /workflows/ID/retry` | Run a stuck one again |
+| `POST /workflows/ID/move?to=VERSION` | Run it on another [version](#changing-the-code) of the code |
+| `GET /versions` | Every version with workers or unfinished workflows, how many of each, and which is current |
+| `POST /versions/VERSION/promote` | New workflows get this version |
+| `POST /versions/VERSION/move?to=OTHER` | Workers with `OTHER` run what began on `VERSION` |
 | `GET /keys/KEY/NAME` | A value that the workflows of a key keep |
 
 The first two take `wait=SECONDS`, up to 60, to answer as soon as it ended. Both SDKs have a client:
@@ -359,6 +396,8 @@ python3 conformance/forget_check.py ./clot-server                      # results
 CLUSTER=3 python3 conformance/forget_check.py ./clot-server            # and with machines that are away for long
 python3 conformance/results_check.py ./clot-server                     # results on disk, with `kill -9`. With CLUSTER=3, disks damage files too
 python3 conformance/park_check.py ./clot-server                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
+python3 conformance/rolling_check.py ./clot-server                     # one new version after the other, with `kill -9`. Also with CLUSTER=3
+python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush
 ```
 
@@ -377,13 +416,12 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 - The engine is one thread, also in a [cluster](#running-a-cluster): more machines make it safer, not faster. A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
 - [Some workflows that wait](#workflows-that-wait) stay in memory, however long that takes: mostly those with children. The results of a workflow's children stay in memory until it ends.
-- Changing a workflow's code while one is running leaves it stuck until the code matches again.
+- Without [versions](#changing-the-code), changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
 
 ## Next, towards what Restate can do
 
-1. Code versions, and starting a finished workflow over
+1. Listing and inspecting workflows, keeping their history, and starting a finished one over
 2. Workers that only have some of the workflows, and serverless ones that the engine calls
 3. Concurrency limits
-4. Listing and inspecting workflows
-5. Clusters: replacing a machine, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)
+4. Clusters: replacing a machine, a number that lets others refuse a replaced leader, and sharing the work. See [DISTRIBUTED.md](DISTRIBUTED.md)

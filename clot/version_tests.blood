@@ -1,0 +1,445 @@
+/// Workflows and the versions of their code.
+namespace clot
+
+/// Which version each workflow ran on first, also if nobody heard of that run. Counts those that ran on another one later.
+shareable service WhoRan { fn on(id: str, version: str)
+    fn mixed() -> u64 }
+layer Remembered: WhoRan {
+    let first: std.sync.Shared<std.sync.Mutex<std.Map<str, str>>> = std.sync.Shared.new_mutex<std.Map<str, str>>(std.Map.new())
+    let bad: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn on(id: str, version: str) {
+        let other = std.sync.Shared.with_mutex(first) { mut m => { let was = m.get(id) ?? version.clone(); m.insert(id.clone(), was.clone()); was != version } }
+        if other { std.sync.Shared.with_mutex(bad) { mut n => n += 1 } }
+    }
+    fn mixed() -> u64 { std.sync.Shared.with_mutex(bad) { mut n => n } }
+}
+
+/// Every step says which version did it, so a workflow that runs on another one gets stuck.
+layer Walks(version: str): Workflows needs { WhoRan, Journal, Timers, Signals, Workers } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        WhoRan.on(Journal.id(), version)
+        let _ = Journal.record("$version begins", "")?
+        match kind {
+            "waits" => { let _ = Signals.wait("go")? }
+            "naps" => Timers.sleep(hours(1))?
+            "parent" => {
+                let kid = Workers.start("kid", "", "waits", "")?
+                let next = Workers.start_after(hours(1), "next", "", "waits", "")?
+                return "$version, ${Workers.answer(kid)?}, ${Workers.answer(next)?}"
+            }
+            "chain" => if input != "" { let _ = Workers.start("next", "", "chain", input[1..input.len()].clone())? }
+            _ => ()
+        }
+        let _ = Journal.record("$version ends", "")?
+        version.clone()
+    }
+}
+
+fn rooms_of(names: [str]) -> Vec<Room> {
+    let out: Vec<Room> = Vec.new()
+    for n in names { out.push(Room { version: n.clone(), places: 3, workers: 1 }) }
+    out
+}
+
+fn run_as(who: u64, version: str) -> std.bytes.Bytes needs { Store, WhoRan } { provide { WorkerDesk, DurableTimers, DurableSignals, DurableWorkers, Walks(version) } { run_job(Store.hand_out(who, NOWHERE, false).view_of()) } }
+
+/// They have come, and have no time yet.
+fn are_here(names: [str]) needs { Store } {
+    let rooms = rooms_of(names)
+    for i in 0..rooms.len() { rooms[i].places = 0 }
+    let _ = Store.take_for(rooms)
+}
+
+/// Does everything that workers with these versions can do.
+fn work_with(names: [str]) needs { Store, WhoRan } fails { LogError } {
+    let n = 1u64
+    while n > 0 || Store.has_more() {
+        // Like the crew: what's decided is on disk before anyone acts on it.
+        Store.save()?
+        let jobs = Store.take_for(rooms_of(names))
+        n = jobs.len()
+        for j in jobs {
+            let fine = false
+            for n in names { if n == j.version { fine = true } }
+            assert fine
+            Store.hand_in(j.who, run_as(j.who, j.version).view_of())
+        }
+    }
+    Store.save()?
+}
+
+fn has_said(id: str) -> str needs { Store } fails { LogError } { match status(id)? { .Some(.Done { result }) => result, .Some(.Stuck { reason }) => "stuck: $reason", .Some(.Failed { reason }) => "failed: $reason", .Some(.Running) => "running", .None => "nobody" } }
+
+fn left_on(name: str) -> u64 needs { Store } { for v in Store.versions() { if v.name == name { return v.unfinished } }; 0 }
+
+test "a workflow stays with the version it began on, and new ones get the current one" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        Store.meet("v1", false)
+        for id in ["a", "b"] { let _ = start(id, "waits", "")? }
+        work_with(["v1"])?
+        // Someone tries out the next version. That alone changes nothing.
+        Store.meet("v2", false)
+        let _ = start("c", "waits", "")?
+        work_with(["v1", "v2"])?
+        assert left_on("v1") == 3 && left_on("v2") == 0
+        assert promote_version("v2")? is .None
+        let _ = start("d", "waits", "")?
+        work_with(["v1", "v2"])?
+        for id in ["a", "c", "d"] { let _ = signal(id, "go", "")? }
+        work_with(["v1", "v2"])?
+        assert has_said("a")? == "v1" && has_said("c")? == "v1" && has_said("d")? == "v2"
+        assert left_on("v1") == 1
+        // The old one is still needed, and without it `b` waits. It isn't stuck, and nobody is kept busy.
+        work_with(["v2"])?
+        let _ = signal("b", "go", "")?
+        work_with(["v2"])?
+        assert has_said("b")? == "running" && Store.next_wake() is .None
+        assert Store.versions().contains(VersionInfo { name: "v1", current: false, unfinished: 1, ready: 1, workers: 0, runs_on: "" })
+        work_with(["v1"])?
+        assert has_said("b")? == "v1" && left_on("v1") == 0
+        // Back to the old one, because the new one is no good.
+        assert promote_version("v1")? is .None
+        let _ = start("e", "", "")?
+        work_with(["v1", "v2"])?
+        assert has_said("e")? == "v1"
+    }
+}
+
+test "a workflow that never ran isn't tied to a version" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        Store.meet("v1", false)
+        let _ = start_with_key("a", "k", "waits", "")?
+        let _ = start_with_key("behind", "k", "", "")?
+        let _ = start_after(hours(1), "later", "", "", "")?
+        work_with(["v1"])?
+        // There's no worker with v1 at the moment, so it can't have one yet.
+        are_here(["v2"])
+        let _ = start("early", "", "")?
+        assert promote_version("v2")? is .None
+        let _ = signal("a", "go", "")?
+        work_with(["v1", "v2"])?
+        assert has_said("a")? == "v1" && has_said("behind")? == "v2" && has_said("early")? == "v2"
+        Calendar.pass(DAY)
+        work_with(["v1", "v2"])?
+        assert has_said("later")? == "v2"
+    }
+}
+
+test "those that a workflow starts have its version, unless they begin later" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        Store.meet("v1", false)
+        let _ = start("p", "parent", "")?
+        // One step at a time, so that the next version comes before the child has run.
+        Store.save()?
+        for _ in 0..2u64 { for j in Store.take_for(rooms_of(["v1"])) { if j.kind != "parent" { Store.give_back(j.who) } else { Store.hand_in(j.who, run_as(j.who, j.version).view_of()) } }; Store.save()? }
+        are_here(["v1", "v2"])
+        assert promote_version("v2")? is .None
+        work_with(["v1", "v2"])?
+        assert signal("p/kid", "go", "")?
+        Calendar.pass(DAY)
+        work_with(["v1", "v2"])?
+        assert signal("p/next", "go", "")?
+        work_with(["v1", "v2"])?
+        assert has_said("p")? == "v1, v1, v2"
+    }
+}
+
+test "workflows can move to another version, and back" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        Store.meet("bad", false)
+        for id in ["a", "b", "c"] { let _ = start(id, "waits", "")? }
+        work_with(["bad"])?
+        assert promote_version("good")? is .Some(_) && move_workflow("a", "good")? is .Some(_) && move_versions("bad", "good")? is .Some(_)
+        work_with(["bad", "good"])?
+        // New ones would still come.
+        assert move_versions("bad", "good")? is .Some(_)
+        assert promote_version("good")? is .None
+        // Alone, and it shows that this code doesn't fit what it did.
+        assert move_workflow("a", "good")? is .None && move_workflow("nobody", "good")? is .Some(_)
+        let _ = signal("a", "go", "")?
+        work_with(["bad", "good"])?
+        assert has_said("a")? == "stuck: the code changed at step 1"
+        assert left_on("bad") == 2 && left_on("good") == 1
+        assert move_workflow("a", "bad")? is .None && retry("a")?
+        work_with(["bad", "good"])?
+        assert has_said("a")? == "bad"
+        // All of them, also what's waiting for a worker already.
+        let _ = signal("b", "go", "")?
+        assert move_versions("bad", "good")? is .None && move_versions("good", "bad")? is .Some(_)
+        work_with(["good"])?
+        assert has_said("b")? == "stuck: the code changed at step 1" && left_on("bad") == 2
+        assert move_versions("bad", "bad")? is .None && retry("b")?
+        let _ = signal("c", "go", "")?
+        work_with(["good"])?
+        assert has_said("b")? == "running"
+        work_with(["bad", "good"])?
+        assert has_said("b")? == "bad" && has_said("c")? == "bad"
+    }
+}
+
+test "one that waits for a worker is handed out once, however often it was moved" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        are_here(["a"])
+        Store.meet("a", false)
+        let _ = start("w", "waits", "")?
+        work_with(["a"])?
+        are_here(["a", "b", "c"])
+        let _ = signal("w", "go", "")?
+        for v in ["b", "a", "b", "a"] { assert move_workflow("w", v)? is .None }
+        assert Store.next_wake() == .Some(0)
+        assert Store.take_for(rooms_of(["a", "b", "c"])).len() == 1
+        assert Store.take_for(rooms_of(["a", "b", "c"])).len() == 0
+    }
+}
+
+test "a version can be passed on more than once, also after a restart" {
+    provide { std.sys.MemFs, TestTime, Remembered } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+            are_here(["a", "b", "c"])
+            Store.meet("a", false)
+            let _ = start("w", "waits", "")?
+            work_with(["a"])?
+            are_here(["a", "b", "c"])
+            assert promote_version("c")? is .None && move_versions("a", "b")? is .None
+            assert move_versions("b", "a")? is .Some(_) && move_versions("a", "nobody")? is .Some(_) && move_versions("nobody", "a")? is .Some(_)
+            assert move_versions("b", "c")? is .None
+            assert move_versions("c", "a")? is .Some(_)
+            let _ = signal("w", "go", "")?
+        }
+        // The log gets rewritten each time, and the next one reads that.
+        for _ in 0..3u64 {
+            provide { FileLog("/clot.log", rewrites()), Ledger(rewrites()) } {
+                settle_down()?
+                assert Store.take_for(rooms_of(["a", "b"])).len() == 0
+                let got = Store.take_for(rooms_of(["a", "b", "c"]))
+                assert got.len() == 1 && got[0].version == "c"
+            }
+        }
+    }
+}
+
+test "one that's promoted runs its own workflows again" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        are_here(["a", "b"])
+        Store.meet("a", false)
+        let _ = start("w", "waits", "")?
+        work_with(["a"])?
+        are_here(["a", "b"])
+        assert promote_version("b")? is .None && move_versions("a", "b")? is .None && promote_version("a")? is .None
+        let _ = signal("w", "go", "")?
+        let _ = start("x", "", "")?
+        work_with(["a", "b"])?
+        assert has_said("w")? == "a" && has_said("x")? == "a"
+    }
+}
+
+fn rewrites() -> Options { Options { compact_over: 0, compact_bytes: 200 } }
+
+test "those on disk are counted, also once the log was rewritten" {
+    let o = Options { compact_over: 0, compact_bytes: 200, park_over: 0, park_after: std.time.Duration { ns: 0 } }
+    provide { std.sys.MemFs, TestTime, Remembered } {
+        provide { FileLog("/clot.log", o.clone()), Ledger(o.clone()) } {
+            Store.meet("v1", false)
+            for i in 0..50u64 { let _ = start("$i", "waits", "")? }
+            work_with(["v1"])?
+            settle_down()?
+            assert Store.counts() == (0, 50) && left_on("v1") == 50
+        }
+        for life in 0..3u64 {
+            provide { FileLog("/clot.log", o.clone()), Ledger(o.clone()) } {
+                assert left_on("v1") == 50 - life && signal("$life", "go", "")?
+                work_with(["v1", "v2"])?
+                settle_down()?
+                assert has_said("$life")? == "v1" && left_on("v1") == 49 - life
+            }
+        }
+    }
+}
+
+test "only those that will run soon get a version" {
+    let few = Options { round: 3 }
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", few.clone()), Ledger(few) } {
+        are_here(["v1", "v2"])
+        Store.meet("v1", false)
+        for i in 0..20u64 { let _ = start("$i", "", "")? }
+        assert left_on("v1") == 3 && promote_version("v2")? is .None
+        work_with(["v1", "v2"])?
+        let old = 0u64
+        for i in 0..20u64 { if has_said("$i")? == "v1" { old += 1 } }
+        assert old == 3
+    }
+}
+
+test "what the engine is started with is current, unless that's nothing new" {
+    provide { std.sys.MemFs, TestTime, Remembered } {
+        let boots = [("", ""), ("v1", "v1"), ("v1", "v1"), ("v2", "v2"), ("v2", "v3"), ("v1", "v1"), ("", ""), ("v1", "v1")]
+        for (command, then) in boots {
+            provide { FileLog("/clot.log", rewrites()), Ledger(rewrites()) } {
+                are_here(["v3"])
+                Store.meet(command, true)
+                if command != "" { Store.meet("other", false) }
+                let id = "${Store.next_wake() is .None} $command $then ${Now.ns()}"
+                let _ = start(id, "", "")?
+                work_with([command.clone(), "v3"])?
+                assert has_said(id)? == then
+                // Someone wants a newer one than this machine has. It stays that way when it starts again.
+                if command == "v2" { assert promote_version("v3")? is .None }
+                settle_down()?
+                Calendar.pass(1)
+            }
+        }
+    }
+}
+
+test "without versions, nothing about them is written down" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        Store.meet("", true)
+        let _ = start("a", "", "")?
+        work_with([""])?
+        assert has_said("a")? == "" && !std.text.from_utf8_lossy(std.sys.Fs.read("/clot.log")?).contains("v1") && Store.versions().len() == 1
+        // And whoever adds them later can go on with those that run.
+        let _ = start("b", "naps", "")?
+        work_with([""])?
+        Store.meet("v1", false)
+        let _ = start("c", "", "")?
+        work_with(["v1", ""])?
+        assert has_said("c")? == ""
+        assert promote_version("v1")? is .None
+        Calendar.pass(DAY)
+        work_with(["v1", ""])?
+        assert has_said("b")? == "stuck: the code changed at step 1"
+    }
+}
+
+fn tiny_or(n: u64) -> u64 needs { Dice } { if Dice.roll(2) == 0 { 0 } else { n } }
+
+/// Goes on where it was, whatever happens to the engine, the workers, the log and the versions.
+test "nobody ever runs on another version than before" (seed: u64) {
+    provide { std.sys.MemFs, TestTime, Remembered, Seeded(seed) } {
+        let made = 0u64
+        let newest = 1u64
+        for life in 0..6u64 {
+            let o = Options { keep: ALWAYS, park_over: tiny_or(4194304), park_after: std.time.Duration { ns: 0 }, compact_over: tiny_or(67108864), compact_bytes: 1 + Dice.roll(300), pack_over: tiny_or(4194304), round: 1 + Dice.roll(5) }
+            provide { FileLog("/clot.log", o), Ledger(o) } {
+                for _ in 0..20u64 {
+                    // Some of the versions have workers now.
+                    let names: Vec<str> = Vec.new()
+                    for v in 1..newest + 1 { if Dice.roll(3) > 0 { names.push("v$v") } }
+                    for n in names { Store.meet(n, false) }
+                    let kinds = ["waits", "naps", "chain", "parent", ""]
+                    let _ = start_with_key("$made", if Dice.roll(4) == 0 { "k${Dice.roll(2)}" } else { "" }, kinds[Dice.roll(5)], "xx")?
+                    made += 1
+                    work_with(names)?
+                    if Dice.roll(3) == 0 { newest += 1; are_here(["v$newest"]); assert promote_version("v$newest")? is .None }
+                    if Dice.roll(6) == 0 { let _ = promote_version("v${1 + Dice.roll(newest)}")? }
+                    for id in 0..made { for part in ["", "/kid", "/next"] { if Dice.roll(4) == 0 { let _ = signal("$id$part", "go", "")? } } }
+                    if Dice.roll(2) == 0 { Calendar.pass(DAY / 12) }
+                    // Stopped halfway: some have been handed out, and nobody hears of them.
+                    if Dice.roll(10) == 0 { for j in Store.take_for(rooms_of(names)) { let _ = run_as(j.who, j.version) }; break }
+                }
+            }
+        }
+        provide { FileLog("/clot.log", Options { keep: ALWAYS }), Ledger(Options { keep: ALWAYS }) } {
+            let all: Vec<str> = Vec.new()
+            for v in 1..newest + 1 { all.push("v$v") }
+            for _ in 0..30u64 {
+                work_with(all)?
+                for id in 0..made { for part in ["", "/kid", "/next"] { let _ = signal("$id$part", "go", "")? } }
+                Calendar.pass(DAY)
+            }
+            for id in 0..made {
+                let how = has_said("$id")?
+                assert how.starts_with("v")
+                if how.contains(",") { let w = how.split(", "); assert w[0] == w[1] }
+            }
+            for v in Store.versions() { assert v.unfinished == 0 && v.ready == 0 }
+        }
+        assert WhoRan.mixed() == 0
+    }
+}
+
+// ---- Changes inside a workflow
+
+/// What the code looks like after a few changes. `x` is a step, and `?a` one that was changed: `a` in new
+/// code and `old a` in old. `!a` only asks.
+layer Edits(code: str): Workflows needs { Journal, Signals } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        let did = ""
+        for w in code.split(" ") {
+            if w == "wait" { let _ = Signals.wait("go")?; continue }
+            if w.starts_with("!") {
+                let asked = patched(w[1..w.len()])?
+                did = "$did${if asked { "yes" } else { "no" }},"
+                continue
+            }
+            let what = if w.starts_with("?") { let a = w[1..w.len()].clone(); if patched(a)? { a } else { "old $a" } } else { w.replace("_", " ") }
+            let _ = Journal.record(what, "")?
+            did = if did == "" { what } else { "$did,$what" }
+        }
+        did
+    }
+}
+
+fn with_code(code: str) needs { Store, Journal, Now } fails { LogError } { provide { DurableSignals, Edits(code) } { run_until_idle()? } }
+
+test "a workflow finds out whether it came before a change" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        let _ = start("a", "", "")?
+        with_code("old_x wait y wait z wait")?
+        // `a` did the first one the old way. Where it is now, it can still go the new way.
+        let _ = start("b", "", "")?
+        let code = "?x wait y ?w wait z wait"
+        with_code(code)?
+        let _ = signal("a", "go", "")?
+        with_code(code)?
+        for id in ["a", "b", "b"] { let _ = signal(id, "go", "")? }
+        // Nobody from before is left who does `w` the old way, so that's gone. Those that asked don't mind.
+        with_code("?x wait y w wait z wait")?
+        assert has_said("a")? == "running" && has_said("b")? == "running"
+        for id in ["a", "b"] { let _ = signal(id, "go", "")? }
+        with_code("?x wait y w wait z wait")?
+        assert has_said("a")? == "old x,y,w,z" && has_said("b")? == "x,y,w,z"
+    }
+}
+
+test "two changes in the same place, and one that's gone" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        for (id, first, then, says) in [("both", "?a ?b wait", "?a ?b wait", "a,b"), ("first is gone", "?a ?b wait", "a ?b wait", "a,b"), ("second is new", "?a wait", "?a ?b wait", "a,old b"), ("both are gone", "?a ?b wait", "a b wait", "a,b"), ("two at once", "!a !b wait", "!b wait", "yes,"), ("a third one", "!a !b wait", "!a !b !c wait", "yes,yes,no,")] {
+            let _ = start(id, "", "")?
+            with_code(first)?
+            let _ = signal(id, "go", "")?
+            with_code(then)?
+            assert has_said(id)? == if id == "second is new" { "stuck: the code changed at step 3" } else { says }
+            let _ = kill(id)?
+        }
+    }
+}
+
+/// Two branches, and the second waits for `m` first. What they said goes into the name of the step after them.
+layer Forks(edition: u64): Workflows needs { Journal, Signals } {
+    fn run(kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        let said = if kind == "race" { only_one(edition)? } else { first_of_two(edition)? }
+        let _ = Journal.record("after $said", "")?
+        let _ = Signals.wait("go")?
+        said
+    }
+}
+fn only_one(edition: u64) -> str needs { Journal } fails { Stop, Failure } { race<str>(1) { _ => try { change(edition)? } }?.answer ?? "none" }
+fn first_of_two(edition: u64) -> str needs { Journal, Signals } fails { Stop, Failure } {
+    let both = all<str>(2) { i => try { one_of(i, edition)? } }?
+    both[0].clone() ?? "none"
+}
+fn one_of(i: u64, edition: u64) -> str needs { Journal, Signals } fails { Stop, Failure } { if i == 1 { let _ = Signals.wait("m")?; "" } else { change(edition)? } }
+fn change(edition: u64) -> str needs { Journal } fails { Stop, Failure } { let _ = Journal.record("in it", "")?; if edition == 1 && patched("a")? { "new" } else { "old" } }
+
+test "a branch that has ended doesn't change its mind once the others know what it said" {
+    provide { std.sys.MemFs, TestTime, Remembered, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals } {
+        for (id, kind) in [("a", "both"), ("b", "both"), ("c", "race")] { let _ = start(id, kind, "")? }
+        let _ = signal("a", "m", "")?
+        provide { Forks(0) } { run_until_idle()? }
+        for id in ["a", "b", "c"] { let _ = signal(id, "m", "")?; let _ = signal(id, "go", "")? }
+        provide { Forks(1) } { run_until_idle()? }
+        // Nobody had heard from the first branch of `b` yet.
+        assert has_said("a")? == "old" && has_said("b")? == "new" && has_said("c")? == "old"
+    }
+}

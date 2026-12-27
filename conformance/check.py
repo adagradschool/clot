@@ -19,11 +19,12 @@ def word():
 
 
 def step(depth, n):
-    kinds = ["run"] * 3 + ["fails", "again", "giveup", "sleep", "wait", "wait", "send", "send", "put", "put", "get", "get", "fetch"]
+    kinds = ["run"] * 3 + ["patch", "patch", "fails", "again", "giveup", "sleep", "wait", "wait", "send", "send", "put", "put", "get", "get", "fetch"]
     kinds += ["never"] * 2 if MODE == "same" else ["once"] * 2
     kind = dice.choice(kinds + (["all", "all", "child", "child", "race", "race", "any", "good"] if depth == 0 else ["all"] if depth == 1 and dice.random() < 0.2 else []))
     if kind in ("run", "never", "once"): return f"{kind} {dice.randrange(1000)}"
     if kind in ("fails", "again"): return f"{kind} {dice.randint(1, 4)}"
+    if kind == "patch": return f"patch {dice.choice('ab')}{dice.randrange(9)}"
     if kind == "sleep": return f"sleep {dice.choice([0, 1, 5, 30])}"
     if kind == "wait": return f"wait {dice.choice('mn')} {dice.choice([0, 5, 60])}"
     if kind == "send": return f"send p{dice.randrange(COUNT)} {dice.choice('mn')} {word()} {word()}"
@@ -82,12 +83,16 @@ def main():
             command = WORKER
             if MODE == "same": command = [sys.executable, f"{HERE}/shadow.py", f"{d}/report", *WORKER, "--", BIN, "worker"]
             else: env["EFFECTS"] = f"{d}/effects"
+            # Each time the engine starts, the workers have the next edition of the code. In the third one the
+            # old way is gone, so workflows that went it get stuck.
+            editions = ["0", "1", "2"] if MODE == "same" else ["1"]
+            env["CLOT_VERSION"] = "v-é"
             end = time.time() + 40
             while True:
                 errors = open(f"{d}/errors", "a")
                 page = open(f"{d}/out", "w+")
-                p = subprocess.Popen([BIN, "run", "programs", "3", *command], cwd=d, env=env, stdout=page, stderr=errors)
-                dies = time.time() + dice.uniform(0.2, 1.5) if MODE == "kill" and killed["engine"] < 6 else end + 20
+                p = subprocess.Popen([BIN, "run", "programs", "3", *command], cwd=d, env={**env, "EDITION": editions[min(killed["engine"], len(editions) - 1)]}, stdout=page, stderr=errors)
+                dies = time.time() + dice.uniform(0.2, 1.5) if MODE == "kill" and killed["engine"] < 6 else time.time() + 0.6 if killed["engine"] < len(editions) - 1 else end + 20
                 while p.poll() is None and time.time() < dies:
                     time.sleep(dice.uniform(0.02, 0.3) if MODE == "kill" else 0.1)
                     if MODE == "kill" and killed["helpers"] < 3 * (killed["engine"] + 1) and children(p.pid):
@@ -104,15 +109,18 @@ def main():
             ends = dict(line.split("\t") for line in page.read().splitlines())
             if p.returncode: wrong.append(f"exit code {p.returncode}: {open(f'{d}/errors').read()[-600:]}")
             if len(ends) != COUNT: wrong.append(f"{len(ends)} of {COUNT} ended")
+            old = new = 0
             for who, how in ends.items():
                 # Those that mustn't be repeated and don't catch it end like this if a kill cut them off.
-                cut_off = how.startswith("failed interrupted") and MODE == "kill" and re.search("again|fetch \\w+ never", programs[who])
+                cut_off = how.startswith("failed interrupted") and killed["engine"] and re.search("again|never|fetch \\w+ never", programs[who])
                 # Cancelled before its turn, so it never began.
                 called_off = how == "failed cancelled" and who in cancelled
+                old += bool(re.search(r"\bold\b", how))
+                new += bool(re.search(r"\bnew\b", how))
                 if not how.startswith(("done", "failed on purpose")) and not cut_off and not called_off: wrong.append(f"{who} ended as {how}")
             if MODE == "same":
                 jobs = sum(int(open(f).read()) for f in glob.glob(f"{d}/report.*"))
-                note = f"{jobs} jobs, the same bytes"
+                note = f"{jobs} jobs, the same bytes; {old} went the old way, {new} the new one"
                 if os.path.exists(f"{d}/report"): wrong.append(open(f"{d}/report").read()[:3000])
                 if jobs < COUNT: wrong.append(f"only {jobs} jobs")
             else:

@@ -1,0 +1,267 @@
+/// Which version of the code each workflow runs on.
+///
+/// A workflow runs again from the top every time it carries on, so the code has to be the code it began with. If
+/// workers say which version they have, a workflow stays with the one that it first ran on: that's
+/// written down before it runs. New ones go to the current version. So a new version can come while
+/// workflows from before still run, and the old workers can go once none of theirs are left.
+///
+/// A workflow that starts another passes its version on, because the two were made for each other. But
+/// one that begins later, with `start_after`, takes whatever is current by then. Otherwise a chain of
+/// them would stay on its first version for ever.
+///
+/// Without a version, workflows run on whatever is there. That's also how all of them begin.
+namespace clot
+
+struct Version {
+    name: str
+    /// How many of its workflows haven't ended: in memory, and in files that `park.blood` made.
+    here: u64 = 0
+    parked: u64 = 0
+    /// Another one runs its workflows.
+    runs_on: Option<u64> = .None
+    /// Those that have something to do. The ones without a version are in `State.ready`.
+    ready: std.VecDeque<u64> = std.VecDeque.new()
+}
+
+/// Workers of one version, and how many workflows they have room for.
+pub struct Room { pub version: str, pub places: u64, pub workers: u64 }
+
+/// `unfinished` counts the workflows that began with it, and `ready` those that wait for a worker.
+/// `runs_on` isn't empty if another version runs them. Once nothing is unfinished and it isn't
+/// current, its workers have nothing left to do.
+@derive(Eq, Show)
+pub struct VersionInfo { pub name: str, pub current: bool, pub unfinished: u64, pub ready: u64, pub workers: u64, pub runs_on: str }
+
+fn find_version(s: State, name: str) -> Option<u64> { for i in 0..s.versions.len() { if s.versions[i].name == name { return .Some(i) } }; .None }
+
+fn version_of(mut s: State, name: str) -> u64 {
+    if find_version(s, name) is .Some(v) { return v }
+    s.versions.push(Version { name: name.clone() })
+    s.versions.len() - 1
+}
+
+fn current(s: State) -> str { s.current.clone() ?? "" }
+
+/// Which version runs the workflows of `v`.
+fn runs_on(s: State, v: u64) -> u64 {
+    let at = v
+    for _ in 0..s.versions.len() { if s.versions[at].runs_on is .Some(next) { at = next } else { return at } }
+    at
+}
+
+/// Whose list a workflow waits in.
+fn line_of(s: State, who: u64) -> Option<u64> { if s.all[who].version is .Some(v) { .Some(runs_on(s, v)) } else { .None } }
+
+fn get_ready(mut s: State, who: u64, first: bool) {
+    s.all[who].queued = true
+    let line = line_of(s, who)
+    match (line, first) {
+        (.None, false) => s.ready.push_back(who)
+        (.None, true) => s.ready.push_front(who)
+        (.Some(v), false) => s.versions[v].ready.push_back(who)
+        (.Some(v), true) => s.versions[v].ready.push_front(who)
+    }
+}
+
+/// The next one in a list that has something to do. A list can also have workflows that ended since, or
+/// went to another list, or others that have their position now. Those that do wait for something have
+/// `queued` only once they're woken.
+fn next_ready(mut s: State, line: Option<u64>) -> Option<u64> {
+    while true {
+        let next = if line is .Some(v) { s.versions[v].ready.pop_front() ?? return .None } else { s.ready.pop_front() ?? return .None }
+        if !s.all[next].queued || line_of(s, next) != line { continue }
+        s.all[next].queued = false
+        if is_running(s, next) && has_turn(s, next) { return .Some(next) }
+    }
+    .None
+}
+
+/// Notes that a workflow has this version now. `back` if it was in a file.
+fn pin(mut s: State, who: u64, name: str, back: bool) {
+    let v = version_of(mut s, name)
+    if s.all[who].version is .Some(old) { s.versions[old].here -= 1 }
+    s.all[who].version = .Some(v)
+    s.versions[v].here += 1
+    if back && s.versions[v].parked > 0 { s.versions[v].parked -= 1 }
+    if s.all[who].queued { get_ready(mut s, who, false) }
+}
+
+/// Whoever ends or goes to disk isn't one of its version's in memory any more.
+fn unpin(mut s: State, w: Workflow) { if w.version is .Some(v) { s.versions[v].here -= 1 } }
+
+fn reroute(mut s: State, from: str, to: str) {
+    let a = version_of(mut s, from)
+    let b = version_of(mut s, to)
+    // Those that wait are in the list of whoever runs them, and that may be about to change.
+    let waiting: Vec<u64> = Vec.new()
+    for v in 0..s.versions.len() { while s.versions[v].ready.pop_front() is .Some(who) { if s.all[who].queued && line_of(s, who) == .Some(v) { s.all[who].queued = false; waiting.push(who) } } }
+    s.versions[a].runs_on = if a == b { .None } else { .Some(b) }
+    for who in waiting { get_ready(mut s, who, false) }
+}
+
+/// After loading, a list may have the same position many times.
+fn clean_lists(mut s: State) {
+    let lines: Vec<Option<u64>> = Vec.new()
+    lines.push(.None)
+    for v in 0..s.versions.len() { lines.push(.Some(v)) }
+    for line in lines {
+        let keep: Vec<u64> = Vec.new()
+        while next_ready(mut s, line) is .Some(who) { keep.push(who) }
+        for who in keep { get_ready(mut s, who, false) }
+    }
+}
+
+/// What a rewritten log has to say about versions.
+fn tell_versions(s: State) -> Vec<Record> {
+    let out: Vec<Record> = Vec.new()
+    for v in s.versions {
+        if v.parked > 0 { out.push(.Parked { version: v.name.clone(), count: v.parked }) }
+    }
+    // Also those of versions without any workflow: one may still be moved there. They're small.
+    for v in s.versions { if v.runs_on is .Some(to) { out.push(.Reroute { from: v.name.clone(), to: s.versions[to].name.clone() }) } }
+    if s.commanded != "" { out.push(.Current { version: s.commanded.clone(), command: true }) }
+    if s.current is .Some(c) && (c != s.commanded || c == "") { out.push(.Current { version: c.clone(), command: false }) }
+    move out
+}
+
+// ---- With a log
+
+fn has_room_for(l: Log, name: str) -> bool { for r in l.rooms { if r.version == name && r.workers > 0 { return true } }; false }
+
+/// How many wait for someone who's here. The others can only wait for a worker to come.
+fn waiting_here(l: Log) -> u64 {
+    let n = 0u64
+    if l.takes_all {
+        n = l.state.ready.len()
+        for v in l.state.versions { n += v.ready.len() }
+        return n
+    }
+    let now = current(l.state)
+    for r in l.rooms {
+        if r.workers == 0 { continue }
+        if r.version == now { n += l.state.ready.len() }
+        if find_version(l.state, r.version) is .Some(v) { n += l.state.versions[v].ready.len() }
+    }
+    n
+}
+
+/// Gives workflows that are about to run for the first time the current version. That has to be on disk
+/// before they do, so this comes before a flush that happens anyway. Only as many as can soon run: the
+/// others can still get a newer one.
+fn pin_some(mut l: Log, most: u64) {
+    let now = current(l.state)
+    if l.takes_all || now == "" || l.state.ready.len() == 0 || !has_room_for(l, now) { return }
+    let v = version_of(mut l.state, now)
+    while l.state.versions[v].ready.len() < most {
+        let who = next_ready(mut l.state, .None) ?? return
+        commit(mut l, .Pin { who, version: now.clone(), back: false })
+        wake(mut l.state, who)
+    }
+}
+
+/// For the workers in `rooms`: each gets what belongs to its version. Those that began come first.
+fn take_for(mut l: Log, now: i64, rooms: Vec<Room>, most: u64) -> Vec<Job> needs { Paper } {
+    l.takes_all = false
+    l.rooms = rooms.clone()
+    wake_all_due(mut l, now, most)
+    let jobs: Vec<Job> = Vec.new()
+    for r in rooms {
+        let left = std.num.min(r.places, most - jobs.len())
+        let lines: Vec<Option<u64>> = Vec.new()
+        if find_version(l.state, r.version) is .Some(v) { lines.push(.Some(v)) }
+        if r.version == "" && current(l.state) == "" { lines.push(.None) }
+        for line in lines { left -= take_jobs(mut l.state, line, r.version, left, mut jobs) }
+    }
+    jobs
+}
+
+fn take_jobs(mut s: State, line: Option<u64>, version: str, most: u64, mut jobs: Vec<Job>) -> u64 {
+    let n = 0u64
+    while n < most {
+        let Some(who) = next_ready(mut s, line) else { break }
+        s.all[who].wake_ns = 0
+        s.all[who].watching = false
+        jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone(), version: version.clone() })
+        n += 1
+    }
+    n
+}
+
+/// A worker is here, and this is its version. If nobody ever said which version is current, and there are only
+/// workers that have one, it's this.
+/// The engine's own workers have what someone started the engine with, so if that's another version
+/// than the last time, someone wants it.
+fn meet(mut l: Log, version: str, own: bool) {
+    if own && version != l.state.commanded || own && l.state.current is .None && version != "" { commit(mut l, .Current { version: version.clone(), command: true }); return }
+    if !own && l.state.current is .None && version != "" && !has_room_for(l, "") { commit(mut l, .Current { version: version.clone(), command: false }) }
+}
+
+fn is_known_version(l: Log, name: str) -> bool { name != "" && (current(l.state) == name || find_version(l.state, name) is .Some(_) || has_room_for(l, name)) }
+
+/// These say what's wrong, or nothing.
+fn promote(mut l: Log, name: str) -> Option<str> {
+    if !is_known_version(l, name) { return .Some("no worker has version $name") }
+    if find_version(l.state, name) is .Some(v) && l.state.versions[v].runs_on is .Some(_) { commit(mut l, .Reroute { from: name.clone(), to: name.clone() }) }
+    if l.state.current != .Some(name.clone()) { commit(mut l, .Current { version: name.clone(), command: false }) }
+    .None
+}
+
+fn move_version(mut l: Log, from: str, to: str) -> Option<str> {
+    if from == "" || find_version(l.state, from) is .None { return .Some("no workflow has version $from") }
+    if !is_known_version(l, to) { return .Some("no worker has version $to") }
+    if from != to && current(l.state) == from { return .Some("version $from is current. Make another one current first") }
+    let a = version_of(mut l.state, from)
+    let b = version_of(mut l.state, to)
+    if a != b && runs_on(l.state, b) == a { return .Some("version $from runs what belongs to version $to") }
+    let is = if l.state.versions[a].runs_on is .Some(x) { x } else { a }
+    if is != b { commit(mut l, .Reroute { from: from.clone(), to: to.clone() }) }
+    .None
+}
+
+fn move_one(mut l: Log, id: str, to: str) -> Option<str> needs { Paper } {
+    if !is_known_version(l, to) { return .Some("no worker has version $to") }
+    let who = fetch(mut l, id) ?? return .Some("it isn't running any more")
+    commit(mut l, .Pin { who, version: to.clone(), back: false })
+    .None
+}
+
+fn list_versions(l: Log) -> Vec<VersionInfo> {
+    let out: Vec<VersionInfo> = Vec.new()
+    let now = current(l.state)
+    for i in 0..l.state.versions.len() {
+        let name = l.state.versions[i].name.clone()
+        let to = runs_on(l.state, i)
+        let ready = 0u64
+        for n in 0..l.state.versions[to].ready.len() { if l.state.versions[to].ready.get(n) is .Some(w) { let who = w.to_owned(); if l.state.all[who].queued && l.state.all[who].version == .Some(i) { ready += 1 } } }
+        let info = VersionInfo { current: name == now, name: name.clone(), unfinished: l.state.versions[i].here + l.state.versions[i].parked, ready, workers: 0, runs_on: if to == i { "" } else { l.state.versions[to].name.clone() } }
+        for r in l.rooms { if r.version == name { info.workers = r.workers } }
+        if info.current || info.unfinished > 0 || info.workers > 0 { out.push(info) }
+    }
+    for r in l.rooms {
+        if r.workers == 0 || find_version(l.state, r.version) is .Some(_) { continue }
+        out.push(VersionInfo { name: r.version.clone(), current: r.version == now, unfinished: 0, ready: 0, workers: r.workers, runs_on: "" })
+    }
+    out
+}
+
+// ---- For whoever runs the engine
+
+/// From now on, new workflows get this version. The ones that began stay with theirs. Gives what's wrong, if
+/// anything is.
+pub fn promote_version(name: str) -> Option<str> needs { Store } fails { LogError } { let why = Store.promote(name); Store.save()?; why }
+
+/// Has workers of version `to` run the workflows of version `from`, for example because there's a bug
+/// in `from`. Any that did something that `to` wouldn't have done get stuck. To undo it, move
+/// `from` to itself, and then `retry` those.
+pub fn move_versions(from: str, to: str) -> Option<str> needs { Store } fails { LogError } { let why = Store.move_all(from, to); Store.save()?; why }
+
+/// The same for one workflow.
+pub fn move_workflow(id: str, to: str) -> Option<str> needs { Store } fails { LogError } { let why = Store.move_one(id, to); Store.save()?; why }
+
+/// Changes the code of a workflow while some of them run. It's `true` for those that hadn't come
+/// this far, and from then on it stays that way. It's `false` for those that did something else here:
+///
+///     if clot.patched("ask first")? { new_way()? } else { old_way()? }
+///
+/// Once no workflow from before is left, take out the call and the old way. Don't use the same name twice.
+pub fn patched(name: str) -> bool needs { Journal } fails { Stop, Failure } { Journal.patched(name)? }

@@ -96,7 +96,7 @@ export type Workflow = (ctx: Context, input: string) => unknown;
 const CANCELLED = "cancelled";
 const FOREVER = 2n ** 63n - 1n;
 const NOWHERE = 0xffffffff;
-const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6 } as const;
+const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7 } as const;
 const How = { Suspended: 0, Saving: 1, Diverged: 2, Ended: 3 } as const;
 
 type Stop = { how: number; detail: bigint };
@@ -204,6 +204,8 @@ export class Context {
   readonly id: string;
   /** It has been told that it's cancelled. That follows from its history. */
   #knows = false;
+  /** Whoever started this branch has gone on after it ended. */
+  #past = false;
   #desk: Desk;
   #lane: number;
   #step = 0;
@@ -214,8 +216,9 @@ export class Context {
   #stopped: () => void = () => {};
 
   /** @internal */
-  constructor(desk: Desk, lane = 0, knows = false) {
+  constructor(desk: Desk, lane = 0, knows = false, past = false) {
     this.#knows = knows;
+    this.#past = past;
     this.id = desk.id;
     this.#desk = desk;
     this.#lane = lane;
@@ -287,6 +290,31 @@ export class Context {
       const got = this.#entry().answer;
       if (got[0] === "!") throw new Failure(got.slice(1));
       return got[0] === "+" ? got.slice(1) : undefined;
+    });
+  }
+
+  /** Changes the code of a workflow while some of them run. `true` for those that hadn't come this far, and from
+   * then on it stays that way. `false` for those that did something else here:
+   *
+   *     if (await ctx.patched("ask first")) newWay(); else oldWay();
+   *
+   * Once no workflow from before is left, take out the call and the old way. Don't use the same name twice. */
+  patched(name: string): Promise<boolean> {
+    return this.#enter(() => {
+      const what = `patched ${name}`.toWellFormed();
+      const history = this.#desk.lanes[this.#lane].history;
+      let at = this.#step;
+      while (history[at]?.state === Step.Patched) {
+        if (history[at++].what === what) {
+          this.#step = at;
+          return true;
+        }
+      }
+      // It did something else here, or this branch had ended and what came after it depends on what it said.
+      if (at < history.length || this.#past) return false;
+      this.#step = at + 1;
+      this.#set(what, "", Step.Patched);
+      return true;
     });
   }
 
@@ -492,7 +520,7 @@ export class Context {
 
   async #branch<T>(lane: number, branch: (ctx: Context) => T | Promise<T>): Promise<[Settled<T> | undefined, Stop | undefined, boolean]> {
     const d = this.#desk;
-    const own = new Context(d, lane, this.#knows);
+    const own = new Context(d, lane, this.#knows, this.#past || d.lanes[this.#lane].history.length > this.#step);
     const ended = await own.attempt(branch);
     this.#alive();
     const stop = d.stop;
@@ -590,8 +618,11 @@ export class Context {
 
   /** Moves to the next step. `true` if it has been here before. */
   #advance(what: string): boolean {
+    const history = this.#desk.lanes[this.#lane].history;
     this.#step++;
-    const e = this.#desk.lanes[this.#lane].history[this.#step - 1];
+    // The code doesn't ask for these changes any more.
+    while (history[this.#step - 1]?.state === Step.Patched) this.#step++;
+    const e = history[this.#step - 1];
     if (!e) return false;
     if (e.what !== what) this.#halt(How.Diverged, BigInt(this.#step));
     if (e.state === Step.Cancelled) {
@@ -957,13 +988,33 @@ function say(data: Uint8Array) {
   }
 }
 
+export type ServeOptions = {
+  /** Which version of the code this is, for example its commit. If it isn't given, it's `CLOT_VERSION`. A workflow stays with
+   * the version that it began on, so give it another name whenever the workflows change. */
+  version?: string;
+};
+
+/** How a worker says that it's here, and which version of the workflows it has. */
+function helloOf(version: string | undefined): Uint8Array {
+  version ??= process.env.CLOT_VERSION ?? "";
+  if (!version) return utf8.encode("ELLO");
+  const name = utf8.encode(version);
+  if (name.length > 200 || name.some(b => b < 33 || b === 127)) throw new Error(`"${version}" can't be a version: at most 200 bytes, without spaces`);
+  const out = Buffer.alloc(8 + name.length);
+  out.write("ELLV");
+  out.writeUInt32LE(name.length, 4);
+  out.set(name, 8);
+  return out;
+}
+
 /** Runs workflows for the engine that started this program, until it goes away. */
-export async function serve(workflows: Record<string, Workflow>): Promise<void> {
+export async function serve(workflows: Record<string, Workflow>, options: ServeOptions = {}): Promise<void> {
+  const hello = helloOf(options.version);
   // Anything else that prints would garble what the engine hears, so that goes to stderr.
   process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
   // Bun's console doesn't go through there.
   console.log = console.info = console.debug = console.error;
-  say(utf8.encode("ELLO"));
+  say(hello);
   const line = new Line();
   let have: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin) {
@@ -1008,7 +1059,7 @@ class Where {
   }
 }
 
-export type ConnectOptions = {
+export type ConnectOptions = ServeOptions & {
   /** What the engine has as `CLOT_TOKEN`. */
   token?: string;
   /** How many workflows to run at once, each over its own connection. More than one helps if they wait
@@ -1019,10 +1070,13 @@ export type ConnectOptions = {
 /** Runs workflows for an engine somewhere else, until this program is told to stop.
  *
  * For a cluster, give the addresses of all its machines. It connects again whenever the connection breaks. It only throws if the engine says no. On SIGTERM and
- * SIGINT it finishes the steps it's on, and then exits. */
+ * SIGINT it finishes the steps it's on, and then exits.
+ *
+ * Workers with a new `version` only get new workflows after `Client.promote`. The old ones have to stay until
+ * `Client.versions` says that nothing of theirs is unfinished. */
 export async function connect(workflows: Record<string, Workflow>, url: string | string[] = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
   new Where(url);
-  const life: Life = { leaving: false, watched: false, wake: new Set() };
+  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version) };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();
@@ -1038,7 +1092,7 @@ export async function connect(workflows: Record<string, Workflow>, url: string |
   process.exit(0);
 }
 
-type Life = { leaving: boolean; watched: boolean; wake: Set<() => void> };
+type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array };
 
 /** Keeps one connection. */
 async function stay(where: Where, token: string, workflows: Record<string, Workflow>, life: Life) {
@@ -1138,7 +1192,7 @@ function visit(at: URL, token: string, workflows: Record<string, Workflow>, life
       if (limit) watch(life, Number(limit.split(":")[1]));
       have = have.subarray(stop + 4);
       open = true;
-      socket.write("ELLO");
+      socket.write(life.hello);
     };
     socket.on(secure ? "secureConnect" : "connect", () => {
       const auth = token ? `Authorization: Bearer ${token}\r\n` : "";
@@ -1209,6 +1263,10 @@ export type Status =
   | { id: string; status: "running" }
   | { id: string; status: "done"; result: string }
   | { id: string; status: "failed" | "stuck"; reason: string };
+
+/** `unfinished` counts the workflows that began on it, and `ready` those that wait for a worker. They're not there
+ * for workers without a version. If other workers run its workflows, `runs_on` says which. */
+export type Version = { version: string; current: boolean; workers: number; unfinished?: number; ready?: number; runs_on?: string };
 
 export interface ClientOptions {
   token?: string;
@@ -1293,6 +1351,28 @@ export class Client {
   /** Runs a stuck workflow again. */
   async retry(id: string): Promise<void> {
     await this.#call("POST", ["workflows", id, "retry"], {});
+  }
+
+  /** Every version that has workers or unfinished workflows. Once nothing is unfinished and it isn't current, its
+   * workers can go. */
+  async versions(): Promise<Version[]> {
+    return JSON.parse((await this.#call("GET", ["versions"], {})).text).versions;
+  }
+
+  /** New workflows get this version. Those that began stay with theirs. */
+  async promote(version: string): Promise<void> {
+    await this.#call("POST", ["versions", version, "promote"], {});
+  }
+
+  /** Has the workers with version `to` run what began on `version`. Workflows that did something that `to`
+   * wouldn't have done get stuck. To undo it, move `version` to itself, and `retry` those. */
+  async moveVersion(version: string, to: string): Promise<void> {
+    await this.#call("POST", ["versions", version, "move"], { to });
+  }
+
+  /** The same for one workflow. If it was stuck, `retry` it afterwards. */
+  async move(id: string, to: string): Promise<void> {
+    await this.#call("POST", ["workflows", id, "move"], { to });
   }
 
   /** A value that the workflows with this key keep. */

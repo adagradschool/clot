@@ -7,6 +7,10 @@
 ///     POST /workflows/ID/retry            run a stuck one again
 ///     POST /workflows/ID/cancel           ask it to stop. It can still undo what it did
 ///     POST /workflows/ID/kill             end it at once. Nothing gets undone
+///     POST /workflows/ID/move?to=V        run it on another version of the code
+///     GET  /versions                      which versions there are, and how many workflows each still has
+///     POST /versions/V/promote            new workflows get this version
+///     POST /versions/V/move?to=W          workers with W run what began on V
 ///     GET  /keys/KEY/NAME                 a value of a key
 ///     GET  /health
 ///
@@ -47,6 +51,7 @@ pub layer Api: Front needs { clot.Store, clot.Now } {
                 if a.method != "GET" { return refuse(405, "only GET works here") }
                 if clot.Store.value(p[1], p[2]) is .Some(value) { .Text { body: value } } else { refuse(404, "there's no such value") }
             }
+            "versions" if p.len() == 1 || p.len() == 3 => versions(a)
             "health" if p.len() == 1 => .Json { status: 200, body: "{\"ok\":true}" }
             _ => refuse(404, "there's nothing here")
         }
@@ -68,6 +73,28 @@ fn length_of(a: Ask, name: str, missing: i64) -> Option<std.time.Duration> {
     let seconds = std.num.parse_u64(text) ?? return .None
     if seconds > 3155760000 { .None } else { .Some(std.time.seconds(seconds.to_i64())) }
 }
+
+fn versions(a: Ask) -> Plan needs { clot.Store } {
+    if a.path.len() == 1 {
+        if a.method != "GET" { return refuse(405, "only GET works here") }
+        let all = ""
+        for v in clot.Store.versions() {
+            let more = if v.runs_on == "" { "" } else { ",\"runs_on\":${quoted(v.runs_on)}" }
+            // Nobody counts the workflows without a version.
+            let its = if v.name == "" { "" } else { ",\"unfinished\":${v.unfinished},\"ready\":${v.ready}" }
+            all = "$all${if all == "" { "" } else { "," }}{\"version\":${quoted(v.name)},\"current\":${v.current},\"workers\":${v.workers}$its$more}"
+        }
+        return .Json { status: 200, body: "{\"versions\":[$all]}" }
+    }
+    if a.method != "POST" { return refuse(405, "only POST works here") }
+    match a.path[2] {
+        "promote" => done(clot.Store.promote(a.path[1]))
+        "move" => done(clot.Store.move_all(a.path[1], a.param("to") ?? return refuse(400, "say which version should run them, with ?to=")))
+        _ => refuse(404, "there's nothing here")
+    }
+}
+
+fn done(wrong: Option<str>) -> Plan { if wrong is .Some(why) { refuse(409, why) } else { .Json { status: 200, body: "{\"ok\":true}" } } }
 
 fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
     let id = a.path[1]
@@ -101,6 +128,11 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
             if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
             let _ = if a.path[2] == "cancel" { clot.Store.cancel_one(id) } else { clot.Store.kill_one(id) }
             .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
+        }
+        3 if a.path[2] == "move" => {
+            if a.method != "POST" { return refuse(405, "only POST works here") }
+            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            done(clot.Store.move_one(id, a.param("to") ?? return refuse(400, "say which version should run it, with ?to=")))
         }
         3 if a.path[2] == "retry" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }

@@ -148,7 +148,7 @@ fn desk_result(mut d: Desk, id: str) -> Status fails { Stop, Failure } {
 fn desk_outside(mut d: Desk, what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } {
     if advance(mut d.log, what)? {
         match state(d.log) {
-            .Done => return answer(d.log)
+            .Done | .Patched => return answer(d.log)
             .Lost => fail Interrupted { step: d.log.run.step }
             .Failed | .Cancelled => fail Failure { reason: answer(d.log) }
             .Waiting => {
@@ -194,6 +194,7 @@ pub layer WorkerDesk: Journal, Seat, Now {
     fn leave_branch() -> bool { std.sync.Shared.with_mutex(desk) { mut o => leave_branch(mut o.desks[o.now_at].log) } }
     fn winner(what: str) -> Option<u64> fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => winner(mut o.desks[o.now_at].log, what)? } }
     fn won(what: str, i: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => won(mut o.desks[o.now_at].log, what, i)? } }
+    fn patched(name: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => is_patched(mut o.desks[o.now_at].log, name)? } }
     fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => join(mut o.desks[o.now_at].log)? } }
     fn id() -> str { std.sync.Shared.with_mutex(desk) { mut o => o.desks[o.now_at].log.state.all[0].id.clone() } }
     fn key() -> str { std.sync.Shared.with_mutex(desk) { mut o => step_key(o.desks[o.now_at].log) } }

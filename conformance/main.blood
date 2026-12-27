@@ -7,11 +7,11 @@ namespace conformance
 
 /// Runs one program: steps between `;`. In a branch or a child they're between `,`.
 /// `program.py` and `program.ts` do the same, step by step.
-layer Programs(url: str): clot.Workflows needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } {
+layer Programs(url: str): clot.Workflows needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } {
     fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { steps(url, input, ";")? }
 }
 
-fn steps(url: str, program: str, by: str) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+fn steps(url: str, program: str, by: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let out: Vec<str> = Vec.new()
     for op in program.split(by) { out.push(step(url, op)?) }
     list(out, by)
@@ -30,6 +30,9 @@ fn after(op: str, words: u64) -> str {
     list(out, " ")
 }
 
+service Edition { fn number() -> str }
+layer EditionOf(n: str): Edition { fn number() -> str { n.clone() } }
+
 fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
 fn ms(s: str) -> std.time.Duration { std.time.millis(number(s).to_i64()) }
 fn quick(attempts: str) -> clot.Backoff { clot.Backoff { first: std.time.millis(1), factor: 3, longest: std.time.millis(20), attempts: number(attempts) } }
@@ -44,7 +47,7 @@ fn gives_up(what: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Int
     clot.run(what, .Safe, clot.Backoff {}) { clot.Attempt.GiveUp { reason: "never" } }?
 }
 
-fn side_by_side(url: str, branches: Vec<str>) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+fn side_by_side(url: str, branches: Vec<str>) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let out: Vec<str> = Vec.new()
     let ended = clot.all<str>(branches.len()) { i => try { steps(url, branches[i], ",")? } }?
     for o in ended { out.push(if o is .Some(text) { text.clone() } else { "broke" }) }
@@ -52,17 +55,19 @@ fn side_by_side(url: str, branches: Vec<str>) -> str needs { clot.Journal, clot.
 }
 
 /// Its last step may be `fail`, or it was cancelled.
-fn may_fail(url: str, program: str) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+fn may_fail(url: str, program: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let out = steps(url, program, ",")?
     if out.contains("cancelled") { fail clot.Failure { reason: out } }
     out
 }
 
-fn step(url: str, op: str) -> str needs { clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+fn step(url: str, op: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let w = op.split(" ")
     match w[0] {
         "run" => did(op, .Safe, w[1])?
         "never" => did(op, .Never, w[1])?
+        // The code before the change, with it, and after the old way is gone.
+        "patch" => if Edition.number() == "0" || (Edition.number() == "1" && !clot.patched(w[1])?) { "old" } else { "new" }
         "fails" => try { fails(op, .Safe, w[1])? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
         "again" => try { fails(op, .Never, w[1])? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
         "giveup" => try { gives_up(op)? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
@@ -137,7 +142,7 @@ fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.s
 
 pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     match std.sys.Env.arg(0) ?? "" {
-        "worker" => provide { clot.WorkerDesk, clot.DurableTimers, clot.DurableSignals, clot.DurableWorkers, clot.DurableValues, clot.DurableWeb, Programs(std.sys.Env.var("SLOW_SERVER") ?? "") } { clot.work()? }
+        "worker" => provide { EditionOf(std.sys.Env.var("EDITION") ?? "1"), clot.WorkerDesk, clot.DurableTimers, clot.DurableSignals, clot.DurableWorkers, clot.DurableValues, clot.DurableWeb, Programs(std.sys.Env.var("SLOW_SERVER") ?? "") } { clot.work_as(std.sys.Env.var("CLOT_VERSION") ?? "")? }
         "courier" => provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(courier.Rules { allow_http: true, allow_private: true })? }
         "run" => {
             let command: Vec<str> = Vec.new()

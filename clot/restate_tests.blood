@@ -587,3 +587,74 @@ test "IngressTest: a repeat gives the same answer until it's forgotten, and then
         assert result_of("one")? == "2 4" && Store.value("c", "counter") == .Some("4")
     }
 }
+
+fn retryable(version: str) -> str needs { Journal } fails { Stop, Interrupted, Failure } {
+    run("runBlock", .Safe, Backoff { first: std.time.millis(10), longest: std.time.millis(10) }) {
+        if version == "v1" { Attempt.Again { reason: "This should fail in old version" } } else { Attempt.Did { answer: "Success in new version!" } }
+    }?
+}
+
+/// `VersionedService`, and `RetryableService`, which only works in `v2`.
+layer Revision(version: str): Workflows needs { Journal, Signals, Values } {
+    fn run(kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "getVersion" => version.clone()
+            "getVersionSuspendGetVersion" => {
+                append(version)?
+                append(Signals.wait("awk")?)?
+                append(version)?
+            }
+            _ => retryable(version)?
+        }
+    }
+}
+
+/// Workers with both versions, until there's nothing to do.
+fn finish_revisions() needs { Store } fails { LogError } {
+    while true {
+        Store.save()?
+        let jobs = Store.take_for([Room { version: "v1", places: 9, workers: 1 }, Room { version: "v2", places: 9, workers: 1 }].to_vec())
+        if jobs.len() == 0 && !Store.has_more() { return }
+        for j in jobs { provide { WorkerDesk, DurableSignals, DurableValues, Revision(j.version) } { Store.hand_in(j.who, run_job(Store.hand_out(j.who, NOWHERE, false).view_of()).view_of()) } }
+    }
+}
+
+test "UpgradeTest: executesNewInvocationWithLatestServiceRevisions" {
+    provide { std.sys.MemFs, TestTime, FileLog(LOG, Options {}), Ledger(Options {}) } {
+        Store.meet("v1", false)
+        let _ = start("first", "getVersion", "")?
+        finish_revisions()?
+        assert promote_version("v2")? is .None
+        let _ = start("second", "getVersion", "")?
+        finish_revisions()?
+        assert result_of("first")? == "v1" && result_of("second")? == "v2"
+    }
+}
+
+test "UpgradeTest: inFlightInvocation" {
+    provide { std.sys.MemFs, TestTime, FileLog(LOG, Options {}), Ledger(Options {}) } {
+        Store.meet("v1", false)
+        let _ = start_with_key("old", "one", "getVersionSuspendGetVersion", "")?
+        finish_revisions()?
+        assert Store.value("one", "list") == .Some("v1,") && promote_version("v2")? is .None
+        assert signal("old", "awk", "unlocked")?
+        let _ = start_with_key("new", "two", "getVersion", "")?
+        finish_revisions()?
+        assert Store.value("one", "list") == .Some("v1,unlocked,v1,") && result_of("new")? == "v2"
+    }
+}
+
+test "PauseResumeChangingDeploymentTest: one that keeps failing is moved to a version that works" {
+    provide { std.sys.MemFs, TestTime, FileLog(LOG, Options {}), Ledger(Options {}) } {
+        Store.meet("v1", false)
+        let _ = start("it", "runRetryableOperation", "")?
+        for _ in 0..10u64 { finish_revisions()?; Calendar.pass(10000000) }
+        assert status("it")? == .Some(.Running) && promote_version("v2")? is .None
+        finish_revisions()?
+        // It stays with the old one until someone moves it.
+        assert status("it")? == .Some(.Running) && move_workflow("it", "v2")? is .None
+        Calendar.pass(10000000)
+        finish_revisions()?
+        assert result_of("it")? == "Success in new version!"
+    }
+}

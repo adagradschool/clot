@@ -42,7 +42,8 @@ layer TwoLogs: Paper, Both needs { Dice, Now, std.sys.Fs } {
 fn describe(s: State, who: u64) -> str {
     let w = s.all[who]
     let key = if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
-    let out = "${w.id} $key ${w.kind} ${w.input} ${w.status} ${w.due_ns} ${w.cancelled} ${w.keep_ns}"
+    let version = if w.version is .Some(v) { s.versions[v].name.clone() } else { "" }
+    let out = "${w.id} $key ${w.kind} ${w.input} ${w.status} ${w.due_ns} ${w.cancelled} ${w.keep_ns} $version"
     for lane in w.lanes {
         // The engine finds out again which branches lost, so that needn't be the same.
         out = "$out |"
@@ -61,6 +62,7 @@ fn difference(a: State, b: State, now: i64) -> Option<str> {
         if first_in_line(a, who) != first_in_line(b, who) || (a.all[who].queued && has_turn(a, who)) != (b.all[who].queued && has_turn(b, who)) { return .Some("${a.all[who].id} doesn't have the same turn: first ${first_in_line(a, who)} ${first_in_line(b, who)}, queued ${a.all[who].queued} ${b.all[who].queued}, ${describe(a, who)}") }
         if a.all[who].lanes.len() == b.all[who].lanes.len() { for i in 0..a.all[who].lanes.len() { if a.all[who].lanes[i].lost != b.all[who].lanes[i].lost { return .Some("${a.all[who].id} lost another race") } } }
     }
+    if tell_all_versions(a) != tell_all_versions(b) { return .Some("versions: ${tell_all_versions(a)} is ${tell_all_versions(b)}") }
     for k in a.keys {
         let mine = values_of(a, k.name)
         if mine != values_of(b, k.name) { return .Some("${k.name}: $mine is ${values_of(b, k.name)}") }
@@ -76,6 +78,24 @@ fn difference(a: State, b: State, now: i64) -> Option<str> {
     if a.boxes != b.boxes { return .Some("they don't have the same boxes") }
     for i in 0..b.past.len() { let id = std.Map.keys_view(b.past)[i]; if !a.past.contains(id) { return .Some("$id was never there") } }
     .None
+}
+
+/// Which is current, and how many workflows each has. Those without any needn't be the same.
+fn tell_all_versions(s: State) -> str {
+    let out = "${s.current ?? "-"} ${s.commanded}"
+    for name in ["v1", "v2", "v3"] {
+        if find_version(s, name) is .Some(v) && (s.versions[v].here + s.versions[v].parked > 0 || runs_on(s, v) != v) { out = "$out, $name ${s.versions[v].here} ${s.versions[v].parked} ${s.versions[runs_on(s, v)].name}" }
+    }
+    out
+}
+
+/// Someone changes the versions. What runs here has none, but the log says it all the same.
+fn shuffle_versions(count: u64) needs { Store, Dice } fails { LogError } {
+    are_here(["v1", "v2", "v3"])
+    Store.meet("v${1 + Dice.roll(3)}", Dice.roll(2) == 0)
+    if Dice.roll(2) == 0 { let _ = promote_version("v${1 + Dice.roll(3)}")? }
+    if Dice.roll(2) == 0 { let _ = move_versions("v${1 + Dice.roll(3)}", "v${1 + Dice.roll(3)}")? }
+    let _ = move_workflow("p${Dice.roll(count)}", "v${1 + Dice.roll(3)}")?
 }
 
 fn remembered(s: State, id: str, now: i64) -> str {
@@ -102,6 +122,7 @@ test "a rewritten log says what the whole one says" (seed: u64) {
                 let _ = one_life(count, false)?
                 // The programs don't expect that, but here only the log matters.
                 if Dice.roll(3) == 0 { let _ = cancel("p${Dice.roll(count)}")? }
+                if Dice.roll(3) > 0 { shuffle_versions(count)? }
             }
             let _ = one_life(count, true)?
             for _ in 0..200u64 { Store.save()? }

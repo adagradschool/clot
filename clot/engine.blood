@@ -162,7 +162,7 @@ pub enum Status {
 }
 
 /// A workflow that has something to do.
-pub struct Job { who: u64, kind: str, input: str }
+pub struct Job { who: u64, kind: str, input: str, version: str = "" }
 
 /// The engine's side of the log. Programs use the functions below instead.
 pub service Store {
@@ -184,6 +184,17 @@ pub service Store {
     fn counts() -> (u64, u64)
     /// At most `most`, or a round's worth if that's less.
     fn take_ready(most: u64) -> Vec<Job>
+    /// The same, for workers that may have different versions. After this, only they count.
+    fn take_for(rooms: Vec<Room>) -> Vec<Job>
+    /// Whether any of them could do something right now.
+    fn has_more() -> bool
+    /// A worker has said which version it has. `own` if the engine started it.
+    fn meet(version: str, own: bool)
+    fn versions() -> Vec<VersionInfo>
+    /// These give what's wrong, if anything is.
+    fn promote(version: str) -> Option<str>
+    fn move_all(from: str, to: str) -> Option<str>
+    fn move_one(id: str, to: str) -> Option<str>
     fn enter(who: u64)
     fn leave(ended: Status)
     fn save() fails { LogError }
@@ -274,6 +285,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn leave_branch() -> bool { std.sync.Shared.with_mutex(log) { mut l => leave_branch(mut l) } }
     fn winner(what: str) -> Option<u64> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => winner(mut l, what)? } }
     fn won(what: str, i: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => won(mut l, what, i)? } }
+    fn patched(name: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => is_patched(mut l, name)? } }
     fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
     fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
@@ -293,10 +305,20 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_ready(mut l, now, std.num.min(most, options.round)) } }
     }
+    fn take_for(rooms: Vec<Room>) -> Vec<Job> {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_for(mut l, now, rooms, options.round) } }
+    }
+    fn has_more() -> bool { std.sync.Shared.with_mutex(log) { mut l => waiting_here(l) > 0 } }
+    fn meet(version: str, own: bool) { std.sync.Shared.with_mutex(log) { mut l => meet(mut l, version, own) } }
+    fn versions() -> Vec<VersionInfo> { std.sync.Shared.with_mutex(log) { mut l => list_versions(l) } }
+    fn promote(version: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => promote(mut l, version) } }
+    fn move_all(from: str, to: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_version(mut l, from, to) } }
+    fn move_one(id: str, to: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_one(mut l, id, to) } }
     fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { l.run = Run { who }; l.in_run = true } } }
     fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.in_run = false; leave(mut l, ended) } } }
     fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => confirm(mut l, certain)? } }
-    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; save(mut l)? } }
+    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); save(mut l)? } }
         // What waits for a round shouldn't wait for this every time.
         let from = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => {
@@ -352,6 +374,7 @@ fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper
 
 /// After loading: which positions are free, and since when what isn't dated has ended.
 fn settle_in(mut l: Log) {
+    clean_lists(mut l.state)
     for who in 0..l.state.all.len() { if has_ended(l.state, who) { l.free.push(who) } }
     let undated: Vec<str> = Vec.new()
     for i in 0..l.state.past.len() { if std.Map.values_view(l.state.past)[i].until_ns == 0 { undated.push(std.Map.keys_view(l.state.past)[i].clone()) } }
@@ -393,7 +416,7 @@ fn free_places(mut l: Log) {
     if l.leaving.len() == 0 { return }
     let later: Vec<u64> = Vec.new()
     for who in std.mem.replace<Vec<u64>>(mut l.leaving, Vec.new()) {
-        if l.state.all[who].queued || l.state.all[who].away || l.in_run && l.run.who == who { later.push(who) } else { l.free.push(who) }
+        if l.state.all[who].away || l.in_run && l.run.who == who { later.push(who) } else { l.free.push(who) }
     }
     l.leaving = later
 }
@@ -566,13 +589,13 @@ fn is_same(mut l: Log, id: str, key: str, kind: str, input: str) -> bool needs {
 
 /// Drops alarms that no longer matter, then says when the next one is.
 fn next_alarm(mut l: Log) -> Option<i64> {
+    if waiting_here(l) > 0 { return .Some(0) }
     let least = first_alarm(mut l.state) ?? FOREVER
     for g in l.garages { least = std.num.min(least, g.soonest) }
     if least < FOREVER { .Some(least) } else { .None }
 }
 
 fn first_alarm(mut s: State) -> Option<i64> {
-    if s.ready.len() > 0 { return .Some(0) }
     while s.alarms.peek_cloned() is .Some(top) {
         let a = top.value
         if is_running(s, a.who) && s.all[a.who].wake_ns == a.at_ns { return .Some(a.at_ns) }
@@ -582,6 +605,15 @@ fn first_alarm(mut s: State) -> Option<i64> {
 }
 
 fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> needs { Paper } {
+    l.takes_all = true
+    wake_all_due(mut l, now, most)
+    let jobs: Vec<Job> = Vec.new()
+    let _ = take_jobs(mut l.state, .None, "", most, mut jobs)
+    for v in 0..l.state.versions.len() { let _ = take_jobs(mut l.state, .Some(v), l.state.versions[v].name.clone(), most - jobs.len(), mut jobs) }
+    jobs
+}
+
+fn wake_all_due(mut l: Log, now: i64, most: u64) needs { Paper } {
     wake_due(mut l, now, most)
     while l.state.alarms.peek_cloned() is .Some(top) {
         let a = top.value
@@ -590,24 +622,6 @@ fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> needs { Paper } {
         if l.state.all[a.who].wake_ns != a.at_ns || !is_running(l.state, a.who) { continue }
         if l.state.all[a.who].due_ns != 0 { commit(mut l, .Due { who: a.who }) } else { wake(mut l.state, a.who) }
     }
-    take_jobs(mut l.state, most)
-}
-
-fn take_jobs(mut s: State, most: u64) -> Vec<Job> {
-    let jobs: Vec<Job> = Vec.new()
-    while jobs.len() < most {
-        let .Some(who) = s.ready.pop_front() else { break }
-        s.all[who].queued = false
-        // After a restart, workflows that ended since are queued too, or others that have their position
-        // now and may have to wait. They mustn't use up the round, or a round full of them would look
-        // like there's nothing left to do. And whatever they wait for still has to wake them.
-        if is_running(s, who) && has_turn(s, who) {
-            s.all[who].wake_ns = 0
-            s.all[who].watching = false
-            jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone() })
-        }
-    }
-    jobs
 }
 
 /// Ends a run. What the journal saw counts for more than what the workflow returned.

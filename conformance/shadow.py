@@ -19,7 +19,12 @@ def differs(job, a, b):
         f.write(f"DIFFERENT\n job {job!r}\n   A {a!r}\n   B {b!r}\n")
 
 
-hellos = [p.stdout.read(4) for p in both]
+def hello(f):
+    head = f.read(4)
+    return head + frame(f) if head == b"ELLV" else head
+
+
+hellos = [hello(p.stdout) for p in both]
 if hellos[0] != hellos[1]:
     differs(b"", *hellos)
 os.write(1, hellos[1])

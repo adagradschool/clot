@@ -153,7 +153,7 @@ fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, bac
     let maybe = ""
     if advance(mut l, what)? {
         match state(l) {
-            .Done => return answer(l)
+            .Done | .Patched => return answer(l)
             .Lost => fail Interrupted { step: l.run.step }
             .Asked => ()
             .Begun => again = true

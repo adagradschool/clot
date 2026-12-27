@@ -145,7 +145,7 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         .Set { who, lane, step, what, answer, state } => {
             put_entry(mut b, 3, who, lane, step, what)
             put_text(mut b, answer)
-            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5, .Cancelled => 6 })
+            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5, .Cancelled => 6, .Patched => 7 })
         }
         .Again { who, lane, step, what, answer, tries } => {
             put_entry(mut b, 13, who, lane, step, what)
@@ -225,6 +225,27 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         .Unpark { park } => {
             b.push_byte(34)
             b.push_u64_le(park)
+        }
+        .Pin { who, version, back } => {
+            b.push_byte(35)
+            b.push_u64_le(who)
+            put_text(mut b, version)
+            b.push_byte(if back { 1 } else { 0 })
+        }
+        .Parked { version, count } => {
+            b.push_byte(36)
+            put_text(mut b, version)
+            b.push_u64_le(count)
+        }
+        .Current { version, command } => {
+            b.push_byte(37)
+            put_text(mut b, version)
+            b.push_byte(if command { 1 } else { 0 })
+        }
+        .Reroute { from, to } => {
+            b.push_byte(38)
+            put_text(mut b, from)
+            put_text(mut b, to)
         }
         .Emptied => b.push_byte(28)
         .Lined { who, turn } => {
@@ -307,7 +328,7 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
-            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, _ => fail Unreadable {} }
+            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, 7 => .Patched, _ => fail Unreadable {} }
             .Set { who, lane, step, what, answer, state }
         }
         4 => {
@@ -373,6 +394,23 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             .There { park, there }
         }
         34 => .Unpark { park: get_u64(mut r)? }
+        35 => {
+            let who = get_u64(mut r)?
+            let version = get_text(mut r)?
+            .Pin { who, version, back: get_byte(mut r)? == 1 }
+        }
+        36 => {
+            let version = get_text(mut r)?
+            .Parked { version, count: get_u64(mut r)? }
+        }
+        37 => {
+            let version = get_text(mut r)?
+            .Current { version, command: get_byte(mut r)? == 1 }
+        }
+        38 => {
+            let from = get_text(mut r)?
+            .Reroute { from, to: get_text(mut r)? }
+        }
         26 => .Unbox { id: get_u64(mut r)? }
         27 => .Seal
         28 => .Emptied
@@ -534,6 +572,9 @@ pub struct Log {
     /// Something was saved since the last `confirm`, which proves as much.
     proved: bool = false
     run: Run = Run {}
+    /// Who it hands workflows to: whoever asks, or workers that each have a version.
+    takes_all: bool = true
+    rooms: Vec<Room> = Vec.new()
     report: bool = false
     finished: Vec<(str, Status)> = Vec.new()
     /// Calls that nobody has taken yet.

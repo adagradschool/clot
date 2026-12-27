@@ -13,6 +13,10 @@ A worker can also be started by someone else, on any machine, and [connect to th
 The worker first sends the four bytes `ELLO`. If this protocol ever changes in a way that old workers
 can't handle, those bytes will too.
 
+If it knows which version of the workflows it has, it sends `ELLV` instead, and then the version as a text: 1 to 200 bytes,
+without spaces or control characters. It only gets workflows that began on that version, and new ones while it's the current
+one. An SDK takes it as an option, and otherwise from `CLOT_VERSION`.
+
 After that, both sides send frames: the length as a `u32`, then that many bytes. The engine sends jobs and
 the worker sends one reply for each, in the same order. **It has to send a reply before it starts on the
 next job**, because that one might crash it.
@@ -50,7 +54,7 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 4 | take the first signal with this name | entry, name: text | | yes |
 | 10 | set a value | entry, name, value: texts | | yes |
 
-States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled.
+States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched.
 
 Applying a record, for both sides:
 
@@ -68,6 +72,8 @@ Run the workflow's code from the top. Each step it takes is compared with the sa
 - **It isn't there yet:** do it, and add records.
 - **It's there, and it's called the same:** use its answer.
 - **It's there, and it's called something else:** the code has changed. Stop as *diverged*.
+
+Before each comparison, skip any steps in the history that are *patched* (7): the code no longer asks about those changes.
 
 | Step | Called | Without an answer |
 |---|---|---|
@@ -100,6 +106,15 @@ workflow after the last one: as *diverged* if any is, or else *saving* if any is
 for the first that ends well, or `first bad of COUNT` for the first that doesn't. Run the branches in order, and as soon as one wins, set that step
 done, with the number of the winner, from 0. The rest never run again. If the step is there already, run
 only the winner, to get its answer. If they all end and none wins, there's no such step. After a race, the parent has the unsaved records of the winner only.
+
+**Patches.** `patched(name)` lets the code ask whether it may do something in a new way. It never stops the run, and isn't compared
+with the history like a step. Look at the next steps in the history:
+
+1. As long as they're *patched* (7), look for `patched NAME`. If it's there, go on after it: *true*.
+2. If any other step follows, it's *false*, and the position stays where it was before.
+3. If this is a branch, and its parent has any step after that split (or the parent's parent, and so on), it's *false* too: the branch had
+   ended, and what came next depends on what it said.
+4. Otherwise set a new step `patched NAME` with an empty answer and the state 7: *true*.
 
 **Cancelling.** A workflow is told once, and only where it would have to wait. If the job has a record 16, and
 a sleep, a wait, or a step that's waiting for its next attempt (or would have to, because it just failed) would stop as *suspended*:

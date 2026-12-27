@@ -74,6 +74,8 @@ pub service Journal {
     fn winner(what: str) -> Option<u64> fails { Stop, Failure }
     /// The branch that was left last has won. The others never run again.
     fn won(what: str, i: u64) fails { Stop, Failure }
+    /// Whether this workflow runs the code that came with this change. See `patched`.
+    fn patched(name: str) -> bool fails { Stop, Failure }
     /// Ends the run if any branch still has something to wait for.
     fn join() fails { Stop, Failure }
     /// The id of the workflow that's running.
@@ -143,12 +145,32 @@ fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
     l.run.step += 1
     let who = l.run.who
     let lane = l.run.lane
+    // The code doesn't ask for these changes any more, because it no longer has the old way.
+    while l.run.step <= l.state.all[who].lanes[lane].history.len() && l.state.all[who].lanes[lane].history[l.run.step - 1].state == .Patched { l.run.step += 1 }
     if l.run.step > l.state.all[who].lanes[lane].history.len() { return false }
     if l.state.all[who].lanes[lane].history[l.run.step - 1].what != what { halt<()>(mut l, .Diverged { step: l.run.step })? }
     if state(l) == .Cancelled {
         l.run.knows = true
         fail Failure { reason: CANCELLED }
     }
+    true
+}
+
+fn is_patched(mut l: Log, name: str) -> bool fails { Stop, Failure } {
+    if stopped(l) is .Some(s) { fail s }
+    let what = "patched $name"
+    let at = l.run.step
+    let there = l.state.all[l.run.who].lanes[l.run.lane].history.len()
+    while at < there && l.state.all[l.run.who].lanes[l.run.lane].history[at].state == .Patched {
+        at += 1
+        if l.state.all[l.run.who].lanes[l.run.lane].history[at - 1].what == what { l.run.step = at; return true }
+    }
+    // It did something else here, before the change.
+    if at < there { return false }
+    // Or this branch had ended, and what came after it depends on what it said.
+    for s in l.run.splits { if l.state.all[l.run.who].lanes[s.lane].history.len() > s.step { return false } }
+    l.run.step = at + 1
+    set(mut l, what, "", .Patched)
     true
 }
 
@@ -174,7 +196,7 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
         return .None
     }
     match state(l) {
-        .Done => .Some(answer(l))
+        .Done | .Patched => .Some(answer(l))
         .Lost => fail Interrupted { step: l.run.step }
         .Failed | .Cancelled => fail Failure { reason: answer(l) }
         .Waiting => {

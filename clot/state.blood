@@ -17,6 +17,8 @@ enum Step {
     Lost
     /// The workflow was told here that it's cancelled, instead of waiting.
     Cancelled
+    /// From here on it runs changed code. If the code doesn't ask any more, this is skipped.
+    Patched
 }
 
 /// Every way the state can change. `who` and `to` are positions in `State.all`. A position is used
@@ -71,6 +73,14 @@ enum Record {
     There { park: u64, there: Vec<u64> }
     /// Nobody is.
     Unpark { park: u64 }
+    /// From now on it runs on this version of the code. `back` if it comes out of a file.
+    Pin { who: u64, version: str, back: bool }
+    /// How many of a version are in files. Only in a rewritten log.
+    Parked { version: str, count: u64 }
+    /// New workflows get this version. With `command`, the engine was started with it.
+    Current { version: str, command: bool }
+    /// Workers with `to` run the workflows of version `from`.
+    Reroute { from: str, to: str }
     Retry { who: u64 }
     Cancel { who: u64 }
 }
@@ -134,6 +144,8 @@ struct Workflow {
     turn: u64 = 0
     /// Which record was the last about it.
     stamp: u64 = 0
+    /// Position in `State.versions`, once it has run on one.
+    version: Option<u64> = .None
     /// It waits for another workflow.
     watching: bool = false
     /// How long to keep its result, or less than 0 for as long as usual.
@@ -172,6 +184,11 @@ struct State {
     by_key: std.Map<str, u64> = std.Map.new()
     free_keys: Vec<u64> = Vec.new()
     ready: std.VecDeque<u64> = std.VecDeque.new()
+    versions: Vec<Version> = Vec.new()
+    /// The version for new workflows, if anyone ever said.
+    current: Option<str> = .None
+    /// The one that the engine was last started with.
+    commanded: str = ""
     alarms: std.BinaryHeap<std.Reverse<Alarm>> = std.BinaryHeap.new()
     /// Records applied so far.
     count: u64 = 0
@@ -234,8 +251,7 @@ fn has_turn(s: State, who: u64) -> bool { s.all[who].due_ns == 0 && first_in_lin
 fn wake(mut s: State, who: u64) {
     if s.all[who].away { s.all[who].missed = true; return }
     if s.all[who].queued || !is_running(s, who) || !has_turn(s, who) { return }
-    s.all[who].queued = true
-    s.ready.push_back(who)
+    get_ready(mut s, who, false)
 }
 
 /// Like `wake`, but ahead of the rest if it's about to do an effect that can't be repeated. Until
@@ -244,8 +260,7 @@ fn wake_after_save(mut s: State, who: u64) {
     let about_to = false
     for lane in s.all[who].lanes { if lane.history.len() > 0 { let e = lane.history[lane.history.len() - 1]; if e.fresh && e.state == .Begun { about_to = true } } }
     if !about_to || s.all[who].away || s.all[who].queued || !is_running(s, who) || !has_turn(s, who) { wake(mut s, who); return }
-    s.all[who].queued = true
-    s.ready.push_front(who)
+    get_ready(mut s, who, true)
 }
 
 fn deliver(mut s: State, to: u64, name: str, payload: str, bad: bool) {
@@ -292,16 +307,15 @@ fn put(mut s: State, k: u64, name: str, value: str) {
     s.keys[k].values.push((name.clone(), value.clone()))
 }
 
-fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: str, at_ns: i64) {
+fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: str, at_ns: i64, version: Option<u64>) {
     let who = if at == NEXT { s.all.len() } else { at }
     while s.all.len() <= who { s.all.push(nobody()) }
     let _ = s.by_id.insert(id.clone(), who)
     let k: Option<u64> = if key == "" { .None } else { .Some(key_of(mut s, key)) }
     let lanes: Vec<Lane> = Vec.new()
     lanes.push(Lane { last: s.count })
-    // While a log is loaded nothing runs, so the one before may still be in `ready`. Once is enough.
-    let queued = s.all[who].queued
-    s.all[who] = Workflow { id: id.clone(), born: s.count, key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns, queued, stamp: s.count }
+    s.all[who] = Workflow { id: id.clone(), born: s.count, key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns, version, stamp: s.count }
+    if version is .Some(v) { s.versions[v].here += 1 }
     if k is .Some(i) { s.keys[i].users += 1 }
     if at_ns != 0 { s.alarms.push(std.Reverse { value: Alarm { at_ns, who } }); return }
     if k is .Some(i) { get_in_line(mut s, who, i, s.turns + 1) }
@@ -326,9 +340,9 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     // Someone may still hold on to the position, so this much stays until nobody does.
     s.all[who].id = id
     s.all[who].born = old.born
-    s.all[who].queued = old.queued
     s.all[who].away = old.away
     for w in old.watchers { if s.all[w.who].born == w.born { wake(mut s, w.who) } }
+    unpin(mut s, old)
     if old.key is .Some(k) { leave_key(mut s, k, who) }
 }
 
@@ -364,6 +378,7 @@ fn sort_lines(mut s: State) {
         for (_, w) in line { s.keys[k].line.push_back(w) }
     }
     s.ready.clear()
+    for v in 0..s.versions.len() { s.versions[v].ready.clear() }
     for who in 0..s.all.len() { s.all[who].queued = false; wake(mut s, who) }
 }
 
@@ -377,7 +392,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Retry { who } | .Cancel { who } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -387,7 +402,7 @@ fn apply(mut s: State, r: Record) {
         .Wake { park, n } => mark_parked(mut s, park, n, false)
         .There { park, there } => if find_park(s, park) is .Some(i) { s.parks[i].left = count_bits(there); s.parks[i].there = there.clone() }
         .Unpark { park } => s.parks.retain({ p => p.note.id != park })
-        .Start { who, id, key, kind, input, at_ns } => begin_workflow(mut s, who, id, key, kind, input, at_ns)
+        .Start { who, id, key, kind, input, at_ns } => begin_workflow(mut s, who, id, key, kind, input, at_ns, .None)
         .Hold { who, keep_ns } => s.all[who].keep_ns = keep_ns
         .Past { id, mark, status, until_ns } => remember(mut s, id, Past { mark, status: status.clone(), until_ns })
         .Seal => {
@@ -440,7 +455,7 @@ fn apply(mut s: State, r: Record) {
         }
         .Call { who, lane, step, what, to, id, key, kind, input, at_ns } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
-            begin_workflow(mut s, to, id, key, kind, input, at_ns)
+            begin_workflow(mut s, to, id, key, kind, input, at_ns, if at_ns == 0 { s.all[who].version } else { .None })
         }
         .Put { who, lane, step, what, name, value } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
@@ -451,6 +466,10 @@ fn apply(mut s: State, r: Record) {
             put(mut s, k, name, value)
         }
         .Close { who, status, until_ns } => end_workflow(mut s, who, status, until_ns)
+        .Pin { who, version, back } => pin(mut s, who, version, back)
+        .Parked { version, count } => { let v = version_of(mut s, version); s.versions[v].parked = count }
+        .Current { version, command } => { s.current = .Some(version.clone()); if command { s.commanded = version.clone() } }
+        .Reroute { from, to } => reroute(mut s, from, to)
         .Retry { who } => {
             s.all[who].status = .Running
             wake(mut s, who)
@@ -503,9 +522,9 @@ fn fits(s: State, r: Record) -> bool {
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
-        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Hold { who, .. } => is_there(s, who)
+        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Hold { who, .. } | .Pin { who, .. } => is_there(s, who)
         .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0
-        .Keep { .. } | .Past { .. } | .Sorted { .. } | .Emptied => true
+        .Keep { .. } | .Past { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } => true
         .Seal => s.sealed.len() == 0
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)

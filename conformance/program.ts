@@ -67,6 +67,9 @@ async function step(ctx: Context, op: string): Promise<string> {
         if (e instanceof Interrupted) return "unsure";
         throw e;
       }
+    case "patch":
+      // The code before the change, with it, and after the old way is gone.
+      return process.env.EDITION === "0" || ((process.env.EDITION ?? "1") === "1" && !(await ctx.patched(w[1]))) ? "old" : "new";
     case "fails":
       return caught(ctx.run(op, { retry: "safe", backoff: quick(w[1]) }, () => refuse(new Error("no ☃"))));
     case "again":

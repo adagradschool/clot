@@ -53,8 +53,7 @@ fn count_bits(all: Vec<u64>) -> u64 {
 /// Takes a workflow out of memory, and its key if it has one.
 fn move_out(mut s: State, who: u64) {
     let old = std.mem.replace<Workflow>(mut s.all[who], nobody())
-    // It may still be in `ready`, as in `end_workflow`.
-    s.all[who].queued = old.queued
+    if old.version is .Some(v) { s.versions[v].here -= 1; s.versions[v].parked += 1 }
     let _ = s.by_id.remove(old.id)
     if old.key is .Some(k) { move_key_out(mut s, k) }
 }
@@ -312,6 +311,7 @@ fn at_place(r: Record, who: u64) -> Record {
     match r {
         .Start { who: _, id, key, kind, input, at_ns } => .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns }
         .Hold { who: _, keep_ns } => .Hold { who, keep_ns }
+        .Pin { who: _, version, .. } => .Pin { who, version: version.clone(), back: true }
         .Lined { who: _, turn } => .Lined { who, turn }
         .Fork { who: _, lane, step, what, count } => .Fork { who, lane, step, what: what.clone(), count }
         .Again { who: _, lane, step, what, answer, tries } => .Again { who, lane, step, what: what.clone(), answer: answer.clone(), tries }
@@ -338,7 +338,7 @@ fn fetch_key(mut l: Log, key: str) needs { Paper } {
 
 /// Wakes those that are due, until about `most` have something to do.
 fn wake_due(mut l: Log, now: i64, most: u64) needs { Paper } {
-    let left = most - std.num.min(most, l.state.ready.len())
+    let left = most - std.num.min(most, waiting_here(l))
     for i in 0..l.garages.len() {
         while left > 0 && l.garages[i].soonest <= now {
             let part = 0u64

@@ -34,7 +34,7 @@ __all__ = ["serve", "connect", "Failure", "Cancelled", "Interrupted", "NotDone",
 
 FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
-_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED = range(7)
+_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED, _PATCHED = range(8)
 _SUSPENDED, _SAVING, _DIVERGED, _ENDED = range(4)
 
 
@@ -189,7 +189,9 @@ class _Desk:
 class Context:
     """What a workflow uses to do things that last."""
 
-    def __init__(self, desk, lane=0, knows=False):
+    def __init__(self, desk, lane=0, knows=False, past=False):
+        # Whoever started this branch has gone on after it ended.
+        self._past = past
         # It has been told that it's cancelled. That follows from its history.
         self._knows = knows
         self._desk, self._lane, self._step, self._busy = desk, lane, 0, False
@@ -424,7 +426,8 @@ class Context:
         return int(self._entry().answer)
 
     def _branch(self, lane, branch):
-        own, ended, self._busy = Context(self._desk, lane, self._knows), [], True
+        past = self._past or len(self._desk.lanes[self._lane].history) > self._step
+        own, ended, self._busy = Context(self._desk, lane, self._knows, past), [], True
         try:
             ended = [branch(own)]
         except (Failure, Interrupted) as e:
@@ -476,6 +479,9 @@ class Context:
             raise _Misuse("one step at a time: inside `run` or a branch, this context can't be used")
         self._step += 1
         history = self._desk.lanes[self._lane].history
+        # The code doesn't ask for these changes any more.
+        while self._step <= len(history) and history[self._step - 1].state == _PATCHED:
+            self._step += 1
         if self._step > len(history):
             return False
         if history[self._step - 1].what != what:
@@ -483,6 +489,30 @@ class Context:
         if history[self._step - 1].state == _CANCELLED:
             self._knows = True
             raise Cancelled()
+        return True
+
+    def patched(self, name):
+        """Changes the code of a workflow while some of them run. `True` for those that hadn't come this far, and
+        from then on it stays that way. `False` for those that did something else here:
+
+            if ctx.patched("ask first"): new_way() else: old_way()
+
+        Once no workflow from before is left, take out the call and the old way. Don't use the same name twice."""
+        if self._desk.stop:
+            raise _Stop()
+        if self._busy:
+            raise _Misuse("one step at a time: inside `run` or a branch, this context can't be used")
+        what, history, at = f"patched {name}", self._desk.lanes[self._lane].history, self._step
+        while at < len(history) and history[at].state == _PATCHED:
+            at += 1
+            if history[at - 1].what == what:
+                self._step = at
+                return True
+        # It did something else here, or this branch had ended and what came after it depends on what it said.
+        if at < len(history) or self._past:
+            return False
+        self._step = at + 1
+        self._set(what, "", _PATCHED)
         return True
 
     def _set(self, what, answer, state):
@@ -714,16 +744,31 @@ def _run_job(job, desks, workflows):
     return d.reply(status, text)
 
 
-def serve(workflows):
+def _hello(version):
+    """How a worker says that it's here, and which version of the workflows it has."""
+    version = _os.environ.get("CLOT_VERSION", "") if version is None else version
+    if not version:
+        return b"ELLO"
+    name = version.encode()
+    if len(name) > 200 or any(b < 33 or b == 127 for b in name):
+        raise ValueError(f"{version!r} can't be a version: at most 200 bytes, without spaces")
+    return b"ELLV" + _struct.pack("<I", len(name)) + name
+
+
+def serve(workflows, version=None):
     """Runs workflows for the engine that started this program, until it goes away. `workflows` maps each kind to a function that gets
-    a `Context` and the input, and returns the answer."""
+    a `Context` and the input, and returns the answer.
+
+    `version` says which version of the code this is, for example its commit. If it isn't given, it's CLOT_VERSION.
+    A workflow stays with the version that it began on, so give it another name whenever the workflows change."""
+    hello = _hello(version)
     # Anything else that prints would garble what the engine hears, so that goes to stderr.
     hears, says = _os.dup(0), _os.dup(1)
     _os.dup2(2, 1)
     nothing = _os.open(_os.devnull, _os.O_RDONLY)
     _os.dup2(nothing, 0)
     _os.close(nothing)
-    _say(says, b"ELLO")
+    _say(says, hello)
     desks, have = {}, bytearray()
     while data := _os.read(hears, 1 << 20):
         have += data
@@ -782,7 +827,7 @@ class _Moved(Exception):
     pass
 
 
-def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1):
+def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, version=None):
     """Runs workflows for an engine somewhere else, until this program is told to stop.
 
     For a cluster, give a list with the addresses of all its machines.
@@ -792,10 +837,13 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1):
 
     `at_once` is how many workflows to run at the same time, each in a thread with its own connection. More
     than one helps if they wait inside `run` steps. But if one crashes this process, the engine can't tell
-    which one it was. `token` is what the engine has as `CLOT_TOKEN`."""
+    which one it was. `token` is what the engine has as `CLOT_TOKEN`. `version` is as in `serve`. Workers with a
+    new version only get new workflows after `Client.promote`. The old ones have to stay until `Client.versions` says that nothing
+    of theirs is unfinished."""
+    hello = _hello(version)
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, no = _threading.Event(), []
-    lines = [_Line(_Where(url), token, workflows, leaving) for _ in range(at_once)]
+    lines = [_Line(_Where(url), token, workflows, leaving, hello) for _ in range(at_once)]
 
     def stay(line):
         try:
@@ -824,8 +872,8 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1):
 class _Line:
     """One connection to an engine, and the thread that works for it."""
 
-    def __init__(self, where, token, workflows, leaving):
-        self.where, self.token, self.workflows, self.leaving = where, token, workflows, leaving
+    def __init__(self, where, token, workflows, leaving, hello):
+        self.where, self.token, self.workflows, self.leaving, self.hello = where, token, workflows, leaving, hello
         self.since = self.limit = None
 
     def look(self):
@@ -884,7 +932,7 @@ class _Line:
                 if name.lower() == "clot-limit-ms":
                     self.limit = int(value) / 1000
             del have[:stop + 4]
-            s.sendall(b"ELLO")
+            s.sendall(self.hello)
             self.work(s, have)
         finally:
             s.close()
@@ -1022,6 +1070,24 @@ class Client:
     def retry(self, id):
         """Runs a stuck workflow again."""
         self._call("POST", ["workflows", id, "retry"], {}, "")
+
+    def versions(self):
+        """Every version that has workers or unfinished workflows: `{"version": ..., "current": ..., "workers": ...,
+        "unfinished": ..., "ready": ...}`. Once nothing is unfinished and it isn't current, its workers can go."""
+        return _json.loads(self._call("GET", ["versions"], {}, "")[1])["versions"]
+
+    def promote(self, version):
+        """New workflows get this version. Those that began stay with theirs."""
+        self._call("POST", ["versions", version, "promote"], {}, "")
+
+    def move_version(self, version, to):
+        """Has the workers with version `to` run what began on `version`. Workflows that did something that `to`
+        wouldn't have done get stuck. To undo it, move `version` to itself, and `retry` those."""
+        self._call("POST", ["versions", version, "move"], {"to": to}, "")
+
+    def move(self, id, to):
+        """The same for one workflow. If it was stuck, `retry` it afterwards."""
+        self._call("POST", ["workflows", id, "move"], {"to": to}, "")
 
     def value(self, key, name):
         """A value that the workflows with this key keep, or `None`."""

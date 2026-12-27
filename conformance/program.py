@@ -5,6 +5,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import clot
 
 URL, EFFECTS = os.environ.get("SLOW_SERVER", ""), os.environ.get("EFFECTS")
+EDITION = os.environ.get("EDITION", "1")
 
 
 def leave(line):
@@ -62,6 +63,11 @@ def step(ctx, op):
                 return str(ctx.run(op, lambda key: (leave(f"never {key}"), int(w[1]))[1], retry="never"))
             except clot.Interrupted:
                 return "unsure"
+        case "patch":
+            # The code before the change, with it, and after the old way is gone.
+            if EDITION == "0" or EDITION == "1" and not ctx.patched(w[1]):
+                return "old"
+            return "new"
         case "fails":
             return caught(lambda: ctx.run(op, lambda key: refuse(ValueError, "no ☃"), retry="safe", backoff=quick(w[1])))
         case "again":

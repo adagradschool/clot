@@ -90,6 +90,11 @@ def about(job, name): return text(name) in job
 
 
 wrong = 0
+def refused(server, hello):
+    try: return Guest(server, hello=hello).hung_up(5)
+    except EOFError: return True  # Even before the welcome.
+
+
 def check(what, ok, more=""):
     global wrong
     wrong += not ok
@@ -174,8 +179,7 @@ with tempfile.TemporaryDirectory() as d:
             g = Guest(s)
         s.begin("bad"); g.job(); g.say(frame(b"what?"))
         check("bad answer", s.how("bad", 5)[0] == "stuck")
-        try: check("not hello", Guest(s, hello=b"GET / HTTP/1.1\r\n\r\n").hung_up(5))
-        except EOFError: pass  # Even before the welcome.
+        check("not hello", refused(s, b"GET / HTTP/1.1\r\n\r\n"))
         # Workers share the work, and a killed server lets them come back.
         h = Guest(s)
         for i in range(40): s.begin(f"both{i}")
@@ -195,6 +199,19 @@ with tempfile.TemporaryDirectory() as d:
             time.sleep(2)
         check("talks, so it stays", not g.hung_up(0.2))
         check("silent, so it's dropped", h.hung_up(0.2))
+        # A version that makes no sense, or one that comes in pieces. Then it only gets what's for that version.
+        for bad in (b"", b"v" * 201, b"a b", b"a\n", b"\xff\xfe"):
+            check(f"version {bad[:9]}", refused(s, b"ELLV" + frame(bad)))
+        check("version without an end", refused(s, b"ELLV\xff\xff\xff\xffabc"))
+        g.s.close()
+        g = Guest(s, hello=b"")
+        for b in b"ELLV" + text("é" * 100): g.say(bytes([b])); time.sleep(0.001)
+        s.begin("versioned")
+        check("work for its version", about(g.job() or b"", "versioned"))
+        other = Guest(s, hello=b"ELLV" + text("v2"))
+        plain = Guest(s)
+        s.begin("versioned2")
+        check("nothing for others", other.job(0.4) is None and plain.job(0.1) is None)
         check("both servers are up", s.p.poll() is None and t.p.poll() is None)
     finally:
         s.p.kill(); t.p.kill()
