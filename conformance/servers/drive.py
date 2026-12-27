@@ -5,7 +5,7 @@
 
 The machines are 10.77.0.11 to 13. This one needs to get into them as root with /root/id. It never needs to reach anything else.
 """
-import http.client, json, os, random, re, shlex, subprocess, sys, tempfile, threading, time
+import collections, http.client, json, os, random, re, shlex, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -95,17 +95,23 @@ def cut(i, *rules):
 def heal(i): on(i, "iptables -F CLOTIN; iptables -F CLOTOUT")
 
 
-def ask(i, method, path, wait=1.0):
-    c = http.client.HTTPConnection(at(i), 7878, timeout=wait)
+def ask(i, method, path, wait=1.0, why=None):
+    c, stage = http.client.HTTPConnection(at(i), 7878, timeout=wait), "connecting"
     try:
+        c.connect(); stage = "answering"
         c.request(method, path, headers=HEAD)
         r = c.getresponse()
         return r.status, r.read().decode()
-    except (OSError, http.client.HTTPException): return 0, ""
+    except (OSError, http.client.HTTPException) as e:
+        if why is not None: why.append(f"{stage}: {type(e).__name__}")
+        return 0, ""
     finally: c.close()
 
 
-def put(i, wait=0.5): return ask(i, "PUT", f"/workflows/probe-{SEED}-{next(serial)}?kind=nothing", wait)[0] in (200, 201)
+def put(i, wait=0.5, why=None):
+    code = ask(i, "PUT", f"/workflows/probe-{SEED}-{next(serial)}?kind=nothing", wait, why)[0]
+    if code and code not in (200, 201) and why is not None: why.append(f"says {code}")
+    return code in (200, 201)
 
 
 def numbers(i): return {m[1]: float(m[2]) for m in re.finditer(r"^(clot_\S+) ([0-9.]+)$", ask(i, "GET", "/metrics")[1], re.M)}
@@ -138,15 +144,16 @@ def settled(limit=120):
 class Probe:
     """Asks for something new all the time, to see when that works."""
     def __init__(self):
-        self.good, self.stop = [], False
+        self.good, self.failed, self.stop, self.began = [], [], False, time.monotonic()
         self.t = threading.Thread(target=self.run, daemon=True)
         self.t.start()
     def run(self):
         i = 1
         while not self.stop:
             t = time.monotonic()
-            if put(i, 0.5): self.good.append((t, time.monotonic())); time.sleep(0.005)
-            else: i = i % 3 + 1
+            why = []
+            if put(i, 0.5, why): self.good.append((t, time.monotonic())); time.sleep(0.005)
+            else: self.failed.append((t, f"machine {i} {why[0]}")); i = i % 3 + 1; time.sleep(0.002)
     def after(self, t, limit=90):
         """How long after `t` something was acknowledged that was asked for after `t`."""
         while time.monotonic() < t + limit:
@@ -156,6 +163,12 @@ class Probe:
     def longest(self, since):
         g = [got for _, got in self.good if got >= since]
         return max((b - a for a, b in zip([since, *g], g)), default=0)
+    def stalls(self, over=1.0):
+        """Every time that nothing worked for longer than that, and why."""
+        g, out = [got for _, got in self.good], []
+        for a, b in zip(g, g[1:]):
+            if b - a > over: out.append(f"from {a - self.began:.1f} to {b - self.began:.1f} s ({', '.join(f'{n} x {w}' for w, n in collections.Counter(w for t, w in self.failed if a <= t <= b).most_common(5))})")
+        return out
     def end(self): self.stop = True; self.t.join()
 
 
@@ -215,6 +228,8 @@ def case(name, times, seconds, do, most=3.0):
         bad = load_bad + notes.get("bad", [])
         if most and "took" in notes and (took is None or took > most): bad.append(f"that took {ms(took)}")
         say(f"  {name} [{k + 1}/{times}]: machine {led} led;" + (f" something new after {ms(took)}," if "took" in notes else "") + f" longest gap {ms(gap)}, all caught up {ms(caught)} after it was mended, {term() - before:.0f} new terms; {text}" + ("" if not notes.get("bad") else f" WRONG {notes['bad']}"))
+        for s in probe.stalls(): say("    nothing new", s)
+        say("    clients that keep their connection:", open(f"{load.d}/put").read().strip())
         if bad: wrong.append(f"{name}: {bad}"); load_bad or keep()
 
 
@@ -296,6 +311,12 @@ def chaos(p, l):
 def cut_off_longer(p, l): return isolated(60)(p, l)
 
 
+def gaps(label):
+    say(f"== what stalls, seed {SEED}")
+    case("nothing broken", 1, 90, lambda p, l: pause(90), None)
+    case("the leader loses power", 2, 60, reset)
+
+
 def faults(label):
     few = 1 if label == "cities" else 3
     say(f"== faults, {label}, seed {SEED}")
@@ -329,6 +350,8 @@ def first(label):
             if time.monotonic() > began + 300: raise SystemExit(f"can't get into machine {i}")
             time.sleep(1)
         install(i)
+    # From an earlier run, with other secrets.
+    for i in ALL: on(i, f"kill -KILL $({pids(i)}); rm -rf {home(i)}")
     for i in ALL: start(i, "--first-time")
     say("cluster: machine", leader(), "leads, everyone has everything after", ms(settled()))
 
@@ -416,7 +439,7 @@ def move(i):
     return do
 
 
-PHASES = {"start": first, "check": check, "faults": faults, "speed": speed, "move2": move(2), "move3": move(3)}
+PHASES = {"start": first, "gaps": gaps, "check": check, "faults": faults, "speed": speed, "move2": move(2), "move3": move(3)}
 try:
     for p in sys.argv[3:]:
         name, _, label = p.partition(":")

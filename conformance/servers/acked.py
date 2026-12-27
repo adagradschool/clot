@@ -5,18 +5,19 @@ import clot
 how, urls, file = sys.argv[1], sys.argv[2].split(","), sys.argv[3]
 token, lock, run = os.environ["CLOT_TOKEN"], threading.Lock(), os.environ.get("RUN", "")
 if how == "put":
-    end, out = time.time() + float(sys.argv[4]), open(file, "a", 1)
+    end, out, times = time.time() + float(sys.argv[4]), open(file, "a", 1), [time.time()]
     def work(k):
         c, n = clot.Client(urls, token=token, patience=1), 0
         while time.time() < end:
             n += 1
             try: c.start(f"{run}acked-{k}-{n}", "nobody-runs-this", "x")
             except Exception: time.sleep(0.05); continue      # not acknowledged, so nothing is promised
-            with lock: out.write(f"{run}acked-{k}-{n}\n")           # only after the answer
+            with lock: times.append(time.time()); out.write(f"{run}acked-{k}-{n}\n")           # only after the answer
             time.sleep(0.05)                                   # they never end, so not too many
     ts = [threading.Thread(target=work, args=(k,)) for k in range(16)]
     [t.start() for t in ts]; [t.join() for t in ts]
-    print(len(open(file).readlines()), "acknowledged")
+    at, longest = max(((a, b - a) for a, b in zip(times, times[1:])), key=lambda x: x[1], default=(0, 0))
+    print(f"{len(times) - 1} acknowledged, longest gap {1000 * longest:.0f} ms, {at - times[0]:.1f} s in")
 else:
     ids, lost = open(file).read().split(), []
     def look(k):
