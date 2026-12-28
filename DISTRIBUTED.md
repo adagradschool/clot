@@ -95,7 +95,7 @@ receiver drops repeats by number.
 
 ## One machine
 
-Each machine runs one program with three threads:
+Each machine runs one program with three threads. With [several engines](#partitions-in-a-cluster), it has three for each:
 
 | Thread | Does |
 |---|---|
@@ -122,7 +122,7 @@ saved something, that already proves it.
    simulated cluster isn't
 6. Fencing numbers for effects
 7. ~~Shrinking the log, and helping a machine that was away for longer than it goes back~~ Done, see [below](#dropping-the-start-of-the-log)
-8. Partitions and messages between them. Done [on one machine](#partitions). In a cluster, each partition needs its own group of three, with its own leader
+8. ~~Partitions and messages between them~~ Done, [on one machine](#partitions) and [in a cluster](#partitions-in-a-cluster)
 9. ~~Replacing machines~~ Done, see [below](#replacing-a-machine). Adding them isn't
 10. Restate's F2 and S3 tests
 
@@ -237,6 +237,23 @@ who has what, and `clot/mail.blood` is how they reach each other.
 
 The simulation runs 2 to 4 partitions with disk errors, power cuts, restarts and disks that are late, and checks that every message, charge and
 result is there once.
+
+## Partitions in a cluster
+
+Each partition is a group of its own on the same machines, with everything that's above: a log, votes, a leader, a keeper and a writer. They only share the
+port for the other machines, and the one for clients.
+
+- **A call between machines first says which group it's for**, and how many the caller has. If that isn't the same number, it's turned away.
+- **A leader hands over to where the partition belongs** once that machine has kept up for 5 seconds. First the engine finishes what's under way, then
+  the leader asks the other one to call an election right away, and adds nothing for up to 0.3 seconds, or the other one would lack that and lose. If nothing comes of it,
+  the old leader goes on, and waits twice as long before the next try, up to 10 minutes.
+- **A message to a partition that's led elsewhere goes there between the keepers**, and it may get lost. The sender still has it in its log, so it
+  sends it again: after half a second without an answer, then less often, and at once when the other partition has a new leader.
+  Whoever gets it twice skips it, as on one machine.
+- **A request for a partition that's led here** moves to its thread with its connection. Otherwise the answer is `307`, with the address of the leader.
+
+The simulation of the groups checks each group and the handing over. That messages between them get lost, come twice or late, and that all of
+it works with real programs, `conformance/engines_check.py` and `conformance/network_check.py` check with `kill -9` and with networks that are cut or lose packets.
 
 ## Not settled
 

@@ -296,6 +296,8 @@ layer Forwarding(me: u64): Hall needs { Hall, replica.Office, replica.Porch } {
     fn nudge(who: u64) { Hall.nudge(who) }
     fn moved(engine: u64) { Hall.moved(engine) }
     fn moves(engine: u64) -> u64 { Hall.moves(engine) }
+    fn enter(most: u64) -> bool { Hall.enter(most) }
+    fn leave(count: u64) { Hall.leave(count) }
     fn has_bells() -> bool { Hall.has_bells() }
     fn doze(who: u64) -> bool { Hall.doze(who) }
 }
@@ -418,7 +420,6 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
     let mine = options.clone()
     // Each has its own workers, at least one.
     mine.crew.workers = (options.crew.workers + engines - 1) / engines
-    mine.connections = std.num.max(options.connections / engines, 1)
     provide { SharedHall(engines) } { provide { SharedPorch(engines) } {
         if engines == 1 { run_group(shelves[0].0, shelves[0].1, mine, log, front, door)?; return }
         scope {

@@ -206,7 +206,8 @@ Go there with the same token, but never from `https` to `http`. When a connectio
 
 A server can have several engines, each with some of the workflows and workers of its own. Then the answer also has
 `Clot-Engines: N`. That connection is with one of them. So connect to the others as well, with `GET /worker?engine=0` up to
-`N-1`, or their workflows only get the workers that others start for them.
+`N-1`, or their workflows only get the workers that others start for them. In a cluster, each engine can have its leader on another machine, so
+follow the `307` of each connection by itself, and ask `/health?engine=I` whether that one has a leader.
 
 Two frames without contents are new:
 

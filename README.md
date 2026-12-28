@@ -486,7 +486,8 @@ Nothing changes for workflows and clients. They reach every workflow and every k
 - **Between different keys, it can take messages**: when a workflow starts a child with another key, signals it, cancels it or waits for it. They're in the
   engines' logs, so that a crash loses nothing and nothing happens twice. Children without a key stay with their parent.
 - If a workflow has no key, `restart` only takes a new id that begins with the old one and a `/`.
-- **Not yet with several engines:** a cluster, `--function`, `open` in the SDKs, and limits.
+- **In a cluster, each engine has a leader of its own.** See [below](#several-engines-in-a-cluster).
+- **Not yet with several engines:** `--function`, `open` in the SDKs, and limits.
 
 ## Running a cluster
 
@@ -516,6 +517,24 @@ const clot = new Client([...]);
 - **What the machines tell each other is encrypted**, with a new key for each connection. Only a machine with the secret gets in, and whoever finds out the secret later can't read what they recorded before. This is [Noise](https://noiseprotocol.org), on Blood's own cryptography, which nobody has audited yet. What clients and workers say isn't encrypted: put a proxy with HTTPS in front.
 - **It runs on addresses, not names.** It has been tried with [real network stacks between the machines](bench/README.md#with-a-network-in-between), slow and lossy ones too, and for an afternoon on [real servers in three cities](bench/README.md#on-real-servers-27-december-2026). Try it with your own network before you trust it.
 - **All machines need the same version of clot.** Different ones may refuse to talk to each other.
+
+### Several engines in a cluster
+
+With `--engines 3` on every machine, each engine is copied to all of them, and has a leader of its own. So with three machines, all three do work,
+where otherwise two only keep copies:
+
+```sh
+./clot-server --log shop.log --listen 0.0.0.0:7878 --members $M --member 1 --engines 3 --first-time
+```
+
+- **The leaders spread by themselves.** Engine 0 belongs on machine 1, engine 1 on machine 2, and so on. When a machine dies, the others take over
+  what it led. Once it's back and has had everything for 5 seconds, it gets that back.
+- **Clients and workers find each leader by themselves**, with the same list of URLs. A worker connects to all engines. `GET /health?engine=1` says who leads one of them.
+- **`GET /metrics` only has what the asked machine leads.** Add up those of all machines.
+- **Give all machines the same number of engines, and never change it.** Clot refuses to start with fewer or more than it has logs for, and machines
+  with different numbers don't talk to each other.
+- **It pays when one engine isn't enough**, or the machine that leads is busy. Every message between engines may have to go to another machine now.
+  When everything runs on one small computer, it's [slower than one engine](bench/README.md#when-the-leader-dies).
 
 ### Replacing a machine
 
@@ -599,7 +618,7 @@ python3 conformance/move_check.py ./clot-server python                 # moving 
 python3 conformance/function_check.py ./clot-server                    # functions on a pretend platform: how many get called, with `kill -9` for all
 python3 conformance/open_check.py ./clot-server                        # programs with clot inside, with `kill -9` for them and for the engine
 python3 conformance/engines_check.py ./clot-server 3 typescript        # three engines that need each other, with `kill -9`. Or python, or bun
-python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files
+python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files. Also with ENGINES=3 and 2000 files
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
 python3 conformance/pause_check.py ./clot-server                       # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3
@@ -629,4 +648,4 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 ## Next, towards what Restate can do
 
 1. Workers that only have some of the workflows
-2. Clusters with [several engines](#using-more-cores), whose leaders are spread over the machines. Then making clusters bigger or smaller, and a number that lets others refuse a replaced leader. See [DISTRIBUTED.md](DISTRIBUTED.md)
+2. Making clusters bigger or smaller, and a number that lets others refuse a replaced leader. See [DISTRIBUTED.md](DISTRIBUTED.md)

@@ -140,3 +140,16 @@ test "an engine comes to rest before it moves, and goes on if it doesn't" {
         assert Boss.said() == [false].to_vec()
     }
 }
+
+test "all engines together have one limit for connections" {
+    provide { std.sys.Net.Live, SharedHall(3) } {
+        let in = 0u64
+        for _ in 0..9 { if Hall.enter(5) { in += 1 } }
+        assert in == 5
+        Hall.leave(2)
+        assert Hall.enter(5) && Hall.enter(5) && !Hall.enter(5)
+        // It's never less than nobody.
+        Hall.leave(9)
+        assert Hall.enter(1) && !Hall.enter(1)
+    }
+}

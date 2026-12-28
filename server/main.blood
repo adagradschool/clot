@@ -28,6 +28,7 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --replace            the same, for a machine that comes for one that's gone for good, or that has
                          lost its log. It has the same --member as that one
     --engines N          how many threads share the workflows, each with its own log (1). It can't change later.
+                         In a cluster, each has a leader of its own, on another machine if possible.
                          With more than one, there's no cluster, no --function, no --embedded and no limits yet
     --function URL       calls it when there's work, and then it connects as a worker until there's none. With
                          versions, one for each: --function v1=URL. Needs CLOT_TOKEN
@@ -164,7 +165,8 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
         address: g.address, token, guests: true, private: g.private.clone(), embedded: g.embedded, functions: g.functions.clone(), most_calls: g.most_calls, engines: g.engines
         crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }
-        connections: most_connections(1000, g.workers)
+        // Every engine has a log, results and lines to other machines of its own, which is about as much as four workers.
+        connections: most_connections(1000 * g.engines, g.workers + 4 * (g.engines - 1))
     }
     if g.members.len() > 0 {
         let secret = std.sys.Env.var("CLOT_SECRET") ?? ""

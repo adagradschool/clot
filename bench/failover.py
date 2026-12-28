@@ -7,10 +7,13 @@ Everything runs on this computer, so there's no distance between the machines, a
 import asyncio, os, random, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, f"{HERE}/../sdk/python")
+from clot import _home_of
+
 CLOT = os.path.abspath(sys.argv[1])
 KIND, INPUT = os.environ.get("KIND", "seq"), os.environ.get("INPUT", "3")
 KILLS = int(os.environ.get("KILLS", "6"))
-# With several, each machine leads some of them, so every request may have to go somewhere else.
+# With several, each machine leads some of them. A client has a connection to each leader, and knows who has what, as in the SDKs.
 ENGINES = int(os.environ.get("ENGINES", "1"))
 
 
@@ -24,7 +27,7 @@ def ports(n):
 
 class Cluster:
     def __init__(self, n, d):
-        self.n, self.d, self.web, self.peer, self.at = n, d, ports(n), ports(n), 0
+        self.n, self.d, self.web, self.peer, self.at = n, d, ports(n), ports(n), [0] * ENGINES
         self.env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()} | {"CLOT_SECRET": "only for this benchmark"}
         self.procs = [self.machine(i, True) for i in range(n)]
         env = self.env | {"ENGINE": ",".join(f"http://127.0.0.1:{p}" for p in self.web)}
@@ -41,11 +44,20 @@ class Cluster:
 
 
 class Client:
-    """One connection that follows the leader, and tries again until it has an answer."""
+    """Follows the leader of each engine, and tries again until it has an answer."""
 
-    def __init__(self, c): self.c, self.at, self.r, self.w, self.retries = c, c.at, None, None, 0
+    def __init__(self, c): self.c, self.to = c, [Line(c, e) for e in range(ENGINES)]
 
-    async def ask(self, method, path, body=""):
+    async def ask(self, method, id, query="", body=""):
+        return await self.to[_home_of(["workflows", id], None, ENGINES)].ask(method, f"/workflows/{id}{query}", body)
+
+
+class Line:
+    """One connection to whoever leads one engine."""
+
+    def __init__(self, c, engine): self.c, self.engine, self.at, self.r, self.w = c, engine, c.at[engine], None, None
+
+    async def ask(self, method, path, body):
         while True:
             try:
                 if not self.w: self.r, self.w = await asyncio.open_connection("127.0.0.1", self.c.web[self.at])
@@ -55,7 +67,7 @@ class Client:
                 text = (await self.r.readexactly(size)).decode()
                 code = int(head.split()[1])
                 # Only the leader says that, so it's the one to kill next.
-                if code in (200, 201): self.c.at = self.at; return text
+                if code in (200, 201): self.c.at[self.engine] = self.at; return text
                 if code == 307: self.move(int(head.split("location: http://127.0.0.1:")[1].split("/")[0]))
                 elif code == 503: self.move(); await asyncio.sleep(0.01)
                 else: sys.exit(f"{code} {text}")
@@ -66,13 +78,12 @@ class Client:
     def move(self, port=None):
         if self.w: self.w.close()
         self.w = None
-        self.retries += 1
         self.at = self.c.web.index(port) if port else (self.at + 1) % self.c.n
-        if port: self.c.at = self.at
+        if port: self.c.at[self.engine] = self.at
 
 
 async def load(c, clients, seconds, tag, rate=None, kills=0):
-    """`rate` in workflows a second, or as many as it takes. Gives when each was asked for and done."""
+    """`rate` in workflows a second, or as many as it takes. Gives when each was asked for and done, and by which engine."""
     done, stop, began, n = [], time.time() + seconds, time.time(), [0]
 
     async def one(k):
@@ -84,17 +95,18 @@ async def load(c, clients, seconds, tag, rate=None, kills=0):
                 asked = began + i / rate
                 if asked > stop: return
                 await asyncio.sleep(max(0, asked - time.time()))
-            got = await me.ask("PUT", f"/workflows/{tag}{i}?kind={KIND}&wait=60", INPUT)
+            got = await me.ask("PUT", f"{tag}{i}", f"?kind={KIND}&wait=60", INPUT)
             assert '"done"' in got, got
-            done.append((asked, time.time()))
+            done.append((asked, time.time(), _home_of(["workflows", f"{tag}{i}"], None, ENGINES)))
 
     async def killer():
         for k in range(kills):
             await asyncio.sleep(began + (k + 1) * seconds / (kills + 1) - time.time())
-            i = c.at
+            i = c.at[k % ENGINES]
+            its = {e for e in range(ENGINES) if c.at[e] == i}
             c.killed.append(i + 1)
             c.procs[i].kill(); c.procs[i].wait()
-            dead.append(time.time())
+            dead.append((time.time(), its))
             await asyncio.sleep(1.5)
             c.procs[i] = c.machine(i)
     dead, c.killed = [], []
@@ -110,7 +122,7 @@ async def still_there(c, tag, count):
         me = Client(c)
         while left:
             i = left.pop()
-            got = await me.ask("GET", f"/workflows/{tag}{i}")
+            got = await me.ask("GET", f"{tag}{i}")
             assert '"done"' in got, (tag, i, got)
     await asyncio.gather(*(some() for _ in range(50)))
 
@@ -126,21 +138,21 @@ async def main():
                 await load(c, 4, 2, "warm")
                 a, _ = await load(c, 1, 3, "alone")
                 b, _ = await load(c, 200, 6, "many")
-                span = max(y for _, y in b) - min(x for x, _ in b)
+                span = max(y for _, y, _ in b) - min(x for x, _, _ in b)
                 await still_there(c, "many", len(b))
-                print(f"{n} machine{'s' if n > 1 else ''}: one at a time {ms([y - x for x, y in a], .5)} ms each, 200 at a time {len(b) / span:,.0f} a second, half within {ms([y - x for x, y in b], .5)} ms", flush=True)
+                print(f"{n} machine{'s' if n > 1 else ''}: one at a time {ms([y - x for x, y, _ in a], .5)} ms each, 200 at a time {len(b) / span:,.0f} a second, half within {ms([y - x for x, y, _ in b], .5)} ms", flush=True)
                 if n == 3:
                     e, dead = await load(c, 400, 5 * (KILLS + 1), "steady", len(b) / span / 2, KILLS)
                     if os.environ.get("TIMELINE"):
-                        t0 = min(x for x, _ in e)
-                        print("done in each half second:", [sum(t0 + h / 2 <= y < t0 + h / 2 + .5 for _, y in e) for h in range(int(2 * 5 * (KILLS + 1)) + 8)], "kills at", [f"{t - t0:.1f}" for t in dead])
+                        t0 = min(x for x, _, _ in e)
+                        print("done in each half second:", [sum(t0 + h / 2 <= y < t0 + h / 2 + .5 for _, y, _ in e) for h in range(int(2 * 5 * (KILLS + 1)) + 8)], "kills at", [f"{t - t0:.1f}" for t, _ in dead])
                         for i in range(3): print(open(f"{d}/{i}.out").read()[-900:])
                     await still_there(c, "steady", len(e))
-                    # How long until something that was asked for after the kill was done.
-                    back = [min(y for x, y in e if x > t) - t for t in dead]
+                    # How long until something that was asked for after the kill was done, by an engine that the dead machine led.
+                    back = [min(y for x, y, its in e if x > t and its in led) - t for t, led in dead]
                     assert len(set(c.killed)) > 1, "it can't always have been the same one"
                     print("killed", c.killed, "back after", [f"{x:.2f}" for x in back])
-                    print(f"at half that, with the leader killed {len(dead)} times: all {len(e):,} done, none failed; new work done after {ms(back, .5)} ms, at worst {ms(back, 1)}; slowest of all {ms([y - x for x, y in e], 1)} ms", flush=True)
+                    print(f"at half that, with the leader killed {len(dead)} times: all {len(e):,} done, none failed; new work done after {ms(back, .5)} ms, at worst {ms(back, 1)}; slowest of all {ms([y - x for x, y, _ in e], 1)} ms", flush=True)
             finally: c.stop()
 
 

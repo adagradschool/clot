@@ -2,10 +2,13 @@
 """More connections than the server may have open files: it has to turn some away, and go on working for the others.
 
     python3 conformance/crowd_check.py ./clot-server [FILES] [WORKFLOWS]
+
+With ENGINES=3 and 2000 files, that many share the connections, and more come in than one of them would take.
 """
 import os, resource, socket, subprocess, sys, tempfile, time
 
 CLOT, FILES, COUNT = sys.argv[1], int((sys.argv[2:] + ["300"])[0]), int((sys.argv[3:] + ["20000"])[0])
+ENGINES = int(os.environ.get("ENGINES", "1"))
 
 
 def ask(c, method, path, body=b""):
@@ -17,13 +20,21 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as s:
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    p = subprocess.Popen([CLOT, "--log", f"{d}/log", "--listen", f"127.0.0.1:{port}"], stderr=open(f"{d}/err", "w"),
+    p = subprocess.Popen([CLOT, "--log", f"{d}/log", "--listen", f"127.0.0.1:{port}", "--engines", str(ENGINES)], stderr=open(f"{d}/err", "w"),
                          preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (FILES, FILES)))
     connect = lambda: socket.create_connection(("127.0.0.1", port), timeout=10)
     for _ in range(100):
         try: early = connect(); break
         except OSError: time.sleep(0.05)
     wrong, crowd, began = [], [], time.monotonic()
+    # Two of three places are taken by those who all want the same workflow, and so the same engine.
+    for k in range(FILES * 2 // 3 - 100):
+        crowd.append(connect())
+        try: got = ask(crowd[-1], "GET", "/workflows/nothing")
+        except OSError as e: got = repr(e)
+        if got != "404": wrong.append(f"number {k + 1} for one engine hears {got!r}"); break
+    for c in crowd: c.close()
+    time.sleep(0.3)
     try:
         crowd = [connect() for _ in range(FILES + 200)]
         time.sleep(0.5)

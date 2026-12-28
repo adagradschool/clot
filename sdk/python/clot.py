@@ -990,11 +990,15 @@ class _Where:
                 c.close()
 
     def next(self, at, engine=None):
-        """Where to try after `at`. Without an `engine`, nobody remembers it."""
+        """Where to try after `at`. Without an `engine`, nobody remembers it. A machine that was gone just now is left out, because
+        it takes seconds to find that out again."""
         # Someone else may have found it meanwhile.
         if engine is not None and self.at(engine) != at:
             return self.at(engine)
-        found = self.all[(self.all.index(at) + 1) % len(self.all) if at in self.all else 0]
+        first = self.all.index(at) + 1 if at in self.all else 0
+        others = [u for u in self.all[first:] + self.all[:first] if u != at] or self.all
+        when = lambda u: self._looks.get((engine or 0, u), (0, False))
+        found = next((u for u in others if not when(u)[1] or _time.monotonic() - when(u)[0] > 10), others[0])
         if engine is not None:
             self.ats[engine] = found
         return found
@@ -1084,7 +1088,7 @@ class _Line:
         self.engine, self.spread = engine, spread
         self.where, self.token, self.workflows, self.leaving, self.hello, self.ahead = where, token, workflows, leaving, hello, ahead
         self.since = self.limit = self.tally = None
-        self.nap = 0.5
+        self.nap, self.met = 0.5, 0
 
     def look(self):
         """The main thread calls this all the time, also while this line's own thread is busy."""
@@ -1095,9 +1099,11 @@ class _Line:
             _os._exit(1)
 
     def stay(self):
-        pause = 0.1
+        # Leaders of a cluster come and go within half a second, and whatever they have waits for workers.
+        first, grows, longest = (0.05, 1.5, 0.5) if len(self.where.all) > 1 else (0.1, 2, 5)
+        pause = first
         while not self.leaving.is_set():
-            began = _time.monotonic()
+            self.met = 0
             self.url = self.where.at(self.engine)
             self.at = _urls.urlsplit(self.url)
             try:
@@ -1113,7 +1119,8 @@ class _Line:
                 print(f"clot: {self.at.netloc}: {e}. Connecting again", file=_sys.stderr, flush=True)
                 self.where.next(self.url, self.engine)
             # They shouldn't all come back at the same moment.
-            pause = 0.1 if _time.monotonic() - began > 10 else min(pause * 2, 1 if len(self.where.all) > 1 else 5)
+            # One that worked for a while says nothing about the next.
+            pause = first if self.met and _time.monotonic() - self.met > 1 else min(pause * grows, longest)
             self.leaving.wait(pause * (0.5 + _random.random() / 2))
 
     def visit(self):
@@ -1146,6 +1153,7 @@ class _Line:
                 elif name.lower() == "clot-engines" and self.spread:
                     self.spread(int(value))
             del have[:stop + 4]
+            self.met = _time.monotonic()
             s.sendall(self.hello)
             if self.tally:
                 self.tally.did(0)

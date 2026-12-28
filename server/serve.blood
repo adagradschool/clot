@@ -16,6 +16,7 @@ pub struct Options {
     /// Makes the slow calls. With no command, there's none.
     pub courier: clot.CourierOptions
     /// More than this are turned away. If the system allows fewer open files, `main` makes it less.
+    /// For all engines together. A client that talks to all of them has one with each.
     pub connections: u64 = 1000
     pub biggest_body: u64 = 1048576
     /// How long a client may take to send a request, or stay without one.
@@ -100,6 +101,8 @@ struct Server {
     ready: Vec<u64> = Vec.new()
     /// For each engine. See `remind`.
     owing: Vec<Owing> = Vec.new()
+    /// How many were closed since the other engines last heard of it.
+    left_us: u64 = 0
     /// Since when it's coming to rest, and whether it has said how that went.
     going: Option<u64> = .None
     said_so: bool = false
@@ -183,6 +186,7 @@ fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
     s.conns[slot].held_back = std.bytes.Bytes.new()
     s.free.push(slot)
     s.open -= 1
+    s.left_us += 1
     hang_up(std.os.from_raw(s.conns[slot].fd))
 }
 
@@ -191,7 +195,7 @@ fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
 fn hang_up(move fd: std.os.Fd) needs { std.sys.Net } {
     let rest = std.bytes.Bytes.new()
     // Someone who never stops talking doesn't get one.
-    for _ in 0..64u64 { rest.clear(); if (try std.sys.Net.recv_upto(fd, mut rest, 65536)) is .Ok(n) && n > 0 { continue }; break }
+    for _ in 0..16u64 { rest.clear(); if (try std.sys.Net.recv_upto(fd, mut rest, 65536)) is .Ok(n) && n > 0 { continue }; break }
     try { std.sys.Net.close(move fd)? } catch { _ => () }
 }
 
@@ -376,18 +380,23 @@ fn open_gates(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.
 /// How many rounds may wait for the disk before the engine does too.
 const MOST_GATES: u64 = 8
 
-fn welcome(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn welcome(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Hall, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while true {
         let fd = match try std.sys.Net.accept_nonblocking(listener) {
-            .Ok(fd) => std.os.into_raw(move fd)
+            .Ok(fd) => {
+                if s.open >= s.options.connections || !Hall.enter(s.options.connections) { hang_up(move fd); continue }
+                std.os.into_raw(move fd)
+            }
             // Out of file descriptors, most likely. Don't spin until some are free.
             .Err(e) => { if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }; return }
         }
         let slot = place(mut s, fd)
-        if s.open > s.options.connections { close(mut s, slot); continue }
         try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))? } catch { _ => close(mut s, slot) }
     }
 }
+
+/// The other engines may let as many in as have left here.
+fn make_room(mut s: Server) needs { Hall } { if s.left_us > 0 { Hall.leave(s.left_us); s.left_us = 0 } }
 
 fn place(mut s: Server, fd: i32) -> u64 {
     s.turns += 1
@@ -618,7 +627,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
     for f in options.functions { s.functions.push(Calling { version: f.version.clone(), url: f.url.clone() }) }
     if s.functions.len() > 0 { clot.expect_versions(s.functions.map({ f => f.version.clone() }))? }
     // Whoever still waits for an answer can't have one from here.
-    defer { for slot in 0..s.conns.len() { close(mut s, slot) } }
+    defer { for slot in 0..s.conns.len() { close(mut s, slot) }; make_room(mut s) }
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let ran = 1u64
     let calls = 0u64
@@ -656,6 +665,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew); remind(mut s, share) }
         close_gate(mut s)?
         open_gates(mut s, mut poll)?
+        make_room(mut s)
         see_off(mut s, mut poll)
         if share.of > 1 { send_mail(share.me)? }
         clot.observe_time(mut s.rounds, (std.sys.Clock.now() - s.now).to_i64())

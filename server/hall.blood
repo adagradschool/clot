@@ -40,6 +40,10 @@ pub shareable service Hall {
     fn moved(engine: u64)
     /// How often that has happened.
     fn moves(engine: u64) -> u64
+    /// Someone wants to come in. `false` if all engines together have `most` connections already.
+    fn enter(most: u64) -> bool
+    /// So many of those have left, from whichever engine.
+    fn leave(count: u64)
     /// Whether others can wake this one up at all.
     fn has_bells() -> bool
     /// Call this before waiting. `false` if there's something to do already.
@@ -56,6 +60,9 @@ pub layer Alone: Hall {
     fn nudge(_me: u64) { }
     fn moved(_engine: u64) { }
     fn moves(_engine: u64) -> u64 { 0 }
+    /// The one engine counts for itself.
+    fn enter(_most: u64) -> bool { true }
+    fn leave(_count: u64) { }
     fn has_bells() -> bool { false }
     fn doze(_me: u64) -> bool { true }
 }
@@ -70,6 +77,7 @@ fn holes(engines: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Pigeonhole>>> {
 
 pub layer SharedHall(engines: u64): Hall needs { std.sys.Net } {
     let all: std.sync.Shared<std.sync.Mutex<Vec<Pigeonhole>>> = holes(engines)
+    let inside: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     fn sit(me: u64, bell: i32) { std.sync.Shared.with_mutex(all) { mut h => h[me].bell = bell } }
     fn pass(to: u64, c: Caller) {
         let bell = std.sync.Shared.with_mutex(all) { mut h => {
@@ -101,6 +109,8 @@ pub layer SharedHall(engines: u64): Hall needs { std.sys.Net } {
     }
     fn moved(engine: u64) { std.sync.Shared.with_mutex(all) { mut h => h[engine].moves += 1 } }
     fn moves(engine: u64) -> u64 { std.sync.Shared.with_mutex(all) { mut h => h[engine].moves } }
+    fn enter(most: u64) -> bool { std.sync.Shared.with_mutex(inside) { mut n => { let fits = n < most; if fits { n += 1 }; fits } } }
+    fn leave(count: u64) { std.sync.Shared.with_mutex(inside) { mut n => n -= std.num.min(count, n) } }
     fn has_bells() -> bool { true }
     fn collect(me: u64) -> Vec<Caller> { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = false; h[me].nudged = false; std.mem.replace<Vec<Caller>>(mut h[me].callers, Vec.new()) } } }
     fn doze(me: u64) -> bool { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = h[me].callers.len() == 0 && h[me].letters.len() == 0 && !h[me].nudged; h[me].dozes } } }

@@ -97,7 +97,7 @@ def rude():
     s = connect()
     try:
         s.sendall(req("GET", "/workflows/never?wait=60"))
-        for _ in range(100): s.sendall(b"z" * 65536)
+        for _ in range(400): s.sendall(b"z" * 65536)
         check("flood", False)
     except OSError: pass
 

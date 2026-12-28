@@ -1199,7 +1199,7 @@ class Where {
   /** For each engine, where it was last. */
   ats: string[] = [];
   #headers: Record<string, string>;
-  #looks = new Map<string, { when: number; gone: Promise<boolean> }>();
+  #looks = new Map<string, { when: number; gone: Promise<boolean>; was?: boolean }>();
   constructor(urls: string | string[], token?: string) {
     this.#headers = token ? { Authorization: `Bearer ${token}` } : {};
     this.all = [urls].flat().map(u => new URL(u).href.replace(/\/+$/, ""));
@@ -1215,7 +1215,10 @@ class Where {
   gone(at: string, engine = 0): Promise<boolean> {
     if (this.all.length < 2) return Promise.resolve(false);
     let look = this.#looks.get(`${engine} ${at}`);
-    if (!look || performance.now() - look.when > 1000) this.#looks.set(`${engine} ${at}`, (look = { when: performance.now(), gone: this.#look(at, engine) }));
+    if (!look || performance.now() - look.when > 1000) {
+      const now: typeof look = { when: performance.now(), gone: this.#look(at, engine).then(gone => (now.was = gone)), was: look?.was };
+      this.#looks.set(`${engine} ${at}`, (look = now));
+    }
     return look.gone;
   }
   async #look(at: string, engine: number): Promise<boolean> {
@@ -1228,11 +1231,15 @@ class Where {
     if (await ask(at)) return false;
     return (await Promise.all(this.all.filter(u => u !== at).map(ask))).some(said => said?.leader);
   }
-  /** Where to try after `at`. Without an `engine`, nobody remembers it. */
+  /** Where to try after `at`. Without an `engine`, nobody remembers it. A machine that was gone just now is left out, because it
+   * takes seconds to find that out again. */
   next(at: string, engine?: number): string {
     // Someone else may have found it meanwhile.
     if (engine !== undefined && this.at(engine) !== at) return this.at(engine);
-    const next = this.all[(this.all.indexOf(at) + 1) % this.all.length];
+    const first = this.all.indexOf(at) + 1;
+    const others = [...this.all.slice(first), ...this.all.slice(0, first)].filter(u => u !== at);
+    const isGone = (look?: { when: number; was?: boolean }) => look?.was && performance.now() - look.when < 10000;
+    const next = others.find(u => !isGone(this.#looks.get(`${engine ?? 0} ${u}`))) ?? others[0] ?? at;
     if (engine !== undefined) this.ats[engine] = next;
     return next;
   }
@@ -1302,13 +1309,15 @@ type Tally = { busy: number; jobs: number; last: number; met: boolean };
 
 /** Keeps one connection. */
 async function stay(where: Where, token: string, workflows: Record<string, Workflow>, life: Life, engine = 0) {
-  let pause = 100;
+  // Leaders of a cluster come and go within half a second, and whatever they have waits for workers.
+  const [first, grows, longest] = where.all.length > 1 ? [50, 1.5, 500] : [100, 2, 5000];
+  let pause = first;
   while (!life.leaving) {
-    const began = Date.now();
+    let met = 0;
     const url = where.at(engine);
     const at = new URL(url);
     try {
-      const to = await visit(where, token, workflows, life, engine);
+      const to = await visit(where, token, workflows, life, engine, () => (met = Date.now()));
       // Unless it's sent back and forth, it can go there at once.
       if (to && where.follow(url, to, "/worker", engine) && pause < 400) {
         pause *= 2;
@@ -1321,7 +1330,8 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
       where.next(url, engine);
     }
     // They shouldn't all come back at the same moment.
-    pause = Date.now() - began > 10000 ? 100 : Math.min(pause * 2, where.all.length > 1 ? 1000 : 5000);
+    // One that worked for a while says nothing about the next.
+    pause = met && Date.now() - met > 1000 ? first : Math.min(pause * grows, longest);
     await new Promise<void>(done => {
       const over = () => (clearTimeout(timer), life.wake.delete(over), done());
       const timer = setTimeout(over, pause * (0.5 + Math.random() / 2));
@@ -1331,7 +1341,7 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
 }
 
 /** One connection, from beginning to end. Gives where to go instead, if it's told to. */
-function visit(where: Where, token: string, workflows: Record<string, Workflow>, life: Life, engine = 0): Promise<string | undefined> {
+function visit(where: Where, token: string, workflows: Record<string, Workflow>, life: Life, engine = 0, met?: () => void): Promise<string | undefined> {
   const from = where.at(engine);
   const at = new URL(from);
   return new Promise((done, broken) => {
@@ -1407,6 +1417,7 @@ function visit(where: Where, token: string, workflows: Record<string, Workflow>,
       if (limit) watch(life, Number(limit.split(":")[1]));
       have = have.subarray(stop + 4);
       open = true;
+      met?.();
       const engines = headers.find(h => /^clot-engines:/i.test(h));
       if (engines) life.spread?.(Number(engines.split(":")[1]));
       if (life.tally) [life.tally.met, life.tally.last] = [true, performance.now()];

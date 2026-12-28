@@ -70,7 +70,6 @@ pub fn serve_parts(options: Options, path: str, log: clot.Options, door: std.os.
     let mine = options.clone()
     // Each has its own workers, at least one.
     mine.crew.workers = (options.crew.workers + engines - 1) / engines
-    mine.connections = std.num.max(options.connections / engines, 1)
     provide { SharedHall(engines) } {
         scope {
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
