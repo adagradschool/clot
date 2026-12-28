@@ -1,0 +1,121 @@
+17:37:29 setup: downloads done
+17:39:37 setup: ready: 16 cores here, 4 cores, Mem: 15 GB, AMD EPYC-Milan Processor NotSpecified CPU @ 2.0GHz, 6.8.0-163-generic there, clot dd45f8fb2355, ping rtt min/avg/max/mdev = 0.357/0.502/1.909/0.325 ms
+17:39:50 == clot:6 w1b, up after 13 s, leaders [1, 2, 3, 1, 2, 3]
+17:40:25 idle       10/s  done      10/s  p50    20.50  p99     33.12  max     34.34 ms  cores 0.2+0.1+0.2, workers 0.1, loadgen 0.0  
+17:40:39 ramp     4000/s  done    4021/s  p50    24.09  p99     36.80  max     54.49 ms  cores 2.3+2.5+2.3, workers 1.8, loadgen 0.6  pass
+17:40:53 ramp     6000/s  done    6031/s  p50    27.57  p99     40.90  max     63.55 ms  cores 2.4+2.6+2.4, workers 2.1, loadgen 0.7  pass
+17:41:06 ramp     9000/s  done    9004/s  p50    32.66  p99     48.22  max     65.50 ms  cores 2.4+2.7+2.4, workers 2.6, loadgen 1.0  pass
+17:41:20 ramp    13500/s  done   13518/s  p50    42.27  p99     66.37  max    295.94 ms  cores 2.3+2.6+2.4, workers 3.2, loadgen 1.3  pass
+17:41:34 ramp    20250/s  done   20222/s  p50    53.98  p99     79.49  max    100.42 ms  cores 2.5+2.8+2.5, workers 4.1, loadgen 1.7  pass
+17:41:48 ramp    30375/s  done   30363/s  p50    88.64  p99    149.63  max    200.57 ms  cores 2.6+3.0+2.7, workers 5.1, loadgen 2.8  pass
+17:42:14 ramp    45562/s  done   26870/s  p50   985.60  p99  12197.89  max  17219.58 ms  cores 1.6+2.2+1.6, workers 2.9, loadgen 2.3  FAIL ok 268697 of 456535, failed 0, dropped 187838
+17:43:26 hold    30375/s  done   30377/s  p50   114.11  p99    255.87  max    482.56 ms  cores 2.7+3.1+2.8, workers 7.9, loadgen 2.7  pass
+17:44:39 hold    37969/s  done   20557/s  p50   291.07  p99  14745.60  max  19922.94 ms  cores 2.2+3.1+2.2, workers 5.1, loadgen 3.3 LATE 1375 ms  FAIL ok 1233437 of 2278324, failed 6, dropped 1044881
+17:46:03 hold    34172/s  done   21044/s  p50   139.78  p99  14958.59  max  20004.86 ms  cores 2.1+3.2+2.1, workers 5.1, loadgen 2.8  FAIL ok 1262638 of 2050597, failed 224, dropped 787735
+17:47:28 hold    32273/s  done   25456/s  p50   140.16  p99  12443.65  max  20004.86 ms  cores 2.2+2.9+2.2, workers 5.5, loadgen 2.4  FAIL ok 1527387 of 1936687, failed 522, dropped 408778
+17:47:36 RESULT clot:6 w1b: 30375 workflows/s
+17:47:51 == clot:6 w1b, up after 14 s, leaders [1, 2, 3, 1, 2, 3]
+17:58:16 at      24300/s  done   24288/s  p50    73.15  p99    147.71  max    610.30 ms  cores 2.6+2.9+2.6, workers 4.3, loadgen 2.0  
+17:58:31 == clot:6 w1a, up after 14 s, leaders [1, 2, 3, 1, 2, 3]
+18:00:18 fault      30/s  done      29/s  p50     8.88  p99     13.63  max    634.88 ms  cores 0.1+0.2+0.2, workers 0.1, loadgen 0.0  
+18:00:18 FAULT clot:6: longest without any result 0.3 s, 57.6 s after the kill; slowest 0.6 s; 0 took over a second; 0 of 2324 failed
+18:00:33 == clot:6 w1a, up after 13 s, leaders [1, 2, 3, 1, 2, 3]
+18:01:07 idle       10/s  done      10/s  p50     9.33  p99     12.08  max     12.85 ms  cores 0.1+0.1+0.1, workers 0.1, loadgen 0.0  
+18:01:21 ramp     6000/s  done    6031/s  p50     7.26  p99     23.02  max    238.46 ms  cores 2.4+2.4+2.4, workers 0.9, loadgen 0.7  pass
+18:01:35 ramp     9000/s  done    9004/s  p50     8.61  p99     16.67  max     28.86 ms  cores 2.5+2.5+2.4, workers 1.0, loadgen 0.9  pass
+18:01:49 ramp    13500/s  done   13518/s  p50    10.48  p99     20.51  max     49.31 ms  cores 2.3+2.5+2.3, workers 1.2, loadgen 1.1  pass
+18:02:02 ramp    20250/s  done   20222/s  p50    12.46  p99     24.69  max     41.82 ms  cores 2.4+2.5+2.4, workers 1.5, loadgen 1.6  pass
+18:02:16 ramp    30375/s  done   30363/s  p50    15.23  p99     30.93  max     56.51 ms  cores 2.4+2.6+2.3, workers 1.7, loadgen 2.3  pass
+18:02:31 ramp    45562/s  done   45654/s  p50    23.02  p99    187.65  max    535.55 ms  cores 2.4+2.6+2.3, workers 1.9, loadgen 3.9  pass
+18:02:46 ramp    68344/s  done   60630/s  p50   815.62  p99   3166.21  max   7557.12 ms  cores 2.5+2.8+2.5, workers 2.0, loadgen 4.6  FAIL ok 606301 of 683576, failed 0, dropped 77275
+18:03:59 hold    45562/s  done   42419/s  p50    24.21  p99   3065.86  max   8577.02 ms  cores 2.5+2.7+2.5, workers 1.9, loadgen 4.1 LATE 654 ms  FAIL ok 2545131 of 2733509, failed 0, dropped 188378
+18:05:11 hold    33750/s  done   33757/s  p50    17.81  p99     63.62  max    370.69 ms  cores 2.5+2.6+2.5, workers 1.7, loadgen 3.0  pass
+18:06:15 hold    39656/s  done   39653/s  p50    21.57  p99     76.61  max    320.00 ms  cores 2.5+2.8+2.5, workers 1.8, loadgen 2.8  pass
+18:07:19 hold    42609/s  done   42603/s  p50    27.01  p99    265.21  max   1209.34 ms  cores 2.5+2.8+2.5, workers 1.8, loadgen 3.6  pass
+18:07:19 RESULT clot:6 w1a: 42609 workflows/s
+18:07:34 == clot:6 w3a, up after 14 s, leaders [1, 2, 3, 1, 2, 3]
+18:08:09 idle       10/s  done      10/s  p50     5.60  p99      7.95  max      8.76 ms  cores 0.1+0.1+0.1, workers 0.1, loadgen 0.0  
+18:08:23 ramp     4000/s  done    4021/s  p50     3.49  p99      9.72  max     41.60 ms  cores 1.6+1.9+1.5, workers 0.5, loadgen 0.5  pass
+18:08:37 ramp     6000/s  done    6031/s  p50     4.32  p99     13.00  max     32.69 ms  cores 1.9+2.2+1.9, workers 0.5, loadgen 0.7  pass
+18:08:50 ramp     9000/s  done    9004/s  p50     5.09  p99     15.01  max     41.47 ms  cores 2.2+2.4+2.1, workers 0.6, loadgen 0.9  pass
+18:09:04 ramp    13500/s  done   13518/s  p50     6.26  p99     20.22  max     44.41 ms  cores 2.4+2.6+2.3, workers 0.8, loadgen 1.2  pass
+18:09:18 ramp    20250/s  done   20222/s  p50     8.70  p99     25.95  max     43.74 ms  cores 2.4+2.6+2.4, workers 1.0, loadgen 1.8  pass
+18:09:32 ramp    30375/s  done   30363/s  p50    13.37  p99     39.04  max     74.88 ms  cores 2.5+2.7+2.5, workers 1.3, loadgen 2.6  pass
+18:09:52 ramp    45562/s  done    5223/s  p50  8617.98  p99  15130.62  max  15523.84 ms  cores 1.5+1.5+1.5, workers 0.5, loadgen 5.3 LATE 6066 ms  FAIL ok 52231 of 456535, failed 0, dropped 404304
+18:11:04 hold    30375/s  done   30377/s  p50    14.11  p99     52.90  max    263.94 ms  cores 2.6+2.8+2.6, workers 1.3, loadgen 2.5  pass
+18:12:09 hold    37969/s  done   33082/s  p50    37.50  p99   4444.16  max  17104.90 ms  cores 2.5+2.4+3.1, workers 1.3, loadgen 4.2  FAIL ok 1984894 of 2278324, failed 0, dropped 293430
+18:13:22 hold    34172/s  done   28463/s  p50    30.14  p99  10354.69  max  14262.27 ms  cores 2.4+2.8+2.4, workers 1.2, loadgen 3.9  FAIL ok 1707802 of 2050597, failed 1, dropped 342794
+18:14:34 hold    32273/s  done   32278/s  p50    24.54  p99    140.41  max    333.57 ms  cores 2.7+3.1+2.7, workers 1.3, loadgen 2.9  pass
+18:14:34 RESULT clot:6 w3a: 32273 workflows/s
+18:14:51 == clot:6 w3b, up after 16 s, leaders [1, 2, 3, 1, 2, 3]
+18:15:25 idle       10/s  done      10/s  p50     9.38  p99     14.65  max     15.43 ms  cores 0.1+0.1+0.1, workers 0.1, loadgen 0.0  
+18:15:39 ramp     2000/s  done    1985/s  p50     7.20  p99     14.41  max     42.40 ms  cores 1.6+1.9+1.7, workers 0.7, loadgen 0.4  pass
+18:15:53 ramp     3000/s  done    2998/s  p50     8.45  p99     17.90  max    240.90 ms  cores 2.0+2.2+1.9, workers 0.8, loadgen 0.5  pass
+18:16:07 ramp     4500/s  done    4543/s  p50     9.89  p99     21.30  max     44.99 ms  cores 2.2+2.4+2.1, workers 1.1, loadgen 0.6  pass
+18:16:20 ramp     6750/s  done    6789/s  p50    11.83  p99     28.50  max    234.50 ms  cores 2.4+2.5+2.3, workers 1.5, loadgen 0.8  pass
+18:16:34 ramp    10125/s  done   10128/s  p50    15.46  p99     35.23  max     63.90 ms  cores 2.5+2.6+2.5, workers 2.0, loadgen 1.1  pass
+18:16:48 ramp    15188/s  done   15195/s  p50    24.22  p99     98.56  max    402.69 ms  cores 2.5+2.9+2.5, workers 2.6, loadgen 1.5  pass
+18:17:02 ramp    22781/s  done   22769/s  p50    45.73  p99    482.81  max    832.51 ms  cores 2.7+3.2+2.7, workers 3.6, loadgen 2.0  pass
+18:17:24 ramp    34172/s  done   13755/s  p50  3446.78  p99   8347.65  max  12304.38 ms  cores 1.8+2.1+2.0, workers 1.9, loadgen 3.5 LATE 3518 ms  FAIL ok 137553 of 341791, failed 0, dropped 204238
+18:18:36 hold    22781/s  done   22786/s  p50    53.95  p99    395.26  max   1456.13 ms  cores 2.8+3.0+2.9, workers 3.9, loadgen 2.1  pass
+18:19:40 hold    28477/s  done   28471/s  p50   172.54  p99    407.55  max    683.01 ms  cores 3.6+1.6+3.7, workers 5.1, loadgen 2.5  pass
+18:20:57 hold    31324/s  done   20167/s  p50   936.96  p99  15392.77  max  19972.10 ms  cores 2.4+2.3+2.6, workers 3.3, loadgen 3.1  FAIL ok 1209999 of 1879896, failed 1, dropped 669896
+18:21:05 RESULT clot:6 w3b: 28477 workflows/s
+18:21:22 == clot:6 w4, up after 15 s, leaders [1, 2, 3, 1, 2, 3]
+18:21:56 idle       10/s  done      10/s  p50    32.45  p99     39.10  max     40.26 ms  cores 0.3+0.2+0.2, workers 0.1, loadgen 0.0  
+18:22:10 ramp     1000/s  done     977/s  p50    39.65  p99     58.53  max     76.80 ms  cores 2.2+2.3+2.2, workers 1.4, loadgen 0.3  pass
+18:22:24 ramp     1500/s  done    1487/s  p50    48.13  p99     72.45  max     99.20 ms  cores 2.1+2.4+2.2, workers 1.8, loadgen 0.4  pass
+18:22:38 ramp     2250/s  done    2237/s  p50    55.17  p99     91.71  max    127.68 ms  cores 2.3+2.5+2.2, workers 2.4, loadgen 0.5  pass
+18:22:52 ramp     3375/s  done    3387/s  p50    67.84  p99    120.25  max    140.41 ms  cores 2.4+2.7+2.3, workers 2.9, loadgen 0.6  pass
+18:23:05 ramp     5062/s  done    5106/s  p50    86.97  p99    192.13  max    391.17 ms  cores 2.5+2.8+2.5, workers 3.6, loadgen 0.8  pass
+18:23:19 ramp     7594/s  done    7629/s  p50   134.53  p99    552.45  max    708.61 ms  cores 2.6+3.1+2.6, workers 4.8, loadgen 1.0  pass
+18:23:44 ramp    11391/s  done   11392/s  p50   375.30  p99  12378.11  max  15900.67 ms  cores 1.9+2.9+2.0, workers 4.4, loadgen 1.4  FAIL ok 113921 of 113921, failed 0, dropped 0
+18:25:16 hold     7594/s  done    7312/s  p50   167.42  p99  19283.97  max  20004.86 ms  cores 2.2+2.9+2.2, workers 3.6, loadgen 1.1  FAIL ok 438726 of 456153, failed 17427, dropped 0
+18:26:28 hold     5625/s  done    5631/s  p50   127.49  p99    442.37  max    598.53 ms  cores 2.7+3.0+2.7, workers 3.8, loadgen 0.7  pass
+18:27:51 hold     6609/s  done    6385/s  p50   206.21  p99  19202.05  max  20004.86 ms  cores 2.2+2.8+2.2, workers 3.2, loadgen 1.0  FAIL ok 383129 of 396943, failed 13814, dropped 0
+18:29:15 hold     6117/s  done    6050/s  p50   223.23  p99  19234.81  max  20004.86 ms  cores 2.4+2.9+2.4, workers 3.3, loadgen 1.0  FAIL ok 363004 of 367202, failed 4198, dropped 0
+18:29:23 RESULT clot:6 w4: 5625 workflows/s
+18:29:40 == clot:6 a1, up after 15 s, leaders [1, 2, 3, 1, 2, 3]
+18:30:15 idle       10/s  done      10/s  p50     5.43  p99      7.34  max      7.51 ms  cores 0.1+0.1+0.1, workers 0.1, loadgen 0.0  
+18:30:29 ramp     6000/s  done    6031/s  p50     3.45  p99      6.45  max     23.15 ms  cores 1.9+2.0+1.9, workers 0.6, loadgen 0.7  pass
+18:30:43 ramp     9000/s  done    9004/s  p50     3.72  p99      7.18  max     20.66 ms  cores 2.3+2.4+2.1, workers 0.6, loadgen 0.9  pass
+18:30:57 ramp    13500/s  done   13518/s  p50     4.28  p99      8.80  max     23.42 ms  cores 2.4+2.5+2.2, workers 0.7, loadgen 1.2  pass
+18:31:11 ramp    20250/s  done   20222/s  p50     5.24  p99     11.41  max     24.64 ms  cores 2.3+2.5+2.4, workers 0.9, loadgen 1.9  pass
+18:31:24 ramp    30375/s  done   30363/s  p50     5.89  p99     14.57  max     33.02 ms  cores 2.4+2.5+2.4, workers 1.0, loadgen 2.3  pass
+18:31:40 ramp    45562/s  done   36284/s  p50   360.96  p99   3026.94  max   6848.51 ms  cores 2.2+2.4+2.3, workers 0.9, loadgen 4.5 LATE 414 ms  FAIL ok 362840 of 456535, failed 0, dropped 93695
+18:32:52 hold    30375/s  done   30377/s  p50     6.19  p99     19.09  max    220.67 ms  cores 2.4+2.6+2.4, workers 0.9, loadgen 2.6  pass
+18:33:55 hold    37969/s  done   37972/s  p50     7.01  p99     18.85  max    230.40 ms  cores 2.5+2.5+2.6, workers 1.1, loadgen 2.8  pass
+18:35:00 hold    41766/s  done   40466/s  p50     8.39  p99   1345.54  max   5853.18 ms  cores 2.4+2.6+2.5, workers 1.1, loadgen 3.7  FAIL ok 2427980 of 2505433, failed 0, dropped 77453
+18:35:08 RESULT clot:6 a1: 37969 workflows/s
+18:35:09 every counter is right
+18:35:24 == clot:6 w2a, up after 14 s, leaders [1, 2, 3, 1, 2, 3]
+18:35:58 idle       10/s  done      10/s  p50    18.88  p99     25.23  max     35.04 ms  cores 0.2+0.1+0.2, workers 0.1, loadgen 0.0  
+18:36:12 ramp     2000/s  done    1985/s  p50    16.10  p99     26.91  max     50.17 ms  cores 2.4+2.3+2.1, workers 1.1, loadgen 0.4  pass
+18:36:26 ramp     3000/s  done    2998/s  p50    17.65  p99     29.66  max     43.81 ms  cores 2.4+2.5+2.4, workers 1.3, loadgen 0.5  pass
+18:36:40 ramp     4500/s  done    4543/s  p50    20.13  p99     35.01  max     68.16 ms  cores 2.5+2.6+2.5, workers 1.6, loadgen 0.7  pass
+18:36:53 ramp     6750/s  done    6789/s  p50    25.52  p99    117.06  max    298.50 ms  cores 2.4+2.5+2.4, workers 1.9, loadgen 0.8  pass
+18:37:07 ramp    10125/s  done   10128/s  p50    32.99  p99    205.69  max    343.81 ms  cores 2.3+2.3+2.2, workers 2.2, loadgen 1.1  pass
+18:37:21 ramp    15188/s  done   15195/s  p50    38.98  p99    354.81  max    464.38 ms  cores 2.4+2.5+2.4, workers 2.7, loadgen 1.5  pass
+18:37:35 ramp    22781/s  done   22769/s  p50    54.05  p99    127.55  max    173.82 ms  cores 2.6+2.8+2.7, workers 3.3, loadgen 1.9  pass
+18:37:55 ramp    34172/s  done   16079/s  p50   322.05  p99  12247.04  max  15106.05 ms  cores 1.8+2.8+1.8, workers 2.4, loadgen 2.8  FAIL ok 160790 of 341791, failed 0, dropped 181001
+18:39:09 hold    22781/s  done   22786/s  p50    68.09  p99   2449.41  max   3846.14 ms  cores 2.6+2.9+2.6, workers 3.3, loadgen 1.9  FAIL ok 1367160 of 1367160, failed 0, dropped 0
+18:40:21 hold    16875/s  done   16884/s  p50    56.83  p99    381.69  max    708.10 ms  cores 2.7+2.9+2.7, workers 2.6, loadgen 1.5  pass
+18:41:32 hold    19828/s  done   11571/s  p50    73.53  p99  18677.76  max  20021.25 ms  cores 2.2+3.2+2.2, workers 1.9, loadgen 2.4  FAIL ok 694243 of 1189910, failed 6150, dropped 489517
+18:42:52 hold    18352/s  done   11439/s  p50    76.03  p99  18743.29  max  20004.86 ms  cores 2.2+3.1+2.2, workers 1.8, loadgen 2.2  FAIL ok 686311 of 1101914, failed 8446, dropped 407157
+18:43:00 RESULT clot:6 w2a: 16875 workflows/s
+18:43:15 == clot:6 w2b, up after 14 s, leaders [1, 2, 3, 1, 2, 3]
+18:43:50 idle       10/s  done      10/s  p50    53.50  p99     69.95  max     70.27 ms  cores 0.3+0.2+0.3, workers 0.1, loadgen 0.0  
+18:44:04 ramp      800/s  done     774/s  p50    47.45  p99     69.69  max     84.93 ms  cores 2.2+2.3+2.2, workers 1.5, loadgen 0.2  pass
+18:44:18 ramp     1200/s  done    1176/s  p50    54.34  p99     82.30  max     98.11 ms  cores 2.4+2.4+2.3, workers 1.8, loadgen 0.3  pass
+18:44:31 ramp     1800/s  done    1789/s  p50    64.42  p99     94.14  max    113.34 ms  cores 2.4+2.5+2.4, workers 2.4, loadgen 0.4  pass
+18:44:45 ramp     2700/s  done    2704/s  p50    77.57  p99    112.58  max    137.09 ms  cores 2.4+2.5+2.4, workers 3.2, loadgen 0.5  pass
+18:44:59 ramp     4050/s  done    4072/s  p50    95.87  p99    143.36  max    167.42 ms  cores 2.5+2.6+2.5, workers 3.9, loadgen 0.6  pass
+18:45:13 ramp     6075/s  done    6104/s  p50   132.86  p99    223.49  max    277.50 ms  cores 2.5+2.9+2.6, workers 5.0, loadgen 0.8  pass
+18:45:27 ramp     9112/s  done    9116/s  p50   212.74  p99    951.29  max   1111.04 ms  cores 2.7+3.1+2.7, workers 5.9, loadgen 1.0  pass
+18:45:54 ramp    13669/s  done   10687/s  p50  3405.82  p99  16302.08  max  19660.80 ms  cores 1.7+2.8+1.8, workers 4.1, loadgen 1.7  FAIL ok 106868 of 136878, failed 0, dropped 30010
+18:47:27 hold     9112/s  done    6628/s  p50   313.34  p99  15564.80  max  20004.86 ms  cores 2.1+3.1+2.1, workers 4.2, loadgen 1.5  FAIL ok 397670 of 547736, failed 98119, dropped 51947
+18:48:39 hold     6750/s  done    6758/s  p50   261.63  p99   1267.71  max   1961.98 ms  cores 2.6+2.9+2.7, workers 4.7, loadgen 0.7  FAIL ok 405472 of 405472, failed 0, dropped 0
+18:49:51 hold     5000/s  done    5006/s  p50   158.34  p99    386.30  max    629.76 ms  cores 2.7+2.9+2.7, workers 4.0, loadgen 0.6  pass
+18:50:59 hold     5875/s  done    5880/s  p50   306.43  p99   7426.05  max   9363.45 ms  cores 2.4+2.7+2.5, workers 3.8, loadgen 0.7  FAIL ok 352808 of 352808, failed 0, dropped 0
+18:51:07 RESULT clot:6 w2b: 5000 workflows/s
+18:51:10 setup: END

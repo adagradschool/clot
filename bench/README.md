@@ -2,6 +2,7 @@
 
 [restatedev/durable-execution-benchmark](https://github.com/restatedev/durable-execution-benchmark)
 (Apache 2.0), with its load generator unchanged, against clot, one Restate 1.8.2 server and [Temporal](#temporal-too-27-december-2026).
+There's also one with [clusters of all three](#clusters-of-clot-restate-and-temporal-28-december-2026).
 
 ## The same TypeScript for both, 26 December 2026
 
@@ -371,3 +372,76 @@ broken machine after 0.21–0.29 s, and after 3.3 s when it had lost its power.
 Those times are for clients that connect anew for each request. One that keeps its connection noticed nothing of a killed process (less than 0.05 s), but waited 2.1–2.9 s
 when the machine at the other end lost its power, froze or was cut off completely, because nothing tells it that the machine is gone. In the two minutes at
 17,900 a second, the slowest workflow took 5.7 s.
+
+## Clusters of clot, Restate and Temporal, 28 December 2026
+
+The same three servers for each, one after the other: Hetzner CCX23 with 4 dedicated cores and 16 GB, all in one place. The workers (10 Node.js processes on 10 cores) and
+Restate's load generator (6 cores) were on a fourth, with 16 shared cores (CPX62). `cluster/` has all of it. Everything it printed is in [real-servers/](real-servers): run 9 is
+all three, with clot as it was then, and run 10 is clot with the changes for [overload](../README.md#more-than-the-workers-can-do) that came out of it.
+
+The highest rate held for one minute, in workflows a second:
+
+| Workload | Clot, run 9 | Restate | Temporal | Clot, run 10 |
+|---|---|---|---|---|
+| W1a: 3 steps in a row | 27,844 | 4,734 | 124 | 42,609 |
+| W1b: 10 steps in a row | 25,312 | 2,025 | 47 | 30,375 |
+| W2a: 3 steps, each in a pool of its own | 16,875 | 1,575 | 84 | 16,875 |
+| W2b: 10 steps, each in a pool of its own | 5,000 | 453 | 41 | 5,000 |
+| W3a: 8 steps side by side | 26,438 | 3,375 | 93 | 32,273 |
+| W3b: 8 branches of 3 steps | 25,629 | 1,519 | 40 | 28,477 |
+| W4: 8 child workflows of 3 steps | 5,625 | 417 | 5 | 5,625 |
+| A1: keyed counters | 22,781 | 5,438 | 463 | 37,969 |
+
+"Held" means that at least 99% were done, none failed, and 99% took less than a second, or less than ten times what half take with nothing else to do, if that's more (3.3 s for Temporal's W1b).
+All counters were right for all of them.
+
+Ten a second, which is hardly any load, half within:
+
+| | W1a | W1b | W3b | A1 |
+|---|---|---|---|---|
+| Clot, run 9 | 9 ms | 24 ms | 11 ms | 5 ms |
+| Restate | 16 ms | 36 ms | 21 ms | 10 ms |
+| Temporal | 155 ms | 327 ms | 288 ms | 32 ms |
+
+**Ten minutes of W1b**, at 80% of what each had held:
+
+| | Rate | Done | Half within | 99% within | Slowest | Cores of the three |
+|---|---|---|---|---|---|---|
+| Clot, run 9 | 20,250 a second | **1,750 a second** | 10.8 s | 26 s | 42 s | 6.8 |
+| Restate | 1,620 a second | 1,621 a second | 64 ms | 220 ms | 1.0 s | 10.7 |
+| Temporal | 38 a second | 37 a second | 578 ms | 2.1 s | 3.3 s | 9.7 |
+| Clot, run 10 | 24,300 a second | 24,288 a second | 73 ms | 148 ms | 0.6 s | 8.1 |
+
+**Clot fell over in run 9**, after about ten seconds, and didn't get up again. 900,000 workflows weren't done in time, and 10 million couldn't even be asked for. Whoever waited for a result kept a connection, and once
+none were left, clients gave up and came back, which made more work than the workflows did. It held the same rate for a minute before, so a minute wasn't enough to show it.
+In run 10, all 14,572,967 were done.
+
+**A machine killed** 20 s into W1a at 30 a second, and back after another 25 s. None of the 2,324 workflows failed for anyone:
+
+| | Longest without any result | Slowest | Took over a second |
+|---|---|---|---|
+| Clot, run 9 | 0.3 s | 0.4 s | 0 |
+| Restate | 0.3 s | 6.3 s | 54 |
+| Temporal | 0.8 s | 11.2 s | 210 |
+| Clot, run 10 | 0.3 s | 0.6 s | 0 |
+
+### More than it can do
+
+Clot in run 10 gets slower beyond what it holds, but goes on. Of 34,172 a second for W1b it did 21,044, with 99% of those within 15 s. 0.01% took longer than the 20 s they had, and the load generator had to leave out the rest, because it had too many open already. **That's still less than what it does
+with less to do**, and it's worse where it has more to pass on: of 9,112 a second for W2b it did 6,628, and 18% of all took too long.
+
+It isn't only clot. After 1,898 a second for W3b, Restate did nothing for the next two tries at lower rates, a minute each. Each try came 8 s after the one before, on the same servers, so what a system
+hadn't finished yet counts against its next one. That may have made some of the numbers above lower, for all of them.
+
+### Read this before quoting it, too
+
+- **These are small machines.** Restate and Temporal are made for bigger ones, and more of them. With 16 cores each, Restate says it holds 11,751 a second for W1b, and Temporal 207. That isn't compared here.
+- **Whoever made clot set all of this up.** Restate and Temporal have the settings that Restate's benchmark gives them, with less memory. Of 12, 24 and 48 partitions, 128 and 512 shards, and 1, 3 and 6 engines, those that did most in quick runs
+  with W1b were used: 24, 512 and 6.
+- **Clot does more before it says that something is saved.** It waits until two machines have it on their disk. Restate (two copies) and Cassandra (three, answered by two) are set up as in the benchmark and say so before it's on any disk. A power cut of
+  several machines at once could take the last moments from them.
+- **Restate keeps no snapshots here.** Its benchmark does, in S3. That saves it some work.
+- **Temporal got two minutes to warm up**, the others 20 s. Its four services run in one process on each machine, next to Cassandra and OpenSearch.
+- **Run 9 to 10 isn't only the changes.** The fourth server was a new one, and clot's own numbers move: W1b held between 25,312 and 30,375 in three runs before the changes. W2a, W2b and W4 stayed the same.
+- **Each number is one run.** The rates that were tried are about 6 to 12% apart, so smaller differences mean nothing.
+- **Clot is days old.** The others have been used in earnest for years.

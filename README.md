@@ -666,7 +666,7 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 `clot-bench check` shows what a crash, an endless loop, a memory leak and a stack overflow do to 5,000 other workflows. `bench/crew.py ./clot-bench` kills real workers and the engine at random, and checks that no email is sent twice. `bench/calls.py ./clot-bench` does the same to the courier, and compares every answer with what a real server saw.
 
-[bench/](bench/README.md) runs Restate's own benchmark against clot and Restate on one machine.
+[bench/](bench/README.md) runs Restate's own benchmark against clot, Restate and Temporal, on one machine and as [clusters on the same three](bench/README.md#clusters-of-clot-restate-and-temporal-28-december-2026).
 
 ## Limits
 
