@@ -297,7 +297,7 @@ test "whatever happens, nobody changes a value while a workflow has its key" (se
         let results: Vec<(str, u64)> = Vec.new()
         let n = 0u64
         for _ in 0..4u64 {
-            let o = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), compact_first: Dice.roll(2) == 0, park_over: if Dice.roll(2) == 0 { 0 } else { 4194304 }, park_after: std.time.Duration { ns: HOUR / 2 }, round: 1 + Dice.roll(6) }
+            let o = Options { compact_over: if Dice.roll(2) == 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), compact_first: Dice.roll(2) == 0, queue_over: if Dice.roll(2) == 0 { 0 } else { 16777216 }, queue_least: Dice.roll(4), park_over: if Dice.roll(2) == 0 { 0 } else { 4194304 }, park_after: std.time.Duration { ns: HOUR / 2 }, round: 1 + Dice.roll(6) }
             provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
                 for _ in 0..(5 + Dice.roll(30)) {
                     let k = Dice.roll(3)

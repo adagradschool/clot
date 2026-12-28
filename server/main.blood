@@ -166,7 +166,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
         crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }
         // Every engine has a log, results and lines to other machines of its own, which is about as much as four workers.
-        connections: most_connections(1000 * g.engines, g.workers + 4 * (g.engines - 1))
+        connections: most_connections(20000, g.workers + 4 * (g.engines - 1))
     }
     if g.members.len() > 0 {
         let secret = std.sys.Env.var("CLOT_SECRET") ?? ""

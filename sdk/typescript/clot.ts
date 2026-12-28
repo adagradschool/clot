@@ -1490,7 +1490,7 @@ export class TimedOut extends Error {
 }
 
 export type Status =
-  | { id: string; status: "running" }
+  | { id: string; status: "running"; later_ms?: number }
   | { id: string; status: "done"; result: string }
   | { id: string; status: "failed" | "stuck"; reason: string; data?: string };
 
@@ -1598,7 +1598,8 @@ export class Client {
    * `{ timeout }`, a number will do. */
   async result(id: string, options: number | (Key & { timeout?: number }) = {}): Promise<string> {
     const { timeout = Infinity, key = "" } = typeof options === "number" ? { timeout: options } : options;
-    const end = performance.now() + timeout;
+    const began = performance.now();
+    const end = began + timeout;
     for (;;) {
       const left = Math.max(0, Math.min(30_000, end - performance.now()));
       const s: Status = JSON.parse((await this.#call("GET", ["workflows", id], { ...of(key), wait: `${Math.ceil(left / 1000)}` })).text);
@@ -1606,6 +1607,8 @@ export class Client {
       if (s.status === "failed") throw new Failure(s.reason, s.data);
       if (s.status === "stuck") throw new Stuck(s.reason);
       if (performance.now() >= end) throw new TimedOut(`${id} is still running`);
+      // The server has too few connections to let everyone wait. If it's wrong about when, the result is at most about a quarter late.
+      if (s.later_ms) await new Promise(done => setTimeout(done, Math.min(Math.max(s.later_ms, (performance.now() - began) / 4) * (0.75 + Math.random() / 2), 12_000, end - performance.now())));
     }
   }
 
@@ -1762,9 +1765,12 @@ export class Client {
           if (sentOn++ % 3 === 2) await new Promise(done => setTimeout(done, pause));
           continue;
         }
-        if (status === 503 && JSON.parse(text).again && performance.now() < end) {
-          [at, asks] = [where.next(at, engine), target];
-          await new Promise(done => setTimeout(done, pause));
+        const no = status === 503 && JSON.parse(text);
+        if (no?.again && performance.now() < end) {
+          // If it's only busy, no other machine can do it instead.
+          [at, asks] = [no.busy ? at : where.next(at, engine), target];
+          // Those who were told so at the same moment shouldn't all come back at the same moment.
+          await new Promise(done => setTimeout(done, no.busy ? pause * (0.5 + Math.random()) : pause));
           continue;
         }
       } catch (e) {

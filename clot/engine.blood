@@ -198,6 +198,10 @@ pub service Store {
     fn is_same(id: str, key: str, kind: str, input: str) -> bool
     fn next_wake() -> Option<i64>
     fn is_tidying() -> bool
+    /// How many could go on if they had a worker.
+    fn ready() -> u64
+    /// Whether that's few enough to start more from outside.
+    fn has_room() -> bool
     /// How many workflows that haven't ended are in memory, and how many are only on disk, with keys that
     /// nobody uses counted like them.
     fn counts() -> (u64, u64)
@@ -304,6 +308,12 @@ pub struct Options {
     /// more memory than this, or a thirty-second of what's there already.
     pub park_over: u64 = 4194304
     pub park_after: std.time.Duration = std.time.Duration { ns: 60000000000 }
+    /// If workflows of one kind that wait for a worker take more memory than this, those that never ran yet go to disk, except for
+    /// the first `queue_least`.
+    pub queue_over: u64 = 16777216
+    pub queue_least: u64 = 4096
+    /// Once this many could go on but have no worker, `has_room` says so.
+    pub most_ready: u64 = 1000000
     /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
     pub round: u64 = 1000
     /// Whether to keep a list for `Store.take_finished`.
@@ -370,6 +380,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); is_same(mut l, full, its, kind, input) } } }
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut l => { let n = 0u64; for p in l.state.parks { n += p.left }; (l.state.by_id.len(), n) } } }
     fn is_tidying() -> bool { std.sync.Shared.with_mutex(log) { mut l => l.copying || l.joining || l.packing || l.parking } }
+    fn ready() -> u64 { std.sync.Shared.with_mutex(log) { mut l => all_ready(l) } }
+    fn has_room() -> bool { std.sync.Shared.with_mutex(log) { mut l => all_ready(l) < options.most_ready } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l) } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
@@ -483,6 +495,7 @@ fn open_engine(options: Options) -> Log needs { Paper, Now } fails { LogError } 
     let parks: Vec<BoxNote> = Vec.new()
     for p in l.state.parks { parks.push(p.note) }
     for note in parks { l.garages.push(open_garage(note)?) }
+    count_shelves(mut l)
     l.park_at = later(l.now, options.park_after)
     if options.compact_first && Paper.is_big() {
         // Something else may have to be tidied first.
@@ -626,6 +639,10 @@ fn tidy(mut l: Log, options: Options) needs { Paper } fails { LogError } {
         return
     }
     if Paper.is_big() && Paper.begin_copy(l.end) { l.copy = new_copy(l.state, l.frames); l.copying = true; return }
+    // Both can always have something to do, so they take turns.
+    let shelf: Option<u64> = if l.now >= l.shelve_at { wants_to_shelve(l, options) } else { .None }
+    if shelf is .Some(q) && !(l.shelved && wants_to_park(l, options)) { l.shelved = true; begin_shelf(mut l, q, options); return }
+    l.shelved = false
     if wants_to_park(l, options) { l.parking = true }
 }
 

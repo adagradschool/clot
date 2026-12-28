@@ -341,7 +341,7 @@ test "nobody ever runs on another version than before" (seed: u64) {
         let made: Vec<str> = Vec.new()
         let newest = 1u64
         for life in 0..6u64 {
-            let o = Options { keep: ALWAYS, park_over: tiny_or(4194304), park_after: std.time.Duration { ns: 0 }, compact_over: tiny_or(67108864), compact_bytes: 1 + Dice.roll(300), pack_over: tiny_or(4194304), round: 1 + Dice.roll(5) }
+            let o = Options { keep: ALWAYS, park_over: tiny_or(4194304), queue_over: tiny_or(16777216), queue_least: Dice.roll(4), park_after: std.time.Duration { ns: 0 }, compact_over: tiny_or(67108864), compact_bytes: 1 + Dice.roll(300), pack_over: tiny_or(4194304), round: 1 + Dice.roll(5) }
             provide { FileLog("/clot.log", o), Ledger(o) } {
                 for _ in 0..20u64 {
                     // Some of the versions have workers now.

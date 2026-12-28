@@ -1291,7 +1291,8 @@ class Client:
     def result(self, id, timeout=None, *, key=""):
         """Waits until it ends, and gives its result. Raises `Failure`, `Stuck`, or `TimeoutError` after
         `timeout` seconds."""
-        end = None if timeout is None else _time.monotonic() + timeout
+        began = _time.monotonic()
+        end = None if timeout is None else began + timeout
         while True:
             left = 30 if end is None else max(0, min(30, end - _time.monotonic()))
             wait = -int(-left // 1)
@@ -1302,8 +1303,14 @@ class Client:
                 raise Failure(s["reason"], s.get("data", ""))
             if s["status"] == "stuck":
                 raise Stuck(s["reason"])
-            if end is not None and _time.monotonic() >= end:
+            now = _time.monotonic()
+            if end is not None and now >= end:
                 raise TimeoutError(f"{id} is still running")
+            if s.get("later_ms"):
+                # The server has too few connections to let everyone wait. If it's wrong about when, the result is at most
+                # about a quarter late.
+                nap = min(max(s["later_ms"] / 1000, (now - began) / 4) * _random.uniform(0.75, 1.25), 12)
+                _time.sleep(nap if end is None else min(nap, end - now))
 
     def signal(self, id, name, payload="", *, key=""):
         """Sends a signal. `False` if that workflow isn't running. It's never sent twice, so if the
@@ -1451,18 +1458,21 @@ class Client:
                         break
                     was, (here, asks) = here, to
                     sent_on += 1
-                    wait = sent_on % 3 == 0
+                    wait, busy = sent_on % 3 == 0, False
                 else:
                     if '"again":true' not in text:
                         break
-                    was, here, asks = here, where.next(here, engine), target
+                    # If it's only busy, no other machine can do it instead.
+                    busy = '"busy":true' in text
+                    was, here, asks = here, here if busy else where.next(here, engine), target
                     wait = True
                 if method == "POST":
                     c.close()
                 else:
                     connections[was] = c
                 if wait:
-                    _time.sleep(pause)
+                    # Those who were told so at the same moment shouldn't all come back at the same moment.
+                    _time.sleep(pause * _random.uniform(0.5, 1.5) if busy else pause)
                     pause = min(pause * 2, 1)
             except (OSError, _http.HTTPException) as e:
                 if c:

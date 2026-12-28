@@ -15,8 +15,8 @@ pub struct Options {
     pub private: Vec<str> = Vec.new()
     /// Makes the slow calls. With no command, there's none.
     pub courier: clot.CourierOptions
-    /// More than this are turned away. If the system allows fewer open files, `main` makes it less.
-    /// For all engines together. A client that talks to all of them has one with each.
+    /// More than this have to wait until others leave. If the system allows fewer open files, `main` makes it less.
+    /// For all engines together. A client that talks to all of them has one with each. See `welcome`.
     pub connections: u64 = 1000
     pub biggest_body: u64 = 1048576
     /// How long a client may take to send a request, or stay without one.
@@ -61,6 +61,8 @@ struct Conn {
     tray: Option<u64> = .None
     /// It's about to go to another engine.
     leaves: bool = false
+    /// It came when there were too many already, and leaves again after one answer.
+    extra: bool = false
     /// How much it wants to be given at once, if it's a worker.
     ahead: u64 = std.u64.MAX
 }
@@ -103,6 +105,22 @@ struct Server {
     owing: Vec<Owing> = Vec.new()
     /// How many were closed since the other engines last heard of it.
     left_us: u64 = 0
+    /// No more fit in, so it doesn't look whether someone is at the door.
+    deaf: bool = false
+    /// Someone found no place just now, here or in another engine. Then connections end with an answer: the client hears that in time,
+    /// and doesn't send anything on one that's about to be closed.
+    crowded: bool = false
+    /// When this last closed what nobody uses.
+    thinned: u64 = 0
+    /// How many it told that their workflow is safe and to come back for the result, how many starts it refused because there's
+    /// too much to do already, and how many it closed because others needed the place.
+    sent_off: u64 = 0
+    refused: u64 = 0
+    made_way: u64 = 0
+    /// How many workflows end in a second, lately, and how many did since `paced`.
+    pace: u64 = 0
+    ended: u64 = 0
+    paced: u64 = 0
     /// Since when it's coming to rest, and whether it has said how that went.
     going: Option<u64> = .None
     said_so: bool = false
@@ -123,8 +141,10 @@ fn reason(status: u64) -> str {
 }
 
 fn answer(mut s: Server, slot: u64, status: u64, kind: str, body: str) {
+    if s.crowded { s.conns[slot].last = true }
     let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
-    s.conns[slot].held_back.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n$last\r\n")
+    let later = if status == 503 { "Retry-After: 1\r\n" } else { "" }
+    s.conns[slot].held_back.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n$later$last\r\n")
     s.conns[slot].held_back.push_str(body)
     s.ready.push(slot)
 }
@@ -133,6 +153,7 @@ fn answer(mut s: Server, slot: u64, status: u64, kind: str, body: str) {
 /// knows that machine.
 /// `share` says which engine that's about, so that whoever asked can remember where it is.
 fn point(mut s: Server, slot: u64, to: str, share: Share) {
+    if s.crowded { s.conns[slot].last = true }
     let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
     s.conns[slot].held_back.push_str("HTTP/1.1 307 Temporary Redirect\r\nLocation: $to\r\n${if share.of == 1 { "" } else { "Clot-Engine: ${share.me}/${share.of}\r\n" }}Content-Length: 0\r\n$last\r\n")
     s.ready.push(slot)
@@ -146,6 +167,23 @@ fn tell(mut s: Server, slot: u64, w: Wait, how: clot.Status) {
         .Running => answer(mut s, slot, 202, "application/json", "null")
     }
 }
+
+/// Waiting for a result takes a connection, and too few are left. But the workflow is on disk, so nobody has to stay for it:
+/// the client can go, and ask again about when it's done. Until then, all that waits is what's on disk.
+fn send_off(mut s: Server, slot: u64, w: Wait) needs { clot.Store } {
+    let ms = std.num.min(std.num.max(clot.Store.ready() * 1000 / std.num.max(s.pace, 1), SOONEST), LATEST)
+    s.conns[slot].last = true
+    s.sent_off += 1
+    let body = if w.plain { "null" } else { with_later(describe(w.id, .Running), ms) }
+    let status = if w.plain { 202 } else { w.status }
+    s.conns[slot].held_back.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nRetry-After: ${(ms + 999) / 1000}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    s.ready.push(slot)
+}
+
+/// When to come back, at least and at most, in milliseconds.
+const SOONEST: u64 = 200
+const LATEST: u64 = 10000
+const SECOND: u64 = 1000000000
 
 /// Whether this request may be answered at all.
 fn turned_away(o: Options, a: Ask) -> Option<Plan> {
@@ -214,7 +252,7 @@ fn take_in(mut s: Server, slot: u64, a: Ask, engines: u64) {
 }
 
 /// Handles the next request, if it's all there and the one before it is answered.
-fn handle(mut s: Server, slot: u64) needs { Front, Here, clot.Store } {
+fn handle(mut s: Server, slot: u64) needs { Front, Here, Hall, clot.Store } {
     if s.conns[slot].tray is .Some(_) || s.conns[slot].leaves || s.guests.contains(slot) { return }
     if !s.conns[slot].open || s.conns[slot].wait is .Some(_) || s.conns[slot].held is .Some(_) || s.conns[slot].tx.len() > 0 || s.conns[slot].held_back.len() > 0 || s.conns[slot].rx.len() == 0 { return }
     match hear(s.conns[slot].rx.view_of(), s.options.biggest_body) {
@@ -224,10 +262,11 @@ fn handle(mut s: Server, slot: u64) needs { Front, Here, clot.Store } {
             answer(mut s, slot, status, "application/json", "{\"error\":${quoted(why)}}")
         }
         .Whole { ask, length } => {
+            if s.conns[slot].extra && Hall.has_room(usual_most(s.options)) { s.conns[slot].extra = false }
             s.conns[slot].rx.consume(length)
             s.conns[slot].told = false
             s.conns[slot].since = s.now
-            s.conns[slot].last = !ask.again
+            s.conns[slot].last = !ask.again || s.conns[slot].extra
             let no = turned_away(s.options, ask)
             if no is .None && is_private(s.options, ask) { no = .Some(refuse(403, "only other workflows can start one of this kind")) }
             if no is .None && ask.path.len() == 1 && ask.path[0] == "worker" && s.options.guests {
@@ -249,13 +288,15 @@ fn handle(mut s: Server, slot: u64) needs { Front, Here, clot.Store } {
 fn carry_out(mut s: Server, slot: u64, a: Ask, p: Plan) needs { clot.Store, Here } {
     match p {
         .Elsewhere { engine, ask } => { s.conns[slot].leaves = true; s.leaving.push(Leaving { slot, to: engine, ask: ask.clone() }) }
-        .Json { status, body } => answer(mut s, slot, status, "application/json", body)
+        .Json { status, body } => { if body == TOO_MUCH { s.refused += 1 }; answer(mut s, slot, status, "application/json", body) }
         .Moved { to } => point(mut s, slot, to, Here.share())
         .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
         .Follow { id, status, wait_ns, plain } => {
             let w = Wait { id: id.clone(), until: s.now + wait_ns.to_u64(), status, plain }
             let how = clot.Store.status(id) ?? clot.Status.Running
             if wait_ns == 0 || !(how is .Running) { tell(mut s, slot, w, how); return }
+            // As long as only half of the places are taken by those who wait, it costs least to let them.
+            if s.conns[slot].extra || s.crowded && s.waiting >= s.options.connections / 2 / s.options.engines { send_off(mut s, slot, w); return }
             let list = s.askers.get_cloned(id) ?? Vec.new()
             list.push(Asker { slot, turn: s.conns[slot].turn })
             let _ = s.askers.insert(id.clone(), list)
@@ -293,7 +334,7 @@ fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Front, Here, 
     }
 }
 
-fn receive(mut s: Server, mut crew: clot.Crew, slot: u64) needs { std.sys.Net, Front, Here, clot.Store } {
+fn receive(mut s: Server, mut crew: clot.Crew, slot: u64) needs { std.sys.Net, Front, Here, Hall, clot.Store } {
     let fd = std.os.from_raw(s.conns[slot].fd)
     let gone = false
     let more = true
@@ -362,7 +403,7 @@ fn close_gate(mut s: Server) needs { clot.Store } fails { clot.LogError } {
 }
 
 /// Sends what's safe by now.
-fn open_gates(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Front, Here, clot.Store } fails { clot.LogError } {
+fn open_gates(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Front, Here, Hall, clot.Store } fails { clot.LogError } {
     if s.gates.len() == 0 { return }
     let landed = clot.Store.landed(s.gates.len() > MOST_GATES)?
     while s.gates.pop_front() is .Some(g) {
@@ -380,20 +421,63 @@ fn open_gates(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.
 /// How many rounds may wait for the disk before the engine does too.
 const MOST_GATES: u64 = 8
 
+/// If too many came and all were refused, each would come back again and again, and nobody would get anything done. So a few more
+/// may come in, but they have to go again after one answer, and nobody waits inside for a result. The others wait at the door, where
+/// the system keeps them.
 fn welcome(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Hall, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while true {
+        let usual = Hall.enter(usual_most(s.options))
+        if !usual {
+            Hall.crowd(s.now)
+            if !Hall.enter(s.options.connections) { s.deaf = (try std.sys.Poll.deregister(mut poll, listener.borrow().raw_fd())) is .Ok(_); return }
+        }
         let fd = match try std.sys.Net.accept_nonblocking(listener) {
-            .Ok(fd) => {
-                if s.open >= s.options.connections || !Hall.enter(s.options.connections) { hang_up(move fd); continue }
-                std.os.into_raw(move fd)
+            .Ok(fd) => std.os.into_raw(move fd)
+            .Err(e) => {
+                Hall.leave(1)
+                // Out of file descriptors, most likely. Don't spin until some are free.
+                if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }
+                return
             }
-            // Out of file descriptors, most likely. Don't spin until some are free.
-            .Err(e) => { if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }; return }
         }
         let slot = place(mut s, fd)
+        s.conns[slot].extra = !usual
         try { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))? } catch { _ => close(mut s, slot) }
     }
 }
+
+/// An eighth is for those who only stay for one answer.
+fn usual_most(o: Options) -> u64 { o.connections - o.connections / 8 }
+
+/// Looks at the door again once some of those who were too many have left.
+fn listen_again(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Hall, std.sys.Poll } {
+    if !s.deaf || !Hall.has_room(s.options.connections) { return }
+    s.deaf = (try std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))) is .Err(_)
+}
+
+/// Whoever has been without a request for less than this may just be about to send one, even from far away.
+const IDLE: u64 = 1000000000
+/// How long it counts as crowded after someone found no place.
+const CROWDED: u64 = 1000000000
+
+fn is_idle(c: Conn, now: u64) -> bool {
+    c.open && !c.leaves && c.tray is .None && c.wait is .None && c.held is .None && c.rx.len() == 0 && c.tx.len() == 0 && c.held_back.len() == 0 && now > c.since + IDLE
+}
+
+/// Clients keep connections that they don't use, and those can be all that fit. So once others need the place, here or in another
+/// engine, this closes some, a sixteenth of all each time. A client may send something right when it's closed, and then has to try
+/// again. Most clients use the connection they used last, so it closes those that haven't been used for the longest time.
+fn thin_out(mut s: Server) needs { std.sys.Net } {
+    if !s.crowded || s.now < s.thinned + THINS { return }
+    s.thinned = s.now
+    let idle: Vec<(u64, u64)> = Vec.new()
+    for slot in 0..s.conns.len() { if is_idle(s.conns[slot], s.now) { idle.push((s.conns[slot].since, slot)) } }
+    idle.sort()
+    for n in 0..std.num.min(idle.len(), s.options.connections / 16 / s.options.engines + 1) { close(mut s, idle[n].1); s.made_way += 1 }
+}
+
+/// How often. Looking at all of them takes a while.
+const THINS: u64 = 50000000
 
 /// The other engines may let as many in as have left here.
 fn make_room(mut s: Server) needs { Hall } { if s.left_us > 0 { Hall.leave(s.left_us); s.left_us = 0 } }
@@ -417,7 +501,8 @@ fn see_off(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys
         s.conns[l.slot].open = false
         s.free.push(l.slot)
         s.open -= 1
-        Hall.pass(l.to, Caller { fd, ask: l.ask, rest })
+        let extra = s.conns[l.slot].extra
+        Hall.pass(l.to, Caller { fd, ask: l.ask, rest, extra })
     }
 }
 
@@ -427,7 +512,8 @@ fn take_over(mut s: Server, mut poll: std.sys.Poller, me: u64) needs { std.sys.N
         // It was let in already, so it stays, even if this engine has enough of them.
         let slot = place(mut s, c.fd)
         s.conns[slot].rx = c.rest
-        s.conns[slot].last = !c.ask.again
+        s.conns[slot].last = !c.ask.again || c.extra
+        s.conns[slot].extra = c.extra
         if (try std.sys.Poll.register(mut poll, c.fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err(_) { close(mut s, slot); continue }
         if c.ask.path.len() == 1 && c.ask.path[0] == "worker" && s.options.guests { take_in(mut s, slot, c.ask, Here.share().of); continue }
         if is_for_people(c.ask) { s.patient.push(Asker { slot, turn: s.conns[slot].turn }); s.conns[slot].held = .Some(c.ask); continue }
@@ -497,7 +583,14 @@ fn make_way(mut s: Server, mut crew: clot.Crew, calls: u64) needs { Here } {
 
 /// Answers whoever waited for the workflows that ended.
 fn deliver(mut s: Server) needs { clot.Store } {
+    if s.now >= s.paced + SECOND {
+        let lately = s.ended * SECOND / (s.now - s.paced)
+        s.pace = if s.now < s.paced + 5 * SECOND { (s.pace + lately) / 2 } else { lately }
+        s.ended = 0
+        s.paced = s.now
+    }
     for (id, how) in clot.Store.take_finished() {
+        s.ended += 1
         for a in s.askers.get_cloned(id) ?? Vec.new() {
             let .Some(w) = s.conns[a.slot].wait.clone() else { continue }
             forget_wait(mut s, a.slot)
@@ -557,6 +650,8 @@ fn idle_ns(s: Server) -> u64 needs { clot.Store, std.sys.Clock } {
     let most: i64 = std.num.min(s.options.longest_nap.ns, if s.hurry { 50000000 } else if s.waiting > 0 || s.workers.len() > 0 { 100000000 } else { 1000000000 })
     if s.patient.len() > 0 { return std.num.min(s.rested - std.num.min(s.rested, s.now), 1000000) }
     if clot.is_tidying() { return 1000000 }
+    // Nobody says so when there's a place again.
+    if s.deaf { return 10000000 }
     let .Some(due) = clot.next_wake() else { return most.to_u64() }
     // If it's still there after a round, nobody is here to take it, and too many wait already.
     std.num.max(std.num.min(due - std.sys.Clock.wall().ns, most), 1000000).to_u64()
@@ -586,7 +681,7 @@ pub fn most_connections(wanted: u64, workers: u64) -> u64 needs { std.sys.Fs } {
 }
 
 /// Whoever started this is gone, and its workers with it. What they said before that still counts.
-fn part(mut s: Server, mut crew: clot.Crew) needs { std.sys.Net, std.sys.Process, std.sys.Clock, Front, Here, clot.Store } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
+fn part(mut s: Server, mut crew: clot.Crew) needs { std.sys.Net, std.sys.Process, std.sys.Clock, Front, Here, Hall, clot.Store } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
     seat_guests(mut s, mut crew)
     for w in s.workers { if s.conns[w.slot].turn == w.turn && s.conns[w.slot].open { receive(mut s, mut crew, w.slot); close(mut s, w.slot) } }
     seat_guests(mut s, mut crew)
@@ -637,6 +732,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         if rest > 0 && !Hall.doze(share.me) { rest = 0 }
         let _ = std.sys.Poll.wait(mut poll, mut events, .Some(rest))?
         s.now = std.sys.Clock.now()
+        s.crowded = Hall.crowded() > 0 && s.now < Hall.crowded() + CROWDED
         for e in events {
             let slot = e.token.raw
             if slot == LISTENER { welcome(mut s, mut poll, listener); continue }
@@ -665,7 +761,9 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew); remind(mut s, share) }
         close_gate(mut s)?
         open_gates(mut s, mut poll)?
+        thin_out(mut s)
         make_room(mut s)
+        listen_again(mut s, mut poll, listener)
         see_off(mut s, mut poll)
         if share.of > 1 { send_mail(share.me)? }
         clot.observe_time(mut s.rounds, (std.sys.Clock.now() - s.now).to_i64())

@@ -3,7 +3,16 @@
 namespace clot
 
 @derive(Copy) struct Waiting { at: i64, who: u64 }
-struct Queue { kind: str, waiting: std.VecDeque<Waiting> = std.VecDeque.new() }
+struct Queue {
+    kind: str
+    waiting: std.VecDeque<Waiting> = std.VecDeque.new()
+    /// Some are on disk, or on their way there: `on_disk`. They come after `waiting`, and before those `behind`. See `shelf.blood`.
+    full: bool = false
+    on_disk: u64 = 0
+    /// Those that are neither here nor there yet.
+    moving: u64 = 0
+    behind: std.VecDeque<Waiting> = std.VecDeque.new()
+}
 
 struct Line {
     queues: Vec<Queue> = Vec.new()
@@ -12,14 +21,30 @@ struct Line {
     /// Where the next one comes, in front and at the end.
     first: i64 = -1
     last: i64 = 0
+    /// Those who come now were on disk, so they don't have to go behind.
+    in_front: bool = false
 }
 
 /// Empty queues stay, because more of that kind will come. But anyone can make up kinds, so only this many.
 const QUEUES_KEPT: u64 = 100
 
-fn line_up(mut l: Line, kind: str, who: u64, first: bool) {
+fn queue_of(mut l: Line, kind: str) -> u64 {
     let q = l.by_kind.get_cloned(kind) ?? l.queues.len()
     if q == l.queues.len() { l.queues.push(Queue { kind: kind.clone() }); let _ = l.by_kind.insert(kind.clone(), q) }
+    q
+}
+
+/// For one that hasn't done anything yet, if others of its kind may be on disk.
+fn line_up_new(mut l: Line, kind: str, who: u64) {
+    let q = queue_of(mut l, kind)
+    if !l.queues[q].full || l.in_front { line_up(mut l, kind, who, false); return }
+    l.queues[q].behind.push_back(Waiting { at: l.last, who })
+    l.last += 1
+    l.count += 1
+}
+
+fn line_up(mut l: Line, kind: str, who: u64, first: bool) {
+    let q = queue_of(mut l, kind)
     if first { l.queues[q].waiting.push_front(Waiting { at: l.first, who }); l.first -= 1 } else { l.queues[q].waiting.push_back(Waiting { at: l.last, who }); l.last += 1 }
     l.count += 1
 }
@@ -38,7 +63,7 @@ fn call_up(mut l: Line, only: Option<Vec<str>>) -> Option<u64> {
     if best == l.queues.len() { return .None }
     let next = l.queues[best].waiting.pop_front()
     l.count -= 1
-    if l.queues[best].waiting.len() == 0 && l.queues.len() > QUEUES_KEPT { drop_queue(mut l, best) }
+    if l.queues[best].waiting.len() == 0 && !l.queues[best].full && l.queues.len() > QUEUES_KEPT { drop_queue(mut l, best) }
     if next is .Some(w) { .Some(w.who) } else { .None }
 }
 
@@ -48,10 +73,10 @@ fn drop_queue(mut l: Line, q: u64) {
     if q < l.queues.len() { let _ = l.by_kind.insert(l.queues[q].kind.clone(), q) }
 }
 
-/// How many wait, all of them or those of these kinds. Some may have nothing to do any more.
+/// How many wait, all of them or those of these kinds, also on disk. Some may have nothing to do any more.
 fn how_long(l: Line, only: Option<Vec<str>>) -> u64 {
-    let .Some(kinds) = only else { return l.count }
     let n = 0u64
-    for k in kinds { if l.by_kind.get_cloned(k) is .Some(q) { n += l.queues[q].waiting.len() } }
+    let .Some(kinds) = only else { for q in l.queues { n += q.on_disk + q.moving }; return n + l.count }
+    for k in kinds { if l.by_kind.get_cloned(k) is .Some(q) { n += l.queues[q].waiting.len() + l.queues[q].behind.len() + l.queues[q].on_disk + l.queues[q].moving } }
     n
 }

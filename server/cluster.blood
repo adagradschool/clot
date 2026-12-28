@@ -297,7 +297,10 @@ layer Forwarding(me: u64): Hall needs { Hall, replica.Office, replica.Porch } {
     fn moved(engine: u64) { Hall.moved(engine) }
     fn moves(engine: u64) -> u64 { Hall.moves(engine) }
     fn enter(most: u64) -> bool { Hall.enter(most) }
+    fn has_room(most: u64) -> bool { Hall.has_room(most) }
     fn leave(count: u64) { Hall.leave(count) }
+    fn crowd(now: u64) { Hall.crowd(now) }
+    fn crowded() -> u64 { Hall.crowded() }
     fn has_bells() -> bool { Hall.has_bells() }
     fn doze(who: u64) -> bool { Hall.doze(who) }
 }

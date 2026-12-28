@@ -84,7 +84,7 @@ fn get_ready(mut s: State, who: u64, first: bool) {
     s.all[who].queued = true
     let kind = s.all[who].kind.clone()
     match line_of(s, who) {
-        .None => line_up(mut s.ready, kind, who, first)
+        .None => if !first && did_nothing(s, who) { line_up_new(mut s.ready, kind, who) } else { line_up(mut s.ready, kind, who, first) }
         .Some(v) => line_up(mut s.versions[v].ready, kind, who, first)
     }
 }
@@ -159,11 +159,10 @@ pub struct Need { pub version: str, pub ready: u64 }
 
 /// Also wakes those that are due, which otherwise only happens when there's a worker.
 fn list_needs(mut l: Log, now: i64, most: u64) -> Vec<Need> needs { Paper } {
-    let total = l.state.ready.count
-    for v in l.state.versions { total += v.ready.count }
+    let total = all_ready(l)
     // If nobody takes them, they stay on disk.
     if total < most { wake_all_due(mut l, now, most - total) }
-    let out: Vec<Need> = [Need { version: current(l.state), ready: l.state.ready.count }]
+    let out: Vec<Need> = [Need { version: current(l.state), ready: how_long(l.state.ready, .None) }]
     for v in l.state.versions {
         if v.ready.count == 0 { continue }
         if v.name == out[0].version { out[0].ready += v.ready.count } else { out.push(Need { version: v.name.clone(), ready: v.ready.count }) }
@@ -181,9 +180,7 @@ fn expect_workers(mut l: Log, versions: Vec<str>) {
 fn waiting_here(l: Log) -> u64 {
     let n = 0u64
     if l.takes_all {
-        n = l.state.ready.count
-        for v in l.state.versions { n += v.ready.count }
-        return n
+        return all_ready(l)
     }
     let now = current(l.state)
     for r in l.rooms {
@@ -191,6 +188,20 @@ fn waiting_here(l: Log) -> u64 {
         if r.version == now { n += how_long(l.state.ready, r.kinds) }
         if find_version(l.state, r.version) is .Some(v) { n += how_long(l.state.versions[v].ready, r.kinds) }
     }
+    n
+}
+
+/// How many of those can't run yet, because they're on disk or behind those.
+fn out_of_reach(l: Log) -> u64 {
+    let n = 0u64
+    for q in l.state.ready.queues { if q.full && has_worker_for(l, q.kind) { n += q.on_disk + q.moving + q.behind.len() } }
+    n
+}
+
+/// How many wait for a worker, whether it's here or not.
+fn all_ready(l: Log) -> u64 {
+    let n = how_long(l.state.ready, .None)
+    for v in l.state.versions { n += v.ready.count }
     n
 }
 

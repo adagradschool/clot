@@ -437,6 +437,7 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
                 let pool = a.param("pool") ?? ""
                 if pool != "" { if clot.bad_pool(pool, false) is .Some(why) { return refuse(400, why) } }
                 let key = a.param("key") ?? ""
+                if !clot.Store.has_room() && clot.Store.status(id) is .None { return .Json { status: 503, body: TOO_MUCH.clone() } }
                 let new = clot.Store.start_at(a.path[1], key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns }, keep.ns, pool)
                 if !new && !clot.Store.is_same(a.path[1], key, kind, a.body) { return refuse(409, "there's another workflow with this id") }
                 .Follow { id: id.clone(), status: if new { 201 } else { 200 }, wait_ns, plain: false }
@@ -494,6 +495,11 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
 }
 
 fn describe(id: str, s: clot.Status) -> str { "{\"id\":${quoted(id)},${how(s)}}" }
+/// The same, with when to ask again.
+fn with_later(said: str, ms: u64) -> str { "${said[0..said.len() - 1]},\"later_ms\":$ms}" }
+
+/// Whoever hears this can try again: nothing has begun.
+const TOO_MUCH: str = "{\"error\":\"too many workflows wait for a worker already\",\"again\":true,\"busy\":true}"
 
 fn how(s: clot.Status) -> str {
     let its = match s {

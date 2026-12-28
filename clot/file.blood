@@ -774,6 +774,10 @@ pub struct Log {
     parking: bool = false
     park: Parking = Parking {}
     park_at: i64 = 0
+    /// When to try `shelf.blood` again, after it didn't work.
+    shelve_at: i64 = 0
+    /// Whether that was what it did last.
+    shelved: bool = false
     idle_since: u64 = 0
     /// When there's time for more tidying.
     tidy_at: i64 = 0

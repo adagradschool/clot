@@ -90,6 +90,9 @@ struct Parking {
     /// Which record was the last when this began.
     began: u64 = 0
     park: u64 = 0
+    /// They don't wait for anything but a worker for this kind. See `shelf.blood`.
+    shelf: bool = false
+    kind: str = ""
 }
 
 /// A file that's open.
@@ -101,10 +104,13 @@ struct Garage {
     soonest: i64 = FOREVER
     /// Which group to empty next, once few are left.
     broom: u64 = 0
+    /// If they only wait for a worker, for which kind. See `shelf.blood`.
+    shelf: Option<str> = .None
 }
 
 fn open_garage(note: BoxNote) -> Garage needs { Paper } fails { LogError } {
     let g = Garage { box: open_box(note, PARK_MAGIC)?, size: note.size }
+    if is_shelf(note) { g.shelf = .Some(kind_on(g.box)?) }
     for t in g.box.times { g.due.push(t.first_ns) }
     g.soonest = soonest_of(g)
     move g
@@ -200,10 +206,13 @@ fn is_as_listed(s: State, i: Item, soon: i64) -> bool {
     else { i.at < s.keys.len() && s.keys[i.at].name == i.name && can_park_key(s, i.at, i.stamp) }
 }
 
+/// The same for `shelf.blood`.
+fn still_waits(s: State, i: Item) -> bool { i.at < s.all.len() && s.all[i.at].id == i.name && s.all[i.at].queued && is_running(s, i.at) && did_nothing(s, i.at) && last_change(s, i.at) <= i.stamp }
+
 /// Writes number `n` of the list, or the name of its key. `.None` if it changed. Otherwise, when it's due.
-fn put_item(mut b: std.bytes.Bytes, s: State, items: Vec<Item>, n: u64, key: bool) -> Option<i64> {
+fn put_item(mut b: std.bytes.Bytes, s: State, items: Vec<Item>, n: u64, key: bool, shelf: bool) -> Option<i64> {
     let i = items[n]
-    if !is_as_listed(s, i, 0) { return .None }
+    if !(if shelf { still_waits(s, i) } else { is_as_listed(s, i, 0) }) { return .None }
     let body = std.bytes.Bytes.new()
     let name = ""
     let what = A_WORKFLOW
@@ -347,7 +356,10 @@ fn fetch_key(mut l: Log, key: str) needs { Paper } {
 
 /// Wakes those that are due, until about `most` have something to do.
 fn wake_due(mut l: Log, now: i64, most: u64) needs { Paper } {
-    let left = most - std.num.min(most, waiting_here(l))
+    unshelve(mut l, most)
+    // Those that are on disk because there are too many don't keep others from waking up. Some always can, unless there are too many of them too.
+    let here = waiting_here(l) - std.num.min(waiting_here(l), out_of_reach(l))
+    let left = if here < most { most - here } else if out_of_reach(l) > 0 && here / FRONT / 2 < most { most / 4 + 1 } else { 0 }
     for i in 0..l.garages.len() {
         while left > 0 && l.garages[i].soonest <= now {
             let part = 0u64
@@ -404,11 +416,12 @@ fn park_some(mut l: Log, options: Options, most: u64) needs { Paper } {
         }
         .Packing => {
             if l.pack.crate == 0 {
-                if !pack_some(mut l.pack, l.state, l.state.count, most) { l.pack = Packing {}; stop_parking(mut l, options) }
+                let unique = if l.park.shelf { l.state.count + SHELF.to_u64() } else { l.state.count }
+                if !pack_some(mut l.pack, l.state, unique, most) { drop_park(mut l, options) }
                 return
             }
             let note = l.pack.notes[0]
-            let g = try { open_garage(note)? } catch { _ => { l.pack = Packing {}; stop_parking(mut l, options); return } }
+            let g = try { open_garage(note)? } catch { _ => { drop_park(mut l, options); return } }
             // Nobody is in there yet, so nobody is due.
             for i in 0..g.due.len() { g.due[i] = FOREVER }
             g.soonest = FOREVER
@@ -427,16 +440,30 @@ fn park_some(mut l: Log, options: Options, most: u64) needs { Paper } {
                 let n = l.park.at
                 l.park.at += 1
                 let i = l.park.items[n].clone()
-                if !is_as_listed(l.state, i, l.now) { continue }
+                if !(if l.park.shelf { still_waits(l.state, i) && can_shelve(mut l.state, i.at) } else { is_as_listed(l.state, i, l.now) }) {
+                    if l.park.shelf { put_back(mut l, [i].to_vec()) }
+                    continue
+                }
                 if i.flow { commit(mut l, .Moved { park: l.park.park, n, who: i.at }); l.leaving.push(i.at); expect(mut l.garages[l.garages.len() - 1], i) }
                 else { commit(mut l, .MovedKey { park: l.park.park, n, key: i.name }) }
             }
             // If there were as many as fit, there may be more.
+            if l.park.shelf { end_shelf(mut l); return }
             let full = l.park.items.len() == MOST_ITEMS
             stop_parking(mut l, options)
             if full { l.park_at = l.now }
         }
     }
+}
+
+/// There's no room, or something else is wrong with the disk.
+fn drop_park(mut l: Log, options: Options) {
+    let items = std.mem.replace<Vec<Item>>(mut l.pack.items, Vec.new())
+    l.pack = Packing {}
+    if !l.park.shelf { stop_parking(mut l, options); return }
+    put_back(mut l, items)
+    end_shelf(mut l)
+    l.shelve_at = later(l.now, ONE_SECOND)
 }
 
 fn stop_parking(mut l: Log, options: Options) {
@@ -459,7 +486,7 @@ fn clear_parks(mut l: Log) needs { Paper } {
             l.unboxed.push(id)
             continue
         }
-        if left < l.state.parks[i].note.count / 4 && l.garages[i].broom < l.garages[i].box.parts.len() * GROUPS {
+        if l.garages[i].shelf is .None && left < l.state.parks[i].note.count / 4 && l.garages[i].broom < l.garages[i].box.parts.len() * GROUPS {
             let at = l.garages[i].broom
             l.garages[i].broom += 1
             match try items_in(l.garages[i].box, at / GROUPS, at % GROUPS) {

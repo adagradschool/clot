@@ -443,6 +443,7 @@ fn rough_options() -> Options needs { Dice } {
         park_over: if Dice.roll(3) == 0 { 4194304 } else { Dice.roll(3000) }, park_after: std.time.Duration { ns: Dice.roll(4).to_i64() * HOUR / 2 }
         keep: ALWAYS, keep_kinds: if Dice.roll(2) == 0 { Vec.new() } else { [("child", short), ("count", short)].to_vec() }
         history: [History.None, .Failed, .All][Dice.roll(3)]
+        queue_over: if Dice.roll(3) == 0 { 16777216 } else { Dice.roll(4000) }, queue_least: Dice.roll(4)
     }
 }
 

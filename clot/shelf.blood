@@ -1,0 +1,194 @@
+/// When more arrives than the workers can do, the queue belongs on disk and not in memory. So of each kind of workflow only
+/// the first few stay in memory, and the rest go into files like those in `park.blood`: workflows that never did anything yet.
+///
+/// For each kind, the queue has three parts then, and everyone still gets their turn in about the order they came:
+///
+///     front, in memory  |  files, the oldest first  |  behind, in memory
+///
+/// Whoever comes now goes behind. Once that's too much, it becomes the next file. When the front gets short and there's a worker
+/// for that kind, a bit of the first file comes back. In one file there's no order, so whoever's in it may be overtaken by others
+/// from the same file. Workflows that did something already go in front: they don't have to wait for all those that come after them.
+///
+/// After a restart, those that were behind are in front. It's not more of them than there's always room for in memory.
+///
+/// Those that have to stand in line for a limit, or for their key, stay in memory.
+namespace clot
+
+/// Which files have those. Every other file has a number here that's only there so that no two are the same.
+const SHELF: i64 = 4611686018427387904
+
+fn is_shelf(note: BoxNote) -> bool { note.until_ns >= SHELF }
+
+/// How many are ready in front, at least, for each that's taken in one go.
+const FRONT: u64 = 2
+
+fn did_nothing(s: State, who: u64) -> bool {
+    if s.all[who].version is .Some(_) { return false }
+    for lane in s.all[who].lanes { if lane.history.len() > 0 { return false } }
+    true
+}
+
+/// Whether it can wait on disk. Nobody may have it in hand or need its position.
+fn can_shelve(mut s: State, who: u64) -> bool {
+    let ok = {
+        let w = s.all[who]
+        w.queued && w.held is .None && w.called is .None && w.inside.len() == 0 && w.due_ns == 0 && w.wake_ns == 0 && w.watchers.len() == 0 && w.far.len() == 0 && w.awaits.len() == 0
+            && !w.away && !w.missed && !w.watching && !w.paused && !w.cancelled
+    }
+    if !ok || !is_running(s, who) || !did_nothing(s, who) { return false }
+    if s.all[who].key is .Some(k) { if s.keys[k].users != 1 { return false } }
+    s.gates.limits.len() == 0 || gates_for(mut s, who).len() == 0
+}
+
+/// About how much memory these take, from the last few of them.
+fn weigh_queue(s: State, q: std.VecDeque<Waiting>) -> u64 {
+    let n = std.num.min(q.len(), 32)
+    if n == 0 { return 0 }
+    let sum = 0u64
+    for i in q.len() - n..q.len() { if q.get(i) is .Some(w) { sum += weigh_workflow(s, w.who) } }
+    sum / n * q.len()
+}
+
+/// The next kind that has too many, if there is one.
+fn wants_to_shelve(l: Log, options: Options) -> Option<u64> {
+    if options.queue_over == std.u64.MAX { return .None }
+    for q in 0..l.state.ready.queues.len() {
+        let its = l.state.ready.queues[q]
+        if if its.full { weigh_queue(l.state, its.behind) > options.queue_over / 2 } else { its.waiting.len() > options.queue_least && weigh_queue(l.state, its.waiting) > options.queue_over } { return .Some(q) }
+    }
+    .None
+}
+
+/// Takes those of kind `q` out of the queue that go to disk now, and begins to write them down.
+fn begin_shelf(mut l: Log, q: u64, options: Options) {
+    let from: std.VecDeque<Waiting> = std.VecDeque.new()
+    if l.state.ready.queues[q].full {
+        from = std.mem.replace<std.VecDeque<Waiting>>(mut l.state.ready.queues[q].behind, std.VecDeque.new())
+    } else {
+        // About half of what's allowed stays.
+        let all = l.state.ready.queues[q].waiting.len()
+        let stay = std.num.min(std.num.max(all * (options.queue_over / 2 + 1) / std.num.max(weigh_queue(l.state, l.state.ready.queues[q].waiting), 1), options.queue_least), all)
+        while l.state.ready.queues[q].waiting.len() > stay { if l.state.ready.queues[q].waiting.pop_back() is .Some(w) { from.push_front(w) } }
+        l.state.ready.queues[q].full = true
+    }
+    l.park = Parking { stage: .Packing, shelf: true, kind: l.state.ready.queues[q].kind.clone() }
+    let items: Vec<Item> = Vec.new()
+    let all: Vec<(u64, u64)> = Vec.new()
+    while items.len() < MOST_ITEMS {
+        let .Some(w) = from.pop_front() else { break }
+        // The position may be someone else's now, who's in another queue.
+        if l.state.all[w.who].kind != l.park.kind { l.state.ready.count -= 1; continue }
+        if !can_shelve(mut l.state, w.who) {
+            // Something else about it matters more than its place. If it's nothing any more, `next_ready` finds out.
+            l.state.ready.queues[q].waiting.push_back(w)
+            continue
+        }
+        let n = items.len()
+        all.push((hash_of("w${l.state.all[w.who].id}"), 2 * n))
+        if l.state.all[w.who].key is .Some(k) { all.push((hash_of("k${l.state.keys[k].name}"), 2 * n + 1)) }
+        items.push(Item { at: w.who, flow: true, stamp: last_change(l.state, w.who), wake_ns: 0, name: l.state.all[w.who].id.clone() })
+        l.state.ready.count -= 1
+    }
+    // What didn't fit was there before anyone who came since.
+    while from.pop_back() is .Some(w) { l.state.ready.queues[q].behind.push_front(w) }
+    if items.len() == 0 { l.park = Parking {}; return }
+    l.state.ready.queues[q].moving = items.len()
+    l.pack = Packing { sorted: true, items: move items, parks: true, count: 0, until_ns: 0 }
+    l.pack.crates.push(Crate { class: 0, all: move all })
+    l.parking = true
+}
+
+/// They all are where they belong.
+fn end_shelf(mut l: Log) {
+    l.parking = false
+    l.park = Parking {}
+    for q in 0..l.state.ready.queues.len() { l.state.ready.queues[q].moving = 0 }
+    count_shelves(mut l)
+}
+
+/// Those that were to go to disk but didn't: something changed, or there's no room. They still wait.
+fn put_back(mut l: Log, items: Vec<Item>) {
+    for i in items {
+        if i.at < l.state.all.len() && l.state.all[i.at].id == i.name && l.state.all[i.at].queued && l.state.all[i.at].held is .None && line_of(l.state, i.at) is .None {
+            line_up(mut l.state.ready, l.state.all[i.at].kind.clone(), i.at, false)
+        }
+    }
+}
+
+/// Which kind a file has.
+fn kind_on(b: Box) -> str needs { Paper } fails { LogError } {
+    for at in 0..b.parts.len() * GROUPS {
+        for f in items_in(b, at / GROUPS, at % GROUPS)? {
+            if f.what != A_WORKFLOW { continue }
+            let r = std.bytes.Reader.new(f.body.view_of())
+            while !r.is_empty() { if (try { decode(mut r)? } catch { _ => fail LogError.Results { id: b.id } }) is .Start { kind, .. } { return kind } }
+        }
+    }
+    fail LogError.Results { id: b.id }
+}
+
+/// Counts what's on disk of each kind.
+fn count_shelves(mut l: Log) {
+    for q in 0..l.state.ready.queues.len() { l.state.ready.queues[q].on_disk = 0 }
+    for i in 0..l.garages.len() {
+        let .Some(kind) = l.garages[i].shelf.clone() else { continue }
+        let left = l.state.parks[i].left
+        if left == 0 { continue }
+        let q = queue_of(mut l.state.ready, kind)
+        l.state.ready.queues[q].full = true
+        l.state.ready.queues[q].on_disk += left
+    }
+}
+
+/// Whether there's a worker for new workflows of this kind.
+fn has_worker_for(l: Log, kind: str) -> bool {
+    if l.takes_all { return true }
+    let now = current(l.state)
+    for r in l.rooms { if r.workers > 0 && r.version == now && has_kind(r, kind) { return true } }
+    false
+}
+
+/// Brings some back wherever the front is short.
+fn unshelve(mut l: Log, round: u64) needs { Paper } {
+    let most = std.num.min(round, 1000000)
+    let any = false
+    for q in l.state.ready.queues { if q.full { any = true } }
+    if !any { return }
+    count_shelves(mut l)
+    for q in 0..l.state.ready.queues.len() {
+        if !l.state.ready.queues[q].full { continue }
+        let kind = l.state.ready.queues[q].kind.clone()
+        if l.state.ready.queues[q].on_disk > 0 && !has_worker_for(l, kind) { continue }
+        l.state.ready.in_front = true
+        while !l.broken && l.state.ready.queues[q].waiting.len() < FRONT * most {
+            let .Some(i) = first_shelf(l, kind) else { break }
+            take_group(mut l, i)
+        }
+        count_shelves(mut l)
+        l.state.ready.in_front = false
+        // Unless some are just on their way there, nobody is between the front and those behind now.
+        if l.state.ready.queues[q].on_disk == 0 && !(l.parking && l.park.shelf && l.park.kind == kind) {
+            l.state.ready.queues[q].full = false
+            while l.state.ready.queues[q].behind.pop_front() is .Some(w) { l.state.ready.queues[q].waiting.push_back(w) }
+        }
+    }
+}
+
+/// The oldest file that has some of this kind. Not one that's still getting more: its first groups may be empty now, but not later.
+fn first_shelf(l: Log, kind: str) -> Option<u64> {
+    for i in 0..l.garages.len() {
+        if l.garages[i].shelf == .Some(kind.clone()) && l.state.parks[i].left > 0 && !(l.parking && l.park.shelf && l.park.park == l.garages[i].box.id) { return .Some(i) }
+    }
+    .None
+}
+
+/// Brings the next group of a file back.
+fn take_group(mut l: Log, i: u64) needs { Paper } {
+    let at = l.garages[i].broom
+    if at >= l.garages[i].box.parts.len() * GROUPS { give_up(mut l, .Results { id: l.garages[i].box.id }); return }
+    l.garages[i].broom += 1
+    match try items_in(l.garages[i].box, at / GROUPS, at % GROUPS) {
+        .Ok(all) => for f in all { if f.what == A_WORKFLOW && is_parked(l.state.parks[i], f.n) { let got = f.clone(); got.garage = i; unpark(mut l, got) } }
+        .Err(e) => give_up(mut l, e)
+    }
+}

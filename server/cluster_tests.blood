@@ -138,7 +138,7 @@ test "the log stays short, and every new leader starts from a copy without missi
         let letters: Vec<u64> = Vec.new()
         for term in 1..12u64 {
             Puppet.elect(.Some(term))
-            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(300), compact_first: g.below(4) == 0, park_over: g.below(1000), park_after: std.time.Duration { ns: 0 } }
+            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(300), compact_first: g.below(4) == 0, queue_over: g.below(2) * g.below(2000), queue_least: g.below(4), park_over: g.below(1000), park_after: std.time.Duration { ns: 0 } }
             provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options) } {
                 for i in 0..n {
                     let how = clot.status(nth(i))?
@@ -238,7 +238,7 @@ test "results in files are there for every new leader" (seed: u64) {
         let waited = 0u64
         for term in 1..8u64 {
             Puppet.elect(.Some(term))
-            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(3000), compact_first: g.below(4) == 0, pack_over: 1 + g.below(1500), park_over: g.below(3000), park_after: std.time.Duration { ns: 0 } }
+            let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(3000), compact_first: g.below(4) == 0, queue_over: g.below(2) * g.below(2000), queue_least: g.below(4), pack_over: 1 + g.below(1500), park_over: g.below(3000), park_after: std.time.Duration { ns: 0 } }
             provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options) } {
                 for i in 0..n { assert clot.status("w$i")? == .Some(clot.Status.Failed { reason: clot.KILLED }) && !clot.start("w$i", "order", "")? }
                 for _ in 0..g.below(80) { assert clot.start("w$n", "order", "")? && clot.kill("w$n")?; n += 1 }

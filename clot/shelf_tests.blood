@@ -1,0 +1,153 @@
+/// A queue that's longer than what should be in memory.
+namespace clot
+
+fn shelves() -> Options { Options { keep: ALWAYS, compact_over: 4000, compact_bytes: 3000, park_after: hours(1), queue_over: 20000, queue_least: 10 } }
+
+/// Runs a few of those that are ready, and says what they were started with.
+fn run_a_few(most: u64) -> Vec<str> needs { Store, Workflows } fails { LogError } {
+    let out: Vec<str> = Vec.new()
+    for job in Store.take_ready(most) { out.push(job.input.clone()); Store.enter(job.who); Store.leave(run_one(job.kind, job.input)) }
+    Store.save()?
+    move out
+}
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+test "a long queue is on disk, and everyone gets their turn once, in about the order they came" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", shelves()), Ledger(shelves()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            for i in 0..3000u64 { assert start("x$i", "x", "$i")?; if i % 50 == 0 { settle_down()?; assert Store.counts().0 < 300 } }
+            settle_down()?
+            let (here, there) = Store.counts()
+            assert here + there == 3000 && here < 100 && Store.ready() == 3000
+        }
+        provide { FileLog("/clot.log", shelves()), Ledger(shelves()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            assert Store.counts().0 < 100 && Store.ready() == 3000 && next_wake() == .Some(0)
+            assert !start("x2000", "x", "2000")? && Store.is_same("x2000", "", "x", "2000") && !Store.is_same("x2000", "", "x", "2")
+            assert status("x2000")? == .Some(.Running)
+            let seen: Vec<str> = Vec.new()
+            for n in 3000..3500u64 {
+                assert start("x$n", "x", "$n")?
+                seen.append_move(run_a_few(3)?)
+                assert Store.counts().0 < 300
+            }
+            while Store.has_more() { seen.append_move(run_a_few(3)?) }
+            assert seen.len() == 3500 && Store.ready() == 0 && Store.counts() == (0, 0)
+            let once = seen.clone()
+            once.sort()
+            once.dedup()
+            assert once.len() == 3500
+            // Nobody waits for many that came later. Only those that were in memory when it started again could go first.
+            let early = 0u64
+            for at in 0..seen.len() { assert at < number(seen[at]) + 400; if number(seen[at]) > at + 400 { early += 1 } }
+            assert early < 100
+            settle_down()?
+            assert files_in("/clot.log.results") <= 1 + Store.counts().0
+        }
+    }
+}
+
+test "a queue that no worker takes stays where it is, and is in nobody's way" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", shelves()), Ledger(shelves()) } {
+        for i in 0..1000u64 { assert start("a$i", "a", "$i")? }
+        settle_down()?
+        let before = Store.counts()
+        assert before.0 < 100
+        for i in 0..100u64 {
+            assert start("b$i", "b", "")?
+            // It keeps that one.
+            assert Store.take_for([room("", ["b"], 9)].to_vec()).map({ j => j.kind.clone() }) == ["b"]
+            Store.save()?
+        }
+        assert who_gets([room("", ["c"], 9)].to_vec()).len() == 0 && !Store.has_more() && next_wake() is .None
+        assert Store.counts().1 == before.1 && Store.ready() >= 1000
+        // Now someone does.
+        let got = 0u64
+        for _ in 0..400u64 { got += Store.take_for([room("", ["a"], 9)].to_vec()).len(); Store.save()? }
+        assert got == 1000
+    }
+}
+
+test "one that's in the queue on disk can still be stopped, or get a letter" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", shelves()), Ledger(shelves()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            for i in 0..1000u64 { assert start("l$i", if i % 2 == 0 { "letter" } else { "tidy up" }, "$i")? }
+            settle_down()?
+            assert Store.counts().0 < 200
+            assert signal("l700", "msg", "hi")? && cancel("l701")? && kill("l702")? && Store.pause("l704", true)
+            assert status("l702")? is .Some(.Failed { .. })
+            run_until_idle()?
+            assert status("l700")? == .Some(.Done { result: "got hi" })
+            assert status("l701")? is .Some(.Done { result }) && result.starts_with("stopped")
+            assert status("l703")? == .Some(.Running) && Store.ready() == 0
+            assert signal("l704", "msg", "later")?
+            run_until_idle()?
+            assert status("l704")? == .Some(.Running) && Store.pause("l704", false)
+            run_until_idle()?
+            assert status("l704")? == .Some(.Done { result: "got later" })
+        }
+    }
+}
+
+test "whoever has begun goes on before the rest of the queue" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", shelves()), Ledger(shelves()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            assert start("first", "letter", "first")?
+            run_until_idle()?
+            for i in 0..2000u64 { assert start("x$i", "x", "$i")? }
+            settle_down()?
+            assert signal("first", "msg", "go")?
+            let n = 0u64
+            while !(status("first")? is .Some(.Done { .. })) { n += run_a_few(5)?.len() }
+            assert n < 200
+        }
+    }
+}
+
+test "timers that are due don't wait for the whole queue" {
+    provide { std.sys.MemFs, TestTime } {
+        let o = shelves()
+        o.park_after = hours(0)
+        o.park_over = 0
+        provide { FileLog("/clot.log", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            for i in 0..100u64 { assert start("n$i", "nap", "")? }
+            run_until_idle()?
+            settle_down()?
+            assert Store.counts() == (0, 100)
+            for i in 0..3000u64 { assert start("x$i", "x", "$i")? }
+            settle_down()?
+            Calendar.pass(31 * HOUR)
+            let ran = 0u64
+            for _ in 0..60u64 { ran += run_a_few(20)?.len() }
+            assert ran == 1200
+            for i in 0..100u64 { assert status("n$i")? == .Some(.Done { result: "rested" }) }
+        }
+    }
+}
+
+test "those in line for a key or a limit stay in memory, and one that has its key to itself takes it along" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", shelves()), Ledger(shelves()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            for i in 0..500u64 { assert start_with_key("a$i", "k$i", "set", "$i")? && start_with_key("b$i", "shared", "x", "$i")? }
+            settle_down()?
+            assert Store.counts().0 >= 500 && Store.counts().0 < 700
+            // They get in line behind it, and it has to come back for that.
+            assert start_with_key("c", "k300", "set", "last")?
+            run_until_idle()?
+            assert status("@k300/c")? == .Some(.Done { result: "300" }) && status("@k499/a499")? == .Some(.Done { result: "nothing" })
+            assert Store.ready() == 0
+        }
+    }
+}
+
+test "how many may wait is limited" {
+    let o = shelves()
+    o.most_ready = 500
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", o), Ledger(o) } {
+        for i in 0..499u64 { assert start("x$i", "x", "")? }
+        settle_down()?
+        assert Store.has_room() && start("x499", "x", "")? && !Store.has_room()
+        let _ = Store.take_ready(1)
+        assert Store.has_room()
+    }
+}

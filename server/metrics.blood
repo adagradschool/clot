@@ -26,6 +26,9 @@ fn with_ours(s: Server, crew: clot.Crew, calls: u64, theirs: str) -> str {
         }
     }
     clot.gauge(mut b, "clot_connections", "Open connections, connected workers included.", s.open)
+    clot.counter(mut b, "clot_waits_sent_off_total", "Clients that were told to come back for a result, because too few connections were left.", s.sent_off)
+    clot.counter(mut b, "clot_starts_refused_total", "Workflows that weren't started because too many wait for a worker already.", s.refused)
+    clot.counter(mut b, "clot_connections_reclaimed_total", "Connections closed because nobody used them and others needed the place.", s.made_way)
     clot.gauge(mut b, "clot_waiting_clients", "Requests that wait for a workflow to end.", s.waiting)
     clot.head(mut b, "clot_round_seconds", "histogram", "How long everyone has to wait while the server does one thing after the other. Everything goes through this.")
     clot.spread(mut b, "clot_round_seconds", "", s.rounds)

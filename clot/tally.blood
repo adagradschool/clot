@@ -141,11 +141,12 @@ fn metrics_of(l: Log) -> str {
     let kept = l.state.past.len() + l.state.sealed.len()
     let packed = 0u64
     for x in l.state.boxes { packed += x.count; bytes += x.size }
-    let ready = l.state.ready.count
-    for v in l.state.versions { ready += v.ready.count }
+    let shelved = 0u64
+    for i in 0..l.garages.len() { if l.garages[i].shelf is .Some(_) { shelved += l.state.parks[i].left } }
     gauge(mut b, "clot_workflows_in_memory", "Workflows that haven't ended and are in memory.", l.state.by_id.len())
     gauge(mut b, "clot_waiting_on_disk", "Workflows that haven't ended, and keys that no workflow has, that are only on disk.", parked)
-    gauge(mut b, "clot_workflows_ready", "Workflows that could go on but have no worker yet. If this keeps growing, there are too few.", ready)
+    gauge(mut b, "clot_workflows_ready", "Workflows that could go on but have no worker yet. If this keeps growing, there are too few.", all_ready(l))
+    gauge(mut b, "clot_workflows_ready_on_disk", "Those of them that are only on disk.", shelved)
     gauge(mut b, "clot_results_in_memory", "Workflows that have ended, and are remembered in memory.", kept)
     gauge(mut b, "clot_results_on_disk", "The same, only on disk. Some may be forgotten already.", packed)
     gauge(mut b, "clot_files_bytes", "How big the files next to the log are.", bytes)

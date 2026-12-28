@@ -280,7 +280,7 @@ fn pack_part(mut p: Packing, s: State) {
             let b = std.bytes.Bytes.new()
             for i in group {
                 if p.parks {
-                    if put_item(mut b, s, p.items, i / 2, i % 2 == 1) is .Some(due) && due < FOREVER { times.push((due, i / 2, hash_of("w${p.items[i / 2].name}"))) }
+                    if put_item(mut b, s, p.items, i / 2, i % 2 == 1, p.until_ns >= SHELF) is .Some(due) && due < FOREVER { times.push((due, i / 2, hash_of("w${p.items[i / 2].name}"))) }
                     continue
                 }
                 let past = std.Map.values_view(s.sealed)[i]

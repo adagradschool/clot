@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -89,6 +91,8 @@ func (t *clotTarget) call(ctx context.Context, method, path, owner, body string)
 					t.at[e].Store(uint32(i))
 				}
 			}
+		case resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(string(b), `"busy":true`):
+			return 0, nil, retryable("busy", errors.New("too much to do already"))
 		case resp.StatusCode == http.StatusServiceUnavailable:
 			// It has no leader right now, or this machine doesn't know it yet.
 			t.at[e].CompareAndSwap(was, (was+1)%uint32(len(t.urls)))
@@ -108,6 +112,7 @@ func (t *clotTarget) run(ctx context.Context, id, key, kind, input string) ([]by
 	if key != "" { // entities have no character that would have to be escaped
 		path, owner = path+"&key="+key, "@"+key
 	}
+	began := time.Now()
 	for {
 		code, b, err := t.call(ctx, http.MethodPut, path, owner, input)
 		if err != nil {
@@ -116,7 +121,10 @@ func (t *clotTarget) run(ctx context.Context, id, key, kind, input string) ([]by
 		if code != http.StatusOK && code != http.StatusCreated {
 			return nil, permanent(fmt.Sprintf("http_%d", code), fmt.Errorf("%s", truncate(b)))
 		}
-		var s struct{ Status, Result, Reason string }
+		var s struct {
+			Status, Result, Reason string
+			LaterMs                float64 `json:"later_ms"`
+		}
 		if err := json.Unmarshal(b, &s); err != nil {
 			return nil, permanent("bad_result", err)
 		}
@@ -124,6 +132,15 @@ func (t *clotTarget) run(ctx context.Context, id, key, kind, input string) ([]by
 		case "done":
 			return []byte(s.Result), nil
 		case "running":
+			// Like Clot's own clients: too few connections are left to let everyone wait.
+			if s.LaterMs > 0 {
+				ms := max(s.LaterMs, float64(time.Since(began).Milliseconds())/4) * (0.75 + rand.Float64()/2)
+				select {
+				case <-ctx.Done():
+					return nil, retryable("timeout", ctx.Err())
+				case <-time.After(time.Duration(min(ms, 12000) * float64(time.Millisecond))):
+				}
+			}
 		default:
 			return nil, permanent("workflow_"+s.Status, errors.New(s.Reason))
 		}
