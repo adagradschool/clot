@@ -232,7 +232,19 @@ takes longer the more there is to remember:
 | Results kept for 24 hours, on disk | 1 MB | 0.3–1.2 s |
 | Results kept for 10 seconds | 82 MB | 0.4–1.3 s |
 
-That's four kills each, with little else going on. When a machine loses power or its network, nobody hears that
+That's four kills each, with little else going on. The next table has everything measured again, with `ENGINES=3` for
+[an engine led by each machine](../README.md#several-engines-in-a-cluster), three runs each on 28 December 2026:
+
+| | One engine | Three |
+|---|---|---|
+| One machine, 200 at a time | 32,500–34,700 a second | 22,200–34,200 a second |
+| Three machines, 200 at a time | 25,100–26,100 a second | 14,700–17,200 a second |
+| Something new done after a kill, 18 kills each | 0.2–1.0 s | 0.2–0.9 s |
+
+**So here, three leaders are slower than one.** All three machines, Node.js and the load generator share 4 cores, so there's no spare
+core for the other leaders to use, and each of them flushes and sends for itself. Whether it pays with a computer for each machine hasn't been measured.
+
+When a machine loses power or its network, nobody hears that
 its connections are gone. That's in the next part.
 
 ## With a network in between
