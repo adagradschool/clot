@@ -12,6 +12,11 @@ BIN, MODE, LANGUAGE = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3]
 SEED, COUNT = int(sys.argv[4]) if len(sys.argv) > 4 else 1, int(sys.argv[5]) if len(sys.argv) > 5 else 300
 WORKER = {"python": [sys.executable, f"{HERE}/program.py"], "typescript": ["node", f"{HERE}/program.ts"], "bun": ["bun", f"{HERE}/program.ts"]}[LANGUAGE]
 dice = random.Random(SEED)
+# Which key each has, if any. It's part of what it's called.
+keys, kids = [dice.choice(["", "", "k1", "k2"]) for _ in range(COUNT)], {}
+
+
+def full(i): return f"@{keys[i]}/p{i}" if keys[i] else f"p{i}"
 
 
 def word():
@@ -27,7 +32,7 @@ def step(depth, n):
     if kind == "patch": return f"patch {dice.choice('ab')}{dice.randrange(9)}"
     if kind == "sleep": return f"sleep {dice.choice([0, 1, 5, 30])}"
     if kind == "wait": return f"wait {dice.choice('mn')} {dice.choice([0, 5, 60])}"
-    if kind == "send": return f"send p{dice.randrange(COUNT)} {dice.choice('mn')} {word()} {word()}"
+    if kind == "send": return f"send {full(dice.randrange(COUNT))} {dice.choice('mn')} {word()} {word()}"
     if kind == "put": return f"put {dice.choice('kl')} {word()} {dice.randrange(9)}"
     if kind == "remove": return f"remove {dice.choice('kl')}"
     if kind == "sorry": return f"sorry {word()}"
@@ -36,7 +41,8 @@ def step(depth, n):
     if kind == "child":  # With a key of its own, because its parent may be waiting for it.
         inside = ",".join(step(1, n) for _ in range(dice.randint(1, 3))).replace(" ", "_").replace(",", "~")
         first = "child" if dice.random() < 0.6 else f"later {dice.choice([1, 20, 60])}"
-        return f"{first} c{n} {dice.choice(['', 'k9'])} {inside}"
+        kids[n] = dice.choice(["", "k9"])
+        return f"{first} c{n} {kids[n]} {inside}"
     if kind in ("race", "any", "good"):
         # Some of them fail.
         ends = lambda: ",fail x" if dice.random() < 0.3 else ""
@@ -50,8 +56,8 @@ def program():
     for n in range(dice.randint(1, 8)):
         out.append(step(0, n))
         if out[-1].startswith(("child", "later")):
-            if dice.random() < 0.3: out.append(f"cancel c{n}")
-            if dice.random() < 0.7: out.append(f"answer c{n}")
+            if dice.random() < 0.3: out.append(f"cancel c{n} {kids[n]}")
+            if dice.random() < 0.7: out.append(f"answer c{n} {kids[n]}")
     if dice.random() < 0.1: out.append(dice.choice(["fail on purpose é", "failwith {\"a\":\"☃\"} on purpose: é"]))
     if dice.random() < 0.03: out.insert(0, "answer nobody")
     return ";".join(out)
@@ -76,11 +82,11 @@ def main():
             env = {**os.environ, "SLOW_SERVER": f"http://127.0.0.1:{port}"}
             programs, cancelled = {f"p{i}": program() for i in range(COUNT)}, set()
             with open(f"{d}/programs", "w") as f:
-                for who, what in programs.items(): f.write(f"{who}\t{dice.choice(['', '', 'k1', 'k2'])}\t{what}\n")
-                for who in programs: f.write(f"{dice.choice(['signal', 'reject'])}\t{who}\t{dice.choice('mn')}\t{word()}\n")
+                for who, what in programs.items(): f.write(f"{who}\t{keys[int(who[1:])]}\t{what}\n")
+                for who in programs: f.write(f"{dice.choice(['signal', 'reject'])}\t{full(int(who[1:]))}\t{dice.choice('mn')}\t{word()}\n")
                 for who in programs:
                     if dice.random() < 0.25:
-                        f.write(f"cancel\t{who}\n")
+                        f.write(f"cancel\t{full(int(who[1:]))}\n")
                         cancelled.add(who)
             command = WORKER
             if MODE == "same": command = [sys.executable, f"{HERE}/shadow.py", f"{d}/report", *WORKER, "--", BIN, "worker"]

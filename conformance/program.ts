@@ -13,6 +13,11 @@ async function leave(line: string, answer: string): Promise<number> {
   return Number(answer);
 }
 
+/** What the child `w[1]` with the key `w[2]` is called. */
+function kid(ctx: { id: string }, w: string[]): string {
+  return w[2] ? `@${w[2]}//${ctx.id}/${w[1]}` : `${ctx.id}/${w[1]}`;
+}
+
 function quick(attempts: string): Backoff {
   return { first: 1, factor: 3, longest: 20, attempts: Number(attempts) };
 }
@@ -102,9 +107,9 @@ async function step(ctx: Context, op: string): Promise<string> {
     case "later":
       return ctx.start(w[2], "program", after(4).replaceAll("_", " ").replaceAll("~", ";"), { key: w[3], after: Number(w[1]) });
     case "cancel":
-      return (await ctx.cancel(`${ctx.id}/${w[1]}`)) ? "cancelled" : "gone";
+      return (await ctx.cancel(kid(ctx, w))) ? "cancelled" : "gone";
     case "answer":
-      return caught(ctx.answer(`${ctx.id}/${w[1]}`));
+      return caught(ctx.answer(kid(ctx, w)));
     case "fetch": {
       const r = await ctx.fetch(`${SLOW_SERVER}/${w[1]}/x`, { method: "POST", body: "hé", retry: w[2] as Retry, backoff: quick(w[3]) });
       return r.kind === "got" ? `${r.status} ${r.body}` : r.kind === "other" ? `other ${r.status}` : r.kind;

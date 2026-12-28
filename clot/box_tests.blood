@@ -260,6 +260,8 @@ test "a file from before results had times can still be read, and is packed agai
         l.state.boxes.push(note)
         l.boxes.push(b)
         let page = list_page(mut l, Filter {}, 0, 10)?
+        // Nobody knows which key it had, so it could be this one.
+        assert name_for(mut l, "a", "k") == "a" && name_for(mut l, "b", "k") == "@k/b"
         assert page.next is .None && page.all.len() == 1 && page.all[0].id == "a" && page.all[0].status == .Done { result: "fine" } && page.all[0].kind == "" && page.all[0].ended_ns == 0
         // Pages without it get past it.
         let found: Vec<(u64, Listed)> = Vec.new()

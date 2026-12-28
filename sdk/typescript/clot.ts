@@ -337,9 +337,10 @@ export class Context {
     });
   }
 
-  /** Signals another workflow, exactly once. `false` if it isn't running. */
-  send(to: string, name: string, payload: unknown = ""): Promise<boolean> {
+  /** Signals another workflow, exactly once. `false` if it isn't running. If it was started with a key, say which. */
+  send(to: string, name: string, payload: unknown = "", { key = "" }: Key = {}): Promise<boolean> {
     return this.#enter(() => {
+      to = withKey(to, key);
       const text = asText(payload);
       const what = `send ${to} ${name} ${text}`.toWellFormed();
       if (!this.#advance(what)) this.#ask(1, to, w => w.text(name).text(text));
@@ -348,12 +349,12 @@ export class Context {
     });
   }
 
-  /** Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time.
-   * With `after`, it only begins after that many milliseconds. With `pool`, limits for that pool count for it,
+  /** Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time, and it's in
+   * their id. With `after`, it only begins after that many milliseconds. With `pool`, limits for that pool count for it,
    * and not those for its kind. */
   start(name: string, kind: string, input: unknown = "", { key = "", after = 0, pool = "" } = {}): Promise<string> {
     return this.#enter(() => {
-      const id = `${this.id}/${name}`.toWellFormed();
+      const id = this.#childId(name, kind, key);
       if (!this.#advance(`call ${id} ${kind}`.toWellFormed())) this.#ask(pool ? 8 : after > 0 ? 5 : 2, id, w => {
         w.text(key).text(kind).text(asText(input));
         if (after > 0 || pool) w.u64(after > 0 ? this.#desk.now + toNanos(after) : 0n);
@@ -363,24 +364,35 @@ export class Context {
     });
   }
 
+  /** Before a child's key was in its id, it was called like one without. If that's what's written down, it still is. */
+  #childId(name: string, kind: string, key: string): string {
+    const old = `${this.id}/${name}`.toWellFormed();
+    if (key === "") return old;
+    const history = this.#desk.lanes[this.#lane].history;
+    let at = this.#step;
+    while (history[at]?.state === Step.Patched) at++;
+    return history[at]?.what === `call ${old} ${kind}`.toWellFormed() ? old : `@${escaped(key)}//${old}`;
+  }
+
   /** Cancels another workflow, as `Client.cancel` does. `false` if it isn't running. */
-  cancel(id: string): Promise<boolean> {
+  cancel(id: string, { key = "" }: Key = {}): Promise<boolean> {
     return this.#enter(() => {
+      id = withKey(id, key);
       if (!this.#advance(`cancel ${id}`)) this.#ask(6, id, () => {});
       this.#hearFirst();
       return this.#entry().answer === "sent";
     });
   }
 
-  /** Waits for a workflow to end. */
-  result(id: string): Promise<Result> {
-    return this.#enter(() => this.#result(id));
+  /** Waits for a workflow to end. The id that `start` gave has the key in it already. */
+  result(id: string, { key = "" }: Key = {}): Promise<Result> {
+    return this.#enter(() => this.#result(withKey(id, key)));
   }
 
   /** The same, but if that one failed, so does this. */
-  answer(id: string): Promise<string> {
+  answer(id: string, { key = "" }: Key = {}): Promise<string> {
     return this.#enter(() => {
-      const r = this.#result(id);
+      const r = this.#result(withKey(id, key));
       if (r.failed) throw new Failure(r.text, r.data);
       return r.text;
     });
@@ -795,6 +807,21 @@ function dueOf(e: Entry): bigint {
 
 function least(a: bigint, b: bigint): bigint {
   return a < b ? a : b;
+}
+
+/** Which key a workflow was started with, if any. */
+export type Key = { key?: string };
+
+/** The first `/` is where the key ends, so it can't have one itself. */
+function escaped(key: string): string {
+  return key.toWellFormed().replaceAll("%", "%25").replaceAll("/", "%2F");
+}
+
+/** What the workflow `id` of `key` is called everywhere. The key may be in there already. */
+function withKey(id: string, key: string): string {
+  id = id.toWellFormed();
+  const its = `@${escaped(key)}/`;
+  return key === "" || id.startsWith(its) ? id : its + id;
 }
 
 function waitAfter(b: Nanos, n: bigint, key: string): bigint {
@@ -1431,6 +1458,13 @@ export interface ClientOptions {
  *     console.log(await clot.result("order-1"));
  *
  * For a cluster, give the addresses of all its machines.
+ *
+ * A workflow with a key belongs to it, and another key can have one with the same id. So everything about it needs the key too:
+ *
+ *     await clot.start("order-1", "order", "a book", { key: "alice" });
+ *     console.log(await clot.result("order-1", { key: "alice" }));
+ *
+ * Or use the id that's in `status` and `list`, which has the key in it: `@alice/order-1`.
  */
 /** Which workflows to list. `prefix` is what their id begins with. */
 export type Which = { status?: Status["status"] | "paused"; kind?: string; key?: string; version?: string; prefix?: string };
@@ -1466,6 +1500,10 @@ export type History = Listed & {
   signals?: { name: string; payload: string; rejected?: boolean }[];
 };
 
+function of(key: string | undefined): Record<string, string> {
+  return key ? { key } : {};
+}
+
 export class Client {
   #where: Where;
   #headers: Record<string, string>;
@@ -1478,7 +1516,7 @@ export class Client {
   }
 
   /** Starts a workflow. `false` if it was there already, so it's safe to repeat. If there's a different one
-   * with this id, that's `Refused`. One with a `key` waits until those before it with that key ended.
+   * with this id and key, that's `Refused`. One with a `key` waits until those before it with that key ended.
    * With `after`, it only begins after that many milliseconds, rounded up to a second. With `keep`, its result
    * is remembered for that many milliseconds once it has ended, instead of a day or whatever the server was
    * told. After that, starting it again runs it again. With `pool`, limits for that pool count for it, and not
@@ -1492,17 +1530,19 @@ export class Client {
   }
 
   /** How it's doing, or `undefined` if there's no such workflow. */
-  async status(id: string): Promise<Status | undefined> {
-    const got = await this.#call("GET", ["workflows", id], {}, undefined, 404);
+  async status(id: string, { key }: Key = {}): Promise<Status | undefined> {
+    const got = await this.#call("GET", ["workflows", id], of(key), undefined, 404);
     return got.status === 404 ? undefined : JSON.parse(got.text);
   }
 
-  /** Waits until it ends, and gives its result. Throws `Failure`, `Stuck`, or `TimedOut` after `timeout` ms. */
-  async result(id: string, timeout = Infinity): Promise<string> {
+  /** Waits until it ends, and gives its result. Throws `Failure`, `Stuck`, or `TimedOut` after `timeout` ms. Instead of
+   * `{ timeout }`, a number will do. */
+  async result(id: string, options: number | (Key & { timeout?: number }) = {}): Promise<string> {
+    const { timeout = Infinity, key = "" } = typeof options === "number" ? { timeout: options } : options;
     const end = performance.now() + timeout;
     for (;;) {
       const left = Math.max(0, Math.min(30_000, end - performance.now()));
-      const s: Status = JSON.parse((await this.#call("GET", ["workflows", id], { wait: `${Math.ceil(left / 1000)}` })).text);
+      const s: Status = JSON.parse((await this.#call("GET", ["workflows", id], { ...of(key), wait: `${Math.ceil(left / 1000)}` })).text);
       if (s.status === "done") return s.result;
       if (s.status === "failed") throw new Failure(s.reason, s.data);
       if (s.status === "stuck") throw new Stuck(s.reason);
@@ -1512,39 +1552,39 @@ export class Client {
 
   /** Sends a signal. `false` if that workflow isn't running. It's never sent twice, so if the connection
    * breaks, it throws `Unsure`. */
-  async signal(id: string, name: string, payload: unknown = ""): Promise<boolean> {
-    return (await this.#call("POST", ["workflows", id, "signals", name], {}, asText(payload), 404, 409)).status === 202;
+  async signal(id: string, name: string, payload: unknown = "", { key }: Key = {}): Promise<boolean> {
+    return (await this.#call("POST", ["workflows", id, "signals", name], of(key), asText(payload), 404, 409)).status === 202;
   }
 
   /** Tells a workflow that a signal won't come. Its `wait` throws `Failure`. */
-  async reject(id: string, name: string, reason = ""): Promise<boolean> {
-    return (await this.#call("POST", ["workflows", id, "rejections", name], {}, reason, 404, 409)).status === 202;
+  async reject(id: string, name: string, reason = "", { key }: Key = {}): Promise<boolean> {
+    return (await this.#call("POST", ["workflows", id, "rejections", name], of(key), reason, 404, 409)).status === 202;
   }
 
   /** Asks a workflow to stop. The next time it would have to wait, that throws `Cancelled` instead, so it can undo
    * what it did. It's told once, so it can still wait while it cleans up. One that hasn't begun never does. */
-  async cancel(id: string): Promise<void> {
-    await this.#call("POST", ["workflows", id, "cancel"], {});
+  async cancel(id: string, { key }: Key = {}): Promise<void> {
+    await this.#call("POST", ["workflows", id, "cancel"], of(key));
   }
 
   /** Ends a workflow at once, stuck or not, without telling it. Nothing gets undone. */
-  async kill(id: string): Promise<void> {
-    await this.#call("POST", ["workflows", id, "kill"], {});
+  async kill(id: string, { key }: Key = {}): Promise<void> {
+    await this.#call("POST", ["workflows", id, "kill"], of(key));
   }
 
   /** Runs a stuck workflow again. */
-  async retry(id: string): Promise<void> {
-    await this.#call("POST", ["workflows", id, "retry"], {});
+  async retry(id: string, { key }: Key = {}): Promise<void> {
+    await this.#call("POST", ["workflows", id, "retry"], of(key));
   }
 
   /** Has a workflow do nothing until `resume`. Whatever it's in the middle of gets finished first. Signals and results
    * still reach it, but it only looks at them later. If it has a key, those behind it wait too. */
-  async pause(id: string): Promise<void> {
-    await this.#call("POST", ["workflows", id, "pause"], {});
+  async pause(id: string, { key }: Key = {}): Promise<void> {
+    await this.#call("POST", ["workflows", id, "pause"], of(key));
   }
 
-  async resume(id: string): Promise<void> {
-    await this.#call("POST", ["workflows", id, "resume"], {});
+  async resume(id: string, { key }: Key = {}): Promise<void> {
+    await this.#call("POST", ["workflows", id, "resume"], of(key));
   }
 
   /** Every workflow that fits, one after the other. They come in no useful order, and one that ends meanwhile can
@@ -1561,15 +1601,15 @@ export class Client {
 
   /** What a workflow did and what it waits for, or `undefined` if there's no such workflow. Once it has ended, it
    * only has `steps` if it failed, or if the server was told to keep them. */
-  async history(id: string): Promise<History | undefined> {
-    const got = await this.#call("GET", ["workflows", id, "history"], {}, undefined, 404);
+  async history(id: string, { key }: Key = {}): Promise<History | undefined> {
+    const got = await this.#call("GET", ["workflows", id, "history"], of(key), undefined, 404);
     return got.status === 404 ? undefined : JSON.parse(got.text);
   }
 
-  /** Starts a workflow that has ended once more, as another one called `as`. It doesn't do the first `steps` steps
-   * again, but takes them from the old one. It's safe to repeat. */
-  async restart(id: string, as: string, { steps = 0 } = {}): Promise<void> {
-    await this.#call("POST", ["workflows", id, "restart"], { as, ...(steps > 0 && { steps: `${steps}` }) });
+  /** Starts a workflow that has ended once more, as another one called `as` that has the same key. It doesn't do the
+   * first `steps` steps again, but takes them from the old one. It's safe to repeat. */
+  async restart(id: string, as: string, { steps = 0, key = "" } = {}): Promise<void> {
+    await this.#call("POST", ["workflows", id, "restart"], { ...of(key), as, ...(steps > 0 && { steps: `${steps}` }) });
   }
 
   /** Every version that has workers or unfinished workflows. Once nothing is unfinished and it isn't current, its
@@ -1590,8 +1630,8 @@ export class Client {
   }
 
   /** The same for one workflow. If it was stuck, `retry` it afterwards. */
-  async move(id: string, to: string): Promise<void> {
-    await this.#call("POST", ["workflows", id, "move"], { to });
+  async move(id: string, to: string, { key }: Key = {}): Promise<void> {
+    await this.#call("POST", ["workflows", id, "move"], { ...of(key), to });
   }
 
   /** From now on, at most `most` workflows of this pool run at once. A workflow is in the pool it was started with,

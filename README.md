@@ -107,9 +107,25 @@ await client.resume("order-1");
 - **It keeps its `key`**, so those behind it wait too. It doesn't count for a [limit](#limiting-how-many-run-at-once).
 - It stays paused after a restart. `list({ status: "paused" })` has all of them. In Blood, it's `clot.pause(id)?` and `clot.resume(id)?`.
 
-## Values of a key
+## Keys
 
-Workflows with the same `key` run one at a time, and share values:
+Workflows with the same `key` run one at a time, and share values. **A workflow belongs to its key**, so everything about it needs the key too:
+
+```ts
+await client.start("order-1", "order", item, { key: "alice" });
+await client.result("order-1", { key: "alice" });       // key="alice" in Python, ?key=alice over HTTP
+await ctx.send("order-1", "paid", "yes", { key: "alice" });     // the same from another workflow
+```
+
+- **Ids only have to differ within a key.** `order-1` of `bob` is another workflow, and so is an `order-1` without a key.
+- **Its full id is `@alice/order-1`.** That's what lists, histories and `ctx.id` say, and it works everywhere without the key. In the key, `%` is
+  written as `%25` and `/` as `%2F`. In Blood, that's `with_key("order-1", "alice")`.
+- **So an id like `@alice/order-1` always means that key**, also if you start it without one.
+- **For a child, use the id that `ctx.start` gives you.** With a key, that's `@KEY//` and then what it would be called without.
+- **Older workflows keep their names.** Before this, one with a key was only called `order-1`. It still is, with the key or without, and starting it
+  again is still a repeat. But anything that names a *new* one with a key has to say the key now: signals from other workflows too.
+
+### Its values
 
 ```ts
 await ctx.set("count", n);  await ctx.get("count");  await ctx.values();  await ctx.remove("count");  await ctx.clear();
@@ -176,7 +192,7 @@ await clot.start("pay-7", "payment", order, { keep: 90 * 24 * 3600_000 });      
 
 In Blood, that's `Options { keep, keep_kinds }` and `start_kept`.
 
-- **Give outside services a key of your own too**, like the order's number. However long clot remembers, a payment service that knows the key can catch a repeat that comes later still.
+- **Give outside services an id of your own too**, like the order's number. However long clot remembers, a payment service that knows it can catch a repeat that comes later still.
 - **It counts from when the workflow ended.** Stuck ones haven't, so they stay.
 - **A child is remembered for as long as its parent runs**, so the parent can always ask how it ended.
 - **What a key keeps is never forgotten.** Those values stay until a workflow removes them.
@@ -400,12 +416,12 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `POST /versions/VERSION/move?to=OTHER` | Workers with `OTHER` run what began on `VERSION` |
 | `PUT /limits?pool=POOL&most=N` | At most `N` of this [pool](#limiting-how-many-run-at-once) run at once. `DELETE /limits?pool=POOL` takes that away |
 | `GET /limits` | All limits, how many run, and how many wait |
-| `GET /keys/KEY` | `{"values":{…}}`: what the workflows of a [key](#values-of-a-key) keep |
+| `GET /keys/KEY` | `{"values":{…}}`: what the workflows of a [key](#keys) keep |
 | `GET /keys/KEY/NAME` | One of them, as it is |
 | `PUT /keys/KEY/NAME` | Set it to the body. If a workflow has the key, the answer is 202, with its id as `after`: the change waits for it |
 | `DELETE /keys/KEY/NAME`, `DELETE /keys/KEY` | Remove one, or all. The same goes for that |
 
-The first two take `wait=SECONDS`, up to 60, to answer as soon as it ended. Both SDKs have a client:
+If a workflow has a key, everything about it takes `key=KEY`, or its full id (`%40alice%2Forder-1`). The first two take `wait=SECONDS`, up to 60, to answer as soon as it ended. Both SDKs have a client:
 
 ```ts
 const clot = new Client();                             // or clot.Client() in Python
@@ -415,7 +431,7 @@ console.log(await clot.result("order-1"));
 ```
 
 - **Nothing is answered before it's on disk.**
-- **Starting is safe to repeat**, for as long as the workflow is [remembered](#how-long-workflows-are-remembered). The same id with the same input is the same workflow. With something else, it's refused with a 409.
+- **Starting is safe to repeat**, for as long as the workflow is [remembered](#how-long-workflows-are-remembered). The same id and key with the same input is the same workflow. With something else, it's refused with a 409.
 - **Signals aren't.** Two are two. If the connection breaks while one is sent, the client raises `Unsure` rather than guess.
 - **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
 - **`--private KIND`** keeps clients from starting that kind: only other workflows can. Someone who knows the token can still do everything else with it, and restart it.
@@ -435,7 +451,7 @@ await client.restart("order-1", "order-1b", { steps: 1 });    // once the bug is
 
 - **A list has everyone who's there the whole time**, in memory or on disk, in no useful order. One that ends meanwhile can come twice. A page with a filter can be empty and still have a `next`, because a page only looks at about 1,000 workflows.
 - **`history` works while a workflow runs**, and doesn't wake it if it's on disk. Once it has ended, only those that failed keep their steps, for as long as their result. `--history all` keeps everyone's, `--history none` nobody's, and `--history payment=all` is for one kind. They're on disk, but they can be much bigger than results.
-- **`restart` needs the steps**, because the input is with them. The new workflow has the same kind, key and input, and runs on the current version. It has keys of its own, so **everything you don't keep really happens again**. Steps that hadn't ended, or that started a child with a name of its own, can't be kept.
+- **`restart` needs the steps**, because the input is with them. The new workflow has the same kind, key and input, and runs on the current version. Its steps have ids of their own, so **everything you don't keep really happens again**. Steps that hadn't ended, or that started a child with a name of its own, can't be kept.
 - **Times are from the first engine that wrote them down.** Older workflows don't have any.
 - **Looking doesn't slow the workflows down.** Lists and metrics get at most a tenth of the engine's time, and wait their turn if there are many.
 
@@ -466,10 +482,10 @@ Nothing changes for workflows and clients. They reach every workflow and every k
 - **You can't change the number later**, because it decides where everything is. Clot refuses to start with another one. More engines than cores cost little.
 - **Back up and restore all the logs together**, and their folders with results. If one is older than what the others know, Clot says so and stops.
 - **One busy key doesn't get faster**: everything with that key runs at one engine, one after the other.
-- **An id belongs to one engine, and so does a key.** If those differ, the workflow runs where its key is, and its id's engine keeps a note
-  of it in memory until it's forgotten. The engines leave each other messages in their logs, so that a crash loses nothing and nothing happens twice.
-- `clot_workflows_in_memory` counts those notes too. After a workflow with such a key has ended, its children can't be looked up from outside.
-- `restart` only takes a new id that begins with the old one and a `/`, and not for a workflow whose key is at another engine.
+- **A workflow with a key is where its key is.** So starting one takes no messages between engines.
+- **Between different keys, it can take messages**: when a workflow starts a child with another key, signals it, cancels it or waits for it. They're in the
+  engines' logs, so that a crash loses nothing and nothing happens twice. Children without a key stay with their parent.
+- If a workflow has no key, `restart` only takes a new id that begins with the old one and a `/`.
 - **Not yet with several engines:** a cluster, `--function`, `open` in the SDKs, and limits.
 
 ## Running a cluster
@@ -587,7 +603,7 @@ python3 conformance/crowd_check.py ./clot-server                       # more co
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
 python3 conformance/pause_check.py ./clot-server                       # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3
-python3 conformance/upgrade_check.py OLD_SERVER ./clot-server          # going on where an older version of clot stopped
+python3 conformance/upgrade_check.py OLD_SERVER ./clot-server 6000 OLD_SDK   # going on where an older version of clot stopped
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush. With a 3 at the end, for three engines
 ```
 

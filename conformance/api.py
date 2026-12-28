@@ -56,17 +56,17 @@ def client(url, count):
         for i in range(random.randrange(4)):
             time.sleep(random.random() / 20)
             try:
-                sent.append([f"{i} ☃", c.signal(id, "m", f"{i} ☃")])
+                sent.append([f"{i} ☃", c.signal(id, "m", f"{i} ☃", key=key)])
             except clot.Unsure:
                 sent.append([f"{i} ☃", None])
-        while c.status(id)["status"] == "running":
+        while c.status(id, key=key)["status"] == "running":
             try:
-                c.signal(id, "m", "end")
+                c.signal(id, "m", "end", key=key)
                 break
             except clot.Unsure:
                 pass
         try:
-            out = json.loads(c.result(id))
+            out = json.loads(c.result(id, key=key))
         except clot.Failure as e:
             out = e.reason
         again = c.start(id, "collect", str(n), key=key)

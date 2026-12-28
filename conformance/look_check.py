@@ -5,7 +5,7 @@
 A third finishes, a third fails after a few steps, and a third waits for a letter. Lists are read all the time
 meanwhile. In the end every workflow has to be in the list exactly once and as it is, those that failed still know what
 they did, and they can all start again after the steps that went well. With CLUSTER=3, that's three machines, and with ENGINES=3 three engines in one."""
-import glob, json, os, random, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import atexit, glob, json, os, random, socket, subprocess, sys, tempfile, threading, time, urllib.request
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
 import clot
@@ -15,7 +15,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "work":
     def bad(ctx, x):
         a = ctx.run("one", lambda key: "first " + x[:9], retry="safe")
         b = ctx.run("two", lambda key: key, retry="safe")
-        if ctx.id.startswith("w") and "/" not in ctx.id: raise clot.Failure("not today")
+        if "again" not in ctx.id: raise clot.Failure("not today")
         return f"{a} {b}"
     def letter(ctx, x): return ctx.wait("a")
     clot.serve({"fine": fine, "bad": bad, "letter": letter})
@@ -44,12 +44,14 @@ def ask(what):
 def client(): return clot.Client(urls, token=env["CLOT_TOKEN"])
 kinds = ["fine", "bad", "letter"]
 # Long enough that results and those that wait don't fit in memory.
-def text(i): return str(i) if i % 3 == 0 else f"{i} " + "x" * (30000000 // total)
+def text(i): return str(i) if i % 3 == 0 else f"{i} " + "x" * (30000000 * engines // total)
+def key(i): return f"k{i % 50}" if i % 3 == 0 or i % 3 == 1 and i % 2 else ""
+def full(id, i): return f"@{key(i)}/{id}" if key(i) else id
 started, stop = [0] * 8, threading.Event()
 def fill(t):
     c = client()
     for i in range(t, total, 8):
-        ask(lambda: c.start(f"w{i}", kinds[i % 3], text(i), key=f"k{i % 50}" if i % 3 == 0 or i % 3 == 1 and engines == 1 else ""))
+        ask(lambda: c.start(f"w{i}", kinds[i % 3], text(i), key=key(i)))
         started[t] = i + 8
 def look():
     c = client()
@@ -58,13 +60,14 @@ def look():
         at = time.time()
         got = {w["id"] for w in ask(lambda: list(c.list()))}
         slow.append(time.time() - at)
-        lost = [i for i in there if f"w{i}" not in got]
+        lost = [i for i in there if full(f"w{i}", i) not in got]
         if lost: wrong.append(f"a list without {len(lost)} of {len(there)}, like w{lost[0]}")
 threads = [threading.Thread(target=fill, args=(t,)) for t in range(8)]
-watcher = threading.Thread(target=look)
+watcher = threading.Thread(target=look, daemon=True)
+atexit.register(lambda: [p.kill() for p in children])
 for t in threads + [watcher]: t.start()
-# With several engines, one that starts again has to stay where it was: its name begins the same, and it has no key.
-def again(i): return f"again{i}" if engines == 1 else f"w{i}/again"
+# With several engines, one that starts again has to stay where it was. Without a key, its name has to begin the same.
+def again(i): return f"again{i}" if engines == 1 or key(i) else f"w{i}/again"
 def kill():
     i = rng.randrange(size)
     children[i].kill(); children[i].wait()
@@ -85,28 +88,28 @@ def as_it_is():
     if len(ids) != len(set(ids)): wrong.append("someone is in the list twice")
     return {w["id"]: w for w in all}
 first = as_it_is()
-if set(first) != {f"w{i}" for i in range(total)}: wrong.append(f"{len(first)} in the list, not {total}")
+if set(first) != {full(f"w{i}", i) for i in range(total)}: wrong.append(f"{len(first)} in the list, not {total}")
 for i in range(total):
-    w = first.get(f"w{i}", {})
+    w = first.get(full(f"w{i}", i), {})
     want = [("done", f"1{i}"), ("failed", "not today"), ("running", None)][i % 3]
     if (w.get("status"), w.get("result", w.get("reason"))) != want or w.get("kind") != kinds[i % 3]: wrong.append(f"w{i} is {str(w)[:300]}")
     elif not (began * 1000 - 2 <= w["began"] <= time.time() * 1000) or ("ended" in w) != (i % 3 < 2) or w.get("ended", w["began"]) < w["began"] - 2: wrong.append(f"the times of w{i} are {w}")
 some = rng.sample(range(1, total, 3), 60) + rng.sample(range(0, total, 3), 10) + rng.sample(range(2, total, 3), 30)
-def histories(): return {i: ask(lambda: c.history(f"w{i}")) for i in some}
+def histories(): return {i: ask(lambda: c.history(f"w{i}", key=key(i))) for i in some}
 before = histories()
 for i, h in before.items():
     steps = [(s["what"], s["state"], json.loads(s["answer"]) if s["what"] in ("one", "two") else "") for s in h.get("steps", [])]
-    if i % 3 == 1 and steps[0] != ("one", "done", ("first " + text(i)[:9])) or i % 3 == 1 and len(steps) != 2 or i % 3 == 0 and "steps" in h or i % 3 == 2 and h.get("waits_for")!= ["wait a"]: wrong.append(f"history of w{i}: {str(h)[:300]}")
+    if i % 3 == 1 and steps[:1] != [("one", "done", "first " + text(i)[:9])] or i % 3 == 1 and len(steps) != 2 or i % 3 == 0 and "steps" in h or i % 3 == 2 and h.get("waits_for")!= ["wait a"]: wrong.append(f"history of w{i}: {str(h)[:300]}")
 for _ in range(kills - kills // 2): time.sleep(rng.uniform(0.3, 1)); kill()
 if as_it_is() != first: wrong.append("the list changed though nothing happened")
 if histories() != before: wrong.append("a history changed though nothing happened")
 those = [i for i in some if i % 3 == 1]
 for n, i in enumerate(those):
-    ask(lambda: c.restart(f"w{i}", again(i), steps=n % 3))
+    ask(lambda: c.restart(f"w{i}", again(i), steps=n % 3, key=key(i)))
     if n % 9 == 0: kill()
-    ask(lambda: c.restart(f"w{i}", again(i), steps=n % 3))
+    ask(lambda: c.restart(f"w{i}", again(i), steps=n % 3, key=key(i)))
 for n, i in enumerate(those):
-    got, old = ask(lambda: c.result(again(i), timeout=60)), json.loads(before[i]["steps"][1]["answer"])
+    got, old = ask(lambda: c.result(again(i), timeout=60, key=key(i))), json.loads(before[i]["steps"][1]["answer"])
     one, two = got[: len(("first " + text(i)[:9]))], got[len(("first " + text(i)[:9])) + 1 :]
     if one != ("first " + text(i)[:9]) or (two == old) != (n % 3 == 2): wrong.append(f"again{i} says {got}, and w{i} had {old}")
 # The other client says the same.
@@ -114,16 +117,17 @@ code = f"""import {{ Client, Refused }} from "{here}/../sdk/typescript/clot.ts";
 const c = new Client({json.dumps(urls)}, {{ token: "{env['CLOT_TOKEN']}" }}), ids = [];
 for await (const w of c.list({{ kind: "bad", status: "failed" }})) ids.push(w.id);
 let refused = false;
-try {{ await c.restart("w0", "x"); }} catch (e) {{ refused = e instanceof Refused; }}
-await c.restart("w1", "w1/again-ts", {{ steps: 1 }});
-console.log(JSON.stringify([ids, await c.history("w1"), await c.history("nobody") === undefined, refused, await c.result("w1/again-ts")]));"""
+try {{ await c.restart("w0", "x", {{ key: "k0" }}); }} catch (e) {{ refused = e instanceof Refused; }}
+await c.restart("w1", "w1/again-ts", {{ steps: 1, key: "k1" }});
+console.log(JSON.stringify([ids, await c.history("w1", {{ key: "k1" }}), await c.history("nobody") === undefined, refused, await c.result("w1/again-ts", {{ key: "k1" }})]));"""
 got = subprocess.run(["node", "--input-type=module", "-e", code], env=env, capture_output=True, text=True)
-want = [sorted(w["id"] for w in ask(lambda: list(c.list(kind="bad", status="failed")))), ask(lambda: c.history("w1")), True, True]
+want = [sorted(w["id"] for w in ask(lambda: list(c.list(kind="bad", status="failed")))), ask(lambda: c.history("w1", key="k1")), True, True]
 its = json.loads(got.stdout) if got.returncode == 0 else [[], got.stderr[-300:]]
-if [sorted(its[0]), *its[1:4]] != want or its[4] != f"first {text(1)[:9]} w1/again-ts#2": wrong.append(f"TypeScript says {str(its[1:])[:400]}")
+if [sorted(its[0]), *its[1:4]] != want or its[4] != f"first {text(1)[:9]} @k1/w1/again-ts#2": wrong.append(f"TypeScript says {str(its[1:])[:400]}")
 stop.set(); watcher.join()
-try: c.restart("w0", "x"); wrong.append("one without a history started again")
-except clot.Refused: pass
+try: c.restart("w0", "x", key="k0"); wrong.append("one without a history started again")
+except clot.Refused as e:
+    if e.status != 409: wrong.append(f"{e.status}: {e}")
 ends = files()
 if b"CARK" not in ends or b"CBO2" not in ends: wrong.append(f"not on disk: {[k for k in (b"CARK", b"CBO2") if k not in ends]}, {len(ends) // 64} files")
 # Every machine says how it's doing, and once they've caught up, nobody is behind.

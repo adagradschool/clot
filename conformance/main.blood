@@ -34,6 +34,9 @@ service Edition { fn number() -> str }
 layer EditionOf(n: str): Edition { fn number() -> str { n.clone() } }
 
 fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+/// What the child `w[1]` with the key `w[2]` is called.
+fn kid(w: Vec<str>) -> str needs { clot.Journal } { let its = "${clot.Journal.id()}/${w[1]}"; if w.len() > 2 && w[2] != "" { "@${w[2]}//$its" } else { its } }
+
 fn ms(s: str) -> std.time.Duration { std.time.millis(number(s).to_i64()) }
 fn quick(attempts: str) -> clot.Backoff { clot.Backoff { first: std.time.millis(1), factor: 3, longest: std.time.millis(20), attempts: number(attempts) } }
 
@@ -90,8 +93,8 @@ fn step(url: str, op: str) -> str needs { Edition, clot.Journal, clot.Timers, cl
         "sorry" => try { sorry(op, w[1])? } catch { clot.Failure { reason, data } => "failed $reason ($data)", _ => ? }
         "child" => clot.Workers.start(w[1], w[2], "program", after(op, 3).replace("_", " ").replace("~", ";"))?
         "later" => clot.Workers.start_after(ms(w[1]), w[2], w[3], "program", after(op, 4).replace("_", " ").replace("~", ";"))?
-        "cancel" => if clot.Workers.cancel("${clot.Journal.id()}/${w[1]}")? { "cancelled" } else { "gone" }
-        "answer" => try { clot.Workers.answer("${clot.Journal.id()}/${w[1]}")? } catch { clot.Failure { reason, data } => if data == "" { "failed $reason" } else { "failed $reason ($data)" }, _ => ? }
+        "cancel" => if clot.Workers.cancel(kid(w))? { "cancelled" } else { "gone" }
+        "answer" => try { clot.Workers.answer(kid(w))? } catch { clot.Failure { reason, data } => if data == "" { "failed $reason" } else { "failed $reason ($data)" }, _ => ? }
         "fetch" => match clot.Web.fetch(clot.Request { method: "POST", url: "$url/${w[1]}/x", body: "hé", backoff: quick(w[3]) }, if w[2] == "safe" { .Safe } else { .Never })? {
             .Got { status, body } => "$status $body"
             .GotOther { status } => "other $status"
@@ -128,6 +131,7 @@ fn courier_command() -> Vec<str> needs { std.sys.Fs } {
 /// again it carries on. The log is `conformance.log`, here.
 fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let ids: Vec<str> = Vec.new()
+    let names: Vec<str> = Vec.new()
     provide { clot.WallClock, clot.FileLog("conformance.log", clot.Options { compact_over: 100000 }), clot.Ledger(clot.Options { compact_over: 100000 }) } {
         for line in (std.sys.Fs.read_text(file) ?? "").split("\n") {
             let part = line.split("\t")
@@ -137,6 +141,7 @@ fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.s
             if part.len() != 3 { continue }
             let _ = clot.Store.start(part[0], part[1], "program", part[2])
             ids.push(part[0].clone())
+            names.push(clot.Store.named(part[0], part[1]))
         }
         clot.Store.save()?
         let c = clot.call_courier(clot.CourierOptions { command: courier_command() })?
@@ -145,8 +150,9 @@ fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.s
         defer clot.dismiss(move crew)
         while true { clot.run_until_idle_apart_with(mut crew, mut c)?; if !clot.rest() { break } }
         let out = std.bytes.Bytes.new()
-        for id in ids {
-            let how = match clot.status(id)? { .Some(.Done { result }) => "done $result", .Some(.Failed { reason }) => "failed $reason", .Some(.Stuck { reason }) => "stuck $reason", _ => "running" }
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let how = match clot.status(names[i])? { .Some(.Done { result }) => "done $result", .Some(.Failed { reason }) => "failed $reason", .Some(.Stuck { reason }) => "stuck $reason", _ => "running" }
             out.push_str("$id\t$how\n")
         }
         std.sys.Stdio.write_out(out.view_of())?

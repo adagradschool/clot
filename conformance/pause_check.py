@@ -70,7 +70,7 @@ for n in range(total):
         waited += ask(lambda: c.remove_value(k, name) if value is None else c.set_value(k, name, value)) is not None
         edits[k, name] = value
     if n % 10 == 5:
-        id = f"w{rng.randrange(n + 1)}"
+        i = rng.randrange(n + 1); id = f"@k{i % keys}/w{i}"
         # It may have ended by now.
         ask(lambda: c.pause(id))
         paused.add(id)
@@ -86,7 +86,7 @@ if still and any(ask(lambda: c.history(id))["doing"] not in ("paused", "in line"
 for id in paused: ask(lambda: c.resume(id))
 end, seen = time.time() + 60, {}
 for n in range(total):
-    try: seen.setdefault(n % keys, []).append(int(ask(lambda: c.result(f"w{n}", timeout=max(1, end - time.time())))))
+    try: seen.setdefault(n % keys, []).append(int(ask(lambda: c.result(f"w{n}", timeout=max(1, end - time.time()), key=f"k{n % keys}"))))
     except Exception as e: wrong.append(f"w{n}: {e!r}")
 for k, all in seen.items():
     if all != list(range(len(all))): wrong.append(f"k{k} went {all[:20]}")
@@ -104,16 +104,16 @@ open(os.path.join(folder, "client.ts"), "w").write(f"""import {{ Client, Failure
 const c = new Client({json.dumps(urls)});
 const why = await c.result("p").catch(e => e);
 await c.start("q", "adds", "", {{ key: "new" }});
-await c.pause("q");
+await c.pause("q", {{ key: "new" }});
 const paused = []; for await (const w of c.list({{ status: "paused" }})) paused.push(w.id);
 const after = [await c.setValue("new", "a/b ☃", {{ x: 1 }}), await c.setValue("empty", "a", "1"), await c.setValue("empty", "b", "2"), await c.removeValue("empty", "a")];
 const values = await c.values("empty");
 await c.removeValue("empty");
-await c.resume("q");
-await c.result("q");
+await c.resume("q", {{ key: "new" }});
+await c.result("q", {{ key: "new" }});
 console.log(JSON.stringify([why instanceof Failure, why.message, why.data, paused, after, values, await c.values("empty"), await c.values("new")]));""")
 got = subprocess.run(["node", os.path.join(folder, "client.ts")], capture_output=True, text=True, env=env, timeout=60)
-want = [True, "no ☃", '{"code":7}', ["q"], ["q", None, None, None], {"b": "2"}, {}, {"n": "1", "a/b ☃": '{"x":1}'}]
+want = [True, "no ☃", '{"code":7}', ["@new/q"], ["@new/q", None, None, None], {"b": "2"}, {}, {"n": "1", "a/b ☃": '{"x":1}'}]
 if got.stdout == "" or json.loads(got.stdout) != want: wrong.append(f"the other client: {got.stdout}{got.stderr[-300:]}")
 for p in children: p.kill()
 said.close()

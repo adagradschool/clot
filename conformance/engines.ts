@@ -12,11 +12,11 @@ const workflows = {
     return `${n}`;
   },
   async order(ctx: any, input: string) {
-    const [a, b, partner, watched] = input.split(" ");
+    const [a, b, partner, watched, key, other] = input.split(" ").map(w => w.replace(/^-/, ""));
     const first = await ctx.start("a", "pay", input, { key: a });
     const second = await ctx.start("b", "pay", input, { key: b });
-    const told = await ctx.send(partner, "from", input);
-    const r = await ctx.result(watched);
+    const told = await ctx.send(partner, "from", input, { key });
+    const r = await ctx.result(watched, { key: other });
     return `${await ctx.answer(first)} ${await ctx.answer(second)} ${told} ${r.text}`;
   },
   async partner(ctx: any) { return await ctx.wait("from"); },

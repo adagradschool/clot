@@ -162,3 +162,30 @@ test "a list and a history are JSON, whatever is in them" {
         assert Front.plan(ask("POST", "/workflows/@q%2Fa%22b/restart?as=@q%2Fc", "Host: h")?) is .Follow { id, .. } && id == "@q/c"
     }
 }
+
+/// Every request starts the same workflow.
+layer Mumbles(key: str): Accent {
+    fn hear(_a: Ask) -> Meaning { .Run { id: "a", key: key.clone(), kind: "k", input: "" } }
+    fn show(_values: Vec<(str, str)>) -> str { "" }
+}
+
+test "with several engines, a request goes to the one that has the key" {
+    let here = Share { me: 0, of: 3 }
+    let o = clot.Options { part: clot.Part { me: 0, of: 3 } }
+    provide { At(here), std.sys.MemFs, Noon, clot.FileLog("/c.log", o), clot.Ledger(o), Echo, Api } {
+        let met = [false, false, false]
+        for i in 0..20u64 {
+            let home = clot.home_of_key("k$i", 3)
+            met[home] = true
+            for target in ["/workflows/a?kind=k&key=k$i", "/workflows/@k$i%2Fa?kind=k"] {
+                let plan = Front.plan(ask("PUT", target, "Host: h")?)
+                assert if home == 0 { plan is .Follow { id, .. } && id == "@k$i/a" } else { plan is .Elsewhere { engine, .. } && engine == home }
+            }
+            provide { Mumbles("k$i") } {
+                let plan = in_other_words(ask("GET", "/", "Host: h")?)
+                assert if home == 0 { plan is .Some(.Follow { id, .. }) && id == "@k$i/a" } else { plan is .Some(.Elsewhere { engine, .. }) && engine == home }
+            }
+        }
+        assert met[0] && met[1] && met[2]
+    }
+}

@@ -35,6 +35,11 @@ def steps(ctx, program, by):
     return by.join(step(ctx, op) for op in program.split(by))
 
 
+def kid(ctx, w):
+    """What the child `w[1]` with the key `w[2]` is called."""
+    return f"@{w[2]}//{ctx.id}/{w[1]}" if len(w) > 2 and w[2] else f"{ctx.id}/{w[1]}"
+
+
 def branch(program):
     def run(ctx):
         return steps(ctx, program, ",")
@@ -105,9 +110,9 @@ def step(ctx, op):
         case "later":
             return ctx.start(w[2], "program", " ".join(w[4:]).replace("_", " ").replace("~", ";"), key=w[3], after=int(w[1]) / 1000)
         case "cancel":
-            return "cancelled" if ctx.cancel(f"{ctx.id}/{w[1]}") else "gone"
+            return "cancelled" if ctx.cancel(kid(ctx, w)) else "gone"
         case "answer":
-            return caught(lambda: ctx.answer(f"{ctx.id}/{w[1]}"))
+            return caught(lambda: ctx.answer(kid(ctx, w)))
         case "fetch":
             r = ctx.fetch(f"{URL}/{w[1]}/x", method="POST", body="hé", retry=w[2], backoff=quick(w[3]))
             return {"got": f"{r.status} {r.body}", "other": f"other {r.status}"}.get(r.kind, r.kind)

@@ -284,8 +284,9 @@ class Context:
             raise Failure(got[1:])
         return got[1:] if got.startswith("+") else None
 
-    def send(self, to, name, payload=""):
-        """Signals another workflow, exactly once. `False` if it isn't running."""
+    def send(self, to, name, payload="", *, key=""):
+        """Signals another workflow, exactly once. `False` if it isn't running. If it was started with a key, say which."""
+        to = _with_key(to, key)
         payload = _as_text(payload)
         what = f"send {to} {name} {payload}"
         if not self._advance(what):
@@ -294,25 +295,37 @@ class Context:
         return self._entry().answer == "sent"
 
     def start(self, name, kind, input="", *, key="", after=0, pool=""):
-        """Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time.
-        With `after`, it only begins after that many seconds. With `pool`, limits for that pool count for it,
+        """Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time, and it's in
+        their id. With `after`, it only begins after that many seconds. With `pool`, limits for that pool count for it,
         and not those for its kind."""
-        id = f"{self.id}/{name}"
+        id = self._child_id(name, kind, key)
         if not self._advance(f"call {id} {kind}"):
             when = _struct.pack("<Q", self._desk.now + _ns(after) if after > 0 else 0) if after > 0 or pool else b""
             self._ask(8 if pool else 5 if when else 2, id,
                       _text(key) + _text(kind) + _text(_as_text(input)) + when + (_text(pool) if pool else b""))
         return id
 
-    def cancel(self, id):
+    def _child_id(self, name, kind, key):
+        """Before a child's key was in its id, it was called like one without. If that's what's written down, it still is."""
+        old = f"{self.id}/{name}"
+        if not key:
+            return old
+        history, at = self._desk.lanes[self._lane].history, self._step
+        while at < len(history) and history[at].state == _PATCHED:
+            at += 1
+        return old if at < len(history) and history[at].what == f"call {old} {kind}" else f"@{_escaped(key)}//{old}"
+
+    def cancel(self, id, *, key=""):
         """Cancels another workflow, as `Client.cancel` does. `False` if it isn't running."""
+        id = _with_key(id, key)
         if not self._advance(f"cancel {id}"):
             self._ask(6, id, b"")
         self._hear_first()
         return self._entry().answer == "sent"
 
-    def result(self, id):
-        """Waits for a workflow to end."""
+    def result(self, id, *, key=""):
+        """Waits for a workflow to end. The id that `start` gave has the key in it already."""
+        id = _with_key(id, key)
         if not self._advance(f"result {id}"):
             self._ask(7 if self._cancelled() else 3, id, b"")
         if self._entry().state == _POSTED:
@@ -323,9 +336,9 @@ class Context:
         why = _failure(got[1:] if got.startswith("-") else "no such workflow")
         return Result(True, why.reason, why.data)
 
-    def answer(self, id):
+    def answer(self, id, *, key=""):
         """The same, but if that one failed, so does this."""
-        r = self.result(id)
+        r = self.result(id, key=key)
         if r.failed:
             raise Failure(r.text, r.data)
         return r.text
@@ -1141,6 +1154,21 @@ class Unsure(Exception):
     """The connection broke, and nobody knows whether the signal arrived."""
 
 
+def _escaped(key):
+    """The first `/` is where the key ends, so it can't have one itself."""
+    return key.replace("%", "%25").replace("/", "%2F")
+
+
+def _with_key(id, key):
+    """What the workflow `id` of `key` is called everywhere. The key may be in there already."""
+    its = f"@{_escaped(key)}/"
+    return id if not key or id.startswith(its) else its + id
+
+
+def _of(key):
+    return {"key": key} if key else {}
+
+
 class Client:
     """Starts workflows and talks to them, from any program. Threads can share one.
 
@@ -1148,6 +1176,13 @@ class Client:
         clot.start("order-1", "order", "a book")
         clot.signal("order-1", "approval", "yes")
         print(clot.result("order-1"))
+
+    A workflow with a key belongs to it, and another key can have one with the same id. So everything about it needs the key too:
+
+        clot.start("order-1", "order", "a book", key="alice")
+        print(clot.result("order-1", key="alice"))
+
+    Or use the id that's in `status` and `list`, which has the key in it: `@alice/order-1`.
 
     For a cluster, give a list with the addresses of all its machines. If the server can't be reached, it keeps trying for `patience` seconds."""
 
@@ -1157,7 +1192,7 @@ class Client:
 
     def start(self, id, kind, input="", *, key="", after=0, keep=None, pool=""):
         """Starts a workflow. `False` if it was there already, so it's safe to repeat. If there's a different
-        one with this id, that's `Refused`. One with a `key` waits until those before it with that key ended.
+        one with this id and key, that's `Refused`. One with a `key` waits until those before it with that key ended.
         With `after`, it only begins after that many seconds, rounded up. With `keep`, its result is remembered
         for that many seconds once it has ended, instead of a day or whatever the server was told. After that,
         starting it again runs it again. With `pool`, limits for that pool count for it, and not those for
@@ -1166,20 +1201,20 @@ class Client:
                  **({} if keep is None else {"keep": str(-int(-max(keep, 0) // 1))})}
         return self._call("PUT", ["workflows", id], query, _as_text(input))[0] == 201
 
-    def status(self, id):
+    def status(self, id, *, key=""):
         """`{"id": ..., "status": "running"}`, or `done` with a `result`, or `failed` or `stuck` with a `reason`.
         `None` if there's no such workflow."""
-        got = self._call("GET", ["workflows", id], {}, "", 404)
+        got = self._call("GET", ["workflows", id], _of(key), "", 404)
         return None if got[0] == 404 else _json.loads(got[1])
 
-    def result(self, id, timeout=None):
+    def result(self, id, timeout=None, *, key=""):
         """Waits until it ends, and gives its result. Raises `Failure`, `Stuck`, or `TimeoutError` after
         `timeout` seconds."""
         end = None if timeout is None else _time.monotonic() + timeout
         while True:
             left = 30 if end is None else max(0, min(30, end - _time.monotonic()))
             wait = -int(-left // 1)
-            s = _json.loads(self._call("GET", ["workflows", id], {"wait": str(wait)}, "")[1])
+            s = _json.loads(self._call("GET", ["workflows", id], {**_of(key), "wait": str(wait)}, "")[1])
             if s["status"] == "done":
                 return s["result"]
             if s["status"] == "failed":
@@ -1189,35 +1224,35 @@ class Client:
             if end is not None and _time.monotonic() >= end:
                 raise TimeoutError(f"{id} is still running")
 
-    def signal(self, id, name, payload=""):
+    def signal(self, id, name, payload="", *, key=""):
         """Sends a signal. `False` if that workflow isn't running. It's never sent twice, so if the
         connection breaks, it raises `Unsure`."""
-        return self._call("POST", ["workflows", id, "signals", name], {}, _as_text(payload), 404, 409)[0] == 202
+        return self._call("POST", ["workflows", id, "signals", name], _of(key), _as_text(payload), 404, 409)[0] == 202
 
-    def reject(self, id, name, reason=""):
+    def reject(self, id, name, reason="", *, key=""):
         """Tells a workflow that a signal won't come. Its `wait` raises `Failure`."""
-        return self._call("POST", ["workflows", id, "rejections", name], {}, reason, 404, 409)[0] == 202
+        return self._call("POST", ["workflows", id, "rejections", name], _of(key), reason, 404, 409)[0] == 202
 
-    def cancel(self, id):
+    def cancel(self, id, *, key=""):
         """Asks a workflow to stop. The next time it would have to wait, that raises `Cancelled` instead, so it can
         undo what it did. It's told once, so it can still wait while it cleans up. One that hasn't begun never does."""
-        self._call("POST", ["workflows", id, "cancel"], {}, "")
+        self._call("POST", ["workflows", id, "cancel"], _of(key), "")
 
-    def kill(self, id):
+    def kill(self, id, *, key=""):
         """Ends a workflow at once, stuck or not, without telling it. Nothing gets undone."""
-        self._call("POST", ["workflows", id, "kill"], {}, "")
+        self._call("POST", ["workflows", id, "kill"], _of(key), "")
 
-    def retry(self, id):
+    def retry(self, id, *, key=""):
         """Runs a stuck workflow again."""
-        self._call("POST", ["workflows", id, "retry"], {}, "")
+        self._call("POST", ["workflows", id, "retry"], _of(key), "")
 
-    def pause(self, id):
+    def pause(self, id, *, key=""):
         """Has a workflow do nothing until `resume`. Whatever it's in the middle of gets finished first. Signals and
         results still reach it, but it only looks at them later. If it has a key, those behind it wait too."""
-        self._call("POST", ["workflows", id, "pause"], {}, "")
+        self._call("POST", ["workflows", id, "pause"], _of(key), "")
 
-    def resume(self, id):
-        self._call("POST", ["workflows", id, "resume"], {}, "")
+    def resume(self, id, *, key=""):
+        self._call("POST", ["workflows", id, "resume"], _of(key), "")
 
     def list(self, *, status="", kind="", key="", version="", prefix=""):
         """Every workflow that fits, one after the other: `{"id": ..., "status": ..., "kind": ..., "began": ...}`, with
@@ -1230,16 +1265,16 @@ class Client:
             yield from page["workflows"]
             query = {**query, "from": page["next"]} if "next" in page else None
 
-    def history(self, id):
+    def history(self, id, *, key=""):
         """What a workflow did and what it waits for, or `None` if there's no such workflow. Once it has ended, it only
         has `steps` if it failed, or if the server was told to keep them."""
-        status, body = self._call("GET", ["workflows", id, "history"], {}, "", 404)
+        status, body = self._call("GET", ["workflows", id, "history"], _of(key), "", 404)
         return None if status == 404 else _json.loads(body)
 
-    def restart(self, id, new, *, steps=0):
-        """Starts a workflow that has ended once more, as another one called `new`. It doesn't do the first `steps`
-        steps again, but takes them from the old one. It's safe to repeat."""
-        self._call("POST", ["workflows", id, "restart"], {"as": new, **({"steps": str(steps)} if steps else {})}, "")
+    def restart(self, id, new, *, steps=0, key=""):
+        """Starts a workflow that has ended once more, as another one called `new` that has the same key. It doesn't
+        do the first `steps` steps again, but takes them from the old one. It's safe to repeat."""
+        self._call("POST", ["workflows", id, "restart"], {**_of(key), "as": new, **({"steps": str(steps)} if steps else {})}, "")
 
     def versions(self):
         """Every version that has workers or unfinished workflows: `{"version": ..., "current": ..., "workers": ...,
@@ -1255,9 +1290,9 @@ class Client:
         wouldn't have done get stuck. To undo it, move `version` to itself, and `retry` those."""
         self._call("POST", ["versions", version, "move"], {"to": to}, "")
 
-    def move(self, id, to):
+    def move(self, id, to, *, key=""):
         """The same for one workflow. If it was stuck, `retry` it afterwards."""
-        self._call("POST", ["workflows", id, "move"], {"to": to}, "")
+        self._call("POST", ["workflows", id, "move"], {**_of(key), "to": to}, "")
 
     def limit(self, pool, most):
         """From now on, at most `most` workflows of this pool run at once. A workflow is in the pool it was

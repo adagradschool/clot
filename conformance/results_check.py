@@ -56,7 +56,7 @@ def client(mine, again):
             old = i if again else i // 2
             if again or i % 5 == 0:
                 if ask(lambda: c.start(f"w{old}", "count", str(old), key=f"k{old % 20}")) and again: wrong.append(f"w{old} was let in again")
-                got = ask(lambda: c.result(f"w{old}", timeout=60) if again else "")
+                got = ask(lambda: c.result(f"w{old}", timeout=60, key=f"k{old % 20}") if again else "")
                 if again and got != text(old): wrong.append(f"w{old} says {str(got)[:40]}")
             with lock: done[0] += 1
     except Exception as e: wrong.append(repr(e))
@@ -106,7 +106,7 @@ c = clot.Client(urls, token=env["CLOT_TOKEN"])
 if not wrong:
     for k in range(20):
         ask(lambda: c.start(f"total{k}", "total", "", key=f"k{k}"))
-        got, want = ask(lambda: c.result(f"total{k}", timeout=60)), len(range(k, total, 20))
+        got, want = ask(lambda: c.result(f"total{k}", timeout=60, key=f"k{k}")), len(range(k, total, 20))
         if int(got) != want: wrong.append(f"counter {k} says {got}, not {want}")
     if most < 3: wrong.append("there were hardly any files")
 sizes = [(len(files(i)), sum(os.path.getsize(f) for f in files(i)) >> 20, os.path.getsize(logs[i]) >> 20) for i in range(size)]

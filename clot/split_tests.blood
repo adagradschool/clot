@@ -31,14 +31,16 @@ test "whoever has a key has its workflows, and children without one stay where t
     }
 }
 
-/// A log from when only the id said what a workflow is called. `p` has started `p/kid`, which has a key.
+/// A log from when only the id said what a workflow is called. `p` has started `p/kid`, which has a key. Before that, it asked about a
+/// change that its code doesn't mention any more.
 fn log_without_names() -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     encode(mut b, .Start { who: NEXT, id: "a", key: "k", kind: "waits", input: "", at_ns: 0 })
     encode(mut b, .Start { who: NEXT, id: "p", key: "", kind: "keyed", input: "j", at_ns: 0 })
     encode(mut b, .Pin { who: 1, version: "v1", back: false })
     encode(mut b, .Set { who: 1, lane: 0, step: 1, what: "v1 begins", answer: "", state: .Done })
-    encode(mut b, .Call { who: 1, lane: 0, step: 2, what: "call p/kid waits", to: 2, id: "p/kid", key: "j", kind: "waits", input: "", at_ns: 0 })
+    encode(mut b, .Set { who: 1, lane: 0, step: 2, what: "patched it", answer: "", state: .Patched })
+    encode(mut b, .Call { who: 1, lane: 0, step: 3, what: "call p/kid waits", to: 2, id: "p/kid", key: "j", kind: "waits", input: "", at_ns: 0 })
     encode(mut b, .Start { who: NEXT, id: "z", key: "k", kind: "", input: "", at_ns: 0 })
     let out = std.bytes.Bytes.new()
     frame(mut out, MAGIC, 1, b.view_of())
@@ -57,6 +59,7 @@ test "workflows from before the key was in the name keep theirs, and nobody star
                     // It's the same one, whichever way it's asked for.
                     assert !start_with_key("a", "k", "waits", "")? && Store.is_same("a", "k", "waits", "") && !Store.is_same("a", "k", "naps", "")
                     assert Store.named("a", "k") == "a" && Store.named("a", "j") == "@j/a" && Store.named("new", "k") == "@k/new" && Store.named("@k/a", "") == "a"
+                    assert Store.named("@j//p/kid", "") == "p/kid" && Store.named("@k//p/kid", "") == "@k//p/kid"
                     assert has_said("a")? == "running" && has_said("p")? == "running" && has_said("p/kid")? == "running"
                     if park { for _ in 0..6u64 { Calendar.pass(HOUR); for _ in 0..20u64 { work_with(["v1"])?; Store.save()? } } }
                 }
@@ -75,6 +78,23 @@ test "workflows from before the key was in the name keep theirs, and nobody star
                 // Once it's forgotten, there's nothing old about it.
                 assert start_with_key("a", "k", "waits", "")? && Store.named("a", "k") == "@k/a" && has_said("a")? == "nobody"
             }
+        }
+    }
+}
+
+test "one from before that waits on disk is still found by its key" {
+    provide { std.sys.MemFs, TestTime, Remembered } {
+        let b = std.bytes.Bytes.new()
+        encode(mut b, .Start { who: NEXT, id: "a", key: "k", kind: "waits", input: "", at_ns: 0 })
+        let out = std.bytes.Bytes.new()
+        frame(mut out, MAGIC, 1, b.view_of())
+        std.sys.Fs.write("/clot.log", std.slice.to_vec(out.view_of()))?
+        let o = Options { park_after: hours(1), park_over: 0, pack_over: 0, compact_over: 0 }
+        provide { FileLog("/clot.log", o), Ledger(o) } {
+            Store.meet("v1", false)
+            for _ in 0..6u64 { Calendar.pass(HOUR); for _ in 0..20u64 { work_with(["v1"])?; Store.save()? } }
+            assert Store.counts() == (0, 1)
+            assert Store.named("a", "k") == "a" && Store.named("a", "j") == "@j/a" && !start_with_key("a", "k", "waits", "")?
         }
     }
 }

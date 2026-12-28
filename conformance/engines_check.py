@@ -27,11 +27,11 @@ if len(sys.argv) > 1 and sys.argv[1] == "work":
         return str(n)
 
     def order(ctx, input):
-        a, b, partner, watched = input.split(" ")
+        a, b, partner, watched, key, other = [w.strip("-") for w in input.split(" ")]
         first = ctx.start("a", "pay", input, key=a)
         second = ctx.start("b", "pay", input, key=b)
-        told = ctx.send(partner, "from", input)
-        r = ctx.result(watched)
+        told = ctx.send(partner, "from", input, key=key)
+        r = ctx.result(watched, key=other)
         return f"{ctx.answer(first)} {ctx.answer(second)} {'true' if told else 'false'} {r.text}"
 
     def watched(ctx, _):
@@ -73,7 +73,9 @@ def ask(what):
 
 
 server, workers = boot(), [helper()]
-orders = [[f"k{dice.randrange(KEYS)}", f"k{dice.randrange(KEYS)}", f"p{i}", f"s{i}"] for i in range(ORDERS)]
+orders = [[f"k{dice.randrange(KEYS)}", f"k{dice.randrange(KEYS)}", f"p{i}", f"s{i}", f"-other{i % 50}" if i % 2 else "-", f"-another/{i % 200}" if i % 3 else "-"] for i in range(ORDERS)]
+def own(i): return f"o{i % 300}" if i % 4 == 0 else ""
+def full(id, key): return f"@{key.replace('/', '%2F')}/{id}" if key else id
 answers = {}
 
 
@@ -82,14 +84,14 @@ def visit(t):
     try:
         for i in range(t, ORDERS, 16):
             o = orders[i]
-            ask(lambda: c.start(o[2], "partner", key=f"other{i % 50}" if i % 2 else ""))
-            ask(lambda: c.start(o[3], "watched", key=f"another{i % 200}" if i % 3 else ""))
-            ask(lambda: c.start(f"o{i}", "order", " ".join(o), key=f"o{i % 300}" if i % 4 == 0 else ""))
+            ask(lambda: c.start(o[2], "partner", key=o[4][1:]))
+            ask(lambda: c.start(o[3], "watched", key=o[5][1:]))
+            ask(lambda: c.start(f"o{i}", "order", " ".join(o), key=own(i)))
         for i in range(t, ORDERS, 16):
             o = orders[i]
-            answers[i] = ask(lambda: c.result(f"o{i}", timeout=60)).split(" ")
+            answers[i] = ask(lambda: c.result(f"o{i}", timeout=60, key=own(i))).split(" ")
             if answers[i][2:] != ["true", "seen"]: wrong.append(f"o{i} says {answers[i]}")
-            if ask(lambda: c.result(o[2], timeout=60)) != " ".join(o): wrong.append(f"{o[2]} got another letter")
+            if ask(lambda: c.result(o[2], timeout=60, key=o[4][1:])) != " ".join(o): wrong.append(f"{o[2]} got another letter")
     except Exception as e: wrong.append(repr(e))
 
 
@@ -122,7 +124,8 @@ if not wrong:
     # All of them, each once. The payments are at any engine.
     listed = collections.Counter(w["id"] for w in ask(lambda: list(c.list())))
     twice = [w for w, n in listed.items() if n > 1]
-    missing = [w for i in range(ORDERS) for w in (f"o{i}", f"p{i}", f"s{i}") if w not in listed]
+    missing = [w for i, o in enumerate(orders) for w in (full(f"o{i}", own(i)), full(f"p{i}", o[4][1:]), full(f"s{i}", o[5][1:]), f"@{o[0]}//{full(f'o{i}', own(i))}/a", f"@{o[1]}//{full(f'o{i}', own(i))}/b") if w not in listed]
+    if len(listed) != 5 * ORDERS: wrong.append(f"{len(listed)} in the list")
     if twice or missing: wrong.append(f"listed twice: {twice[:4]}, not at all: {missing[:4]}")
 server.send_signal(signal.SIGTERM); server.wait()
 for w in workers: w.kill(); w.wait()

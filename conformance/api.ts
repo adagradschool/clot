@@ -10,21 +10,22 @@ const effect = async (name: string) => {
 
 async function one(c: Client, n: number) {
   const id = `w/${n} é`;
+  const key = `k${n}`;
   const sent: [string, boolean | null][] = [];
-  const start = () => c.start(id, "collect", `${n}`, { key: `k${n}` });
+  const start = () => c.start(id, "collect", `${n}`, { key });
   await start();
   for (let i = Math.floor(Math.random() * 4); i > 0; i--) {
     await sleep(Math.random() * 50);
     try {
-      sent.push([`${i} ☃`, await c.signal(id, "m", `${i} ☃`)]);
+      sent.push([`${i} ☃`, await c.signal(id, "m", `${i} ☃`, { key })]);
     } catch (e) {
       if (!(e instanceof Unsure)) throw e;
       sent.push([`${i} ☃`, null]);
     }
   }
-  while ((await c.status(id))!.status === "running") {
+  while ((await c.status(id, { key }))!.status === "running") {
     try {
-      await c.signal(id, "m", "end");
+      await c.signal(id, "m", "end", { key });
       break;
     } catch (e) {
       if (!(e instanceof Unsure)) throw e;
@@ -32,12 +33,12 @@ async function one(c: Client, n: number) {
   }
   let out: unknown;
   try {
-    out = JSON.parse(await c.result(id));
+    out = JSON.parse(await c.result(id, { key }));
   } catch (e) {
     if (!(e instanceof Failure)) throw e;
     out = e.message;
   }
-  console.log(JSON.stringify([n, sent, out, JSON.parse((await c.value(`k${n}`, "got"))!), await start()]));
+  console.log(JSON.stringify([n, sent, out, JSON.parse((await c.value(key, "got"))!), await start()]));
 }
 
 const workflows: Record<string, Workflow> = {

@@ -223,14 +223,17 @@ starts before the promise is on disk.
 [Several engines](README.md#using-more-cores) on one machine are partitions: each has a log, a thread and some of the workflows. `clot/split.blood` says
 who has what, and `clot/mail.blood` is how they reach each other.
 
-- **Where something is:** `hash(id) % N`, and the same for keys. Children stay with their parent unless they have a key. This isn't consistent hashing,
+- **Where something is:** `hash(id) % N`, up to the first `/` in the id. One with a key is called `@KEY/ID`, so it's always where its key is.
+  Children stay with their parent unless they have a key. This isn't consistent hashing,
   because N never changes. To use more threads or machines, whole partitions move, with their logs, so nothing has to be sorted into other logs.
   That needs more partitions than threads from the start, and a table that says where each one runs. For now each has a thread of its own.
 - **A message is saved together with whatever caused it**, and it only leaves once that's safe. It has a number. Whoever gets it saves that number
   together with what it did about it, so if it comes again, it's skipped. Then the sender may forget it.
 - **No partition acts on what another one hasn't saved.** Netherite tried that and took it out again, because one crash then takes others along.
 - **If a log is older than what the others know of it**, that partition stops instead of guessing.
-- **A workflow runs where its key is.** The partition with its id has a placeholder, which gets the result.
+- **A key is part of what a workflow is called**, so its partition knows by itself whether a start is a repeat. Before, ids and keys lived apart. The
+  partition with the id had to keep a placeholder, and each start with a key took two messages. Restate has the same rule.
+- **A child with a key elsewhere takes one message each way:** one that starts it, and one with how it ended, which goes into the step that started it.
 
 The simulation runs 2 to 4 partitions with disk errors, power cuts, restarts and disks that are late, and checks that every message, charge and
 result is there once.

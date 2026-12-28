@@ -99,6 +99,10 @@ Before each comparison, skip any steps in the history that are *patched* (7): th
 | another's result | `result ID` | ask 3, or 7 if it's cancelled and doesn't know. Then it's `+` and the result, `-` and why it failed, or `?` |
 | a call | `fetch METHOD URL` | ask 4 |
 
+**What another is called.** A child without a key is `PARENT/NAME`. One with a key is `@KEY//PARENT/NAME`, with `%25` for a `%` in the key and
+`%2F` for a `/`. Workflows from before that rule have children with a key that are called `PARENT/NAME`. So look at the next step that isn't a
+patch first: if it's `call PARENT/NAME KIND`, that's what it's called. A workflow that a client started as `ID` with a key is `@KEY/ID`.
+
 **Another engine was asked** (8). An engine can be one of several, each with its own workflows. After an ask 1, 6 or 3 about a workflow of
 another one, the step is there with this state, and its answer is nothing a worker needs. Stop as *suspended* until `FOREVER`, for signals
 and cancels even if this workflow is cancelled: they're on their way. When the answer is there, it's done as usual.

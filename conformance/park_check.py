@@ -61,10 +61,10 @@ def key(i): return f"k{i // 6}" if i % 3 == 2 else ""
 def begin(c, i): ask(lambda: c.start(f"w{i}", kinds[i % 3], text(i), key=key(i)))
 def write(c, i):
     # If the answer got lost, it's sent once more, and the second letter must not take the place of another.
-    if i % 3: ask(lambda: c.signal(f"w{i}", "a", f"a{i}"))
+    if i % 3: ask(lambda: c.signal(f"w{i}", "a", f"a{i}", key=key(i)))
     if i % 3 == 1: ask(lambda: c.signal(f"w{i}", "b", f"b{i}"))
 def check(c, i):
-    got, x = ask(lambda: c.result(f"w{i}", timeout=60)), text(i)
+    got, x = ask(lambda: c.result(f"w{i}", timeout=60, key=key(i))), text(i)
     want = [f"rested {x}"] if i % 3 == 0 else [f"a{i} b{i} {x}"] if i % 3 == 1 else [f"a{i} 0 {x}", f"a{i} 1 {x}"]
     if got not in want: wrong.append(f"w{i} says {str(got)[:40]}")
     return got.split(" ")[1] if i % 3 == 2 and got in want else ""

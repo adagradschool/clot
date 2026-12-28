@@ -104,17 +104,22 @@ def rude():
 
 def stopping():
     c = clot.Client(f"http://127.0.0.1:{PORT}")
-    def ends(id):
-        try: return c.result(id, timeout=5)
+    def ends(id, key=""):
+        try: return c.result(id, timeout=5, key=key)
         except clot.Failure as e: return f"failed {e.reason}"
     c.start("undo", "undo", key="one")
     c.start("behind", "echo", "next", key="one")
     c.start("called off", "echo", "never", key="one")
-    c.cancel("called off")
-    check("called off", ends("called off") == "failed cancelled", c.status("called off"))
-    c.cancel("undo"); c.cancel("undo")
-    check("cancelled", ends("undo") == "failed undone: cancelled", c.status("undo"))
-    check("its key is free", ends("behind") == "next")
+    c.cancel("called off", key="one")
+    check("called off", ends("called off", "one") == "failed cancelled", c.status("called off", key="one"))
+    c.cancel("undo", key="one"); c.cancel("@one/undo")
+    check("cancelled", ends("undo", "one") == "failed undone: cancelled", c.status("undo", key="one"))
+    check("its key is free", ends("behind", "one") == "next")
+    # Another key can have one with the same id, and so can nobody.
+    check("of its key", c.status("undo") is None and c.start("undo", "echo", "2", key="two") and c.start("undo", "echo", "3") and not c.start("undo", "undo", key="one")
+          and [ends("undo", "two"), ends("undo"), ends("@two/undo"), ends("undo", "one")] == ["2", "3", "2", "failed undone: cancelled"])
+    odd = "a/b%2F é@☃"
+    check("an odd key", c.start("x/y", "echo", "odd", key=odd) and c.result("x/y", 5, key=odd) == "odd" and c.status("x/y", key=odd)["id"] == "@a%2Fb%252F é@☃/x/y" and not c.start("@a%2Fb%252F é@☃/x/y", "echo", "odd"))
     c.start("stubborn", "never"); c.kill("stubborn"); c.kill("stubborn")
     check("killed", ends("stubborn") == "failed killed")
     t = time.time()
