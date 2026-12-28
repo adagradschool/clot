@@ -169,19 +169,22 @@ Not run: W2, soak and overload tests, and the real failover tests, which need se
 One engine is one thread. With [`--engines`](../README.md#using-more-cores), there are several, each with its own log and its own part of the
 workflows. They leave each other messages in those logs. On a computer with 4 cores, `clot-bench cores FILE ENGINES WORKFLOWS WAVE KIND` runs
 10 compiled steps for each workflow, with nothing else on the machine: no workers, no HTTP. Workflows a second with 2,000 at a time in each
-engine, the average of two runs:
+engine, the middle one of three runs:
 
-| Engines | Without keys | With a key, which belongs to any engine | Each starts one more with a key, and waits for it |
+| Engines | Without keys | With a key | Each starts one more with a key, and waits for it |
 |---|---|---|---|
-| 1 | 58,200 | 55,400 | 45,700 |
-| 2 | 113,800 | 86,100 | 67,000 |
-| 3 | 158,900 | 120,600 | 95,000 |
-| 4 | 200,400 | 144,500 | 119,300 |
+| 1 | 60,400 | 58,800 | 45,500 |
+| 2 | 118,100 | 114,100 | 71,900 |
+| 3 | 175,600 | 162,100 | 102,800 |
+| 4 | 220,700 | 214,900 | 129,700 |
 
-- **Messages cost about a quarter.** With 4 engines, three of four workflows with a key run at another engine than the one with their id.
+- **A key costs next to nothing**, because it's part of the workflow's name, and so says by itself which engine has it.
+- **Before, the id decided for itself where it belongs.** With 4 engines, three of four workflows with a key then ran at another engine than the one with
+  their id, and those two had to message each other. The version from then did 61,200, 92,000, 124,000 and 151,600 a second with keys, taking turns with this one.
+- **It costs a little with one engine:** about 4% with keys and 7% in the last column. Clot also looks for names from before this, and the new ones are longer.
+- **Children elsewhere still take a message each way.** The last column counts pairs, so it's twice as many workflows.
 - **More engines than cores cost next to nothing.** With 8,000 at a time in all, 4, 8 and 16 engines did 208,000, 197,000 and 211,000 a second
-  without keys, and 141,000, 135,000 and 137,000 with them. That was one run each.
-- The last column counts pairs, so it's twice as many workflows.
+  without keys. That was one run each, before this change.
 
 With TypeScript, 2 Node.js processes and the load generator on the same 4 cores. Two runs where there's a range, otherwise one:
 
@@ -194,6 +197,9 @@ With TypeScript, 2 Node.js processes and the load generator on the same 4 cores.
 | | 3 | 16.2 ms | 46.9 ms | 1.07 |
 | Keyed counters, 14,000 a second | 1 | 0.7 ms | 3.4 ms | 0.56 |
 | | 2 | 1.0 ms | 3.8 ms | 0.95 |
+
+These are from before the key was part of the name. Afterwards, the first and the last pair were run again, twice each and taking turns with the version
+from before: 8,000 a second took 2.6–2.8 ms with one engine and 3.9 ms with two, and the counters 0.5–0.6 ms and 0.6–0.7 ms. That's no slower.
 
 **So on 4 cores, several engines don't help with TypeScript.** Node.js and the load generator need the cores, and one engine isn't busy yet. Each
 engine flushes for itself, so two of them do more work for the same workflows. A bigger computer is needed to see where it starts to help.
