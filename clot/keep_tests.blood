@@ -23,13 +23,13 @@ test "a workflow is remembered for a day, and then it can run again" {
         assert start_with_key("a", "k", "count", "x")?
         run_until_idle()?
         Calendar.pass(23 * HOUR)
-        assert !start_with_key("a", "k", "count", "x")? && status("a")? == .Some(Status.Done { result: "1" })
+        assert !start_with_key("a", "k", "count", "x")? && status("@k/a")? == .Some(Status.Done { result: "1" })
         assert Store.is_same("a", "k", "count", "x") && !Store.is_same("a", "k", "count", "y") && !Store.is_same("a", "", "count", "x") && !Store.is_same("a", "k", "pay", "x")
         Calendar.pass(HOUR)
-        assert status("a")? is .None && !Store.is_same("a", "k", "count", "x")
+        assert status("@k/a")? is .None && !Store.is_same("a", "k", "count", "x")
         assert start_with_key("a", "k", "count", "x")?
         run_until_idle()?
-        assert status("a")? == .Some(Status.Done { result: "2" })
+        assert status("@k/a")? == .Some(Status.Done { result: "2" })
     }
 }
 
@@ -91,7 +91,7 @@ test "with everything forgotten, the log is as good as empty, however much there
         // 24 of them are remembered at any time.
         assert biggest < 45000
         Calendar.pass(48 * HOUR)
-        provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }) } { assert Store.status("w4999") is .None }
+        provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }) } { assert Store.status("@key4999/w4999") is .None }
         assert std.sys.Fs.read("/clot.log")?.len() < 100
     }
 }
@@ -121,7 +121,7 @@ test "logs from before this carry on, and what ended then is remembered from now
                 assert status("a")? == .Some(Status.Done { result: "1" }) && status("b")? == .Some(Status.Done { result: "2" })
                 assert start_with_key("c$days", "k", "count", "")?
                 run_until_idle()?
-                assert status("c$days")? == .Some(Status.Done { result: "${3 + days}" })
+                assert status("@k/c$days")? == .Some(Status.Done { result: "${3 + days}" })
             }
             Calendar.pass(5 * HOUR)
         }

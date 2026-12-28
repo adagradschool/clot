@@ -3,12 +3,9 @@
 /// What they need from each other, they ask for by mail. An errand is in the sender's log until the other engine has it in its
 /// own, and it says which number it has. So each is done once, in order, whoever crashes in between and however often it's sent.
 ///
-/// A workflow with a key runs where the key is. The engine that its id belongs to, or its parent, has a placeholder. That's the
-/// one to ask about it: it knows that it was started, passes on what others want from it, and has its result in the end.
+/// A child whose key is elsewhere is started there, and how it ended comes back into the step that started it. That's one errand
+/// each way.
 namespace clot
-
-/// Where the real one of a placeholder runs.
-struct Abroad { to: u64, key: str, ticket: u64 }
 
 /// Which engine wants to hear, and what the answer is about. A ticket is the engine that was asked first, and the errand's number.
 @derive(Copy, Eq) struct Asker { engine: u64, ticket: u64 }
@@ -16,7 +13,7 @@ struct Abroad { to: u64, key: str, ticket: u64 }
 /// Nobody wants to hear.
 const NOBODY: Asker = Asker { engine: std.u64.MAX, ticket: 0 }
 
-/// The step that waits for an answer. A placeholder has none: that's `step` 0.
+/// The step that waits for an answer.
 @derive(Copy) struct Target { who: u64, lane: u64, step: u64 }
 
 /// What this engine has to do with another one: errands up to `last`, of which it has all up to `cleared`, and what came from there.
@@ -40,10 +37,8 @@ struct Mailroom {
 }
 
 enum Errand {
-    /// Runs it, and says how it ended.
+    /// Runs it unless it's there already, and says how it ended once it has.
     Begin { asker: Asker, id: str, key: str, kind: str, input: str, at_ns: i64, version: str, pool: str }
-    /// It got stuck, or ended for good. `story` is empty or its history.
-    Ended { ticket: u64, status: Status, version: str, story: std.bytes.Bytes }
     Signal { asker: Asker, id: str, name: str, payload: str, bad: bool }
     Cancel { asker: Asker, id: str }
     /// Says how it ended, once it has.
@@ -51,9 +46,6 @@ enum Errand {
     /// What the step will have as its answer.
     Answer { ticket: u64, text: str }
     Kill { id: str }
-    Pause { id: str, on: bool }
-    Retry { id: str }
-    Move { id: str, to: str }
 }
 
 fn put_asker(mut b: std.bytes.Bytes, a: Asker) { b.push_u64_le(a.engine); b.push_u64_le(a.ticket) }
@@ -63,15 +55,11 @@ fn write_errand(e: Errand) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     match e {
         .Begin { asker, id, key, kind, input, at_ns, version, pool } => { b.push_byte(1); put_asker(mut b, asker); put_text(mut b, id); put_text(mut b, key); put_text(mut b, kind); put_text(mut b, input); put_text(mut b, version); put_text(mut b, pool); b.push_u64_le(at_ns.to_u64()) }
-        .Ended { ticket, status, version, story } => { b.push_byte(2); b.push_u64_le(ticket); put_status(mut b, status); put_text(mut b, version); put_bytes(mut b, story) }
         .Signal { asker, id, name, payload, bad } => { b.push_byte(3); put_asker(mut b, asker); put_text(mut b, id); put_text(mut b, name); put_text(mut b, payload); b.push_byte(if bad { 1 } else { 0 }) }
         .Cancel { asker, id } => { b.push_byte(4); put_asker(mut b, asker); put_text(mut b, id) }
         .Watch { asker, id } => { b.push_byte(5); put_asker(mut b, asker); put_text(mut b, id) }
         .Answer { ticket, text } => { b.push_byte(6); b.push_u64_le(ticket); put_text(mut b, text) }
         .Kill { id } => { b.push_byte(7); put_text(mut b, id) }
-        .Pause { id, on } => { b.push_byte(8); put_text(mut b, id); b.push_byte(if on { 1 } else { 0 }) }
-        .Retry { id } => { b.push_byte(9); put_text(mut b, id) }
-        .Move { id, to } => { b.push_byte(10); put_text(mut b, id); put_text(mut b, to) }
     }
     move b
 }
@@ -85,12 +73,6 @@ fn read_errand(b: std.bytes.Bytes) -> Errand fails { Unreadable } {
             let (input, version, pool) = (get_text(mut r)?, get_text(mut r)?, get_text(mut r)?)
             .Begin { asker, id, key, kind, input, version, pool, at_ns: get_u64(mut r)?.to_i64() }
         }
-        2 => {
-            let ticket = get_u64(mut r)?
-            let status = get_status(mut r)?
-            let version = get_text(mut r)?
-            .Ended { ticket, status, version, story: get_bytes(mut r)? }
-        }
         3 => {
             let asker = get_asker(mut r)?
             let (id, name, payload) = (get_text(mut r)?, get_text(mut r)?, get_text(mut r)?)
@@ -100,9 +82,6 @@ fn read_errand(b: std.bytes.Bytes) -> Errand fails { Unreadable } {
         5 => { let asker = get_asker(mut r)?; .Watch { asker, id: get_text(mut r)? } }
         6 => { let ticket = get_u64(mut r)?; .Answer { ticket, text: get_text(mut r)? } }
         7 => .Kill { id: get_text(mut r)? }
-        8 => { let id = get_text(mut r)?; .Pause { id, on: get_byte(mut r)? == 1 } }
-        9 => .Retry { id: get_text(mut r)? }
-        10 => { let id = get_text(mut r)?; .Move { id, to: get_text(mut r)? } }
         _ => fail Unreadable {}
     }
 }
@@ -136,18 +115,28 @@ fn ticket_of(e: Entry) -> u64 { std.num.parse_u64(e.answer) ?? 0 }
 /// It ends, so its steps don't wait for anything any more.
 fn drop_tickets(mut s: State, w: Workflow) {
     if s.of == 1 { return }
-    if w.abroad is .Some(a) { let _ = s.errands.remove(a.ticket) }
     for lane in w.lanes { for e in lane.history { if e.state == .Posted { let _ = s.errands.remove(ticket_of(e)) } } }
 }
 
-fn key_name(s: State, who: u64) -> str {
-    if s.all[who].abroad is .Some(a) { a.key.clone() } else if s.all[who].key is .Some(k) { s.keys[k].name.clone() } else { "" }
+fn key_name(s: State, who: u64) -> str { if s.all[who].key is .Some(k) { s.keys[k].name.clone() } else { "" } }
+
+/// The engine that has the workflow, if it's another one.
+fn elsewhere(s: State, id: str) -> Option<u64> {
+    if s.of == 1 { return .None }
+    let to = home_of(id, s.of)
+    if to == s.me { .None } else { .Some(to) }
 }
 
-fn is_abroad(s: State, who: u64) -> bool { s.all[who].abroad is .Some(_) }
-
-/// Where the real one is, if this is only a placeholder.
-fn abroad_at(s: State, who: u64) -> Option<u64> { if s.all[who].abroad is .Some(a) { .Some(a.to) } else { .None } }
+/// The step that started this one at another engine, if one did: its state and its answer.
+fn own_call(s: State, who: u64, id: str) -> Option<Entry> {
+    if s.of == 1 { return .None }
+    let what = "call $id "
+    for lane in s.all[who].lanes {
+        let i = lane.history.len()
+        while i > 0 { i -= 1; if lane.history[i].what.starts_with(what) { return .Some(lane.history[i].clone()) } }
+    }
+    .None
+}
 
 // Sending.
 
@@ -155,38 +144,6 @@ fn abroad_at(s: State, who: u64) -> Option<u64> { if s.all[who].abroad is .Some(
 fn asker_for(s: State, to: u64) -> Asker { Asker { engine: s.me, ticket: (to << 48) | (s.routes[to].last + 1) } }
 
 fn send_errand(mut l: Log, to: u64, e: Errand) { commit(mut l, .Post { to, number: l.state.routes[to].last + 1, errand: write_errand(e) }) }
-
-/// The engine that has this key, if it's another one.
-fn away_for(s: State, key: str) -> Option<u64> {
-    if s.of == 1 || key == "" { return .None }
-    let to = home_of_key(key, s.of)
-    if to == s.me { .None } else { .Some(to) }
-}
-
-/// Makes the one that was just started a placeholder.
-fn send_abroad(mut l: Log, who: u64, to: u64, id: str, key: str, kind: str, input: str, at_ns: i64, version: str, pool: str) {
-    let asker = asker_for(l.state, to)
-    commit(mut l, .Away { who, to, key: key.clone(), ticket: asker.ticket })
-    // As long as this one is here, the workers with that version have to stay.
-    if version != "" { commit(mut l, .Pin { who, version: version.clone(), back: false }) }
-    send_errand(mut l, to, .Begin { asker, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, version: version.clone(), pool: pool.clone() })
-}
-
-/// Who to ask about `id` if this engine doesn't know it. The children of one that runs elsewhere are there. `told` if another engine
-/// already sent someone here: then it isn't back there.
-fn where_is(mut l: Log, id: str, told: bool) -> Option<u64> needs { Paper } {
-    if l.state.of == 1 || is_known(mut l, id) { return .None }
-    let b = std.bytes.of_str(id)
-    for i in 0..b.len() { if b[i] == 47 && l.state.by_id.get_cloned(id[0..i].clone()) is .Some(who) && l.state.all[who].abroad is .Some(a) { return .Some(a.to) } }
-    let home = home_of(id, l.state.of)
-    if told || home == l.state.me { .None } else { .Some(home) }
-}
-
-fn whereabouts(mut l: Log, id: str) -> Option<u64> needs { Paper } {
-    if l.state.of == 1 { return .None }
-    if l.state.by_id.get_cloned(id) is .Some(who) { return abroad_at(l.state, who) }
-    where_is(mut l, id, true)
-}
 
 /// The current step asks another engine, and gets the answer from there.
 fn ask_there(mut l: Log, what: str, to: u64, asker: Asker, e: Errand) {
@@ -199,20 +156,8 @@ fn reply_to(mut l: Log, a: Asker, text: str) {
     if a.engine == l.state.me { hear_answer(mut l, a.ticket, text) } else { send_errand(mut l, a.engine, .Answer { ticket: a.ticket, text: text.clone() }) }
 }
 
-/// Tells other engines that it ends, or that it's stuck. Before it does, because then its history is gone.
-fn tell_others(mut l: Log, who: u64, status: Status) {
-    if l.state.of == 1 { return }
-    let ends = !(status is .Stuck { .. })
-    if l.state.all[who].guest is .Some(a) {
-        let story = std.bytes.Bytes.new()
-        if ends && keeps_history(l, who, status) {
-            for r in tell_workflow(l.state, who) { if !(r is .Guest { .. } || r is .Watched { .. }) { encode(mut story, r) } }
-        }
-        let version = if l.state.all[who].version is .Some(v) { l.state.versions[v].name.clone() } else { "" }
-        send_errand(mut l, a.engine, .Ended { ticket: a.ticket, status: status.clone(), version, story: move story })
-    }
-    if ends { for a in l.state.all[who].far.clone() { reply_to(mut l, a, write_ending(status)) } }
-}
+/// Tells other engines how it ended.
+fn tell_others(mut l: Log, who: u64, status: Status) { if l.state.of > 1 { for a in l.state.all[who].far.clone() { reply_to(mut l, a, write_ending(status)) } } }
 
 /// What `result` has as its answer.
 fn write_ending(s: Status) -> str {
@@ -223,62 +168,54 @@ fn write_ending(s: Status) -> str {
 
 fn hear_answer(mut l: Log, ticket: u64, text: str) {
     let .Some(t) = l.state.errands.get_cloned(ticket) else { return }
-    if t.step == 0 { return }
     let what = l.state.all[t.who].lanes[t.lane].history[t.step - 1].what.clone()
     commit(mut l, .Set { who: t.who, lane: t.lane, step: t.step, what, answer: text.clone(), state: .Done })
     l.state.all[t.who].changed = true
     if !l.state.all[t.who].lanes[t.lane].lost { wake(mut l.state, t.who) }
 }
 
-fn hear_ending(mut l: Log, ticket: u64, status: Status, version: str, story: std.bytes.Bytes) {
-    let .Some(t) = l.state.errands.get_cloned(ticket) else { return }
-    let who = t.who
-    if t.step != 0 || !is_there(l.state, who) { return }
-    if version != "" && l.state.all[who].version is .None { commit(mut l, .Pin { who, version: version.clone(), back: false }) }
-    // It's told only after it was, so it isn't running if it was stuck. Then this is about after a retry that someone asked for.
-    if status is .Stuck { .. } && !is_running(l.state, who) { return }
-    let id = l.state.all[who].id.clone()
-    close(mut l, who, status)
-    if story.len() > 0 && past_of(l.state, id) is .Some(p) { p.story = story.clone(); commit(mut l, .Recall { id, past: p }) }
+/// Says how `id` ended, once it has.
+fn watch_for(mut l: Log, id: str, asker: Asker) needs { Paper } {
+    if fetch(mut l, id) is .Some(who) { commit(mut l, .Watched { who, asker }); return }
+    let how = write_ending(status_of(mut l, id) ?? Status.Running)
+    reply_to(mut l, asker, how)
 }
 
 fn run_errand(mut l: Log, move e: Errand) needs { Paper } {
     match move e {
         .Begin { asker, id, key, kind, input, at_ns, version, pool } => {
-            if is_known(mut l, id) {
-                send_errand(mut l, asker.engine, .Ended { ticket: asker.ticket, status: .Failed { reason: "there's another one with this id" }, version: "", story: std.bytes.Bytes.new() })
-                return
+            if !is_known(mut l, id) {
+                fetch_key(mut l, key)
+                let who = free_place(mut l)
+                commit(mut l, .Start { who, id: id.clone(), key, kind, input, at_ns })
+                if pool != "" { commit(mut l, .Pool { who, pool }) }
+                if version != "" { commit(mut l, .Pin { who, version, back: false }) }
             }
-            fetch_key(mut l, key)
-            let who = free_place(mut l)
-            commit(mut l, .Start { who, id, key, kind, input, at_ns })
-            commit(mut l, .Guest { who, asker })
-            if pool != "" { commit(mut l, .Pool { who, pool }) }
-            if version != "" { commit(mut l, .Pin { who, version, back: false }) }
+            watch_for(mut l, id, asker)
         }
-        .Ended { ticket, status, version, story } => hear_ending(mut l, ticket, status, version, story)
         .Answer { ticket, text } => hear_answer(mut l, ticket, text)
         .Signal { asker, id, name, payload, bad } => {
-            if where_is(mut l, id, true) is .Some(to) { send_errand(mut l, to, .Signal { asker, id, name, payload, bad }); return }
             let there = post(mut l, id, name, payload, bad)
             reply_to(mut l, asker, if there { "sent" } else { "gone" })
         }
         .Cancel { asker, id } => {
-            if where_is(mut l, id, true) is .Some(to) { send_errand(mut l, to, .Cancel { asker, id }); return }
             let there = cancel_by_id(mut l, id)
             reply_to(mut l, asker, if there { "sent" } else { "gone" })
         }
-        .Watch { asker, id } => {
-            if where_is(mut l, id, true) is .Some(to) { send_errand(mut l, to, .Watch { asker, id }); return }
-            if fetch(mut l, id) is .Some(who) { commit(mut l, .Watched { who, asker }); return }
-            let how = write_ending(status_of(mut l, id) ?? Status.Running)
-            reply_to(mut l, asker, how)
-        }
+        .Watch { asker, id } => watch_for(mut l, id, asker)
         .Kill { id } => { let _ = kill_by_id(mut l, id) }
-        .Pause { id, on } => { let _ = pause_by_id(mut l, id, on) }
-        .Retry { id } => { let _ = unstick(mut l, id) }
-        .Move { id, to } => { let _ = move_to(mut l, id, to) }
     }
+}
+
+/// How many workflows with this version are on their way to other engines. Someone still needs its workers.
+fn leaving_with(l: Log, version: str) -> u64 {
+    let n = 0u64
+    for i in 0..l.mail.cleared.len() {
+        let r = l.state.routes[i]
+        // The other engine has the ones before this, and counts them itself.
+        for k in l.mail.cleared[i] - r.cleared..r.out.len() { if r.out.get(k) is .Some(b) { if b.byte(0) == 1 { if (try { read_errand(b)? }) is .Ok(.Begin { version: its, .. }) { if its == version { n += 1 } } } } }
+    }
+    n
 }
 
 /// The same errands may come again, and some may be missing. Then they come again as well.

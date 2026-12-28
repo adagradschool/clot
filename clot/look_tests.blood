@@ -55,18 +55,21 @@ fn whole_of(t: Story) -> str { "${t.about} ${t.told} ${t.input} ${t.cancelled} $
 
 const ALL_KINDS: [str; 7] = ["nap", "letter", "fails", "drifts", "order", "x", "parent"]
 
-/// Something happens. `n` is how many have been started.
-fn stir(mut began: Vec<(str, i64)>) needs { Store, Dice, Calendar, Workflows, Now } fails { LogError } {
-    let n = began.len()
+fn any_of(ids: Vec<str>) -> str needs { Dice } { if ids.len() == 0 { "nobody" } else { ids[Dice.roll(ids.len())].clone() } }
+
+/// Something happens.
+fn stir(mut began: Vec<(str, i64)>, mut ids: Vec<str>) needs { Store, Dice, Calendar, Workflows, Now } fails { LogError } {
     match Dice.roll(8) {
         0 | 1 | 2 => for _ in 0..1 + Dice.roll(30) {
             let i = began.len()
             let kind = ALL_KINDS[Dice.roll(7)]
-            let _ = Store.start("i$i", if Dice.roll(3) == 0 && kind != "nap" { "k${Dice.roll(9)}" } else { "" }, kind, "$i")
+            let key = if Dice.roll(3) == 0 && kind != "nap" { "k${Dice.roll(9)}" } else { "" }
+            let _ = Store.start("i$i", key, kind, "$i")
+            ids.push(with_key("i$i", key))
             began.push((kind.clone(), Calendar.today()))
         }
-        3 => for _ in 0..Dice.roll(20) { let _ = Store.signal("i${Dice.roll(n + 1)}", ["msg", "approval"][Dice.roll(2)], ["yes", "no"][Dice.roll(2)], false) }
-        4 => if Dice.roll(2) == 0 { let _ = Store.cancel_one("i${Dice.roll(n + 1)}") } else { let _ = Store.kill_one("i${Dice.roll(n + 1)}") }
+        3 => for _ in 0..Dice.roll(20) { let _ = Store.signal(any_of(ids), ["msg", "approval"][Dice.roll(2)], ["yes", "no"][Dice.roll(2)], false) }
+        4 => if Dice.roll(2) == 0 { let _ = Store.cancel_one(any_of(ids)) } else { let _ = Store.kill_one(any_of(ids)) }
         5 => Calendar.pass(Dice.roll(9).to_i64() * HOUR)
         6 => for _ in 0..Dice.roll(60) { Store.save()? }
         _ => run_until_idle()?
@@ -78,6 +81,7 @@ test "a list has everyone once, as they are, wherever they are" (seed: u64) {
     provide { Seeded(seed), std.sys.MemFs, TestTime } {
         Calendar.pass(HOUR)
         let began: Vec<(str, i64)> = Vec.new()
+        let ids: Vec<str> = Vec.new()
         let told: std.Map<str, str> = std.Map.new()
         let options = looking([History.None, .Failed, .All][Dice.roll(3)])
         for life in 0..3u64 {
@@ -87,10 +91,10 @@ test "a list has everyone once, as they are, wherever they are" (seed: u64) {
                     let id = std.Map.keys_view(told)[i]
                     if inspect(id) is .Some(t) { assert whole_of(t) == std.Map.values_view(told)[i] }
                 }
-                for _ in 0..Dice.roll(25) { stir(mut began)? }
+                for _ in 0..Dice.roll(25) { stir(mut began, mut ids)? }
                 let all = turn_pages(Filter {}, 1 + Dice.roll(if Dice.roll(2) == 0 { 7 } else { 300 }))?
                 let there: Vec<str> = Vec.new()
-                for i in 0..began.len() { for id in ["i$i", "i$i/kid"] { if Store.status(id) is .Some(_) { there.push(id.clone()) } } }
+                for its in ids { for id in [its.clone(), "$its/kid"] { if Store.status(id) is .Some(_) { there.push(id.clone()) } } }
                 there.sort()
                 assert ids_of(all) == there
                 for w in all {
@@ -101,7 +105,7 @@ test "a list has everyone once, as they are, wherever they are" (seed: u64) {
                     if w.ended_ns != 0 { let _ = told.insert(w.id.clone(), whole_of(t)) }
                     assert (w.ended_ns != 0) == (w.status is .Done { .. } || w.status is .Failed { .. })
                     if w.id.ends_with("/kid") { continue }
-                    let i = std.num.parse_u64(w.id[1..w.id.len()])?
+                    let i = std.num.parse_u64(own_name(w.id)[1..own_name(w.id).len()])?
                     assert w.kind == began[i].0 && w.began_ns == began[i].1
                 }
                 // A filter gives the same as looking through all of them.
@@ -110,7 +114,7 @@ test "a list has everyone once, as they are, wherever they are" (seed: u64) {
                     let right: Vec<Listed> = Vec.new()
                     for w in all {
                         let how = match w.status { .Running => "running", .Stuck { .. } => "stuck", .Done { .. } => "done", .Failed { .. } => "failed" }
-                        if f.status != "" && f.status != how || f.kind != "" && f.kind != w.kind || f.key != "" && f.key != w.key || !w.id.starts_with(f.prefix) { continue }
+                        if f.status != "" && f.status != how || f.kind != "" && f.kind != w.kind || f.key != "" && f.key != w.key || !(w.id.starts_with(f.prefix) || own_name(w.id).starts_with(f.prefix) || (keyless(w.id) ?? "").starts_with(f.prefix)) { continue }
                         right.push(w.clone())
                     }
                     assert ids_of(turn_pages(f, 1 + Dice.roll(50))?) == ids_of(right)
@@ -122,7 +126,7 @@ test "a list has everyone once, as they are, wherever they are" (seed: u64) {
                     let page = Store.list(Filter {}, at, 1 + Dice.roll(40))?
                     for w in page.all { let _ = seen.insert(w.id.clone(), ()) }
                     from = page.next
-                    if Dice.roll(2) == 0 { stir(mut began)? }
+                    if Dice.roll(2) == 0 { stir(mut began, mut ids)? }
                 }
                 for id in there { assert seen.contains(id) || Store.status(id) is .None }
                 Store.save()?
@@ -142,13 +146,13 @@ test "it says what a workflow did, when, and what it waits for" {
                 if life == 0 {
                     Calendar.pass(HOUR)
                     assert start_with_key("o", "k", "order", "5")? && start_with_key("p", "k", "order", "6")? && start("dad", "parent", "")? && start_after(hours(3), "later", "", "x", "")?
-                    assert first_of(inspect("o")).doing == .Ready && first_of(inspect("later")).doing == .Later && first_of(inspect("later")).about.wakes_ns == 4 * HOUR
+                    assert first_of(inspect("@k/o")).doing == .Ready && first_of(inspect("later")).doing == .Later && first_of(inspect("later")).about.wakes_ns == 4 * HOUR
                     Calendar.pass(HOUR)
                     run_until_idle()?
-                    assert signal("o", "hello", "you")?
+                    assert signal("@k/o", "hello", "you")?
                 }
                 run_until_idle()?
-                let t = first_of(inspect("o"))
+                let t = first_of(inspect("@k/o"))
                 assert t.told && t.input == "5" && t.about.kind == "order" && t.about.key == "k" && t.about.began_ns == HOUR && t.about.ended_ns == 0
                 assert t.doing == .Waiting && t.waits_for == ["wait approval"].to_vec() && t.unread == [("hello", "you", false)].to_vec()
                 let names: Vec<str> = Vec.new()
@@ -156,7 +160,7 @@ test "it says what a workflow did, when, and what it waits for" {
                 assert names == ["0.1 price", "0.2 split 2", "0.3 wait approval", "1.1 side 0", "2.1 side 1"].to_vec()
                 if life > 0 { assert whole_of(t) == before }
                 before = whole_of(t)
-                assert first_of(inspect("p")).doing == .InLine && first_of(inspect("p")).behind == "o"
+                assert first_of(inspect("@k/p")).doing == .InLine && first_of(inspect("@k/p")).behind == "@k/o"
                 run_until_idle()?
                 assert first_of(inspect("dad")).waits_for == ["result dad/kid"].to_vec()
                 assert inspect("nobody") is .None
@@ -165,10 +169,10 @@ test "it says what a workflow did, when, and what it waits for" {
         }
         provide { FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Clerks } {
             Calendar.pass(HOUR)
-            assert signal("o", "approval", "yes")?
+            assert signal("@k/o", "approval", "yes")?
             run_until_idle()?
             for _ in 0..2u64 {
-                let t = first_of(inspect("o"))
+                let t = first_of(inspect("@k/o"))
                 assert t.about.status == .Done { result: "5 yes" } && t.about.began_ns == HOUR && t.about.ended_ns == 3 * HOUR && t.told && t.doing == .Nothing && t.waits_for.len() == 0
                 assert t.steps.len() == 5 && t.steps[0].at_ns == 2 * HOUR && t.steps[2].at_ns == 3 * HOUR && t.steps[2].answer == "+yes"
                 settle_down()?
@@ -199,35 +203,36 @@ test "one that failed can start again as another, from the start or from where i
             let _ = try { std.sys.Fs.remove("/clot.log")? }
             let options = if disk { looking(.Failed) } else { Options {} }
             provide { FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Clerks } {
-                assert start_with_key("o", "k", "order", "5")?
+                assert start_with_key("o", "k", "order", "5")? && start_with_key("other", "k", "x", "")?
                 run_until_idle()?
-                assert restart_as("o", "o2", 0)? == .Some("it hasn't ended")
-                assert signal("o", "approval", "no")?
+                assert restart_as("@k/o", "o2", 0)? == .Some("it hasn't ended")
+                assert signal("@k/o", "approval", "no")?
                 run_until_idle()?
-                assert status("o")? == .Some(.Failed { reason: "no, so none of 2 for 5" })
+                assert status("@k/o")? == .Some(.Failed { reason: "no, so none of 2 for 5" })
                 settle_down()?
                 Calendar.pass(HOUR)
-                assert restart_as("o", "all", 0)? is .None && restart_as("o", "some", 2)? is .None && restart_as("o", "most", 3)? is .None
+                assert restart_as("@k/o", "all", 0)? is .None && restart_as("@k/o", "some", 2)? is .None && restart_as("@k/o", "most", 3)? is .None
                 // Again is fine, and changes nothing.
-                assert restart_as("o", "some", 2)? is .None
-                assert first_of(inspect("some")).steps.len() == 4 && first_of(inspect("all")).steps.len() == 0 && first_of(inspect("some")).about.began_ns == Calendar.today()
-                assert restart_as("o", "o2", 4)? == .Some("it only got to step 3")
-                assert restart_as("nobody", "o2", 0)? is .Some(_) && restart_as("o", "o", 0)? is .None
+                assert restart_as("@k/o", "some", 2)? is .None
+                assert first_of(inspect("@k/some")).steps.len() == 4 && first_of(inspect("@k/all")).steps.len() == 0 && first_of(inspect("@k/some")).about.began_ns == Calendar.today()
+                assert restart_as("@k/o", "o2", 4)? == .Some("it only got to step 3")
+                assert restart_as("nobody", "o2", 0)? is .Some(_) && restart_as("@k/o", "o", 0)? is .None
                 assert start("x", "x", "")?
                 run_until_idle()?
-                assert restart_as("o", "x", 0)? == .Some("there's another workflow called x") && restart_as("x", "x2", 0)? == .Some("its history wasn't kept, so nobody knows what it was started with")
+                // This one doesn't have the key, so it isn't in the way.
+                assert restart_as("@k/o", "all", 2)? is .None && restart_as("@k/o", "@k/some", 2)? is .None && restart_as("@k/o", "other", 0)? == .Some("there's another workflow called @k/other") && restart_as("x", "x2", 0)? == .Some("its history wasn't kept, so nobody knows what it was started with")
                 // They have the same key, so it's one after the other.
-                assert first_of(inspect("all")).doing == .Waiting && first_of(inspect("some")).doing == .InLine
-                assert signal("all", "approval", "yes")? && signal("some", "approval", "yes")?
+                assert first_of(inspect("@k/all")).doing == .Waiting && first_of(inspect("@k/some")).doing == .InLine
+                assert signal("@k/all", "approval", "yes")? && signal("@k/some", "approval", "yes")?
                 run_until_idle()?
-                assert status("all")? == .Some(.Done { result: "5 yes" }) && status("some")? == .Some(.Done { result: "5 yes" })
+                assert status("@k/all")? == .Some(.Done { result: "5 yes" }) && status("@k/some")? == .Some(.Done { result: "5 yes" })
                 // This one knows already what it was told.
-                assert status("most")? == .Some(.Failed { reason: "no, so none of 2 for 5" })
+                assert status("@k/most")? == .Some(.Failed { reason: "no, so none of 2 for 5" })
                 // The first one is as it was.
-                assert status("o")? == .Some(.Failed { reason: "no, so none of 2 for 5" }) && first_of(inspect("o")).steps.len() == 5
+                assert status("@k/o")? == .Some(.Failed { reason: "no, so none of 2 for 5" }) && first_of(inspect("@k/o")).steps.len() == 5
             }
             provide { FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Clerks } {
-                assert first_of(inspect("most")).steps.len() == 5 && status("some")? == .Some(.Done { result: "5 yes" })
+                assert first_of(inspect("@k/most")).steps.len() == 5 && status("@k/some")? == .Some(.Done { result: "5 yes" })
             }
         }
     }

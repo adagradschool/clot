@@ -124,7 +124,7 @@ test "a cancelled workflow is told at its next wait, whatever it waits for, and 
                         "race" => assert status("w")? == .Some(Status.Done { result: "0 true" })
                         _ => { assert failure_of("w")? == "undone: cancelled"; assert World.seen().packed == if op == "child" { 2u64 } else { 1u64 } }
                     }
-                    if op == "child" { assert failure_of("w/kid")? == "undone: cancelled" }
+                    if op == "child" { assert failure_of("@desk//w/kid")? == "undone: cancelled" }
                 }
             }
         }
@@ -149,12 +149,12 @@ test "killing ends a workflow and the child it waits for at once, and frees thei
         run_until_idle()?
         let _ = start_with_key("next", "desk", "lasts", "0")?
         run_until_idle()?
-        assert status("next")? == .Some(Status.Running)
+        assert status("@desk/next")? == .Some(Status.Running)
         assert kill("w")?
         assert !kill("w")? && !cancel("w")? && !signal("w", "go", "")?
         run_until_idle()?
-        assert failure_of("w")? == KILLED && failure_of("w/kid")? == KILLED
-        assert status("next")? == .Some(Status.Done { result: "true" })
+        assert failure_of("w")? == KILLED && failure_of("@desk//w/kid")? == KILLED
+        assert status("@desk/next")? == .Some(Status.Done { result: "true" })
         assert World.seen().packed == 0
     }
 }
@@ -219,17 +219,17 @@ test "one that starts later gets in line for its key when it's due, also after a
             // Behind `now`, and ahead of this one.
             let _ = start_with_key("after", "k", "lasts", "1")?
             run_until_idle()?
-            assert cancel("never")?
-            assert failure_of("never")? == CANCELLED
+            assert cancel("@k/never")?
+            assert failure_of("@k/never")? == CANCELLED
         }
         for t in [5i64, 6, 7] {
             provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }), LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
                 run_until_idle()?
                 Calendar.set(t * HOUR)
                 run_until_idle()?
-                assert (status("now")? == .Some(Status.Done { result: "true" })) == (t >= 5)
-                assert (status("later")? == .Some(Status.Done { result: "true" })) == (t >= 6)
-                assert (status("after")? == .Some(Status.Done { result: "true" })) == (t >= 7)
+                assert (status("@k/now")? == .Some(Status.Done { result: "true" })) == (t >= 5)
+                assert (status("@k/later")? == .Some(Status.Done { result: "true" })) == (t >= 6)
+                assert (status("@k/after")? == .Some(Status.Done { result: "true" })) == (t >= 7)
             }
         }
     }

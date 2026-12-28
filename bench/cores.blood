@@ -1,7 +1,7 @@
 /// How much more several engines get done than one, without workers or clients that need the same cores: 10 durable
 /// steps for each workflow, compiled, on a real disk. `clot-bench cores FILE ENGINES WORKFLOWS WAVE [KIND]` keeps WAVE
-/// workflows going in each engine. With `keyed`, each has a key, and that belongs to any engine. So most of them run at another
-/// one than the one that they're started at. With `child`, each starts one more that has a key, and waits for it.
+/// workflows going in each engine. With `keyed`, each has a key of its own. With `child`, each starts one more
+/// that has a key, and waits for it. That key belongs to any engine, so most of them run at another one than their parent.
 namespace bench
 
 layer TenSteps: clot.Workflows needs { clot.Journal, clot.Workers } {
@@ -27,10 +27,12 @@ layer Tracked: Track {
     fn read() -> (u64, str) { std.sync.Shared.with_mutex(all) { mut a => ((a.to - std.num.min(a.from, a.to)) / 1000, a.wrong.clone()) } }
 }
 
+fn key_of(i: u64, kind: str) -> str { if kind == "keyed" { "k$i" } else { "" } }
+
 /// Starts what belongs to this engine, and runs what's there, until all engines are done.
 fn run_mine(me: u64, engines: u64, count: u64, wave: u64, kind: str) needs { Track, server.Hall, clot.Store, clot.Workflows, std.sys.Clock } fails { clot.LogError } {
     let ids: Vec<u64> = Vec.new()
-    for i in 0..count { if clot.home_of("w$i", engines) == me { ids.push(i) } }
+    for i in 0..count { if clot.home_of(clot.with_key("w$i", key_of(i, kind)), engines) == me { ids.push(i) } }
     let _ = Track.arrive()
     while Track.here() < engines { std.sys.Clock.sleep(std.time.millis(1)) }
     let from = std.sys.Clock.now()
@@ -41,7 +43,7 @@ fn run_mine(me: u64, engines: u64, count: u64, wave: u64, kind: str) needs { Tra
         let most = std.num.min(ids.len(), next + std.num.min(wave - std.num.min(wave, open), wave / 2))
         while next < most {
             let i = ids[next]
-            let _ = clot.Store.start("w$i", if kind == "steps" { "" } else if kind == "keyed" { "k$i" } else { "" }, if kind == "child" { "child" } else { "steps" }, if kind == "child" { "k$i" } else { "" })
+            let _ = clot.Store.start("w$i", key_of(i, kind), if kind == "child" { "child" } else { "steps" }, if kind == "child" { "k$i" } else { "" })
             next += 1
             open += 1
         }
@@ -52,7 +54,7 @@ fn run_mine(me: u64, engines: u64, count: u64, wave: u64, kind: str) needs { Tra
         let more = engines > 1
         while more { more = false; for (to, m) in clot.Store.take_mail() { server.Hall.post(to, me, m); more = true } }
         let ended = 0u64
-        for (id, _) in clot.Store.take_finished() { if !id.contains("/") && clot.home_of(id, engines) == me { ended += 1 } }
+        for (id, _) in clot.Store.take_finished() { if !id.ends_with("/kid") && clot.home_of(id, engines) == me { ended += 1 } }
         open -= ended
         if ended > 0 { Track.did(ended) }
         if ran == 0 && ended == 0 && (next == ids.len() || open >= wave) { std.sys.Clock.sleep(std.time.Duration { ns: 20000 }) }

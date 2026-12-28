@@ -41,7 +41,7 @@ fn before_change(mut c: Copying, s: State, r: Record) {
     match r {
         .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } => copy_workflow(mut c, s, who)
         .Signal { to, .. } => copy_workflow(mut c, s, to)
-        .Away { who, .. } | .Guest { who, .. } | .Watched { who, .. } => copy_workflow(mut c, s, who)
+        .Watched { who, .. } => copy_workflow(mut c, s, who)
         .Send { who, to, .. } | .Call { who, to, .. } => { copy_workflow(mut c, s, who); copy_workflow(mut c, s, to) }
         .Close { who, .. } => {
             copy_workflow(mut c, s, who)
@@ -87,8 +87,6 @@ fn tell_workflow(s: State, who: u64) -> Vec<Record> {
     out.push(.At { ns: w.began_ns })
     out.push(.Start { who, id: w.id.clone(), key, kind: w.kind.clone(), input: w.input.clone(), at_ns: if in_line { 1 } else { w.due_ns } })
     // Before anything could wake it. And whoever lists workflows only reads as far as the version.
-    if w.abroad is .Some(a) { out.push(.Away { who, to: a.to, key: a.key.clone(), ticket: a.ticket }) }
-    if w.guest is .Some(asker) { out.push(.Guest { who, asker }) }
     if w.paused { out.push(.Pause { who, on: true }) }
     if w.pool != "" { out.push(.Pool { who, pool: w.pool.clone() }) }
     if w.version is .Some(v) { out.push(.Pin { who, version: s.versions[v].name.clone(), back: false }) }

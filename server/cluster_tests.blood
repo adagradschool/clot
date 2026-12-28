@@ -124,6 +124,9 @@ test "a new leader's clock doesn't go back to before the copy" {
     }
 }
 
+/// Some have a key.
+fn nth(i: u64) -> str { clot.with_key("w$i", if i % 3 == 0 { "k" } else { "" }) }
+
 /// Each leader is replaced after a while, often in the middle of a copy.
 test "the log stays short, and every new leader starts from a copy without missing anything" (seed: u64) {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
@@ -136,17 +139,17 @@ test "the log stays short, and every new leader starts from a copy without missi
             let options = clot.Options { compact_over: 0, compact_bytes: 1 + g.below(300), compact_first: g.below(4) == 0, park_over: g.below(1000), park_after: std.time.Duration { ns: 0 } }
             provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options) } {
                 for i in 0..n {
-                    let how = clot.status("w$i")?
+                    let how = clot.status(nth(i))?
                     assert how == .Some(if gone.contains(i) { clot.Status.Failed { reason: clot.KILLED } } else { clot.Status.Running })
                 }
                 let waiting = clot.Store.unread()
                 assert waiting.len() == letters.len()
-                for (to, text) in waiting { assert to == "w$text" && letters.contains(std.num.parse_u64(text) ?? 999999) }
+                for (to, text) in waiting { let i = std.num.parse_u64(text) ?? 999999; assert to == nth(i) && letters.contains(i) }
                 for _ in 0..g.below(60) {
                     let i = g.below(n + 1)
                     match g.below(4) {
-                        0 => if n > 0 && !gone.contains(i % n) && !letters.contains(i % n) { assert clot.kill("w${i % n}")?; gone.push(i % n) }
-                        1 => if n > 0 && !gone.contains(i % n) && !letters.contains(i % n) { assert clot.signal("w${i % n}", "news", "${i % n}")?; letters.push(i % n) }
+                        0 => if n > 0 && !gone.contains(i % n) && !letters.contains(i % n) { assert clot.kill(nth(i % n))?; gone.push(i % n) }
+                        1 => if n > 0 && !gone.contains(i % n) && !letters.contains(i % n) { assert clot.signal(nth(i % n), "news", "${i % n}")?; letters.push(i % n) }
                         _ => { assert clot.start_with_key("w$n", if n % 3 == 0 { "k" } else { "" }, "order", "")?; n += 1 }
                     }
                 }
@@ -238,8 +241,8 @@ test "results in files are there for every new leader" (seed: u64) {
                 for i in 0..n { assert clot.status("w$i")? == .Some(clot.Status.Failed { reason: clot.KILLED }) && !clot.start("w$i", "order", "")? }
                 for _ in 0..g.below(80) { assert clot.start("w$n", "order", "")? && clot.kill("w$n")?; n += 1 }
                 // These only begin tomorrow, so they wait in files too.
-                for i in 0..later { assert clot.status("later$i")? == .Some(clot.Status.Running) && !clot.start("later$i", "order", "")? }
-                for _ in 0..g.below(30) { assert clot.start_after(std.time.seconds(86400), "later$later", if g.below(2) == 0 { "" } else { "k$later" }, "order", "")?; later += 1 }
+                for i in 0..later { let key = if i % 2 == 0 { "" } else { "k$i" }; assert clot.status(clot.with_key("later$i", key))? == .Some(clot.Status.Running) && !clot.start_with_key("later$i", key, "order", "")? }
+                for _ in 0..g.below(30) { assert clot.start_after(std.time.seconds(86400), "later$later", if later % 2 == 0 { "" } else { "k$later" }, "order", "")?; later += 1 }
                 for _ in 0..g.below(60) { clot.Store.save()? }
                 if later > 0 && clot.Store.counts().1 > 0 { waited += 1 }
             }

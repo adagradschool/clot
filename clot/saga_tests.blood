@@ -67,9 +67,12 @@ fn pay_back(bill: str) needs { Bank, Journal, Now, Dice, Store, Calendar } fails
 /// Someone cancels something in the middle of a run.
 fn meddle() needs { Bank, Dice, Store, Calendar } { if Dice.roll(6) == 0 { try { cancel_someone()? } catch { _ => () } } }
 
+/// Half of them want the same key.
+fn order_id(i: u64) -> str { with_key("s$i", if i % 2 == 0 { "k" } else { "" }) }
+
 fn someone() -> str needs { Bank, Dice } {
     let ids: Vec<str> = Vec.new()
-    for i in 0..5u64 { ids.push("s$i") }
+    for i in 0..5u64 { ids.push(order_id(i)) }
     for (id, _) in Bank.books().begun.entries() { ids.push(id.clone()) }
     ids.sort()
     ids[Dice.roll(ids.len())].clone()
@@ -158,7 +161,7 @@ fn random_orders() -> Vec<Wish> needs { Dice } {
     for _ in 0..5u64 {
         let ops = "P"
         for _ in 0..1 + Dice.roll(5) { ops = "$ops ${["P", "S10", "S30", "W20", "B", "C", "K", "D", "A", "G", "R", "Y"][Dice.roll(12)]}" }
-        out.push(Wish { ops, key: if Dice.roll(2) == 0 { "k" } else { "" }, after: if Dice.roll(3) == 0 { 5 + Dice.roll(40).to_i64() } else { 0 } })
+        out.push(Wish { ops, key: if out.len() % 2 == 0 { "k" } else { "" }, after: if Dice.roll(3) == 0 { 5 + Dice.roll(40).to_i64() } else { 0 } })
     }
     out
 }
@@ -170,7 +173,7 @@ fn place(orders: Vec<Wish>) needs { Bank, Store, Calendar } fails { LogError } {
         // Nobody knows about the first try if it failed, so a later one may count from later.
         let fresh = Store.start_at("s$i", o.key, "saga", o.ops, later(at, hours(o.after)), -1, "")
         Store.save()?
-        if fresh && o.after > 0 { Bank.is_due("s$i", at + o.after * HOUR) }
+        if fresh && o.after > 0 { Bank.is_due(with_key("s$i", o.key), at + o.after * HOUR) }
         i += 1
     }
 }
@@ -179,7 +182,7 @@ fn place(orders: Vec<Wish>) needs { Bank, Store, Calendar } fails { LogError } {
 fn lifetime(orders: Vec<Wish>, calm: bool, hurry: bool) -> bool needs { Runs, Store, Bank, Dice, Now, Calendar } fails { LogError } {
     place(orders)?
     if calm {
-        if hurry { for i in 0..5u64 { let _ = cancel("s$i")? } }
+        if hurry { for i in 0..5u64 { let _ = cancel(order_id(i))? } }
         let from = Calendar.today()
         for _ in 0..800u64 {
             idle()?

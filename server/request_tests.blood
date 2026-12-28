@@ -81,7 +81,7 @@ fn put(target: str) -> u64 needs { Front } fails { NotFound } { code(Front.plan(
 
 fn repeats(compact_over: u64) needs { std.sys.Fs } fails { clot.LogError, NotFound } {
     provide { At(Share {}), Noon, clot.FileLog("/c.log", clot.Options { compact_over }), clot.Ledger(clot.Options { compact_over }), Echo, Api } {
-        assert put("/workflows/a?kind=k&key=q")? == 200 && put("/workflows/a?kind=k")? == 409 && put("/workflows/a?kind=kk&key=q")? == 409
+        assert put("/workflows/a?kind=k&key=q")? == 200 && put("/workflows/@q%2Fa?kind=k")? == 200 && put("/workflows/a?kind=kk&key=q")? == 409
         assert clot.Store.is_same("a", "q", "k", "") && !clot.Store.is_same("a", "q", "k", "x") && !clot.Store.is_same("b", "q", "k", "")
     }
 }
@@ -92,7 +92,7 @@ test "starting one again is noticed, also after it finished and the log was rewr
             assert put("/workflows/a?kind=k&key=q")? == 201
             for i in 0..50u64 { let _ = put("/workflows/more$i?kind=k")? }
             clot.run_until_idle()?
-            assert clot.status("a")? is .Some(.Done { .. })
+            assert clot.status("@q/a")? is .Some(.Done { .. }) && clot.status("a")? is .None
         }
         repeats(1048576)?
         repeats(0)?
@@ -105,15 +105,16 @@ layer Noon: clot.Now { fn ns() -> i64 { 0 } }
 test "every route" {
     provide { At(Share {}), std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Api } {
         for (status, method, target) in [
-            (201u64, "PUT", "/workflows/a?kind=k&key=q"), (200, "PUT", "/workflows/a?kind=k&key=q"), (409, "PUT", "/workflows/a?kind=k"), (409, "PUT", "/workflows/a?kind=j&key=q")
-            (400, "PUT", "/workflows/b"), (404, "GET", "/workflows/b"), (200, "GET", "/workflows/a?wait=3"), (400, "GET", "/workflows/a?wait=soon"), (405, "DELETE", "/workflows/a")
-            (202, "POST", "/workflows/a/signals/s"), (202, "POST", "/workflows/a/rejections/s"), (404, "POST", "/workflows/b/signals/s"), (405, "GET", "/workflows/a/signals/s")
-            (200, "POST", "/workflows/a/retry"), (404, "POST", "/workflows/b/retry"), (404, "GET", "/keys/q/v"), (200, "GET", "/keys/q"), (404, "GET", "/keys"), (404, "GET", "/keys/"), (404, "GET", "/"), (404, "GET", "/workflows/"), (200, "GET", "/health"), (200, "GET", "/metrics"), (405, "POST", "/metrics")
+            (201u64, "PUT", "/workflows/a?kind=k&key=q"), (200, "PUT", "/workflows/a?kind=k&key=q"), (200, "PUT", "/workflows/@q%2Fa?kind=k"), (409, "PUT", "/workflows/a?kind=j&key=q")
+            (404, "GET", "/workflows/a"), (404, "GET", "/workflows/a?key=r"), (404, "POST", "/workflows/a/kill"), (200, "GET", "/workflows/@q%2Fa/history"), (201, "PUT", "/workflows/a?kind=k&key=r"), (201, "PUT", "/workflows/a?kind=k")
+            (400, "PUT", "/workflows/b"), (404, "GET", "/workflows/b"), (200, "GET", "/workflows/a?wait=3&key=q"), (400, "GET", "/workflows/a?wait=soon&key=q"), (405, "DELETE", "/workflows/a?key=q")
+            (202, "POST", "/workflows/a/signals/s?key=q"), (202, "POST", "/workflows/a/rejections/s?key=q"), (404, "POST", "/workflows/b/signals/s"), (405, "GET", "/workflows/a/signals/s?key=q")
+            (200, "POST", "/workflows/a/retry?key=q"), (404, "POST", "/workflows/b/retry"), (404, "GET", "/keys/q/v"), (200, "GET", "/keys/q"), (404, "GET", "/keys"), (404, "GET", "/keys/"), (404, "GET", "/"), (404, "GET", "/workflows/"), (200, "GET", "/health"), (200, "GET", "/metrics"), (405, "POST", "/metrics")
             (200, "GET", "/workflows"), (200, "GET", "/workflows?status=running&kind=k&key=q&version=v&prefix=a&limit=1000&from=0"), (405, "POST", "/workflows"), (400, "GET", "/workflows?status=lost")
             (400, "GET", "/workflows?limit=0"), (400, "GET", "/workflows?limit=1001"), (400, "GET", "/workflows?limit=-1"), (400, "GET", "/workflows?from=x"), (200, "GET", "/workflows?from=999999999999999999")
-            (200, "GET", "/workflows/a/history"), (404, "GET", "/workflows/b/history"), (405, "POST", "/workflows/a/history")
-            (405, "GET", "/workflows/a/restart?as=c"), (400, "POST", "/workflows/a/restart"), (400, "POST", "/workflows/a/restart?as=c&steps=x"), (404, "POST", "/workflows/b/restart?as=c"), (409, "POST", "/workflows/a/restart?as=c")
-            (200, "POST", "/workflows/a/pause"), (200, "GET", "/workflows?status=paused"), (200, "POST", "/workflows/a/resume"), (404, "POST", "/workflows/b/pause"), (404, "POST", "/workflows/b/resume"), (405, "GET", "/workflows/a/pause")
+            (200, "GET", "/workflows/a/history?key=q"), (404, "GET", "/workflows/b/history"), (405, "POST", "/workflows/a/history?key=q")
+            (405, "GET", "/workflows/a/restart?as=c&key=q"), (400, "POST", "/workflows/a/restart?key=q"), (400, "POST", "/workflows/a/restart?as=c&steps=x&key=q"), (404, "POST", "/workflows/b/restart?as=c"), (409, "POST", "/workflows/a/restart?as=c&key=q")
+            (200, "POST", "/workflows/a/pause?key=q"), (200, "GET", "/workflows?status=paused"), (200, "POST", "/workflows/a/resume?key=q"), (404, "POST", "/workflows/b/pause"), (404, "POST", "/workflows/b/resume"), (405, "GET", "/workflows/a/pause?key=q")
             (202, "PUT", "/keys/q/v"), (202, "DELETE", "/keys/q/v"), (202, "DELETE", "/keys/q"), (200, "PUT", "/keys/free/v"), (200, "GET", "/keys/free/v"), (200, "DELETE", "/keys/free/v"), (404, "GET", "/keys/free/v"), (200, "DELETE", "/keys/free"), (405, "POST", "/keys/q"), (405, "POST", "/keys/q/v")
         ] { assert code(Front.plan(ask(method, target, "Host: h")?)) == status }
     }
@@ -134,12 +135,12 @@ layer Explains: clot.Workflows { fn run(_kind: str, _input: str) -> str fails { 
 test "what a failure comes with, who is paused and the values of a key are in the JSON" {
     provide { At(Share {}), std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Explains, Api } {
         assert put("/workflows/a?kind=k")? == 201 && put("/workflows/b?kind=k&key=q")? == 201
-        assert body_of(Front.plan(ask("POST", "/workflows/b/pause", "Host: h")?)) == ""
+        assert body_of(Front.plan(ask("POST", "/workflows/b/pause?key=q", "Host: h")?)) == ""
         clot.run_until_idle()?
         assert body_of(Front.plan(ask("GET", "/workflows/a/history", "Host: h")?)).contains("\"status\":\"failed\",\"reason\":\"no\",\"data\":\"{\\\"a\\\":\\\"☃\\\"}\"")
-        assert body_of(Front.plan(ask("GET", "/workflows?status=paused", "Host: h")?)) == "{\"workflows\":[{\"id\":\"b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\",\"paused\":true}]}"
-        assert body_of(Front.plan(ask("GET", "/workflows/b/history", "Host: h")?)).contains("\"doing\":\"paused\"")
-        assert body_of(Front.plan(ask("PUT", "/keys/q/v", "Host: h")?)) == "{\"ok\":true,\"after\":\"b\"}"
+        assert body_of(Front.plan(ask("GET", "/workflows?status=paused", "Host: h")?)) == "{\"workflows\":[{\"id\":\"@q/b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\",\"paused\":true}]}"
+        assert body_of(Front.plan(ask("GET", "/workflows/@q%2Fb/history", "Host: h")?)).contains("\"doing\":\"paused\"")
+        assert body_of(Front.plan(ask("PUT", "/keys/q/v", "Host: h")?)) == "{\"ok\":true,\"after\":\"@q/b\"}"
         for (name, value) in [("a%22", "x"), ("b", "")] { let _ = clot.set_value("free", if name == "b" { "b" } else { "a\"" }, value)? }
         assert body_of(Front.plan(ask("GET", "/keys/free", "Host: h")?)) == "{\"values\":{\"a\\\"\":\"x\",\"b\":\"\"}}"
         assert body_of(Front.plan(ask("GET", "/keys/q", "Host: h")?)) == "{\"values\":{}}"
@@ -154,9 +155,10 @@ test "a list and a history are JSON, whatever is in them" {
     provide { At(Share {}), std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Refuses, Api } {
         assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[]}"
         assert put("/workflows/a%22b?kind=k&key=q")? == 201
-        assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[{\"id\":\"a\\\"b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\"}]}"
+        assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[{\"id\":\"@q/a\\\"b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\"}]}"
         clot.run_until_idle()?
-        assert body_of(Front.plan(ask("GET", "/workflows/a%22b/history", "Host: h")?)) == "{\"id\":\"a\\\"b\",\"status\":\"failed\",\"reason\":\"a \\\"bad\\\" day\",\"kind\":\"k\",\"key\":\"q\",\"input\":\"\",\"steps\":[],\"signals\":[]}"
-        assert code(Front.plan(ask("POST", "/workflows/a%22b/restart?as=c", "Host: h")?)) == 200 && clot.status("c")? == .Some(.Running)
+        assert body_of(Front.plan(ask("GET", "/workflows/a%22b/history?key=q", "Host: h")?)) == "{\"id\":\"@q/a\\\"b\",\"status\":\"failed\",\"reason\":\"a \\\"bad\\\" day\",\"kind\":\"k\",\"key\":\"q\",\"input\":\"\",\"steps\":[],\"signals\":[]}"
+        assert Front.plan(ask("POST", "/workflows/a%22b/restart?as=c&key=q", "Host: h")?) is .Follow { id, .. } && id == "@q/c" && clot.status("@q/c")? == .Some(.Running)
+        assert Front.plan(ask("POST", "/workflows/@q%2Fa%22b/restart?as=@q%2Fc", "Host: h")?) is .Follow { id, .. } && id == "@q/c"
     }
 }

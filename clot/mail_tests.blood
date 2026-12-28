@@ -66,7 +66,7 @@ fn obey(me: u64, o: Bid, s: Seats) -> Report needs { Store, Runs, Van, Wire, Whe
         }
         .SendAgain => { for to in 0..s.of { Store.send_again(to) }; .Did { count: 0 } }
         .NextWake => .Wakes { at_ns: next_wake() ?? FOREVER }
-        .Resume => { start_programs(s.count, true)?; for i in 0..s.count { if Where.has("p$i") { let _ = resume("p$i")? } }; .Did { count: 0 } }
+        .Resume => { start_programs(s.count)?; for i in 0..s.count { if Where.has(program_id(i)) { let _ = resume(program_id(i))? } }; .Did { count: 0 } }
         .Observe => { observe(s.count)?; .Did { count: 0 } }
         .Letters => .Has { letters: Store.unread() }
         .Value { key } => .Did { count: std.num.parse_u64(Store.value(key, "n") ?? "0") ?? 0 }
@@ -184,7 +184,7 @@ fn begin_engine(mut c: Cast, me: u64) -> Option<str> needs { Store, Turn, Desks,
         let l = provide { OwnTime } { open_engine(options)? }
         let _ = Store.swap(move l)
         c.up[me] = true
-        start_programs(c.count, true)?
+        start_programs(c.count)?
         .None
     } catch { e => { crash(mut c, me); .Some("$e") } }
 }

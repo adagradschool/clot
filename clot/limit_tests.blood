@@ -242,8 +242,9 @@ test "whatever happens, never more than the limit, and nobody waits for nothing"
                             let kind = ["asks", "naps", "steps", "waits"][Dice.roll(4)]
                             let pool = if kind == "asks" || kind == "naps" { POOLS[Dice.roll(5)] } else { ["a", "a/x", "b"][Dice.roll(3)] }
                             let own = (kind == "asks" || kind == "naps") && Dice.roll(3) == 0
-                            let id = "${ids.len()}:${if own { kind } else { pool.replace("/", "-") }}"
-                            let _ = Store.start_at(id, if Dice.roll(4) == 0 { "key" } else { "" }, kind, "", 0, -1, if own { "" } else { pool })
+                            let key = if Dice.roll(4) == 0 { "key" } else { "" }
+                            let id = with_key("${ids.len()}:${if own { kind } else { pool.replace("/", "-") }}", key)
+                            let _ = Store.start_at(id, key, kind, "", 0, -1, if own { "" } else { pool })
                             ids.push(id)
                         }
                         3 | 4 | 5 => for _ in 0..Dice.roll(4) { if j.out.len() > 0 {

@@ -1,0 +1,80 @@
+/// What workflows are called, and logs from before the key was part of that.
+namespace clot
+
+test "a key and an id make one name, and only one" {
+    for (id, key, name) in [("a", "", "a"), ("a", "k", "@k/a"), ("a/b", "k", "@k/a/b"), ("a", "k/l", "@k%2Fl/a"), ("a", "%", "@%25/a"), ("a", "%2F", "@%252F/a"), ("a", "@", "@@/a"), ("a", "é ✓", "@é ✓/a"), ("", "k", "@k/")] {
+        assert with_key(id, key) == name && (key == "" || with_key(name, key) == name && key_in(name) == .Some(key.clone()) && own_name(name) == id)
+    }
+    // None of these came from a key.
+    for id in ["", "a", "a/@k/b", "@", "@/", "@/a", "@k", "@a%/b", "@a%2/b", "@a%2f/b", "@a%30/b", "@a%2"] { assert key_in(id) is .None && with_key(id, "") == id }
+    assert own_name("@/a") == "@/a" && own_name("a/b") == "a/b"
+    // One that only looks like it has this key gets it.
+    assert with_key("@k", "k") == "@k/@k" && with_key("@kk/a", "k") == "@k/@kk/a"
+}
+
+test "children are found under their parents, whatever keys they have" {
+    let kid = child_of("p", "kid", "k/l")
+    let last = child_of(kid, "last", "m")
+    assert kid == "@k%2Fl//p/kid" && last == "@m//@k%2Fl//p/kid/last" && child_of("@k/p", "kid", "") == "@k/p/kid"
+    assert keyless(last) == .Some("@k%2Fl//p/kid/last") && keyless("@k/p") is .None && keyless("@k//") is .None && keyless("p//q") is .None
+    for (id, parent, yes) in [(kid.clone(), "p", true), (last.clone(), "p", true), (last.clone(), kid.clone(), true), ("p/kid", "p", true), ("@k/p/kid", "p", false), ("pp/kid", "p", false), ("p", "p", false), (kid.clone(), kid.clone(), false)] { assert is_under(id, parent) == yes }
+}
+
+test "whoever has a key has its workflows, and children without one stay where their parent is" (seed: u64) {
+    provide { Seeded(seed) } {
+        let of = 1 + Dice.roll(9)
+        let key = ["k", "a/b", "%", "x%2F"][Dice.roll(4)]
+        let at = home_of_key("$key$seed", of)
+        let id = with_key("w${Dice.roll(100)}", "$key$seed")
+        assert at < of && home_of(id, of) == at && home_of(child_of(id, "kid", ""), of) == at && home_of(child_of("other", "kid", "$key$seed"), of) == at
+        assert home_of("w$seed/kid/last", of) == home_of("w$seed", of)
+    }
+}
+
+/// A log from when only the id said what a workflow is called. `p` has started `p/kid`, which has a key.
+fn log_without_names() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    encode(mut b, .Start { who: NEXT, id: "a", key: "k", kind: "waits", input: "", at_ns: 0 })
+    encode(mut b, .Start { who: NEXT, id: "p", key: "", kind: "keyed", input: "j", at_ns: 0 })
+    encode(mut b, .Pin { who: 1, version: "v1", back: false })
+    encode(mut b, .Set { who: 1, lane: 0, step: 1, what: "v1 begins", answer: "", state: .Done })
+    encode(mut b, .Call { who: 1, lane: 0, step: 2, what: "call p/kid waits", to: 2, id: "p/kid", key: "j", kind: "waits", input: "", at_ns: 0 })
+    encode(mut b, .Start { who: NEXT, id: "z", key: "k", kind: "", input: "", at_ns: 0 })
+    let out = std.bytes.Bytes.new()
+    frame(mut out, MAGIC, 1, b.view_of())
+    std.slice.to_vec(out.view_of())
+}
+
+test "workflows from before the key was in the name keep theirs, and nobody starts them twice" {
+    for park in [false, true] {
+        provide { std.sys.MemFs, TestTime, Remembered } {
+            std.sys.Fs.write("/clot.log", log_without_names())?
+            let o = if park { Options { park_after: hours(1), park_over: 0, pack_over: 0, compact_over: 0 } } else { Options {} }
+            for life in 0..3u64 {
+                provide { FileLog("/clot.log", o), Ledger(o) } {
+                    Store.meet("v1", false)
+                    work_with(["v1"])?
+                    // It's the same one, whichever way it's asked for.
+                    assert !start_with_key("a", "k", "waits", "")? && Store.is_same("a", "k", "waits", "") && !Store.is_same("a", "k", "naps", "")
+                    assert Store.named("a", "k") == "a" && Store.named("a", "j") == "@j/a" && Store.named("new", "k") == "@k/new" && Store.named("@k/a", "") == "a"
+                    assert has_said("a")? == "running" && has_said("p")? == "running" && has_said("p/kid")? == "running"
+                    if park { for _ in 0..6u64 { Calendar.pass(HOUR); for _ in 0..20u64 { work_with(["v1"])?; Store.save()? } } }
+                }
+            }
+            provide { FileLog("/clot.log", o), Ledger(o) } {
+                Store.meet("v1", false)
+                // The key of another one is no reason to turn this one away.
+                assert start_with_key("a", "j2", "waits", "")? && start_with_key("b", "k", "waits", "")?
+                assert signal("a", "go", "")? && signal("p/kid", "go", "")?
+                work_with(["v1"])?
+                // They're in line for the same key, with new names and old ones.
+                assert has_said("a")? == "v1" && has_said("p")? == "v1, v1" && has_said("p/kid")? == "v1" && has_said("z")? == "v1" && has_said("@k/b")? == "running"
+                for _ in 0..20u64 { Store.save()? }
+                assert !start_with_key("a", "k", "waits", "")? && Store.named("a", "k") == "a" && has_said("@k/p/kid")? == "nobody"
+                Calendar.pass(25 * HOUR)
+                // Once it's forgotten, there's nothing old about it.
+                assert start_with_key("a", "k", "waits", "")? && Store.named("a", "k") == "@k/a" && has_said("a")? == "nobody"
+            }
+        }
+    }
+}

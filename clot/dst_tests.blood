@@ -60,7 +60,7 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
             .Book { never, attempts } => try {
                 DurableShop.book("$id.$n", if never { .Never } else { .Safe }, Backoff { first: std.time.seconds(3600), longest: std.time.seconds(5 * 3600), attempts })?
             } catch { Interrupted { .. } => "unsure", Failure { reason } => "gave up: $reason", _ => ? }
-            .Send { to } => if Signals.send("p$to", "msg", "$id.$n")? { "sent" } else { "gone" }
+            .Send { to } => if Signals.send(program_id(to), "msg", "$id.$n")? { "sent" } else { "gone" }
             .Split { hours } => {
                 let saw = all<bool>(3) { i => try { branch("$id.$n", trace, i, hours)? } }?
                 if saw[0] is .None || saw[2] is .None { "broken" } else if saw[1] is .None { "unsure" } else { "split" }
@@ -76,7 +76,7 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
             .Calls => {
                 three_calls("$id.$n", trace)?
             }
-            .Ask { of } => match Workers.result("p$of")? { .Done { result } => told_hash(result), .Failed { .. } => "nobody", _ => "nonsense" }
+            .Ask { of } => match Workers.result(program_id(of))? { .Done { result } => told_hash(result), .Failed { .. } => "nobody", _ => "nonsense" }
         }
         trace = "$trace$saw;"
     }
@@ -270,7 +270,7 @@ fn interrupt() needs { Outside, Dice, Store, Where } {
 
 fn send_message() needs { Outside, Dice, Store, Where } fails { LogError } {
     let message = Outside.new_message()
-    let to = "p${Dice.roll(4)}"
+    let to = program_id(Dice.roll(4))
     if !Where.has(to) { return }
     if (if Dice.roll(4) == 0 { reject(to, "msg", "no-$message")? } else { signal(to, "msg", message)? }) { Outside.accept(message) }
 }
@@ -280,7 +280,7 @@ layer Programs: Workflows needs { Outside, DurableShop, Web, Timers, Signals, Wo
         if kind == "child" { return child(input)? }
         if kind == "count" { return count_one()? }
         if kind == "visit" { return stay()? }
-        interpret(input, Outside.program(std.num.parse_u64(input[1..input.len()]) ?? 0))?
+        interpret(Journal.id(), Outside.program(std.num.parse_u64(input[1..input.len()]) ?? 0))?
     }
 }
 
@@ -344,12 +344,14 @@ fn drive() -> u64 needs { Store, Van, Outside, Dice, Calendar } fails { LogError
 
 fn all_idle() needs { Runs, Store, Van, Outside, Dice, Calendar } fails { LogError } { while Runs.due()? + drive()? > 0 { } }
 
-fn start_programs(count: u64, several: bool) needs { Outside, Store, Where } fails { LogError } {
+/// Half of them have a key.
+fn program_id(i: u64) -> str { if i % 2 == 1 { "@solo$i/p$i" } else { "p$i" } }
+
+fn start_programs(count: u64) needs { Outside, Store, Where } fails { LogError } {
     for i in 0..count {
-        if !Where.has("p$i") { continue }
+        if !Where.has(program_id(i)) { continue }
         let known = Outside.facts().started[i]
-        // Half of them have a key, which may well belong to another engine.
-        let new = start_with_key("p$i", if several && i % 2 == 1 { "solo$i" } else { "" }, "program", "p$i")?
+        let new = start_with_key("p$i", if i % 2 == 1 { "solo$i" } else { "" }, "program", "p$i")?
         if known && new { Outside.complain("p$i was accepted, then lost") }
         Outside.accept_start(i)
     }
@@ -357,9 +359,9 @@ fn start_programs(count: u64, several: bool) needs { Outside, Store, Where } fai
 
 fn observe(count: u64) needs { Outside, Store, Where } fails { LogError } {
     for i in 0..count {
-        if !Where.has("p$i") { continue }
-        match status("p$i")? {
-            .Some(.Done { result }) => Outside.saw_result("p$i", result)
+        if !Where.has(program_id(i)) { continue }
+        match status(program_id(i))? {
+            .Some(.Done { result }) => Outside.saw_result(program_id(i), result)
             .Some(.Failed { reason }) => Outside.complain("p$i failed: $reason")
             .Some(.Stuck { reason }) => Outside.complain("p$i is stuck: $reason")
             _ => ()
@@ -460,7 +462,7 @@ fn visit(x: u64) needs { Outside, Store, Dice, Calendar } fails { LogError } {
     if new && !earlier && now < v.until { Outside.complain("v$x was let in again too early") }
     if new { v.accepted += 1; v.until = now + keep; v.unsure = false } else if !earlier { v.tried -= 1; v.unsure = false } else { v.tried -= 1 }
     Outside.set_visits(x, v)
-    let gone = Store.status("v$x") is .None
+    let gone = Store.status("@room$x/v$x") is .None
     // The file it's in may be unreadable. Then it doesn't say, and nor may anyone else.
     Store.confirm(false)?
     if !new && gone { Outside.complain("v$x was turned away, but nobody remembers it") }
@@ -487,9 +489,9 @@ fn engine(count: u64, calm: bool, apart: bool, options: Options) -> bool needs {
 }
 
 fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
-    start_programs(count, false)?
+    start_programs(count)?
     if calm {
-        for i in 0..count { let _ = resume("p$i")? }
+        for i in 0..count { let _ = resume(program_id(i))? }
         // Nothing breaks any more: everything has to finish, going only by `next_wake`.
         for _ in 0..500u64 {
             all_idle()?
@@ -508,9 +510,9 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
 
 fn do_anything(count: u64) needs { Store, Runs, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     match Dice.roll(9) {
-        8 => for i in 0..count { match Dice.roll(4) { 0 => { let _ = pause("p$i")? }, 1 => { let _ = resume("p$i")? }, _ => () } }
+        8 => for i in 0..count { match Dice.roll(4) { 0 => { let _ = pause(program_id(i))? }, 1 => { let _ = resume(program_id(i))? }, _ => () } }
         7 => { let _ = limit(["program", "child", "count", "visit"][Dice.roll(4)], if Dice.roll(3) == 0 { .None } else { .Some(1 + Dice.roll(2)) })? }
-        5 => { let x = Dice.roll(ROOMS); if Where.has("v$x") { visit(x)? } }
+        5 => { let x = Dice.roll(ROOMS); if Where.has("@room$x/v$x") { visit(x)? } }
         6 => { Store.save()?; Store.save()? }
         4 => { let _ = drive()? }
         0 => Calendar.pass(Dice.roll(60).to_i64() * HOUR)
@@ -532,8 +534,8 @@ fn watched_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, 
 
 fn engine_progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Paper, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Ledger(Options { keep: ALWAYS, round: 1 + Dice.roll(4) }), BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } {
-        start_programs(count, false)?
-        for i in 0..count { let _ = resume("p$i")? }
+        start_programs(count)?
+        for i in 0..count { let _ = resume(program_id(i))? }
         all_idle()?
         for _ in 0..letters { send_message()? }
         all_idle()?
@@ -604,7 +606,7 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
     let counts: std.Set<u64> = std.Set.new()
     let i = 0u64
     for ops in f.programs {
-        let id = "p$i"
+        let id = program_id(i)
         i += 1
         let .Some(result) = f.results.get_cloned(id) else { return .Some("$id has no result") }
         let saw = result.split(";")
@@ -671,7 +673,7 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
                 .Child | .Count => {
                     step += 1
                     charges += 1
-                    let .Some(at) = f.charged_at.get_cloned("$id/$n#${if op == .Child { 1u64 } else { 2u64 }}") else { return .Some("$id/$n was never charged") }
+                    let .Some(at) = f.charged_at.get_cloned(if op == .Child { "$id/$n#1" } else { "@total//$id/$n#2" }) else { return .Some("$id/$n was never charged") }
                     if last_charge is .Some(before) && at < before + slept { return .Some("$id/$n came too early") }
                     last_charge = .Some(at)
                     slept = if op == .Child { HOUR } else { 0 }
@@ -693,7 +695,7 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
                     let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1)
                 }
                 .Send { .. } => if what == "sent" { sent.push("$id.$n") }
-                .Ask { of } => if what != "nobody" && what != told_hash(f.results.get_cloned("p$of") ?? "") { return .Some("$id.$n asked about p$of and was $what") }
+                .Ask { of } => if what != "nobody" && what != told_hash(f.results.get_cloned(program_id(of)) ?? "") { return .Some("$id.$n asked about p$of and was $what") }
             }
         }
     }

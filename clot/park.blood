@@ -133,7 +133,7 @@ fn last_change(s: State, who: u64) -> u64 { if s.all[who].key is .Some(k) { std.
 /// Whether it can go now. It must not be about to do anything, and nobody may need its position.
 fn can_park(s: State, who: u64, before: u64, soon: i64) -> bool {
     let w = s.all[who]
-    if has_ended(s, who) || w.queued || w.away || w.missed || w.watching || w.abroad is .Some(_) || w.watchers.len() > 0 || last_change(s, who) > before { return false }
+    if has_ended(s, who) || w.queued || w.away || w.missed || w.watching || w.watchers.len() > 0 || last_change(s, who) > before { return false }
     // One that runs and doesn't say what it waits for is behind others that have its key.
     if w.status is .Running && w.wake_ns == 0 && !w.paused || due_of(w) < soon { return false }
     if w.key is .Some(k) && s.keys[k].users != 1 { return false }
@@ -326,7 +326,6 @@ fn at_place(r: Record, who: u64) -> Record {
         .Set { who: _, lane, step, what, answer, state } => .Set { who, lane, step, what: what.clone(), answer: answer.clone(), state }
         .Signal { to: _, name, payload, bad } => .Signal { to: who, name: name.clone(), payload: payload.clone(), bad }
         .Cancel { who: _ } => .Cancel { who }
-        .Guest { who: _, asker } => .Guest { who, asker }
         .Watched { who: _, asker } => .Watched { who, asker }
         .Close { who: _, status, until_ns } => .Close { who, status: status.clone(), until_ns }
         _ => r.clone()

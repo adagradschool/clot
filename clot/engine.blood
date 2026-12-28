@@ -48,17 +48,17 @@ pub service Workers {
 }
 pub layer DurableWorkers: Workers needs { Journal, Now } {
     fn start(name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
-        let id = "${Journal.id()}/$name"
+        let id = Journal.child(name, key, kind)
         Journal.call(id, key, kind, input, 0, "")?
         id
     }
     fn start_after(wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
-        let id = "${Journal.id()}/$name"
+        let id = Journal.child(name, key, kind)
         Journal.call(id, key, kind, input, later(Now.ns(), wait), "")?
         id
     }
     fn start_in(pool: str, wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure } {
-        let id = "${Journal.id()}/$name"
+        let id = Journal.child(name, key, kind)
         Journal.call(id, key, kind, input, if wait.ns > 0 { later(Now.ns(), wait) } else { 0 }, pool)?
         id
     }
@@ -274,8 +274,8 @@ pub service Store {
     fn bring_mail(from: u64, m: Mail)
     /// `to` may have missed something.
     fn send_again(to: u64)
-    /// Another engine that knows more about `id`, if there is one.
-    fn whereabouts(id: str) -> Option<u64>
+    /// What everything else here calls the workflow `id` of `key`.
+    fn named(id: str, key: str) -> str
     /// For tests: becomes another engine, and gives what this one was.
     fn swap(move l: Log) -> Log
 }
@@ -354,17 +354,18 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn patched(name: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => is_patched(mut l, name)? } }
     fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
+    fn child(name: str, key: str, kind: str) -> str { std.sync.Shared.with_mutex(log) { mut l => child_id(l, name, key, kind) } }
     fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
 
-    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, 0, -1, now, "") } }
-    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => add(mut l, id, key, kind, input, at_ns, keep_ns, now, pool) } }
+    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); add(mut l, full, its, kind, input, 0, -1, now, "") } } }
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); add(mut l, full, its, kind, input, at_ns, keep_ns, now, pool) } } }
     fn cancel_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; cancel_by_id(mut l, id) } } }
     fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; kill_by_id(mut l, id) } } }
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
     fn pause(id: str, on: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => pause_by_id(mut l, id, on) } }
     fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(mut l, id) } } }
-    fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; is_same(mut l, id, key, kind, input) } } }
+    fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); is_same(mut l, full, its, kind, input) } } }
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut l => { let n = 0u64; for p in l.state.parks { n += p.left }; (l.state.by_id.len(), n) } } }
     fn is_tidying() -> bool { std.sync.Shared.with_mutex(log) { mut l => l.copying || l.joining || l.packing || l.parking } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l) } }
@@ -430,7 +431,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn bring_mail(from: u64, m: Mail) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; bring_mail(mut l, from, m) } } }
     fn send_again(to: u64) { std.sync.Shared.with_mutex(log) { mut l => send_again(mut l, to) } }
     fn swap(move l: Log) -> Log { std.sync.Shared.with_mutex(log) { mut now => std.mem.replace<Log>(mut now, move l) } }
-    fn whereabouts(id: str) -> Option<u64> { std.sync.Shared.with_mutex(log) { mut l => whereabouts(mut l, id) } }
+    fn named(id: str, key: str) -> str { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; given(mut l, id, key).0 } } }
     fn limits() -> Vec<LimitInfo> { std.sync.Shared.with_mutex(log) { mut l => list_limits(l.state) } }
     fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut l => metrics_of(l) } }
     fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_of(mut l, id) } } }
@@ -520,17 +521,40 @@ fn find_past(mut l: Log, id: str) -> Option<Past> needs { Paper } {
     .None
 }
 
+/// What the workflow `id` of `key` is called here. Before keys were in ids, it was only `id`. There may still be one from then, and
+/// starting that one again has to be a repeat.
+fn name_for(mut l: Log, id: str, key: str) -> str needs { Paper } {
+    let full = with_key(id, key)
+    if key == "" || l.state.of > 1 || is_known(mut l, full) { return full }
+    let old = keyless(full) ?? own_name(full)
+    if had_key(mut l, old, key) { old } else { full }
+}
+
+/// Whether there's a workflow with this very id that has this key. If nobody knows which key it had, it might.
+fn had_key(mut l: Log, id: str, key: str) -> bool needs { Paper } {
+    if l.state.by_id.get_cloned(id) is .Some(who) { return key_name(l.state, who) == key }
+    if find_parked(mut l, "w$id") is .Some(f) {
+        let garage = l.state.parks[f.garage].note.id
+        return (try { about_parked(f)? } catch { _ => { give_up(mut l, .Results { id: garage }); return false } }).key == key
+    }
+    if find_past(mut l, id) is .Some(p) { p.about.kind == "" || p.about.key == key } else { false }
+}
+
+/// Its name and its key, from what someone said. The key can be in the id already.
+fn given(mut l: Log, id: str, key: str) -> (str, str) needs { Paper } {
+    let its = if key == "" { key_in(id) ?? "" } else { key.clone() }
+    let name = name_for(mut l, id, its)
+    (name, its)
+}
+
 fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64, pool: str) -> bool needs { Paper } {
     l.now = now
     if is_known(mut l, id) { return false }
-    let abroad = away_for(l.state, key)
-    if abroad is .None { fetch_key(mut l, key) }
+    fetch_key(mut l, key)
     let who = free_place(mut l)
-    let (its, when) = if abroad is .Some(_) { ("", 0i64) } else { (key.clone(), at_ns) }
-    commit(mut l, .Start { who, id: id.clone(), key: its, kind: kind.clone(), input: input.clone(), at_ns: when })
+    commit(mut l, .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })
     if keep_ns >= 0 { commit(mut l, .Hold { who, keep_ns }) }
     if pool != "" { commit(mut l, .Pool { who, pool: pool.clone() }) }
-    if abroad is .Some(to) { send_abroad(mut l, who, to, id, key, kind, input, at_ns, "", pool) }
     true
 }
 
@@ -662,7 +686,6 @@ fn finish_copy(mut l: Log) -> Option<u64> needs { Paper } fails { LogError } {
 
 fn post(mut l: Log, id: str, name: str, payload: str, bad: bool) -> bool needs { Paper } {
     let .Some(to) = running(mut l, id) else { return false }
-    if l.state.all[to].abroad is .Some(a) { send_errand(mut l, a.to, .Signal { asker: NOBODY, id: id.clone(), name: name.clone(), payload: payload.clone(), bad }); return true }
     commit(mut l, .Signal { to, name: name.clone(), payload: payload.clone(), bad })
     true
 }
@@ -675,13 +698,11 @@ fn cancel_by_id(mut l: Log, id: str) -> bool needs { Paper } {
 
 fn kill_by_id(mut l: Log, id: str) -> bool needs { Paper } {
     let .Some(who) = fetch(mut l, id) else { return false }
-    // It has ended once the real one has.
-    if l.state.all[who].abroad is .Some(a) { send_errand(mut l, a.to, .Kill { id: id.clone() }); return true }
     // Those it waits for have no one to work for any more. It's rare, so looking at all is fine.
-    let own = "$id/"
     let doomed: Vec<str> = Vec.new()
     let me = Watcher { who, born: l.state.all[who].born }
-    for w in l.state.all { if w.watchers.contains(me) && w.id.starts_with(own) { doomed.push(w.id.clone()) } }
+    for w in l.state.all { if w.watchers.contains(me) && is_under(w.id, id) { doomed.push(w.id.clone()) } }
+    for kid in l.state.all[who].awaits.clone() { if elsewhere(l.state, kid) is .Some(to) { send_errand(mut l, to, .Kill { id: kid.clone() }) } }
     if l.run.who == who { l.run.killed = true }
     close(mut l, who, .Failed { reason: KILLED })
     for kid in doomed { let _ = kill_by_id(mut l, kid) }
@@ -695,16 +716,13 @@ fn unstick(mut l: Log, id: str) -> bool needs { Paper } {
     let .Some(who) = fetch(mut l, id) else { return false }
     if !(l.state.all[who].status is .Stuck { .. }) { return false }
     commit(mut l, .Retry { who })
-    if l.state.all[who].abroad is .Some(a) { send_errand(mut l, a.to, .Retry { id: id.clone() }) }
     true
 }
 
 fn pause_by_id(mut l: Log, id: str, on: bool) -> bool needs { Paper } {
     let .Some(who) = fetch(mut l, id) else { return false }
-    // The one that runs it may see that differently.
-    if l.state.all[who].paused == on && l.state.all[who].abroad is .None { return true }
+    if l.state.all[who].paused == on { return true }
     commit(mut l, .Pause { who, on })
-    if l.state.all[who].abroad is .Some(a) { send_errand(mut l, a.to, .Pause { id: id.clone(), on }) }
     settle_pool(mut l, who)
     true
 }
@@ -788,10 +806,9 @@ fn leave(mut l: Log, ended: Status) {
 
 fn close(mut l: Log, who: u64, status: Status) {
     let ends = !(status is .Stuck { .. })
-    // Whoever wants to know how it ended asks its placeholder.
-    let until_ns = if !ends { 0 } else if l.state.all[who].guest is .Some(_) { 1 } else { std.num.max(later(l.now, keep_of(l, who)), 1) }
-    tell_others(mut l, who, status)
-    if ends && l.state.all[who].abroad is .None && keeps_history(l, who, status) { commit(mut l, .Tell { who }) }
+    let until_ns = if !ends { 0 } else { std.num.max(later(l.now, keep_of(l, who)), 1) }
+    if ends { tell_others(mut l, who, status) }
+    if ends && keeps_history(l, who, status) { commit(mut l, .Tell { who }) }
     commit(mut l, .Close { who, status: status.clone(), until_ns })
     if ends { l.leaving.push(who) }
     settle_pool(mut l, who)

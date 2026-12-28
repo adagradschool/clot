@@ -207,6 +207,7 @@ pub layer WorkerDesk: Journal, Seat, Now {
     fn patched(name: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => is_patched(mut o.desks[o.now_at].log, name)? } }
     fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => join(mut o.desks[o.now_at].log)? } }
     fn id() -> str { std.sync.Shared.with_mutex(desk) { mut o => o.desks[o.now_at].log.state.all[0].id.clone() } }
+    fn child(name: str, key: str, kind: str) -> str { std.sync.Shared.with_mutex(desk) { mut o => child_id(o.desks[o.now_at].log, name, key, kind) } }
     fn key() -> str { std.sync.Shared.with_mutex(desk) { mut o => step_key(o.desks[o.now_at].log) } }
     /// The engine's time, so a worker's clock doesn't matter.
     fn ns() -> i64 { std.sync.Shared.with_mutex(desk) { mut o => o.desks[o.now_at].now } }
@@ -319,6 +320,8 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
                 let at_ns = if tag != 2 { get_u64(mut r)?.to_i64() } else { 0 }
                 let pool = if tag == 8 { get_text(mut r)? } else { "" }
                 if tag == 8 && bad_pool(pool, false) is .Some(_) { fail Unreadable {} }
+                // It would never be found where it is.
+                if key != "" && home_of(id, l.state.of) != home_of_key(key, l.state.of) { fail Unreadable {} }
                 asks.push(.Call { lane, step, id, key, kind, input, at_ns, pool })
             }
             3 | 7 => asks.push(.Result { lane, step, id, cancelled: tag == 7 })

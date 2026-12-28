@@ -84,6 +84,8 @@ pub service Journal {
     fn join() fails { Stop, Failure }
     /// The id of the workflow that's running.
     fn id() -> str
+    /// What the workflow that the next step starts is called.
+    fn child(name: str, key: str, kind: str) -> str
     /// The same on every run, so an outside service can spot a repeat.
     fn key() -> str
 }
@@ -266,12 +268,9 @@ fn wait(mut l: Log, name: str, timeout_ns: i64, now: i64) -> Option<str> fails {
 fn send(mut l: Log, to: str, name: str, payload: str) -> bool needs { Paper } fails { Stop, Failure } {
     let what = "send $to $name $payload"
     if !advance(mut l, what)? {
-        if where_is(mut l, to, false) is .Some(e) {
+        if elsewhere(l.state, to) is .Some(e) {
             let asker = asker_for(l.state, e)
             ask_there(mut l, what, e, asker, .Signal { asker, id: to.clone(), name: name.clone(), payload: payload.clone(), bad: false })
-        } else if running(mut l, to) is .Some(target) && abroad_at(l.state, target) is .Some(e) {
-            set(mut l, what, "sent", .Done)
-            send_errand(mut l, e, .Signal { asker: NOBODY, id: to.clone(), name: name.clone(), payload: payload.clone(), bad: false })
         } else if running(mut l, to) is .Some(target) {
             commit(mut l, .Send { who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: target, name: name.clone(), payload: payload.clone() })
         } else {
@@ -295,19 +294,28 @@ fn running(mut l: Log, id: str) -> Option<u64> needs { Paper } {
     if is_running(l.state, who) { .Some(who) } else { .None }
 }
 
+/// What the child that the next step starts is called.
+fn child_id(l: Log, name: str, key: str, kind: str) -> str {
+    let parent = l.state.all[l.run.who].id.clone()
+    // Before a child's key was in its id, it had this one. If that's what's written down, it's still called that.
+    let old = child_of(parent, name, "")
+    let i = l.run.step
+    let there = l.state.all[l.run.who].lanes[l.run.lane].history.len()
+    while i < there && l.state.all[l.run.who].lanes[l.run.lane].history[i].state == .Patched { i += 1 }
+    if key == "" || i < there && l.state.all[l.run.who].lanes[l.run.lane].history[i].what == "call $old $kind" { old } else { child_of(parent, name, key) }
+}
+
 fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) needs { Paper } fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { return }
-    if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
+    if elsewhere(l.state, id) is .Some(e) {
+        let version = if at_ns == 0 && l.state.all[l.run.who].version is .Some(v) { l.state.versions[v].name.clone() } else { "" }
+        let asker = asker_for(l.state, e)
+        ask_there(mut l, what, e, asker, .Begin { asker, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, version, pool: pool.clone() })
+    } else if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
         // This workflow may ask how it ended for as long as it runs. A box doesn't wait for that.
         if !l.state.past.contains(id) { commit(mut l, .Recall { id: id.clone(), past: p }) }
         set(mut l, what, "", .Done)
-    } else if away_for(l.state, key) is .Some(e) {
-        let to = free_place(mut l)
-        let version = if at_ns == 0 && l.state.all[l.run.who].version is .Some(v) { l.state.versions[v].name.clone() } else { "" }
-        commit(mut l, .Call { who: l.run.who, lane: l.run.lane, step: l.run.step, what, to, id: id.clone(), key: "", kind: kind.clone(), input: input.clone(), at_ns: 0 })
-        if pool != "" { commit(mut l, .Pool { who: to, pool: pool.clone() }) }
-        send_abroad(mut l, to, e, id, key, kind, input, at_ns, version, pool)
     } else {
         fetch_key(mut l, key)
         let to = free_place(mut l)
@@ -322,7 +330,7 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: 
 fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failure } {
     let what = "cancel $id"
     if !advance(mut l, what)? {
-        if where_is(mut l, id, false) is .Some(e) {
+        if elsewhere(l.state, id) is .Some(e) {
             let asker = asker_for(l.state, e)
             ask_there(mut l, what, e, asker, .Cancel { asker, id: id.clone() })
         } else if running(mut l, id) is .Some(target) {
@@ -336,18 +344,11 @@ fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failur
 
 /// Its own child has no one to work for any more. Another one's has.
 fn cancel_child(mut l: Log, who: u64, other: u64) {
-    if l.state.all[other].id.starts_with("${l.state.all[who].id}/") && is_running(l.state, other) { cancel_one(mut l, other) }
+    if is_under(l.state.all[other].id, l.state.all[who].id) && is_running(l.state, other) { cancel_one(mut l, other) }
 }
 
 /// One that has surely never run just ends. Any other is told.
 fn cancel_one(mut l: Log, who: u64) {
-    if abroad_at(l.state, who) is .Some(e) {
-        if l.state.all[who].cancelled { return }
-        commit(mut l, .Cancel { who })
-        let id = l.state.all[who].id.clone()
-        send_errand(mut l, e, .Cancel { asker: NOBODY, id })
-        return
-    }
     if has_turn(l.state, who) && (l.state.all[who].ran || l.state.all[who].held is .None && !l.state.all[who].paused) { if !l.state.all[who].cancelled { commit(mut l, .Cancel { who }) } }
     else { close(mut l, who, .Failed { reason: CANCELLED }) }
 }
@@ -356,7 +357,18 @@ fn cancel_one(mut l: Log, who: u64) {
 fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure } {
     let what = "result $id"
     if !advance(mut l, what)? {
-        if where_is(mut l, id, false) is .Some(e) {
+        if own_call(l.state, l.run.who, id) is .Some(e) && (e.state == .Posted || e.answer != "") {
+            if e.state != .Posted { set(mut l, what, e.answer, .Done); return how_it_ended(answer(l)) }
+            // As with one that's here, it comes back to this and waits again.
+            if is_cancelled(l) {
+                if elsewhere(l.state, id) is .Some(to) { send_errand(mut l, to, .Cancel { asker: NOBODY, id: id.clone() }) }
+                give_in<()>(mut l, what)?
+            }
+            let who = l.run.who
+            l.state.all[who].watching = true
+            if !l.state.all[who].awaits.contains(id) { l.state.all[who].awaits.push(id.clone()) }
+            halt<()>(mut l, .Suspended { until_ns: FOREVER })?
+        } else if elsewhere(l.state, id) is .Some(e) {
             if is_cancelled(l) { give_in<()>(mut l, what)? }
             let asker = asker_for(l.state, e)
             ask_there(mut l, what, e, asker, .Watch { asker, id: id.clone() })

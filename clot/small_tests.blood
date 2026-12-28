@@ -150,19 +150,19 @@ test "a paused workflow makes room, and whoever is behind it for its key waits" 
         for id in ["1", "2", "3"] { let _ = start_with_key(id, id, "asks", "")? }
         let _ = start_with_key("behind", "2", "other", "")?
         run_until_idle()?
-        assert tale("2").doing == .Limited && pause("2")? && tale("2").doing == .Paused && info_of("asks").waiting == 1
+        assert tale("@2/2").doing == .Limited && pause("@2/2")? && tale("@2/2").doing == .Paused && info_of("asks").waiting == 1
         let calls = Store.take_calls(10)?
         assert calls.len() == 1
         answer_all(calls)
         run_until_idle()?
         // The third one goes before the second.
         let calls = Store.take_calls(10)?
-        assert calls.len() == 1 && tale("3").doing == .Waiting && tale("behind").doing == .InLine && tale("behind").behind == "2"
-        assert resume("2")?
+        assert calls.len() == 1 && tale("@3/3").doing == .Waiting && tale("@2/behind").doing == .InLine && tale("@2/behind").behind == "@2/2"
+        assert resume("@2/2")?
         answer_all(calls)
         run_until_idle()?
         for _ in 0..2u64 { answer_all(Store.take_calls(10)?); run_until_idle()? }
-        for id in ["1", "2", "3", "behind"] { assert status(id)? == .Some(.Done { result: "ok" }) }
+        for id in ["@1/1", "@2/2", "@3/3", "@2/behind"] { assert status(id)? == .Some(.Done { result: "ok" }) }
         assert info_of("asks") == LimitInfo { pool: "asks", most: 1, running: 0, waiting: 0 }
     } }
 }
@@ -172,21 +172,21 @@ test "a paused workflow can wait on disk" {
     provide { std.sys.MemFs, TestTime } {
         provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
             Calendar.pass(HOUR)
-            for i in 0..50u64 { let _ = start_with_key("w$i", "k$i", "naps", "")?; if i % 2 == 0 { assert pause("w$i")? } }
+            for i in 0..50u64 { let _ = start_with_key("w$i", "k$i", "naps", "")?; if i % 2 == 0 { assert pause("@k$i/w$i")? } }
             run_until_idle()?
             for _ in 0..6u64 { Calendar.pass(HOUR); for _ in 0..20u64 { run_until_idle()?; Store.save()? } }
             let (here, away) = Store.counts()
             assert here == 0 && away >= 50
             assert Store.list(Filter { status: "paused" }, 0, 1000)?.all.len() == 25
-            assert tale("w0").doing == .Paused && tale("w1").doing == .Waiting && tale("w0").about.paused
-            for i in 0..50u64 { let _ = signal("w$i", "go", "$i")? }
+            assert tale("@k0/w0").doing == .Paused && tale("@k1/w1").doing == .Waiting && tale("@k0/w0").about.paused
+            for i in 0..50u64 { let _ = signal("@k$i/w$i", "go", "$i")? }
             run_until_idle()?
-            assert status("w1")? == .Some(.Done { result: "1" }) && status("w0")? == .Some(.Running)
-            for i in 0..50u64 { let _ = resume("w$i")? }
+            assert status("@k1/w1")? == .Some(.Done { result: "1" }) && status("@k0/w0")? == .Some(.Running)
+            for i in 0..50u64 { let _ = resume("@k$i/w$i")? }
             run_until_idle()?
             Calendar.pass(HOUR)
             run_until_idle()?
-            for i in 0..50u64 { assert status("w$i")? == .Some(.Done { result: "$i" }) }
+            for i in 0..50u64 { assert status("@k$i/w$i")? == .Some(.Done { result: "$i" }) }
         }
     }
 }
@@ -221,8 +221,8 @@ test "State: listStateAndClearAll" {
             n += 1
         }
         run_until_idle()?
-        assert status("4")? == .Some(.Done { result: "b=4;a=2;" }) && status("7")? == .Some(.Done { result: "a=2;" })
-        assert status("9")? == .Some(.Done { result: "new=1;" }) && status("10")? == .Some(.Done { result: "c=3;" }) && status("12")? == .Some(.Done { result: "" })
+        assert status("@m/4")? == .Some(.Done { result: "b=4;a=2;" }) && status("@m/7")? == .Some(.Done { result: "a=2;" })
+        assert status("@m/9")? == .Some(.Done { result: "new=1;" }) && status("@other/10")? == .Some(.Done { result: "c=3;" }) && status("12")? == .Some(.Done { result: "" })
         assert values("m").len() == 1 && values("nobody").len() == 0
     } }
 }
@@ -235,7 +235,7 @@ test "StatePatchingTest: shouldPatchState" {
             assert set_value("k", "state", "patched-state")? == .None && set_value("k", "more", "")? == .None && set_value("new", "n", "1")? == .None
             let _ = start_with_key("l", "k", "list", "")?
             run_until_idle()?
-            assert status("l")? == .Some(.Done { result: "state=patched-state;more=;" })
+            assert status("@k/l")? == .Some(.Done { result: "state=patched-state;more=;" })
             assert remove_value("k", "state")? == .None && remove_value("nobody", "x")? == .None
             assert values("k").len() == 1 && clear_values("new")? == .None
         }
@@ -248,7 +248,7 @@ test "changes from outside wait for whoever has the key" {
         provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
             for i in 0..3u64 { let _ = start_with_key("a$i", "k", "adds", "")? }
             run_until_idle()?
-            assert set_value("k", "n", "50")? == .Some("a0") && set_value("k", "n", "60")? == .Some("a0") && set_value("k", "x", "1")? == .Some("a0") && remove_value("k", "x")? == .Some("a0")
+            assert set_value("k", "n", "50")? == .Some("@k/a0") && set_value("k", "n", "60")? == .Some("@k/a0") && set_value("k", "x", "1")? == .Some("@k/a0") && remove_value("k", "x")? == .Some("@k/a0")
             assert values("k").len() == 0
         }
         // Not even a rewritten log or a restart applies them sooner.
@@ -257,16 +257,16 @@ test "changes from outside wait for whoever has the key" {
             provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } { run_until_idle()?; for _ in 0..9u64 { Store.save()? }; assert values("k").len() == 0 }
         }
         provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Smalls } {
-            let _ = signal("a0", "go", "")?
+            let _ = signal("@k/a0", "go", "")?
             run_until_idle()?
             assert kept("k") == "n=60;"
-            assert clear_values("k")? == .Some("a1")
+            assert clear_values("k")? == .Some("@k/a1")
             // One that ends in any other way makes way too.
-            assert kill("a1")?
+            assert kill("@k/a1")?
             run_until_idle()?
-            let _ = signal("a2", "go", "")?
+            let _ = signal("@k/a2", "go", "")?
             run_until_idle()?
-            assert status("a0")? == .Some(.Done { result: "0" }) && status("a2")? == .Some(.Done { result: "0" }) && kept("k") == "n=1;"
+            assert status("@k/a0")? == .Some(.Done { result: "0" }) && status("@k/a2")? == .Some(.Done { result: "0" }) && kept("k") == "n=1;"
         }
     }
 }
@@ -303,7 +303,7 @@ test "whatever happens, nobody changes a value while a workflow has its key" (se
                     let k = Dice.roll(3)
                     let line = keys[k].line.len()
                     match Dice.roll(8) {
-                        0 | 1 => { assert Store.start_at("w$n", "k$k", "adds", "", 0, -1, ""); keys[k].line.push("w$n"); n += 1 }
+                        0 | 1 => { assert Store.start_at("w$n", "k$k", "adds", "", 0, -1, ""); keys[k].line.push("@k$k/w$n"); n += 1 }
                         2 | 3 => {
                             let value: Option<u64> = if Dice.roll(4) == 0 { .None } else { .Some(100 * Dice.roll(9)) }
                             let who = if value is .Some(v) { set_value("k$k", "n", "$v")? } else if Dice.roll(2) == 0 { remove_value("k$k", "n")? } else { clear_values("k$k")? }

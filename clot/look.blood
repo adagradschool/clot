@@ -19,7 +19,7 @@ pub struct Filter {
     pub kind: str = ""
     pub key: str = ""
     pub version: str = ""
-    /// What its id begins with.
+    /// What its id begins with, with its key or without.
     pub prefix: str = ""
 }
 
@@ -105,7 +105,7 @@ fn skip_item(mut r: std.bytes.Reader) fails { Unreadable } {
 
 fn fits_filter(f: Filter, w: Listed) -> bool {
     let how = match w.status { .Running => "running", .Stuck { .. } => "stuck", .Done { .. } => "done", .Failed { .. } => "failed" }
-    (f.status == "" || f.status == how || f.status == "paused" && w.paused) && (f.kind == "" || f.kind == w.kind) && (f.key == "" || f.key == w.key) && (f.version == "" || f.version == w.version) && w.id.starts_with(f.prefix)
+    (f.status == "" || f.status == how || f.status == "paused" && w.paused) && (f.kind == "" || f.kind == w.kind) && (f.key == "" || f.key == w.key) && (f.version == "" || f.version == w.version) && (w.id.starts_with(f.prefix) || own_name(w.id).starts_with(f.prefix) || (keyless(w.id) ?? "").starts_with(f.prefix))
 }
 
 /// `from` is 0 or the last page's `next`. Up to about `most` of them.
@@ -176,7 +176,7 @@ fn look_alive(l: Log, f: Filter, from: u64, to: u64, mut found: Vec<(u64, Listed
     let looked = 0u64
     for who in 0..l.state.places.len() {
         let place = l.state.places[who]
-        if place < from || place >= to || has_ended(l.state, who) || is_abroad(l.state, who) { continue }
+        if place < from || place >= to || has_ended(l.state, who) { continue }
         looked += 1
         let w = about_workflow(l.state, who)
         if fits_filter(f, w) { found.push((place, w)) }
@@ -267,7 +267,7 @@ fn about_parked(item: Found) -> Listed fails { Unreadable } {
             .At { ns } => { if started { return w }; now = ns }
             .Start { key, kind, .. } => { w.key = key.clone(); w.kind = kind.clone(); w.began_ns = now; started = true }
             .Pause { on, .. } => w.paused = on
-            .Pool { .. } | .Guest { .. } => ()
+            .Pool { .. } => ()
             .Pin { version, .. } => { w.version = version.clone(); return w }
             _ => if started { return w }
         }
@@ -299,6 +299,7 @@ fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
         let w = l.state.all[who]
         // Nobody writes down that it waits for another one. But the other one knows.
         if w.watching { for other in l.state.all { if other.watchers.contains(Watcher { who, born: w.born }) { t.waits_for.push("result ${other.id}") } } }
+        for id in w.awaits { t.waits_for.push("result $id") }
         t.doing = if w.status is .Stuck { .. } { .Nothing } else if w.away || l.in_run && l.run.who == who { .Working } else if w.paused { .Paused } else if w.due_ns != 0 { .Later } else if !has_turn(l.state, who) { .InLine } else if w.held is .Some(_) { .Limited } else if w.queued { .Ready } else { .Waiting }
         if t.doing == .InLine && w.key is .Some(k) && next_in_line(l.state, k) is .Some(first) { t.behind = l.state.all[first].id.clone() }
         if w.held is .Some(g) { t.behind = l.state.gates.all[g].name.clone() }
@@ -330,10 +331,12 @@ fn tell_story(s: State, who: u64, now: i64) -> Story {
         for i in 0..w.lanes[lane].history.len() {
             let e = w.lanes[lane].history[i]
             let until_ns = until_of(e)
-            let f = if e.state == .Failed { read_failure(e.answer) } else { Failure { reason: e.answer.clone() } }
-            t.steps.push(Told { lane, step: i + 1, what: plainly(e.what), state: e.state, answer: f.reason, data: f.data, tries: e.tries, at_ns: e.at_ns, until_ns })
+            // If it's at another engine, how it ended comes back into this step. That's nobody's business until it asks.
+            let calls = e.what.starts_with("call ")
+            let f = if e.state == .Failed { read_failure(e.answer) } else { Failure { reason: if calls { "" } else { e.answer.clone() } } }
+            t.steps.push(Told { lane, step: i + 1, what: plainly(e.what), state: if calls { .Done } else { e.state }, answer: f.reason, data: f.data, tries: e.tries, at_ns: e.at_ns, until_ns })
             if i + 1 < w.lanes[lane].history.len() || w.lanes[lane].lost { continue }
-            if e.state == .Asked || e.state == .Posted || until_ns > now { t.waits_for.push(plainly(e.what)) }
+            if e.state == .Asked || e.state == .Posted && !calls || until_ns > now { t.waits_for.push(plainly(e.what)) }
         }
     }
     for m in w.inbox { t.unread.push((m.name.clone(), m.payload.clone(), m.bad)) }
@@ -359,19 +362,21 @@ fn until_of(e: Entry) -> i64 {
     }
 }
 
-/// Starts a workflow that has ended once more, as another one called `new`. It gets the first `steps` steps, so it
+/// Starts a workflow that has ended once more, as another one called `called`, which has the same key. It gets the first `steps` steps, so it
 /// doesn't do those again. For the rest it has other keys than the first one had, so nobody takes
 /// them for repeats.
-fn restart(mut l: Log, id: str, new: str, steps: u64) -> Option<str> needs { Paper } {
+fn restart(mut l: Log, id: str, called: str, steps: u64) -> Option<str> needs { Paper } {
     if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { return .Some("it hasn't ended") }
     let Some(p) = find_past(mut l, id) else { return .Some("there's no workflow with this id") }
     if p.story.len() == 0 { return .Some("its history wasn't kept, so nobody knows what it was started with") }
     let s = try { retell(p.story)? } catch { _ => return .Some("its history makes no sense") }
     let kind = s.all[0].kind.clone()
     let input = s.all[0].input.clone()
+    let new = name_for(mut l, called, p.about.key)
     if is_known(mut l, new) { return if is_same(mut l, new, p.about.key, kind, input) { .None } else { .Some("there's another workflow called $new") } }
-    if l.state.of > 1 && home_of(new, l.state.of) != l.state.me { return .Some("with several engines, the new one needs a name that begins with ${id.split("/")[0]}/") }
-    if away_for(l.state, p.about.key) is .Some(_) { return .Some("with several engines, one whose key belongs to another engine can't be started again like this") }
+    // One without a key stays with its parent, and can't look like it had one.
+    let near = above(id)
+    if p.about.key == "" && !new.starts_with(near) && (key_in(new) is .Some(_) || home_of(new, l.state.of) != l.state.me) { return .Some("the new one needs a name that begins with $near") }
     if cannot_keep(s, id, steps) is .Some(why) { return .Some(why) }
     s.all[0].lanes[0].history.truncate(steps)
     let kept: Vec<Record> = Vec.new()
@@ -380,6 +385,14 @@ fn restart(mut l: Log, id: str, new: str, steps: u64) -> Option<str> needs { Pap
     let .Some(who) = l.state.by_id.get_cloned(new) else { return .Some("it can't start") }
     for r in kept { commit_as_is(mut l, at_place(r, who)) }
     .None
+}
+
+/// What the ids of its siblings begin with, or of its children if it has no parent.
+fn above(id: str) -> str {
+    let b = std.bytes.of_str(id)
+    let i = b.len()
+    while i > 0 { i -= 1; if b[i] == 47 && key_end(id) != .Some(i) { return id[0..i + 1].clone() } }
+    "$id/"
 }
 
 /// Why the first `steps` steps can't be used again, if so.
@@ -400,7 +413,7 @@ fn cannot_keep(s: State, id: str, steps: u64) -> Option<str> {
                 _ => ()
             }
             // The new one would have other names for them.
-            if e.what.starts_with("call $id/") { return .Some("$where_ started a workflow whose name begins with $id/") }
+            if e.what.starts_with("call ") && is_under(e.what[5..e.what.len()].clone(), id) { return .Some("$where_ started a workflow whose name begins with $id/") }
             if split_size(e.what) is .Some(count) { let first = std.num.parse_u64(e.answer) ?? 0; for b in 0..count { lanes.push(first + b) } }
         }
     }

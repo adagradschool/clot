@@ -20,6 +20,9 @@
 ///     GET  /metrics                       numbers for Prometheus and the like
 ///     GET  /health
 ///
+/// A workflow with a key belongs to it, and another key can have one with the same id. So everything about `order-1` of the key
+/// `alice` needs `key=alice` too. Or use the id that's in every answer, here `@alice/order-1`.
+///
 /// The first two take `wait=SECONDS`, to answer once it ended, or after that time. With `after=SECONDS`,
 /// the first one only begins after that time. With `keep=SECONDS`, its result is kept that long once it
 /// has ended. After that, nobody remembers it, and starting it again runs it again. With `pool=P`, limits for that
@@ -65,9 +68,9 @@ pub fn refuse(status: u64, why: str) -> Plan { .Json { status, body: "{\"error\"
 
 /// Which engine should answer first.
 fn engine_for(a: Ask, share: Share) -> u64 {
-    if share.of == 1 || a.path.len() == 0 || a.settled { return share.me }
+    if share.of == 1 || a.path.len() == 0 { return share.me }
     match a.path[0] {
-        "workflows" if a.path.len() > 1 => clot.home_of(a.path[1], share.of)
+        "workflows" if a.path.len() > 1 => clot.home_of(clot.with_key(a.path[1], a.param("key") ?? ""), share.of)
         "keys" if a.path.len() > 1 => clot.home_of_key(a.path[1], share.of)
         // These go to all of them, one after the other. Commands about versions start at the first, so all see them in the same order.
         "workflows" => if a.asked > 0 { a.asked } else { std.num.min((count_of(a, "from", 0) ?? 0) / FROM_ENGINE, share.of - 1) }
@@ -88,24 +91,13 @@ fn next_engine(a: Ask, share: Share) -> Option<Ask> {
     .Some(more)
 }
 
-/// Who else has to answer something about the workflow `id`, if this engine is the one that should know.
-fn who_knows(a: Ask, id: str) -> Option<Plan> needs { clot.Store, Here } {
-    if Here.share().of == 1 || a.settled { return .None }
-    let is_history = a.path.len() == 3 && a.path[2] == "history"
-    if !is_history && clot.Store.status(id) is .Some(_) { return .None }
-    let .Some(engine) = clot.Store.whereabouts(id) else { return .None }
-    let ask = a.clone()
-    ask.settled = true
-    .Some(.Elsewhere { engine, ask })
-}
-
 pub layer Api: Front needs { clot.Store, clot.Now, Here } {
     fn plan(a: Ask) -> Plan {
         let engine = engine_for(a, Here.share())
         if engine != Here.share().me { return .Elsewhere { engine, ask: a.clone() } }
         let p = a.path
         match p[0] {
-            "workflows" if p.len() >= 2 && p[1] != "" => who_knows(a, p[1]) ?? workflow(a)
+            "workflows" if p.len() >= 2 && p[1] != "" => workflow(a)
             "workflows" if p.len() == 1 => list(a)
             "keys" if (p.len() == 2 || p.len() == 3) && p[1] != "" => values(a)
             "versions" if p.len() == 1 || p.len() == 3 => versions(a)
@@ -367,25 +359,27 @@ fn name_of_state(s: clot.Told) -> str {
 
 fn done(wrong: Option<str>) -> Plan { if wrong is .Some(why) { refuse(409, why) } else { .Json { status: 200, body: "{\"ok\":true}" } } }
 
+fn unknown(a: Ask) -> Plan { refuse(404, if a.param("key") is .Some(_) || clot.key_in(a.path[1]) is .Some(_) { "this key has no workflow with this id" } else { "there's no workflow with this id. If it has a key, say which, with ?key=" }) }
+
 fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
-    let id = a.path[1]
+    let id = clot.Store.named(a.path[1], a.param("key") ?? "")
     let wait_ns = wait_of(a) ?? return refuse(400, "wait has to be a number of seconds")
     match a.path.len() {
         2 => match a.method {
             "GET" => {
-                if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+                if clot.Store.status(id) is .None { return unknown(a) }
                 .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
             }
             "PUT" => {
                 let kind = a.param("kind") ?? ""
-                let key = a.param("key") ?? ""
                 if kind == "" { return refuse(400, "say which kind of workflow, with ?kind=") }
                 let keep = length_of(a, "keep", -1) ?? return refuse(400, "keep has to be a number of seconds")
                 let after = length_of(a, "after", 0) ?? return refuse(400, "after has to be a number of seconds")
                 let pool = a.param("pool") ?? ""
                 if pool != "" { if clot.bad_pool(pool, false) is .Some(why) { return refuse(400, why) } }
-                let new = clot.Store.start_at(id, key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns }, keep.ns, pool)
-                if !new && !clot.Store.is_same(id, key, kind, a.body) { return refuse(409, "there's another workflow with this id") }
+                let key = a.param("key") ?? ""
+                let new = clot.Store.start_at(a.path[1], key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns }, keep.ns, pool)
+                if !new && !clot.Store.is_same(a.path[1], key, kind, a.body) { return refuse(409, "there's another workflow with this id") }
                 .Follow { id: id.clone(), status: if new { 201 } else { 200 }, wait_ns, plain: false }
             }
             _ => refuse(405, "only PUT and GET work here")
@@ -393,43 +387,45 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
         4 if a.path[2] == "signals" || a.path[2] == "rejections" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
             if clot.Store.signal(id, a.path[3], a.body, a.path[2] == "rejections") { return .Json { status: 202, body: "{\"ok\":true}" } }
-            if clot.Store.status(id) is .None { refuse(404, "there's no workflow with this id") } else { refuse(409, "it isn't running any more") }
+            if clot.Store.status(id) is .None { unknown(a) } else { refuse(409, "it isn't running any more") }
         }
         3 if a.path[2] == "cancel" || a.path[2] == "kill" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
             // One that ended already is fine: it may be the second time this arrives.
-            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            if clot.Store.status(id) is .None { return unknown(a) }
             let _ = if a.path[2] == "cancel" { clot.Store.cancel_one(id) } else { clot.Store.kill_one(id) }
             .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
         }
         3 if a.path[2] == "pause" || a.path[2] == "resume" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
-            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            if clot.Store.status(id) is .None { return unknown(a) }
             // One that ended meanwhile is fine: there's nothing left to pause.
             let _ = clot.Store.pause(id, a.path[2] == "pause")
             .Follow { id: id.clone(), status: 200, wait_ns, plain: false }
         }
         3 if a.path[2] == "history" => {
             if a.method != "GET" { return refuse(405, "only GET works here") }
-            if clot.Store.inspect(id) is .Some(t) { .Json { status: 200, body: write_story(t) } } else { refuse(404, "there's no workflow with this id") }
+            if clot.Store.inspect(id) is .Some(t) { .Json { status: 200, body: write_story(t) } } else { unknown(a) }
         }
         3 if a.path[2] == "restart" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
             let new = a.param("as") ?? ""
             if new == "" { return refuse(400, "say what the new one is called, with ?as=") }
             let steps = count_of(a, "steps", 0) ?? return refuse(400, "steps has to be a number")
-            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            if clot.Store.status(id) is .None { return unknown(a) }
             if clot.Store.restart(id, new, steps) is .Some(why) { return refuse(409, why) }
-            .Follow { id: new, status: 200, wait_ns, plain: false }
+            // It has the same key.
+            let its = if clot.Store.inspect(id) is .Some(t) { t.about.key } else { "" }
+            .Follow { id: clot.Store.named(new, its), status: 200, wait_ns, plain: false }
         }
         3 if a.path[2] == "move" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
-            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            if clot.Store.status(id) is .None { return unknown(a) }
             done(clot.Store.move_one(id, a.param("to") ?? return refuse(400, "say which version should run it, with ?to=")))
         }
         3 if a.path[2] == "retry" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
-            if clot.Store.status(id) is .None { return refuse(404, "there's no workflow with this id") }
+            if clot.Store.status(id) is .None { return unknown(a) }
             // Not being stuck is fine: it may be the second time this arrives.
             let _ = clot.Store.retry(id)
             .Follow { id: id.clone(), status: 200, wait_ns, plain: false }

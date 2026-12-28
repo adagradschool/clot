@@ -208,12 +208,12 @@ test "KillRuntime and StopRuntime: a restart keeps the state" {
         provide { FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start_with_key("one", "my-key", "add", "1")?
             finish_all()?
-            assert result_of("one")? == "0 1"
+            assert result_of("@my-key/one")? == "0 1"
         }
         provide { FileLog(LOG, Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
             let _ = start_with_key("two", "my-key", "add", "2")?
             finish_all()?
-            assert result_of("two")? == "1 3"
+            assert result_of("@my-key/two")? == "1 3"
         }
     }
 }
@@ -241,7 +241,7 @@ test "ServiceToServiceCommunication: regularCall, oneWayCall, and both with an i
         // Calling again with the same id finds the first call.
         assert !start("q", "proxyOneWay", "c1")?
         finish_all()?
-        assert Store.value("c1", "counter") == .Some("1") && result_of("q/c")? == "0 1"
+        assert Store.value("c1", "counter") == .Some("1") && result_of("@c1//q/c")? == "0 1"
     }
 }
 
@@ -290,9 +290,9 @@ test "WorkflowAPI: a promise resolved from outside completes the workflow" {
         assert start_with_key("w", "w", "block and wait", "Francesco")?
         run_until_idle()?
         assert Store.value("w", "my-state") == .Some("Francesco")
-        let _ = signal("w", "durable-promise", "Francesco")?
+        let _ = signal("@w/w", "durable-promise", "Francesco")?
         run_until_idle()?
-        assert result_of("w")? == "Francesco"
+        assert result_of("@w/w")? == "Francesco"
         // It can't be started twice.
         assert !start_with_key("w", "w", "block and wait", "Francesco")?
     }
@@ -303,11 +303,11 @@ test "IngressTest: repeating a service call or a send does it once" {
         assert start("call", "proxyOneWay", "c1")? && !start("call", "proxyOneWay", "c1")?
         assert start_with_key("send", "c2", "add", "2")? && !start_with_key("send", "c2", "add", "2")?
         finish_all()?
-        assert Store.value("c1", "counter") == .Some("1") && result_of("send")? == "0 2"
+        assert Store.value("c1", "counter") == .Some("1") && result_of("@c2/send")? == "0 2"
         // Another id is another call.
         assert start_with_key("again", "c2", "add", "2")?
         finish_all()?
-        assert result_of("again")? == "2 4"
+        assert result_of("@c2/again")? == "2 4"
     }
 }
 
@@ -339,7 +339,7 @@ test "UserErrors.setStateThenFailShouldPersistState" {
     provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start_with_key("c", "my-failure-counter", "add then fail", "1")?
         finish_all()?
-        assert status("c")? == .Some(.Failed { reason: "c" })
+        assert status("@my-failure-counter/c")? == .Some(.Failed { reason: "@my-failure-counter/c" })
         assert Store.value("my-failure-counter", "counter") == .Some("1")
     }
 }
@@ -401,13 +401,13 @@ test "Cancellation: from outside and from another workflow, and the singleton is
             provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
                 let _ = start_with_key("runner", "test", "cancel test", how)?
                 run_until_idle()?
-                if inside { let _ = start("canceller", "cancels", "runner")? } else { assert cancel("runner")? }
+                if inside { let _ = start("canceller", "cancels", "@test/runner")? } else { assert cancel("@test/runner")? }
                 run_until_idle()?
-                assert status("runner")? == .Some(Status.Done { result: "" }) && Store.value("test", "state") == .Some("cancelled")
+                assert status("@test/runner")? == .Some(Status.Done { result: "" }) && Store.value("test", "state") == .Some("cancelled")
                 if inside { assert result_of("canceller")? == "true" }
                 for key in ["singleton", "singleton 2"] { let _ = start_with_key("check $key", key, "echo", "unlocked")? }
                 run_until_idle()?
-                assert result_of("check singleton")? == "UNLOCKED" && result_of("check singleton 2")? == "UNLOCKED"
+                assert result_of("@singleton/check singleton")? == "UNLOCKED" && result_of("@singleton 2/check singleton 2")? == "UNLOCKED"
                 assert next_wake() is .None
             }
         }
@@ -418,11 +418,11 @@ test "KillInvocation: the whole call tree ends, and the singleton is unlocked" {
     provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         let _ = start_with_key("runner", "test", "cancel test", "CALL")?
         run_until_idle()?
-        assert kill("runner")?
-        for id in ["runner", "runner/blocker", "runner/blocker/inner"] { assert status(id)? == .Some(.Failed { reason: KILLED }) }
+        assert kill("@test/runner")?
+        for id in ["@test/runner", "@singleton//@test/runner/blocker", "@singleton 2//@singleton//@test/runner/blocker/inner"] { assert status(id)? == .Some(.Failed { reason: KILLED }) }
         for key in ["singleton", "singleton 2"] { let _ = start_with_key("check $key", key, "echo", "unlocked")? }
         run_until_idle()?
-        assert result_of("check singleton")? == "UNLOCKED" && result_of("check singleton 2")? == "UNLOCKED"
+        assert result_of("@singleton/check singleton")? == "UNLOCKED" && result_of("@singleton 2/check singleton 2")? == "UNLOCKED"
     }
 }
 
@@ -580,11 +580,11 @@ test "IngressTest: a repeat gives the same answer until it's forgotten, and then
     provide { std.sys.MemFs, TestTime, Counting, FileLog(LOG, options), Ledger(options), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Ported } {
         assert start_with_key("one", "c", "add", "2")?
         finish_all()?
-        assert result_of("one")? == "0 2" && !start_with_key("one", "c", "add", "2")? && result_of("one")? == "0 2"
+        assert result_of("@c/one")? == "0 2" && !start_with_key("one", "c", "add", "2")? && result_of("@c/one")? == "0 2"
         Calendar.pass(5000000000)
         assert start_with_key("one", "c", "add", "2")?
         finish_all()?
-        assert result_of("one")? == "2 4" && Store.value("c", "counter") == .Some("4")
+        assert result_of("@c/one")? == "2 4" && Store.value("c", "counter") == .Some("4")
     }
 }
 
@@ -671,10 +671,10 @@ test "UpgradeTest: inFlightInvocation" {
         let _ = start_with_key("old", "one", "getVersionSuspendGetVersion", "")?
         finish_revisions()?
         assert Store.value("one", "list") == .Some("v1,") && promote_version("v2")? is .None
-        assert signal("old", "awk", "unlocked")?
+        assert signal("@one/old", "awk", "unlocked")?
         let _ = start_with_key("new", "two", "getVersion", "")?
         finish_revisions()?
-        assert Store.value("one", "list") == .Some("v1,unlocked,v1,") && result_of("new")? == "v2"
+        assert Store.value("one", "list") == .Some("v1,unlocked,v1,") && result_of("@two/new")? == "v2"
     }
 }
 

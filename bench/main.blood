@@ -26,7 +26,7 @@ fn field(json: str, name: str) -> str {
 fn follow(a: server.Ask, key: str, kind: str, input: str) -> server.Plan needs { clot.Store } {
     let id = a.header("idempotency-key") ?? return server.refuse(400, "no Idempotency-Key")
     let _ = clot.Store.start(id, key, kind, input)
-    .Follow { id, status: 200, wait_ns: clot.FOREVER / 2, plain: true }
+    .Follow { id: clot.Store.named(id, key), status: 200, wait_ns: clot.FOREVER / 2, plain: true }
 }
 
 /// The TypeScript version keeps each counter apart, like Restate's.

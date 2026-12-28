@@ -28,6 +28,7 @@ layer Walks(version: str): Workflows needs { WhoRan, Journal, Timers, Signals, W
                 return "$version, ${Workers.answer(kid)?}, ${Workers.answer(next)?}"
             }
             // With a key, so it may belong to another engine.
+            "keyed later" => { let kid = Workers.start_after(hours(1), "kid", input, "waits", "")?; return "$version, ${Workers.answer(kid)?}" }
             "keyed" => { let kid = Workers.start("kid", input, "waits", "")?; return "$version, ${Workers.answer(kid)?}" }
             "asks" => { let r = Workers.result(input)?; let _ = Journal.record("$version heard", "$r")? }
             "tells" => { let sent = Signals.send(input, "go", "")?; let _ = Journal.record("$version told", "$sent")?; return if sent { "sent" } else { "gone" } }
@@ -131,9 +132,9 @@ test "a workflow that never ran isn't tied to a version" {
         are_here(["v2"])
         let _ = start("early", "", "")?
         assert promote_version("v2")? is .None
-        let _ = signal("a", "go", "")?
+        let _ = signal("@k/a", "go", "")?
         work_with(["v1", "v2"])?
-        assert has_said("a")? == "v1" && has_said("behind")? == "v2" && has_said("early")? == "v2"
+        assert has_said("@k/a")? == "v1" && has_said("@k/behind")? == "v2" && has_said("early")? == "v2"
         Calendar.pass(DAY)
         work_with(["v1", "v2"])?
         assert has_said("later")? == "v2"
@@ -331,7 +332,7 @@ fn tiny_or(n: u64) -> u64 needs { Dice } { if Dice.roll(2) == 0 { 0 } else { n }
 /// Goes on where it was, whatever happens to the engine, the workers, the log and the versions.
 test "nobody ever runs on another version than before" (seed: u64) {
     provide { std.sys.MemFs, TestTime, Remembered, Seeded(seed) } {
-        let made = 0u64
+        let made: Vec<str> = Vec.new()
         let newest = 1u64
         for life in 0..6u64 {
             let o = Options { keep: ALWAYS, park_over: tiny_or(4194304), park_after: std.time.Duration { ns: 0 }, compact_over: tiny_or(67108864), compact_bytes: 1 + Dice.roll(300), pack_over: tiny_or(4194304), round: 1 + Dice.roll(5) }
@@ -342,12 +343,14 @@ test "nobody ever runs on another version than before" (seed: u64) {
                     for v in 1..newest + 1 { if Dice.roll(3) > 0 { names.push("v$v") } }
                     for n in names { Store.meet(n, false) }
                     let kinds = ["waits", "naps", "chain", "parent", ""]
-                    let _ = start_with_key("$made", if Dice.roll(4) == 0 { "k${Dice.roll(2)}" } else { "" }, kinds[Dice.roll(5)], "xx")?
-                    made += 1
+                    let key = if Dice.roll(4) == 0 { "k${Dice.roll(2)}" } else { "" }
+                    let id = with_key("${made.len()}", key)
+                    let _ = start_with_key(id, key, kinds[Dice.roll(5)], "xx")?
+                    made.push(id)
                     if Dice.roll(2) == 0 { work_with(names)? } else { work_in(split_up(names, kinds))? }
                     if Dice.roll(3) == 0 { newest += 1; are_here(["v$newest"]); assert promote_version("v$newest")? is .None }
                     if Dice.roll(6) == 0 { let _ = promote_version("v${1 + Dice.roll(newest)}")? }
-                    for id in 0..made { for part in ["", "/kid", "/next"] { if Dice.roll(4) == 0 { let _ = signal("$id$part", "go", "")? } } }
+                    for id in made { for part in ["", "/kid", "/next"] { if Dice.roll(4) == 0 { let _ = signal("$id$part", "go", "")? } } }
                     if Dice.roll(2) == 0 { Calendar.pass(DAY / 12) }
                     // Stopped halfway: some have been handed out, and nobody hears of them.
                     if Dice.roll(10) == 0 { for j in Store.take_for(rooms_of(names)) { let _ = run_as(j.who, j.version) }; break }
@@ -359,11 +362,11 @@ test "nobody ever runs on another version than before" (seed: u64) {
             for v in 1..newest + 1 { all.push("v$v") }
             for _ in 0..30u64 {
                 work_with(all)?
-                for id in 0..made { for part in ["", "/kid", "/next"] { let _ = signal("$id$part", "go", "")? } }
+                for id in made { for part in ["", "/kid", "/next"] { let _ = signal("$id$part", "go", "")? } }
                 Calendar.pass(DAY)
             }
-            for id in 0..made {
-                let how = has_said("$id")?
+            for id in made {
+                let how = has_said(id)?
                 assert how.starts_with("v")
                 if how.contains(",") { let w = how.split(", "); assert w[0] == w[1] }
             }

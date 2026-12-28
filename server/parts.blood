@@ -36,10 +36,10 @@ fn in_other_words(a: Ask) -> Option<Plan> needs { Accent, Here, clot.Store } {
     let share = Here.share()
     match Accent.hear(a) {
         .Run { id, key, kind, input } => {
-            let engine = clot.home_of(id, share.of)
+            let engine = clot.home_of(clot.with_key(id, key), share.of)
             if engine != share.me { return .Some(.Elsewhere { engine, ask: a.clone() }) }
             let _ = clot.Store.start(id, key, kind, input)
-            .Some(.Follow { id, status: 200, wait_ns: clot.FOREVER / 2, plain: true })
+            .Some(.Follow { id: clot.Store.named(id, key), status: 200, wait_ns: clot.FOREVER / 2, plain: true })
         }
         .Values { key } => {
             let engine = clot.home_of_key(key, share.of)

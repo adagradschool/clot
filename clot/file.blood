@@ -389,14 +389,6 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         }
         .Got { from, number } => { b.push_byte(52); b.push_u64_le(from); b.push_u64_le(number) }
         .Cleared { to, number } => { b.push_byte(53); b.push_u64_le(to); b.push_u64_le(number) }
-        .Away { who, to, key, ticket } => {
-            b.push_byte(54)
-            b.push_u64_le(who)
-            b.push_u64_le(to)
-            put_text(mut b, key)
-            b.push_u64_le(ticket)
-        }
-        .Guest { who, asker } => { b.push_byte(55); b.push_u64_le(who); put_asker(mut b, asker) }
         .Watched { who, asker } => { b.push_byte(56); b.push_u64_le(who); put_asker(mut b, asker) }
         .Recall { id, past } => {
             b.push_byte(41)
@@ -571,13 +563,6 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
         51 => { let to = get_u64(mut r)?; let number = get_u64(mut r)?; .Post { to, number, errand: get_bytes(mut r)? } }
         52 => { let from = get_u64(mut r)?; .Got { from, number: get_u64(mut r)? } }
         53 => { let to = get_u64(mut r)?; .Cleared { to, number: get_u64(mut r)? } }
-        54 => {
-            let who = get_u64(mut r)?
-            let to = get_u64(mut r)?
-            let key = get_text(mut r)?
-            .Away { who, to, key, ticket: get_u64(mut r)? }
-        }
-        55 => { let who = get_u64(mut r)?; .Guest { who, asker: get_asker(mut r)? } }
         56 => { let who = get_u64(mut r)?; .Watched { who, asker: get_asker(mut r)? } }
         27 => .Seal
         28 => .Emptied

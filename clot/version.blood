@@ -228,6 +228,7 @@ fn take_jobs(mut s: State, line: Option<u64>, room: Room, at: u64, most: u64, mu
         if !get_in(mut s, who) { continue }
         s.all[who].wake_ns = 0
         s.all[who].watching = false
+        s.all[who].awaits.clear()
         s.all[who].ran = true
         jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone(), version: room.version.clone(), room: at })
         n += 1
@@ -274,11 +275,6 @@ fn move_one(mut l: Log, id: str, to: str) -> Option<str> needs { Paper } {
 /// Someone already made sure that the version is there. An engine that was asked by another one may not have seen it yet.
 fn move_to(mut l: Log, id: str, to: str) -> Option<str> needs { Paper } {
     let who = fetch(mut l, id) ?? return .Some("it isn't running any more")
-    if abroad_at(l.state, who) is .Some(e) {
-        if l.state.all[who].version is .Some(_) { commit(mut l, .Pin { who, version: to.clone(), back: false }) }
-        send_errand(mut l, e, .Move { id: id.clone(), to: to.clone() })
-        return .None
-    }
     commit(mut l, .Pin { who, version: to.clone(), back: false })
     .None
 }
@@ -291,7 +287,7 @@ fn list_versions(l: Log) -> Vec<VersionInfo> {
         let to = runs_on(l.state, i)
         let ready = 0u64
         for q in l.state.versions[to].ready.queues { for n in 0..q.waiting.len() { if q.waiting.get(n) is .Some(w) { if l.state.all[w.who].queued && l.state.all[w.who].version == .Some(i) { ready += 1 } } } }
-        let info = VersionInfo { current: name == now, name: name.clone(), unfinished: l.state.versions[i].here + l.state.versions[i].parked, ready, workers: 0, runs_on: if to == i { "" } else { l.state.versions[to].name.clone() } }
+        let info = VersionInfo { current: name == now, name: name.clone(), unfinished: l.state.versions[i].here + l.state.versions[i].parked + leaving_with(l, name), ready, workers: 0, runs_on: if to == i { "" } else { l.state.versions[to].name.clone() } }
         for r in l.rooms { if r.version == name { info.workers += r.workers } }
         if info.current || info.unfinished > 0 || info.workers > 0 { out.push(info) }
     }
