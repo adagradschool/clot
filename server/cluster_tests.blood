@@ -310,3 +310,68 @@ test "the log always says which files it needs, with and without a copy" {
         }
     }
 }
+
+fn ask_of(line: str) -> Ask { match hear(std.bytes.of_str("$line HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"), 100) { .Whole { ask, .. } => ask, _ => { assert false; ask_of("GET /") } } }
+
+fn goes_to(p: Plan) -> str { match p { .Moved { to } => to.clone(), .Elsewhere { engine, .. } => "engine $engine", .Json { status, body } => "$status $body", .Text { .. } => "text", .Follow { .. } => "follow" } }
+
+test "with several engines, a machine asks its own one first, and that one knows who leads it" {
+    provide { Pretend, NoAccent, At(Share { me: 1, of: 3, far: true }), Elsewhere } {
+        for i in 0..20u64 {
+            let home = clot.home_of("w$i", 3)
+            assert goes_to(Front.plan(ask_of("GET /workflows/w$i"))) == if home == 1 { "http://leader/workflows/w$i" } else { "engine $home" }
+            let its = clot.home_of_key("w$i", 3)
+            assert goes_to(Front.plan(ask_of("GET /keys/w$i"))) == if its == 1 { "http://leader/keys/w$i" } else { "engine $its" }
+        }
+        assert goes_to(Front.plan(ask_of("GET /health"))) == "engine 0" && goes_to(Front.plan(ask_of("GET /health?engine=7"))) == "engine 2"
+        assert goes_to(Front.plan(ask_of("GET /health?engine=1"))) == "200 {\"ok\":true,\"role\":\"follower\",\"leader\":\"http://leader\",\"engine\":1,\"engines\":3}"
+        assert goes_to(Front.plan(ask_of("GET /worker?engine=1"))) == "http://leader/worker?engine=1" && goes_to(Front.plan(ask_of("GET /worker"))) == "engine 0"
+        assert goes_to(Front.plan(ask_of("GET /versions"))) == "engine 0" && goes_to(Front.plan(ask_of("GET /versions?asked=1"))) == "http://leader/versions?asked=1"
+        assert goes_to(Front.plan(ask_of("GET /workflows?from=1099511627777"))) == "http://leader/workflows?from=1099511627777"
+    }
+}
+
+test "what the engines said so far goes along to another machine" {
+    let a = ask_of("POST /versions/a%2Fb/move?to=%26%20%C3%A9")
+    assert onward(a) == .Some("/versions/a%2Fb/move?to=%26%20%C3%A9")
+    a.asked = 2
+    let next = onward(a) ?? ""
+    assert next == "/versions/a%2Fb/move?to=%26%20%C3%A9&asked=2"
+    let b = ask_of("POST $next")
+    assert b.param("to") == .Some("& é") && asked_so_far(b) == 2 && b.path == a.path
+    // From there it may go on to a third.
+    b.asked = 3
+    assert onward(b) == .Some("/versions/a%2Fb/move?to=%26%20%C3%A9&asked=3")
+    let c = ask_of("GET /versions?known=00")
+    c.asked = 1
+    c.versions = [clot.VersionInfo { name: "é&=", current: true, unfinished: 3, ready: 2, workers: 1, runs_on: "" }, clot.VersionInfo { name: "", current: false, unfinished: 0, ready: 9, workers: 0, runs_on: "x" }].to_vec()
+    let d = ask_of("GET ${onward(c) ?? ""}")
+    assert read_brought(d.param("known") ?? "") == .Some(c.versions.clone())
+    assert read_brought("0") is .None && read_brought("0g") is .None && read_brought("0000") is .None
+    for i in 0..300u64 { c.versions.push(clot.VersionInfo { name: "version $i", current: false, unfinished: 0, ready: 0, workers: 0, runs_on: "" }) }
+    assert onward(c) is .None
+}
+
+test "letters go to whoever leads, but not what came from another machine" {
+    provide { std.sys.Net.Live, SharedHall(3), Pretend } { provide { SharedPorch(3) } {
+        let m = clot.Mail { first: 4, errands: Vec.new(), got: 5, had: 6 }
+        Hall.post(1, 0, m)
+        provide { Forwarding(1) } {
+            // It's about to lead itself.
+            assert Hall.letters(1).len() == 0 && replica.Porch.outgoing(1).len() == 0
+            Puppet.elect(.None)
+            assert Hall.letters(1).len() == 0
+        }
+        let out = replica.Porch.outgoing(1)
+        assert out.len() == 1 && out[0].0 == 0 && replica.Porch.outgoing(1).len() == 0 && replica.Porch.outgoing(0).len() == 0
+        // There, it's for the engine, unless that has moved on as well.
+        replica.Porch.bring(1, 0, out[0].1)
+        replica.Porch.bring(1, 7, out[0].1)
+        replica.Porch.bring(1, 0, std.bytes.Bytes.new())
+        provide { Forwarding(1) } { assert Hall.letters(1).len() == 0 }
+        assert replica.Porch.outgoing(1).len() == 0
+        replica.Porch.bring(1, 0, out[0].1)
+        let there = Hall.letters(1)
+        assert there.len() == 1 && there[0].0 == 0 && there[0].1.first == 4 && there[0].1.far
+    } }
+}

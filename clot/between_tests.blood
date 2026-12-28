@@ -427,3 +427,46 @@ test "a restarted one stays at its engine, and can't pretend to have a key" {
         assert has_said(near)? == "running" && has_said("$id/again")? == "running"
     } } }
 }
+
+test "whoever sends knows what hasn't arrived, and doesn't send too much at once" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { let options = Options {}; provide { Drawers(2, options) } { provide { Ledger(options) } {
+        let c = all_there(2, options)?
+        let long = "@${key_at(1, 2)}/${std.text.repeat("x", 400000)}"
+        enter(mut c, 0)
+        for i in 0..5u64 { let _ = start(id_at("w${i}x", 0, 2), "tells", long)? }
+        Store.meet("v1", false)
+        work_with(["v1"])?
+        Store.save()?
+        assert Store.unheard().len() == 0
+        let sizes: Vec<u64> = Vec.new()
+        let letters: Vec<Mail> = Vec.new()
+        while sizes.len() < 9 { let some = Store.take_mail(); if some.len() == 0 { break }; for (to, m) in some { assert to == 1; sizes.push(m.errands.len()); letters.push(m.clone()) } }
+        assert sizes == [2u64, 2, 1] && Store.unheard() == [(1u64, 0u64)]
+        // The first one gets there, and the others don't.
+        enter(mut c, 1)
+        Store.bring_mail(0, letters[0])
+        Store.save()?
+        let back = Store.take_mail()
+        assert back.len() == 1 && back[0].1.got == 2
+        enter(mut c, 0)
+        Store.bring_mail(1, back[0].1)
+        assert Store.unheard() == [(1u64, 2u64)]
+        Store.send_again(1)
+        assert Store.take_mail()[0].1.first == 3
+    } } }
+}
+
+test "a letter to another machine says the same there, and garbled ones say nothing" {
+    let g = std.rand.seeded(3)
+    for _ in 0..200u64 {
+        let m = Mail { first: g.below(1000), errands: Vec.new(), got: g.below(1000), had: g.below(1000) }
+        for _ in 0..g.below(4) { let e = std.bytes.Bytes.new(); for _ in 0..g.below(9) { e.push_byte(g.below(256).to_u8()) }; m.errands.push(move e) }
+        let b = write_mail(m)
+        let .Some(same) = read_mail(b.view_of()) else { assert false; return }
+        assert same.far && same.first == m.first && same.got == m.got && same.had == m.had && same.errands.len() == m.errands.len()
+        for i in 0..m.errands.len() { assert same.errands[i].view_of() == m.errands[i].view_of() }
+        for n in 0..b.len() { assert read_mail(b.view_of()[0..n]) is .None }
+        b.push_byte(0)
+        assert read_mail(b.view_of()) is .None
+    }
+}

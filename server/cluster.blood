@@ -412,6 +412,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
     mine.crew.workers = (options.crew.workers + engines - 1) / engines
     mine.connections = std.num.max(options.connections / engines, 1)
     provide { SharedHall(engines) } { provide { SharedPorch(engines) } {
+        if engines == 1 { run_group(shelves[0].0, shelves[0].1, mine, log, front, door)?; return }
         scope {
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for i in 0..shelves.len() {

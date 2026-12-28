@@ -5,11 +5,16 @@
 The machines reach each other through relays in this program, so any direction can be cut. Meanwhile, others keep asking
 every machine about something that was just acknowledged. None may say that it doesn't know it, however long it was away.
 
+With ENGINES=3, each machine has three engines, and each of those has its own leader.
+
 With REPLACE=1, machines also lose their disk, and new ones come for them. Sometimes the old one comes back after all.
 """
 import asyncio, collections, ctypes, os, random, shutil, signal, socket, subprocess, sys, tempfile, time
 
 from outcome import judge
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../sdk/python"))
+from clot import _home_of
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLOT, CLIENT, WORKER = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -19,6 +24,7 @@ ALL = (1, 2, 3)
 dice = random.Random(SEED)
 REPLACE = os.environ.get("REPLACE") == "1"
 carried = [0, 0]
+ENGINES = int(os.environ.get("ENGINES", 1))
 
 
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -27,6 +33,24 @@ SEIZE, INTERRUPT, DETACH, WALL = 0x4206, 0x4207, 17, 0x40000000
 
 def trace(what, pid):
     if LIBC.ptrace(ctypes.c_long(what), ctypes.c_long(pid), ctypes.c_void_p(), ctypes.c_void_p()): raise OSError(ctypes.get_errno(), "ptrace")
+
+
+def keepers(pid, port):
+    """The threads that talk to the other machines, one for each engine: those that wait for connections to `port`."""
+    lines = [l.split() for l in open(f"/proc/{pid}/net/tcp")][1:]
+    door, = [l[9] for l in lines if l[1].endswith(f":{port:04X}") and l[3] == "0A"]
+    ours, = [f for f in os.listdir(f"/proc/{pid}/fd") if os.readlink(f"/proc/{pid}/fd/{f}") == f"socket:[{door}]"]
+    found, until = set(), time.time() + 5
+    while len(found) < ENGINES:
+        if time.time() > until: raise SystemExit(f"only {len(found)} threads talk to the other machines")
+        for t in os.listdir(f"/proc/{pid}/task"):
+            call = open(f"/proc/{pid}/task/{t}/syscall").read().split()
+            # One that's busy says nothing. An epoll says what it waits for.
+            if len(call) < 3: continue
+            try: waits = open(f"/proc/{pid}/fdinfo/{int(call[1], 16)}").read()
+            except (OSError, ValueError): continue
+            if f"tfd: {int(ours):8d}" in waits: found.add(int(t))
+    return sorted(found)
 
 
 def ports(n):
@@ -83,7 +107,7 @@ async def main(d):
 
     def machine(i, new=False, replace=False):
         everyone = ",".join(f"127.0.0.1:{peer[j] if j == i else way[i, j]}=http://127.0.0.1:{web[j]}" for j in ALL)
-        return subprocess.Popen([CLOT, "--member", str(i), "--members", everyone, *(["--first-time"] if new else ["--replace"] if replace else []), "--log", disk[i], "--listen", f"127.0.0.1:{web[i]}"], env=env, stdout=logs[i], stderr=logs[i])
+        return subprocess.Popen([CLOT, "--member", str(i), "--members", everyone, *(["--first-time"] if new else ["--replace"] if replace else []), "--log", disk[i], "--listen", f"127.0.0.1:{web[i]}", "--engines", str(ENGINES)], env=env, stdout=logs[i], stderr=logs[i])
 
     helper = lambda: subprocess.Popen([*RUN[WORKER], "far", urls, "2"], env=env, stdout=open(f"{d}/helpers", "a"), stderr=subprocess.STDOUT)
     procs, helpers = {i: machine(i, True) for i in ALL}, [helper(), helper()]
@@ -91,11 +115,18 @@ async def main(d):
     busy = set()
 
     def stall(i):
-        trace(SEIZE, procs[i].pid)
-        trace(INTERRUPT, procs[i].pid)
-        os.waitpid(procs[i].pid, WALL)
+        """Only the threads that talk to the other machines. The engines still answer, and don't know."""
+        them = keepers(procs[i].pid, peer[i])
+        for t in them:
+            trace(SEIZE, t)
+            trace(INTERRUPT, t)
+            os.waitpid(t, WALL)
+        return them
 
-    def said(i, what, since=0): return what in open(f"{d}/{i}.out").read()[since:]
+    def release(them):
+        for t in them: trace(DETACH, t)
+
+    def said(i, what, since=0): return open(f"{d}/{i}.out").read()[since:].count(what) >= ENGINES
 
     async def swap(i):
         """Machine i is lost, and a new one gets its place. If the old one still works at first, the new one has to wait."""
@@ -114,7 +145,7 @@ async def main(d):
             keep, web[i] = web[i], ports(1)[0]
             procs[i] = machine(i, replace=True)
             await asyncio.sleep(12)
-            if said(i, "has everything now", size): sys.exit(f"seed {SEED}: machine {i} was replaced while it worked\n{says()}")
+            if "has everything now" in open(f"{d}/{i}.out").read()[size:]: sys.exit(f"seed {SEED}: machine {i} was replaced while it worked\n{says()}")
             old.kill()
             old.wait()
             web[i], new = keep, procs[i]
@@ -137,7 +168,7 @@ async def main(d):
         # The old one comes back. It may still think that it leads.
         port, w = ports(2)
         everyone = ",".join(f"127.0.0.1:{port if j == i else way[i, j]}=http://127.0.0.1:{web[j]}" for j in ALL)
-        old_one = lambda *more: subprocess.Popen([CLOT, "--member", str(i), "--members", everyone, "--log", old_disk, "--listen", f"127.0.0.1:{w}", *more], env=env, stderr=subprocess.PIPE, text=True)
+        old_one = lambda *more: subprocess.Popen([CLOT, "--member", str(i), "--members", everyone, "--log", old_disk, "--listen", f"127.0.0.1:{w}", "--engines", str(ENGINES), *more], env=env, stderr=subprocess.PIPE, text=True)
         for more in ([], ["--replace"]):
             back = old_one(*more)
             until = time.time() + 40
@@ -146,7 +177,7 @@ async def main(d):
             heard = back.stderr.read()
             if "place in the cluster now" not in heard: sys.exit(f"seed {SEED}: the old machine {i} came back {more}\n{heard}\n{says()}")
             # It has to know that by itself from now on, also if it can't ask anyone.
-            if not os.path.exists(old_disk + ".replaced"): sys.exit(f"seed {SEED}: the old machine {i} has forgotten that it was replaced")
+            if not any(os.path.exists(old_disk + g + ".replaced") for g in ["", *(f".{g}" for g in range(1, ENGINES))]): sys.exit(f"seed {SEED}: the old machine {i} has forgotten that it was replaced")
         busy.discard(i)
 
     async def swaps():
@@ -170,14 +201,12 @@ async def main(d):
                 procs[i].kill()
                 procs[i].wait()
             elif what == "freeze": procs[i].send_signal(signal.SIGSTOP)
-            else:
-                # Only the main thread, which talks to the other machines. The engine still answers, and doesn't know.
-                stall(i)
+            else: them = stall(i)
             did[what] += 1
             await asyncio.sleep(long)
             if what == "kill": procs[i] = machine(i)
             elif what == "freeze": procs[i].send_signal(signal.SIGCONT)
-            else: trace(DETACH, procs[i].pid)
+            else: release(them)
             busy.discard(i)
         elif what == "all":
             if busy or REPLACE: return
@@ -232,8 +261,10 @@ async def main(d):
                 asked[got] += 1
                 if got == 404: old.append(f"machine {i} didn't know told{n}")
 
-    def leader():
-        terms = [(int(l.split()[-1]), i) for i in ALL for l in open(f"{d}/{i}.out") if "leads now, in term" in l]
+    def leader(engine=None):
+        if engine is None: engine = dice.randrange(ENGINES)
+        mine = "clot: leads now" if ENGINES == 1 else f"clot: engine {engine}: leads now"
+        terms = [(int(l.split()[-1]), i) for i in ALL for l in open(f"{d}/{i}.out") if l.startswith(mine)]
         return max(terms)[1] if terms else None
 
     open(f"{d}/client.err", "w").close()
@@ -248,15 +279,17 @@ async def main(d):
             if time.time() > until: sys.exit(f"nobody leads\n{says()}")
             await asyncio.sleep(0.05)
         await asyncio.sleep(0.5)
-        i, link = leader(), []
+        engine = _home_of(["workflows", "first"], None, ENGINES)
+        second = next(x for x in (f"second{n}" for n in range(1000)) if _home_of(["workflows", x], None, ENGINES) == engine)
+        i, link = leader(engine), []
         assert await ask(link, i, "GET", "/workflows/first") == 200
-        stall(i)
-        while not any([await put(j, "second") for j in ALL if j != i]):
+        them = stall(i)
+        while not any([await put(j, second) for j in ALL if j != i]):
             if time.time() > until: sys.exit(f"nobody took over\n{says()}")
             await asyncio.sleep(0.05)
-        late = asyncio.create_task(ask(link, i, "GET", "/workflows/second"))
+        late = asyncio.create_task(ask(link, i, "GET", f"/workflows/{second}"))
         await asyncio.sleep(0.3)
-        trace(DETACH, procs[i].pid)
+        release(them)
         if await late == 404: old.append("a leader that was replaced gave an old answer")
 
     await scene()
@@ -286,7 +319,7 @@ async def main(d):
     if carried[1] or not carried[0]: wrong.append(f"something could be read on the way: {carried}")
     if REPLACE and not moves: wrong.append("nobody was replaced")
     terms = sum("leads now" in l for i in ALL for l in open(f"{d}/{i}.out"))
-    print(f"seed {SEED}, {CLIENT} -> {WORKER}: {ended} workflows in {took:.0f} s, {terms} leaders, {dict(did)}, {unsure} signals and {maybe} effects unsure, {asked[200]} of {sum(asked.values())} doubts answered,", f"places given after {[round(m) for m in moves]} s:" if moves else "", "ok" if not wrong else f"{len(wrong)} WRONG {wrong[:4]}")
+    print(f"seed {SEED}, {CLIENT} -> {WORKER}: {ENGINES} engines, {ended} workflows in {took:.0f} s, {terms} leaders, {dict(did)}, {unsure} signals and {maybe} effects unsure, {asked[200]} of {sum(asked.values())} doubts answered,", f"places given after {[round(m) for m in moves]} s:" if moves else "", "ok" if not wrong else f"{len(wrong)} WRONG {wrong[:4]}")
     if wrong and os.environ.get("KEEP"): shutil.copytree(d, os.environ["KEEP"], dirs_exist_ok=True)
     return bool(wrong)
 
