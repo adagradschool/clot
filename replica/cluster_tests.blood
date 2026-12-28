@@ -149,7 +149,7 @@ struct Asked { id: u64, floor: u64 }
 struct Counts {
     commits: u64 = 0, acked: u64 = 0, reads: u64 = 0, elections: u64 = 0, crashes: u64 = 0, power_cuts: u64 = 0, blackouts: u64 = 0
     failed_flushes: u64 = 0, damaged: u64 = 0, found_damage: u64 = 0, repaired: u64 = 0, links_cut: u64 = 0, freezes: u64 = 0, truncated: u64 = 0, torn: u64 = 0
-    copies: u64 = 0, resets: u64 = 0, carries: u64 = 0, swaps: u64 = 0, undone: u64 = 0, replaced: u64 = 0, admitted: u64 = 0, impostors: u64 = 0
+    copies: u64 = 0, resets: u64 = 0, carries: u64 = 0, swaps: u64 = 0, undone: u64 = 0, replaced: u64 = 0, admitted: u64 = 0, handed: u64 = 0, impostors: u64 = 0
 }
 
 struct World {
@@ -477,6 +477,13 @@ fn acknowledge(mut w: World) {
     w.waiting = left
 }
 
+/// A leader asks another one to lead, at any moment and not only when it's a good idea.
+fn step_aside(mut w: World) {
+    let (i, p) = (anyone(mut w), 1 + w.rng.below(w.count))
+    if !w.machines[i].up || w.machines[i].frozen_until > w.now { return }
+    if hand_over(mut w.machines[i].node, p) { w.counts.handed += 1; settle(mut w, i) }
+}
+
 fn step(mut w: World) {
     w.now += 1
     let due: Vec<Flight> = Vec.new()
@@ -684,6 +691,7 @@ fn play(seed: u64) -> World {
         step(mut w)
         clients(mut w)
         if chance(mut w, 30) { knock(mut w) }
+        if chance(mut w, 15) { step_aside(mut w) }
     }
     if w.problem is .None { recover(mut w) }
     w
@@ -703,12 +711,35 @@ test "the simulated cluster is rough enough to mean something" {
         c.power_cuts += x.power_cuts; c.blackouts += x.blackouts; c.failed_flushes += x.failed_flushes; c.damaged += x.damaged
         c.found_damage += x.found_damage; c.links_cut += x.links_cut; c.freezes += x.freezes; c.torn += x.torn
         c.copies += x.copies; c.resets += x.resets; c.carries += x.carries; c.swaps += x.swaps; c.undone += x.undone
-        c.replaced += x.replaced; c.admitted += x.admitted; c.impostors += x.impostors
+        c.replaced += x.replaced; c.admitted += x.admitted; c.impostors += x.impostors; c.handed += x.handed
     }
-    let _ = dbg("120 seeds: ${c.commits} commits, ${c.acked} acknowledged, ${c.reads} reads, ${c.elections} leaders, ${c.crashes} crashes, ${c.power_cuts} power cuts, ${c.blackouts} blackouts, ${c.torn} torn writes, ${c.failed_flushes} failed flushes, ${c.damaged} damaged slots, ${c.found_damage} starts with damage, ${c.links_cut} links cut, ${c.freezes} freezes, ${c.copies} copies, ${c.resets} fresh starts, ${c.carries} pieces carried, ${c.swaps} new files, ${c.undone} of them undone, ${c.replaced} machines replaced, ${c.impostors} of them still running, ${c.admitted} that counted")
+    let _ = dbg("120 seeds: ${c.commits} commits, ${c.acked} acknowledged, ${c.reads} reads, ${c.elections} leaders, ${c.crashes} crashes, ${c.power_cuts} power cuts, ${c.blackouts} blackouts, ${c.torn} torn writes, ${c.failed_flushes} failed flushes, ${c.damaged} damaged slots, ${c.found_damage} starts with damage, ${c.links_cut} links cut, ${c.freezes} freezes, ${c.copies} copies, ${c.resets} fresh starts, ${c.carries} pieces carried, ${c.swaps} new files, ${c.undone} of them undone, ${c.replaced} machines replaced, ${c.impostors} of them still running, ${c.admitted} that counted, ${c.handed} times a leader stepped aside")
     assert c.acked > 1000 && c.reads > 300 && c.elections > 150 && c.blackouts > 20 && c.torn > 20 && c.failed_flushes > 10 && c.found_damage > 20
     assert c.copies > 200 && c.resets > 20 && c.carries > 200 && c.swaps > 200 && c.undone > 10
-    assert c.replaced > 30 && c.admitted > 30 && c.impostors > 10
+    assert c.replaced > 30 && c.admitted > 30 && c.impostors > 10 && c.handed > 200
+}
+
+test "a leader that steps aside is followed at once, and by the one it chose" {
+    for seed in 0..60u64 {
+        let w = new_world(seed, 3)
+        w.calm = true
+        let old = 0u64
+        while old == 0 && w.now < 5000 { step(mut w); for i in 1..4u64 { if w.machines[i].up { if is_in_charge(w.machines[i].node) { old = i } } } }
+        for _ in 0..200u64 { step(mut w); offer(mut w) }
+        // Here messages overtake each other. Real connections keep them in order, so that the last entries arrive first.
+        for _ in 0..50u64 { step(mut w) }
+        let heir = old % 3 + 1
+        assert !hand_over(mut w.machines[old].node, old) && !hand_over(mut w.machines[old].node, 0) && !hand_over(mut w.machines[old].node, 4)
+        let (term, had) = (w.machines[old].node.term, w.truth.len())
+        assert hand_over(mut w.machines[old].node, heir)
+        settle(mut w, old)
+        let from = w.now
+        while !is_in_charge(w.machines[heir].node) && w.now < from + 1000 { step(mut w) }
+        // Much sooner than anyone would have missed the leader.
+        assert w.machines[heir].node.term == term + 1 && w.now - from < PATIENCE / 2
+        for _ in 0..100u64 { step(mut w); offer(mut w) }
+        assert w.problem is .None && w.truth.len() > had && w.machines[old].node.leader == heir
+    }
 }
 
 /// Every way to cut the 6 directions between 3 machines, with each of them leading at the time.

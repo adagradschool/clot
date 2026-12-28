@@ -274,6 +274,8 @@ pub service Store {
     fn bring_mail(from: u64, m: Mail)
     /// `to` may have missed something.
     fn send_again(to: u64)
+    /// Which engines haven't said yet that they have everything, and up to which errand they have.
+    fn unheard() -> Vec<(u64, u64)>
     /// What everything else here calls the workflow `id` of `key`.
     fn named(id: str, key: str) -> str
     /// For tests: becomes another engine, and gives what this one was.
@@ -429,6 +431,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     }
     fn take_mail() -> Vec<(u64, Mail)> { std.sync.Shared.with_mutex(log) { mut l => take_mail(mut l) } }
     fn bring_mail(from: u64, m: Mail) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; bring_mail(mut l, from, m) } } }
+    fn unheard() -> Vec<(u64, u64)> { std.sync.Shared.with_mutex(log) { mut l => unheard_of(l) } }
     fn send_again(to: u64) { std.sync.Shared.with_mutex(log) { mut l => send_again(mut l, to) } }
     fn swap(move l: Log) -> Log { std.sync.Shared.with_mutex(log) { mut now => std.mem.replace<Log>(mut now, move l) } }
     fn named(id: str, key: str) -> str { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; given(mut l, id, key).0 } } }

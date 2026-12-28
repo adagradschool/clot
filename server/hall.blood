@@ -6,11 +6,23 @@ namespace server
 pub struct Caller { fd: i32, ask: Ask, rest: std.bytes.Bytes }
 
 /// Which of the engines this is, and how many there are. Each has some of the workflows. See `split.blood`.
-@derive(Copy) pub struct Share { pub me: u64 = 0, pub of: u64 = 1 }
+/// With `far`, the others may be on other machines.
+@derive(Copy) pub struct Share { pub me: u64 = 0, pub of: u64 = 1, pub far: bool = false }
 
 /// Which engine this is.
-pub service Here { fn share() -> Share }
-pub layer At(share: Share): Here { fn share() -> Share { share } }
+pub service Here {
+    fn share() -> Share
+    /// Another machine should run it, and could. Then it finishes what's under way, and starts nothing new.
+    fn should_go() -> bool
+    /// Nothing is under way any more, or with `!ready`, that takes too long. From here on, the other one may take over at any moment.
+    fn go(ready: bool)
+}
+/// For good.
+pub layer At(share: Share): Here {
+    fn share() -> Share { share }
+    fn should_go() -> bool { false }
+    fn go(_ready: bool) { }
+}
 
 pub shareable service Hall {
     /// `bell` is a socket. One byte there wakes the engine up.
@@ -24,6 +36,10 @@ pub shareable service Hall {
     fn letters(me: u64) -> Vec<(u64, clot.Mail)>
     /// There's something new for this one, and it knows where.
     fn nudge(me: u64)
+    /// Another machine may run that one from now on. What it was told may be lost.
+    fn moved(engine: u64)
+    /// How often that has happened.
+    fn moves(engine: u64) -> u64
     /// Whether others can wake this one up at all.
     fn has_bells() -> bool
     /// Call this before waiting. `false` if there's something to do already.
@@ -38,11 +54,13 @@ pub layer Alone: Hall {
     fn post(_to: u64, _from: u64, _m: clot.Mail) { }
     fn letters(_me: u64) -> Vec<(u64, clot.Mail)> { Vec.new() }
     fn nudge(_me: u64) { }
+    fn moved(_engine: u64) { }
+    fn moves(_engine: u64) -> u64 { 0 }
     fn has_bells() -> bool { false }
     fn doze(_me: u64) -> bool { true }
 }
 
-struct Pigeonhole { bell: i32 = -1, dozes: bool = false, nudged: bool = false, callers: Vec<Caller> = Vec.new(), letters: Vec<(u64, clot.Mail)> = Vec.new() }
+struct Pigeonhole { bell: i32 = -1, moves: u64 = 0, dozes: bool = false, nudged: bool = false, callers: Vec<Caller> = Vec.new(), letters: Vec<(u64, clot.Mail)> = Vec.new() }
 
 fn holes(engines: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Pigeonhole>>> {
     let all: Vec<Pigeonhole> = Vec.new()
@@ -81,6 +99,8 @@ pub layer SharedHall(engines: u64): Hall needs { std.sys.Net } {
         } }
         if bell >= 0 { ring(bell) }
     }
+    fn moved(engine: u64) { std.sync.Shared.with_mutex(all) { mut h => h[engine].moves += 1 } }
+    fn moves(engine: u64) -> u64 { std.sync.Shared.with_mutex(all) { mut h => h[engine].moves } }
     fn has_bells() -> bool { true }
     fn collect(me: u64) -> Vec<Caller> { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = false; h[me].nudged = false; std.mem.replace<Vec<Caller>>(mut h[me].callers, Vec.new()) } } }
     fn doze(me: u64) -> bool { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = h[me].callers.len() == 0 && h[me].letters.len() == 0 && !h[me].nudged; h[me].dozes } } }

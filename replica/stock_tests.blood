@@ -51,6 +51,7 @@ layer Writers: Office, Rack needs { std.sys.Fs } {
     fn did_write(_r: Outcome) { }
     fn did_file(_w: FileWritten) { }
     fn close() { }
+    fn wake() { }
 }
 
 /// What `from` said to `to` is in `wires[from * 4 + to]`.

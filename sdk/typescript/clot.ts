@@ -1160,10 +1160,44 @@ const PROTOCOL = "clot-worker-1";
 const HERE = Buffer.alloc(4);
 const GOODBYE = Buffer.alloc(4, 255);
 
-/** Where the engine is. Any machine of a cluster says which one leads. */
+const PRIME = [0x9e3779b185ebca87n, 0xc2b2ae3d27d4eb4fn, 0x165667b19e3779f9n, 0x85ebca77c2b2ae63n, 0x27d4eb2f165667c5n];
+const low64 = (n: bigint) => BigInt.asUintN(64, n);
+const turn = (n: bigint, by: bigint) => low64(n << by) | (n >> (64n - by));
+
+/** XXH64. */
+function hash(b: Buffer, seed: bigint): bigint {
+  const round = (sum: bigint, v: bigint) => low64(turn(low64(sum + v * PRIME[1]), 31n) * PRIME[0]);
+  let [h, at] = [low64(seed + PRIME[4]), 0];
+  if (b.length >= 32) {
+    const v = [seed + PRIME[0] + PRIME[1], seed + PRIME[1], seed, seed - PRIME[0]].map(low64);
+    for (; at + 32 <= b.length; at += 32) for (let i = 0; i < 4; i++) v[i] = round(v[i], b.readBigUInt64LE(at + 8 * i));
+    h = low64(turn(v[0], 1n) + turn(v[1], 7n) + turn(v[2], 12n) + turn(v[3], 18n));
+    for (const n of v) h = low64((h ^ round(0n, n)) * PRIME[0] + PRIME[3]);
+  }
+  h = low64(h + BigInt(b.length));
+  for (; at + 8 <= b.length; at += 8) h = low64(turn(h ^ round(0n, b.readBigUInt64LE(at)), 27n) * PRIME[0] + PRIME[3]);
+  if (at + 4 <= b.length) {
+    h = low64(turn(h ^ low64(BigInt(b.readUInt32LE(at)) * PRIME[0]), 23n) * PRIME[1] + PRIME[2]);
+    at += 4;
+  }
+  for (; at < b.length; at++) h = low64(turn(h ^ low64(BigInt(b[at]) * PRIME[4]), 11n) * PRIME[0]);
+  h = low64((h ^ (h >> 33n)) * PRIME[1]);
+  h = low64((h ^ (h >> 29n)) * PRIME[2]);
+  return h ^ (h >> 32n);
+}
+
+/** Which engine has it, if there are several. This only saves a detour: whichever machine is asked knows where to go. */
+export function homeOf(path: string[], key: string | undefined, engines: number): number {
+  const withKey = (k: string) => `@${k.replace(/%/g, "%25").replace(/\//g, "%2F")}`;
+  const own = path[0] === "keys" ? withKey(path[1]) : key && !path[1].startsWith(`${withKey(key)}/`) ? withKey(key) : path[1].split("/")[0];
+  return Number(hash(Buffer.from(own), 1n) % BigInt(engines));
+}
+
+/** Where the engine is. Any machine of a cluster says which one leads. If there are several engines, each has its own leader. */
 class Where {
   all: string[];
-  at: string;
+  /** For each engine, where it was last. */
+  ats: string[] = [];
   #headers: Record<string, string>;
   #looks = new Map<string, { when: number; gone: Promise<boolean> }>();
   constructor(urls: string | string[], token?: string) {
@@ -1171,35 +1205,46 @@ class Where {
     this.all = [urls].flat().map(u => new URL(u).href.replace(/\/+$/, ""));
     for (const u of this.all) if (!/^https?:/.test(u)) throw new TypeError(`${u} isn't the address of an engine`);
     if (!this.all.length) throw new TypeError("there's no address");
-    this.at = this.all[0];
+  }
+  at(engine = 0): string {
+    return this.ats[engine] ?? this.all[0];
   }
   /** Whether the machine at `at` is gone while another one works. One that lost its power never closes a connection, so
    * whoever hears nothing asks this. A slow one still says that it's there,
    * and it gets enough time for that from the other side of the world. */
-  gone(at: string): Promise<boolean> {
+  gone(at: string, engine = 0): Promise<boolean> {
     if (this.all.length < 2) return Promise.resolve(false);
-    let look = this.#looks.get(at);
-    if (!look || performance.now() - look.when > 1000) this.#looks.set(at, (look = { when: performance.now(), gone: this.#look(at) }));
+    let look = this.#looks.get(`${engine} ${at}`);
+    if (!look || performance.now() - look.when > 1000) this.#looks.set(`${engine} ${at}`, (look = { when: performance.now(), gone: this.#look(at, engine) }));
     return look.gone;
   }
-  async #look(at: string): Promise<boolean> {
+  async #look(at: string, engine: number): Promise<boolean> {
     const ask = async (url: string) => {
       try {
-        const r = await fetch(`${url}/health`, { headers: this.#headers, keepalive: false, redirect: "manual", signal: AbortSignal.timeout(2000) });
+        const r = await fetch(`${url}/health${engine ? `?engine=${engine}` : ""}`, { headers: this.#headers, keepalive: false, redirect: "manual", signal: AbortSignal.timeout(2000) });
         return { leader: undefined, ...(await r.json().catch(() => ({}))) };
       } catch {}
     };
     if (await ask(at)) return false;
     return (await Promise.all(this.all.filter(u => u !== at).map(ask))).some(said => said?.leader);
   }
-  next() {
-    this.at = this.all[(this.all.indexOf(this.at) + 1) % this.all.length];
+  /** Where to try after `at`. Without an `engine`, nobody remembers it. */
+  next(at: string, engine?: number): string {
+    // Someone else may have found it meanwhile.
+    if (engine !== undefined && this.at(engine) !== at) return this.at(engine);
+    const next = this.all[(this.all.indexOf(at) + 1) % this.all.length];
+    if (engine !== undefined) this.ats[engine] = next;
+    return next;
   }
-  /** After an answer that says to go to `to` for `target`. The token goes along, so never to an unsafe place. */
-  follow(to: string | null | undefined, target: string): boolean {
-    if (!to?.endsWith(target) || !/^https?:/.test(to) || (this.at.startsWith("https:") && !to.startsWith("https:"))) return false;
-    this.at = to.slice(0, to.length - target.length);
-    return true;
+  /** After `at` has said to go to `to` for `target`. Gives where that is, and what to ask for there: another machine may need to know what
+   * this one said. The token goes along, so never to an unsafe place. */
+  follow(at: string, to: string | null | undefined, target: string, engine?: number): [string, string] | undefined {
+    const path = target.split("?")[0];
+    const its = to?.split("?")[0] ?? "";
+    if (!to || !its.endsWith(path) || !/^https?:/.test(to) || (at.startsWith("https:") && !to.startsWith("https:"))) return;
+    const base = its.slice(0, its.length - path.length);
+    if (engine !== undefined) this.ats[engine] = base;
+    return [base, to.slice(base.length)];
   }
 }
 
@@ -1260,11 +1305,12 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
   let pause = 100;
   while (!life.leaving) {
     const began = Date.now();
-    const at = new URL(where.at);
+    const url = where.at(engine);
+    const at = new URL(url);
     try {
       const to = await visit(where, token, workflows, life, engine);
       // Unless it's sent back and forth, it can go there at once.
-      if (to && where.follow(to, "/worker") && pause < 400) {
+      if (to && where.follow(url, to, "/worker", engine) && pause < 400) {
         pause *= 2;
         continue;
       }
@@ -1272,7 +1318,7 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
       if (e instanceof Refused) throw e;
       if (life.leaving) return;
       console.error(`clot: ${at.host}: ${(e as Error).message}. Connecting again`);
-      where.next();
+      where.next(url, engine);
     }
     // They shouldn't all come back at the same moment.
     pause = Date.now() - began > 10000 ? 100 : Math.min(pause * 2, where.all.length > 1 ? 1000 : 5000);
@@ -1286,7 +1332,7 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
 
 /** One connection, from beginning to end. Gives where to go instead, if it's told to. */
 function visit(where: Where, token: string, workflows: Record<string, Workflow>, life: Life, engine = 0): Promise<string | undefined> {
-  const from = where.at;
+  const from = where.at(engine);
   const at = new URL(from);
   return new Promise((done, broken) => {
     const secure = at.protocol === "https:";
@@ -1321,7 +1367,7 @@ function visit(where: Where, token: string, workflows: Record<string, Workflow>,
       const silent = Date.now() - heard;
       if (silent > 20000 && !busy) return end(new Error("it's gone silent"));
       if (open && !left) socket.write(HERE);
-      if (silent > 1.2 * often && !busy && (await where.gone(from)) && Date.now() - heard > silent && !busy) end(new Error("it's gone"));
+      if (silent > 1.2 * often && !busy && (await where.gone(from, engine)) && Date.now() - heard > silent && !busy) end(new Error("it's gone"));
     }, often);
     const work = async () => {
       if (busy) return;
@@ -1506,6 +1552,8 @@ function of(key: string | undefined): Record<string, string> {
 
 export class Client {
   #where: Where;
+  /** How many there are, as far as it knows. */
+  #engines = 1;
   #headers: Record<string, string>;
   #patience: number;
 
@@ -1676,35 +1724,41 @@ export class Client {
     // What it asked the server to wait for doesn't count, or one lost answer would use up all the patience.
     const end = performance.now() + this.#patience + 1000 * Number(query.wait ?? 0);
     let sentOn = 0;
+    // The others go to all engines, so there's no place to remember.
+    const about = path.length > 1 && (path[0] === "workflows" || path[0] === "keys");
+    let engine = this.#engines === 1 ? 0 : about ? homeOf(path, query.key, this.#engines) : undefined;
+    let [at, asks] = [where.at(engine), target];
     for (let pause = 50; ; pause = Math.min(pause * 2, 1000)) {
       let status: number, text: string;
-      // Another call may move it meanwhile.
-      const at = where.at;
       try {
         const stop = new AbortController();
         const patience = setTimeout(() => stop.abort(new Error(`${at} doesn't answer`)), 15_000 + 1000 * Number(query.wait ?? 0));
-        const look = where.all.length > 1 ? setInterval(async () => (await where.gone(at)) && stop.abort(new Error(`${at} is gone`)), 1000) : undefined;
+        const look = where.all.length > 1 ? setInterval(async () => (await where.gone(at, engine)) && stop.abort(new Error(`${at} is gone`)), 1000) : undefined;
         let r: Awaited<ReturnType<typeof fetch>>;
         try {
-          r = await fetch(at + target, { method, body, headers: this.#headers, keepalive: false, redirect: "manual", signal: stop.signal });
+          r = await fetch(at + asks, { method, body, headers: this.#headers, keepalive: false, redirect: "manual", signal: stop.signal });
           [status, text] = [r.status, await r.text()];
         } finally {
           clearTimeout(patience);
           clearInterval(look);
         }
         if (status === 307 && performance.now() < end) {
-          if (where.at === at && !where.follow(r.headers.get("location"), target)) throw new Refused(status, "it points to nowhere");
+          const [its, of] = (r.headers.get("clot-engine") ?? "0/1").split("/").map(Number);
+          if (of > 1) [this.#engines, engine] = [of, about ? its : undefined];
+          const to = where.follow(at, r.headers.get("location"), target, engine);
+          if (!to) throw new Refused(status, "it points to nowhere");
+          [at, asks] = to;
           if (sentOn++ % 3 === 2) await new Promise(done => setTimeout(done, pause));
           continue;
         }
         if (status === 503 && JSON.parse(text).again && performance.now() < end) {
-          if (where.at === at) where.next();
+          [at, asks] = [where.next(at, engine), target];
           await new Promise(done => setTimeout(done, pause));
           continue;
         }
       } catch (e) {
         if (e instanceof Refused) throw e;
-        if (where.at === at) where.next();
+        [at, asks] = [where.next(at, engine), target];
         const code = `${(e as { code?: string }).code} ${((e as Error).cause as { code?: string } | undefined)?.code}`;
         const sent = !/ECONNREFUSED|ConnectionRefused|ENOTFOUND/.test(code);
         if (once && sent) throw new Unsure(String((e as Error).cause ?? e));
@@ -1853,14 +1907,15 @@ export async function lend(workflows: Record<string, Workflow>, options: LendOpt
     const where = new Where(url, token);
     for (let tries = 0; tries < 2 * where.all.length + 1 && !life.leaving; tries++) {
       try {
+        const at = where.at();
         const to = await visit(where, token, workflows, life);
         if (!to) return;
-        if (!where.follow(to, "/worker")) where.next();
+        if (!where.follow(at, to, "/worker", 0)) where.next(at, 0);
       } catch (e) {
         why = e;
         // The engine calls again if it needs to.
         if (e instanceof Refused || tally.met) return;
-        where.next();
+        where.next(where.at(), 0);
       }
     }
   };

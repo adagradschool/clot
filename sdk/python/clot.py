@@ -894,8 +894,56 @@ _PROTOCOL = "clot-worker-1"
 _HERE, _GOODBYE = b"\0\0\0\0", b"\xff\xff\xff\xff"
 
 
+_P1, _P2, _P3, _P4, _P5 = 0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9, 0x85EBCA77C2B2AE63, 0x27D4EB2F165667C5
+_LOW = (1 << 64) - 1
+
+
+def _hash(b, seed):
+    """XXH64."""
+    def turn(n, by):
+        n &= _LOW
+        return (n << by | n >> (64 - by)) & _LOW
+
+    def mix(total, v):
+        return turn(total + v * _P2, 31) * _P1 & _LOW
+
+    h, at = seed + _P5, 0
+    if len(b) >= 32:
+        v = [seed + _P1 + _P2, seed + _P2, seed, seed - _P1]
+        while at + 32 <= len(b):
+            v = [mix(n, int.from_bytes(b[at + 8 * i:at + 8 * i + 8], "little")) for i, n in enumerate(v)]
+            at += 32
+        h = turn(v[0], 1) + turn(v[1], 7) + turn(v[2], 12) + turn(v[3], 18)
+        for n in v:
+            h = ((h & _LOW) ^ mix(0, n)) * _P1 + _P4
+    h = h + len(b) & _LOW
+    while at + 8 <= len(b):
+        h = turn(h ^ mix(0, int.from_bytes(b[at:at + 8], "little")), 27) * _P1 + _P4 & _LOW
+        at += 8
+    if at + 4 <= len(b):
+        h = turn(h ^ int.from_bytes(b[at:at + 4], "little") * _P1 & _LOW, 23) * _P2 + _P3 & _LOW
+        at += 4
+    for c in b[at:]:
+        h = turn(h ^ c * _P5 & _LOW, 11) * _P1 & _LOW
+    h = (h ^ h >> 33) * _P2 & _LOW
+    h = (h ^ h >> 29) * _P3 & _LOW
+    return h ^ h >> 32
+
+
+def _home_of(path, key, engines):
+    """Which engine has it, if there are several. This only saves a detour: whichever machine is asked knows where to go."""
+    def with_key(k):
+        return "@" + k.replace("%", "%25").replace("/", "%2F")
+    own = path[1].split("/")[0]
+    if path[0] == "keys":
+        own = with_key(path[1])
+    elif key and not path[1].startswith(with_key(key) + "/"):
+        own = with_key(key)
+    return _hash(own.encode(), 1) % engines
+
+
 class _Where:
-    """Where the engine is. Any machine of a cluster says which one leads."""
+    """Where the engine is. Any machine of a cluster says which one leads. If there are several engines, each has its own leader."""
 
     def __init__(self, urls, token=None):
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -907,9 +955,12 @@ class _Where:
                 raise ValueError(f"{u!r} isn't the address of an engine")
         if not self.all:
             raise ValueError("there's no address")
-        self.at = self.all[0]
+        self.ats = {}  # For each engine, where it was last.
 
-    def gone(self, at):
+    def at(self, engine=0):
+        return self.ats.get(engine, self.all[0])
+
+    def gone(self, at, engine=0):
         """Whether the machine at `at` is gone while another one works. One that lost its power never closes a connection, so
         whoever hears nothing asks this. A slow one still says that it's there,
         and it gets enough time for that from the other side of the world."""
@@ -917,17 +968,17 @@ class _Where:
             return False
         # The others wait for whoever asks first.
         with self._looking:
-            when, gone = self._looks.get(at, (0, False))
+            when, gone = self._looks.get((engine, at), (0, False))
             if not when or _time.monotonic() - when > 1:
-                gone = self._ask(at) is None and any((self._ask(u) or {}).get("leader") for u in self.all if u != at)
-                self._looks[at] = _time.monotonic(), gone
+                gone = self._ask(at, engine) is None and any((self._ask(u, engine) or {}).get("leader") for u in self.all if u != at)
+                self._looks[engine, at] = _time.monotonic(), gone
             return gone
 
-    def _ask(self, url):
+    def _ask(self, url, engine):
         at, c = _urls.urlsplit(url), None
         try:
             c = (_http.HTTPSConnection if at.scheme == "https" else _http.HTTPConnection)(at.hostname, at.port, timeout=2)
-            c.request("GET", at.path + "/health", headers=self._headers)
+            c.request("GET", at.path + "/health" + (f"?engine={engine}" if engine else ""), headers=self._headers)
             said = c.getresponse().read()
             return _json.loads(said)
         except ValueError:
@@ -938,15 +989,26 @@ class _Where:
             if c:
                 c.close()
 
-    def next(self):
-        self.at = self.all[(self.all.index(self.at) + 1) % len(self.all) if self.at in self.all else 0]
+    def next(self, at, engine=None):
+        """Where to try after `at`. Without an `engine`, nobody remembers it."""
+        # Someone else may have found it meanwhile.
+        if engine is not None and self.at(engine) != at:
+            return self.at(engine)
+        found = self.all[(self.all.index(at) + 1) % len(self.all) if at in self.all else 0]
+        if engine is not None:
+            self.ats[engine] = found
+        return found
 
-    def follow(self, to, target):
-        """After an answer that says to go to `to` for `target`. The token goes along, so never to an unsafe place."""
-        if not to or not to.endswith(target) or not to.startswith("https://" if self.at.startswith("https:") else ("http://", "https://")):
-            return False
-        self.at = to[:len(to) - len(target)]
-        return True
+    def follow(self, at, to, target, engine=None):
+        """After `at` has said to go to `to` for `target`. Gives where that is, and what to ask for there: another machine may need to
+        know what this one said. The token goes along, so never to an unsafe place."""
+        path, its = target.split("?")[0], (to or "").split("?")[0]
+        if not to or not its.endswith(path) or not to.startswith("https://" if at.startswith("https:") else ("http://", "https://")):
+            return None
+        base = its[:len(its) - len(path)]
+        if engine is not None:
+            self.ats[engine] = base
+        return base, to[len(base):]
 
 
 class _Moved(Exception):
@@ -1026,20 +1088,20 @@ class _Line:
         pause = 0.1
         while not self.leaving.is_set():
             began = _time.monotonic()
-            self.url = self.where.at
+            self.url = self.where.at(self.engine)
             self.at = _urls.urlsplit(self.url)
             try:
                 self.visit()
             except _Moved as e:
                 # Unless it's sent back and forth, it can go there at once.
-                if self.where.follow(e.args[0], "/worker") and pause < 0.4:
+                if self.where.follow(self.url, e.args[0], "/worker", self.engine) and pause < 0.4:
                     pause *= 2
                     continue
             except OSError as e:
                 if self.leaving.is_set():
                     return
                 print(f"clot: {self.at.netloc}: {e}. Connecting again", file=_sys.stderr, flush=True)
-                self.where.next()
+                self.where.next(self.url, self.engine)
             # They shouldn't all come back at the same moment.
             pause = 0.1 if _time.monotonic() - began > 10 else min(pause * 2, 1 if len(self.where.all) > 1 else 5)
             self.leaving.wait(pause * (0.5 + _random.random() / 2))
@@ -1115,7 +1177,7 @@ class _Line:
             except TimeoutError:
                 if _time.monotonic() - heard > 20:
                     raise ConnectionError("it's gone silent") from None
-                if _time.monotonic() - heard > 1.2 * often and self.where.gone(self.url):
+                if _time.monotonic() - heard > 1.2 * often and self.where.gone(self.url, self.engine):
                     raise ConnectionError("it's gone") from None
                 data = None
             # While there's work, nobody expects this.
@@ -1188,6 +1250,7 @@ class Client:
 
     def __init__(self, url="http://127.0.0.1:7878", token=None, patience=30):
         self._where, self._patience, self._mine = _Where(url, token), patience, _threading.local()
+        self._engines = 1  # As far as it knows.
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     def start(self, id, kind, input="", *, key="", after=0, keep=None, pool=""):
@@ -1327,14 +1390,17 @@ class Client:
         target = "".join("/" + _urls.quote(p, safe="") for p in path) + ("?" + _urls.urlencode(query) if query else "")
         # What it asked the server to wait for doesn't count, or one lost answer would use up all the patience.
         where, end, pause, sent_on = self._where, _time.monotonic() + self._patience + float(query.get("wait", 0)), 0.05, 0
+        # The others go to all engines, so there's no place to remember.
+        about = len(path) > 1 and path[0] in ("workflows", "keys")
+        engine = 0 if self._engines == 1 else _home_of(path, query.get("key"), self._engines) if about else None
+        here, asks = where.at(engine or 0), target
+        connections = self._mine.__dict__.setdefault("connections", {})
         while True:
-            # Another thread may move it meanwhile.
-            here = where.at
             at = _urls.urlsplit(here)
             # A signal can't be repeated, so it doesn't risk a connection that the server may have closed.
-            c = None if method == "POST" else getattr(self._mine, "connection", None)
+            c = None if method == "POST" else connections.pop(here, None)
             # `http.client` leaves one without a socket if the other side closed it after its last answer.
-            if c and (self._mine.at != here or c.sock is None):
+            if c and c.sock is None:
                 c.close()
                 c = None
             sent, patience, cluster = False, 15 + float(query.get("wait", 0)), len(where.all) > 1
@@ -1344,39 +1410,43 @@ class Client:
                     c.connect()
                 c.sock.settimeout(patience)
                 sent = True
-                c.request(method, at.path + target, body.encode(), self._headers)
+                c.request(method, at.path + asks, body.encode(), self._headers)
                 if cluster:
                     with _selectors.DefaultSelector() as s:
                         s.register(c.sock, _selectors.EVENT_READ)
                         late = _time.monotonic() + patience
                         while not s.select(1) and _time.monotonic() < late:
-                            if where.gone(here):
+                            if where.gone(here, engine or 0):
                                 raise ConnectionError(f"{here} is gone")
                 r = c.getresponse()
                 status, text = r.status, r.read().decode()
                 if status not in (307, 503) or _time.monotonic() >= end:
                     break
                 if status == 307:
-                    if where.at == here and not where.follow(r.getheader("location"), target):
+                    its, of = map(int, r.getheader("clot-engine", "0/1").split("/"))
+                    if of > 1:
+                        self._engines, engine = of, its if about else None
+                    if not (to := where.follow(here, r.getheader("location"), target, engine)):
                         break
+                    was, (here, asks) = here, to
                     sent_on += 1
                     wait = sent_on % 3 == 0
                 else:
                     if '"again":true' not in text:
                         break
-                    if where.at == here:
-                        where.next()
+                    was, here, asks = here, where.next(here, engine), target
                     wait = True
-                c.close()
-                self._mine.connection = None
+                if method == "POST":
+                    c.close()
+                else:
+                    connections[was] = c
                 if wait:
                     _time.sleep(pause)
                     pause = min(pause * 2, 1)
             except (OSError, _http.HTTPException) as e:
-                c.close()
-                self._mine.connection = None
-                if where.at == here:
-                    where.next()
+                if c:
+                    c.close()
+                here, asks = where.next(here, engine), target
                 if sent and method == "POST" and len(path) == 4:
                     raise Unsure(str(e)) from e
                 if _time.monotonic() >= end:
@@ -1386,7 +1456,7 @@ class Client:
         if method == "POST":
             c.close()
         else:
-            self._mine.connection, self._mine.at = c, here
+            connections[here] = c
         if status < 300 or status in fine:
             return status, text
         try:
@@ -1516,18 +1586,19 @@ def lend(workflows, url=None, token=None, version=None, at_once=8, idle=0.3, mos
         for _ in range(2 * len(line.where.all) + 1):
             if leaving.is_set():
                 return
-            line.at = _urls.urlsplit(line.where.at)
+            line.url = line.where.at()
+            line.at = _urls.urlsplit(line.url)
             try:
                 return line.visit()
             except _Moved as e:
-                if not line.where.follow(e.args[0], "/worker"):
-                    line.where.next()
+                if not line.where.follow(line.url, e.args[0], "/worker", 0):
+                    line.where.next(line.url, 0)
             except Exception as e:
                 why.append(e)
                 # The engine calls again if it needs to.
                 if isinstance(e, Refused) or tally.met:
                     return
-                line.where.next()
+                line.where.next(line.url, 0)
 
     began = _time.monotonic()
     threads = [_threading.Thread(target=stay, daemon=True) for _ in range(at_once)]

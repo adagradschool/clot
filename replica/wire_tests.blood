@@ -4,11 +4,12 @@ namespace replica
 fn some_message(mut g: std.rand.Rng) -> Message {
     let spot = Spot { term: g.below(9), index: g.below(1 << 40) }
     let yes = g.below(2) == 1
-    let body: Body = match g.below(6) {
+    let body: Body = match g.below(7) {
         0 => .AskFirst { last: spot }
         1 => .WouldVote { yes }
         2 => .AskVote { last: spot }
         3 => .GiveVote { yes }
+        5 => .TakeOver
         4 => .Answer { ok: yes, upto: g.below(1 << 50), round: g.below(1 << 50) }
         _ => {
             let entries: Vec<Entry> = Vec.new()

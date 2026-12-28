@@ -54,7 +54,7 @@ struct Tray {
 /// What every worker of a team has. Teams stay when their workers go: there are only as many as there were kinds of workers.
 struct Team { version: str, kinds: Option<Vec<str>> = .None }
 
-pub linear struct Crew { children: Vec<std.sys.IoChild>, trays: Vec<Tray>, teams: Vec<Team>, options: CrewOptions, pub replaced: u64, no_shows: u64, met: bool, here: u64 }
+pub linear struct Crew { children: Vec<std.sys.IoChild>, trays: Vec<Tray>, teams: Vec<Team>, options: CrewOptions, pub replaced: u64, no_shows: u64, met: bool, here: u64, rests: bool = false }
 
 /// Workers keep ending before they've said hello. That's not any workflow's fault: the command is
 /// wrong, or the program can't start.
@@ -88,6 +88,9 @@ fn team_of(mut crew: Crew, version: str, kinds: Option<Vec<str>>) -> u64 {
     crew.teams.push(Team { version: version.clone(), kinds: kinds.clone() })
     crew.teams.len() - 1
 }
+
+/// Gives nobody anything new until it's told otherwise. What they have goes on.
+pub fn hold_crew(mut crew: Crew, yes: bool) { crew.rests = yes }
 
 pub fn jobs_given(crew: Crew) -> u64 { let n = 0u64; for t in crew.trays { n += t.jobs.len() }; n }
 
@@ -168,12 +171,13 @@ pub fn run_due_apart(mut crew: Crew) -> u64 needs { Store, std.sys.Process, std.
     let busy = 0u64
     // One that hasn't said hello yet may be who the others wait for.
     for t in crew.trays { if !t.guest { busy += if t.here { t.jobs.len() } else { 1 } } }
-    if busy == 0 && Store.has_more() { 1 } else { busy }
+    if busy == 0 && !crew.rests && Store.has_more() { 1 } else { busy }
 }
 
 pub fn run_until_idle_apart(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, WorkersWontStart, std.sys.IoError } { while run_due_apart(mut crew)? > 0 { } }
 
 fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if crew.rests { for i in 0..crew.children.len_linear() { deal(mut crew, i) }; return }
     let (rooms, teams) = rooms_here(crew)
     let places = 0u64
     for r in rooms { places += r.places }

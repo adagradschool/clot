@@ -1,0 +1,123 @@
+/// Several groups on the same machines.
+namespace replica
+
+fn one_of(group: u64, groups: u64) -> KeeperOptions { let o = first_of_three(); o.group = group; o.groups = groups; o }
+
+test "whoever calls gets the group it wants, even a byte at a time" {
+    for groups in 2..5u64 {
+        for wanted in 0..groups {
+            let b = std.bytes.Bytes.new()
+            put_call(one_of(wanted, groups), mut b)
+            b.push_str("hello")
+            for me in 0..groups {
+                let o = one_of(me, groups)
+                for n in 0..CALL_SIZE { assert who_is_called(o, b.view_of()[0..n]) is .More }
+                match who_is_called(o, b.view_of()) { .Mine => assert me == wanted, .Other { group } => assert group == wanted && me != wanted, _ => assert false }
+            }
+            // Machines that don't agree on how many there are have nothing to say to each other.
+            assert who_is_called(one_of(0, groups + 1), b.view_of()) is .Nobody
+        }
+    }
+    let wild = std.bytes.Bytes.new()
+    for v in [CALL, 7, 0, 3, 0] { wild.push_byte(v.to_u8()) }
+    assert who_is_called(one_of(0, 3), wild.view_of()) is .Nobody
+    assert who_is_called(one_of(0, 3), std.bytes.of_str("GET / HTTP/1.1")) is .Nobody
+    // A cluster with one group speaks as it always did.
+    let b = std.bytes.Bytes.new()
+    put_call(one_of(0, 1), mut b)
+    assert b.len() == 0 && who_is_called(one_of(0, 1), b.view_of()) is .Mine && about(one_of(0, 1)) == ABOUT
+    assert about(one_of(0, 2)) != about(one_of(1, 2)) && about(one_of(0, 2)) != about(one_of(0, 3))
+}
+
+test "every machine is to lead about as many groups" {
+    let has = [0u64, 0, 0, 0]
+    for g in 0..7u64 { has[heir_of(one_of(g, 7))] += 1 }
+    assert has == [0u64, 3, 2, 2] && heir_of(one_of(0, 1)) == 0
+}
+
+/// A keeper that leads group 1 and hears from machine 2, whose turn it would be.
+fn leads_for_another() -> Keeper needs { Office, Hand, std.sys.Fs } fails { KeeperError } {
+    let k = new_keeper()
+    k.options.group = 1
+    k.options.groups = 3
+    win(mut k)?
+    keep_up(mut k)?
+    k.lines[2].fd = .Some(9)
+    k.lines[2].key = .Some(keys_of(new_shake([1u8; 32], [], [2u8; 32])).0)
+    k
+}
+
+/// Machine 2 has everything that this one sent.
+fn keep_up(mut k: Keeper) needs { Office, Hand, std.sys.Fs } fails { KeeperError } {
+    k.now += 10
+    tick(mut k.node, k.now)
+    flush(mut k)?
+    let upto = end(k.node)
+    receive(mut k.node, Message { from: 2, to: 1, term: k.node.term, body: .Answer { ok: true, upto, round: 0 } })
+    flush(mut k)?
+}
+
+fn pass(mut k: Keeper, ms: u64) needs { Office, Hand, std.sys.Fs } fails { KeeperError } { for _ in 0..ms / 10 { keep_up(mut k)?; let _ = better_one(mut k) } }
+
+test "a leader makes way for the one whose turn it is, once that one has been there for a while" {
+    provide { std.sys.MemFs, ByHand } {
+        let k = leads_for_another()?
+        assert better_one(mut k) == 0
+        pass(mut k, STEADY - 100)?
+        assert better_one(mut k) == 0
+        // One gap, and it starts anew. Whoever can't be talked to can't be asked.
+        let key = k.lines[2].key
+        k.lines[2].key = .None
+        assert better_one(mut k) == 0
+        k.lines[2].key = key
+        pass(mut k, STEADY - 100)?
+        assert better_one(mut k) == 0
+        pass(mut k, 200)?
+        assert better_one(mut k) == 2
+        // The one whose turn it is stays.
+        k.options.group = 0
+        pass(mut k, STEADY * 2)?
+        assert better_one(mut k) == 0
+    }
+}
+
+test "while a leader makes way, it adds nothing, and if nobody comes, it goes on" {
+    provide { std.sys.MemFs, ByHand } {
+        let k = leads_for_another()?
+        pass(mut k, STEADY + 100)?
+        let term = k.node.term
+        let _ = Hand.answers()
+        let _ = sent(mut k)
+        take_order(mut k, 0, .StepDown { term: term - 1, ready: true })?
+        assert Hand.answers() == ["replaced"]
+        take_order(mut k, 0, .StepDown { term, ready: true })?
+        assert Hand.answers() == ["yes"] && is_aside(k)
+        let asked = 0u64
+        for m in sent(mut k) { if m.body is .TakeOver { assert m.to == 2; asked += 1 } }
+        assert asked == 1
+        let had = end(k.node)
+        take_order(mut k, 0, .Add { term, contents: std.bytes.Bytes.from_vec(std.bytes.of_str("late")) })?
+        assert end(k.node) == had && k.put_off.len() == 1 && Hand.answers().len() == 0
+        // The engine is still asked to hold still until it's over.
+        pass(mut k, ASIDE - 50)?
+        assert better_one(mut k) == 2 && is_aside(k)
+        pass(mut k, 100)?
+        assert !is_aside(k) && better_one(mut k) == 0
+        for (desk, o) in move std.mem.replace<Vec<(u64, Order)>>(mut k.put_off, Vec.new()) { take_order(mut k, desk, move o)? }
+        assert end(k.node) == had + 1
+        // It isn't asked again so soon.
+        pass(mut k, STEADY + 100)?
+        assert better_one(mut k) == 0
+        pass(mut k, STEADY)?
+        assert better_one(mut k) == 2
+        // The engine can't: nothing happens, and it takes longer yet.
+        let _ = sent(mut k)
+        take_order(mut k, 0, .StepDown { term, ready: false })?
+        for m in sent(mut k) { assert !(m.body is .TakeOver) }
+        assert !is_aside(k)
+        pass(mut k, STEADY * 3)?
+        assert better_one(mut k) == 0
+        pass(mut k, STEADY + 100)?
+        assert better_one(mut k) == 2
+    }
+}

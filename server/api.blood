@@ -74,10 +74,65 @@ fn engine_for(a: Ask, share: Share) -> u64 {
         "keys" if a.path.len() > 1 => clot.home_of_key(a.path[1], share.of)
         // These go to all of them, one after the other. Commands about versions start at the first, so all see them in the same order.
         "workflows" => if a.asked > 0 { a.asked } else { std.num.min((count_of(a, "from", 0) ?? 0) / FROM_ENGINE, share.of - 1) }
-        "versions" | "metrics" => a.asked
+        "versions" => std.num.min(asked_so_far(a), share.of - 1)
+        "metrics" => a.asked
+        // Whoever wants to know who leads says for which engine.
+        "health" if share.far => std.num.min(count_of(a, "engine", 0) ?? 0, share.of - 1)
         "worker" => std.num.min(std.num.parse_u64(a.param("engine") ?? "0") ?? 0, share.of - 1)
         _ => share.me
     }
+}
+
+/// How many engines have had their say. If the next one is on another machine, whoever asked is sent there, and brings that along.
+fn asked_so_far(a: Ask) -> u64 { if a.asked > 0 { a.asked } else { count_of(a, "asked", 0) ?? 0 } }
+
+/// More than this doesn't fit in an address.
+const MOST_BROUGHT: u64 = 12000
+
+/// What to ask for at another machine, so that it goes on from here. `.None` if that's too much.
+fn onward(a: Ask) -> Option<str> {
+    if a.asked == 0 || a.path.len() == 0 || a.path[0] != "versions" { return .Some(a.target.clone()) }
+    let b = std.bytes.Bytes.new()
+    b.push_str("${a.target.split("?")[0]}?")
+    // Without what it brought here.
+    for (name, value) in a.query { if name != "asked" && name != "known" { b.push_str("${in_query(name)}=${in_query(value)}&") } }
+    b.push_str("asked=${a.asked}")
+    if a.versions.len() > 0 { b.push_str("&known=${hex_of(clot.write_versions(a.versions).view_of())}") }
+    if b.len() > MOST_BROUGHT { .None } else { .Some(b.to_str() ?? "") }
+}
+
+const DIGITS: str = "0123456789ABCDEF"
+
+fn hex_of(bytes: [u8]) -> str {
+    let digits = std.bytes.of_str(DIGITS)
+    let b = std.bytes.Bytes.new()
+    for v in bytes { b.push_byte(digits[v.to_u64() / 16]); b.push_byte(digits[v.to_u64() % 16]) }
+    b.to_str() ?? ""
+}
+
+fn from_hex(text: str) -> Option<std.bytes.Bytes> {
+    let from = std.bytes.of_str(text)
+    if from.len() % 2 == 1 { return .None }
+    let b = std.bytes.Bytes.new()
+    for i in 0..from.len() / 2 {
+        let v = 0u64
+        for c in [from[2 * i], from[2 * i + 1]] {
+            v = v * 16 + if c >= 48 && c <= 57 { c.to_u64() - 48 } else if c >= 65 && c <= 70 { c.to_u64() - 55 } else { return .None }
+        }
+        b.push_byte(v.to_u8())
+    }
+    .Some(move b)
+}
+
+/// As a part of an address.
+fn in_query(text: str) -> str {
+    let digits = std.bytes.of_str(DIGITS)
+    let b = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) {
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 126 { b.push_byte(c) }
+        else { b.push_str("%"); b.push_byte(digits[c.to_u64() / 16]); b.push_byte(digits[c.to_u64() % 16]) }
+    }
+    b.to_str() ?? ""
 }
 
 /// The position in a list says at which engine it is, too.
@@ -125,10 +180,13 @@ fn length_of(a: Ask, name: str, missing: i64) -> Option<std.time.Duration> {
     if seconds > 3155760000 { .None } else { .Some(std.time.seconds(seconds.to_i64())) }
 }
 
+fn read_brought(text: str) -> Option<Vec<clot.VersionInfo>> { let b = from_hex(text) ?? return .None; clot.read_versions(b.view_of()) }
+
 fn versions(a: Ask) -> Plan needs { clot.Store, Here } {
     if a.path.len() == 1 {
         if a.method != "GET" { return refuse(405, "only GET works here") }
-        let known = add_versions(a.versions, clot.Store.versions())
+        let brought = if a.param("known") is .Some(text) { read_brought(text) ?? return refuse(400, "known isn't what another machine said") } else { a.versions.clone() }
+        let known = add_versions(brought, clot.Store.versions())
         if next_engine(a, Here.share()) is .Some(ask) { ask.versions = known; return .Elsewhere { engine: ask.asked, ask } }
         let all = ""
         for v in known {
@@ -140,7 +198,7 @@ fn versions(a: Ask) -> Plan needs { clot.Store, Here } {
         return .Json { status: 200, body: "{\"versions\":[$all]}" }
     }
     if a.method != "POST" { return refuse(405, "only POST works here") }
-    let certain = a.asked > 0
+    let certain = asked_so_far(a) > 0
     let wrong = match a.path[2] {
         "promote" => clot.Store.promote(a.path[1], certain)
         "move" => clot.Store.move_all(a.path[1], a.param("to") ?? return refuse(400, "say which version should run them, with ?to="), certain)
@@ -278,7 +336,8 @@ fn list(a: Ask) -> Plan needs { clot.Store, Here } {
     let all = a.listed.clone()
     for x in page.all { all.push(x.clone()) }
     let next = if page.next is .Some(n) { Option<u64>.Some(share.me * FROM_ENGINE + n) } else if next_engine(a, share) is .Some(ask) {
-        if all.len() < most { ask.listed = all; return .Elsewhere { engine: ask.asked, ask } }
+        // Another machine starts a new page.
+        if all.len() < most && !share.far { ask.listed = all; return .Elsewhere { engine: ask.asked, ask } }
         Option<u64>.Some(ask.asked * FROM_ENGINE)
     } else { Option<u64>.None }
     let b = std.bytes.Bytes.new()

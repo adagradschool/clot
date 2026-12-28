@@ -22,6 +22,9 @@ pub struct KeeperOptions {
     pub first_time: bool = false
     /// The same, for a machine that comes for one that's gone for good, or that has lost its disk.
     pub replace: bool = false
+    /// Which part of the log this is for, from 0, and how many there are. See `porch.blood`.
+    pub group: u64 = 0
+    pub groups: u64 = 1
 }
 
 /// What the engine asks for. The answer comes once it's certain.
@@ -40,6 +43,8 @@ pub enum Order {
     Offer { term: u64, file: File }
     /// Whether enough of them have it, so that an entry can mention it. If so, `index` is 1.
     IsStocked { term: u64, id: u64 }
+    /// Asks the machine that should lead to do so. `ready` if the engine has nothing under way. If it's under way, `index` is 1.
+    StepDown { term: u64, ready: bool }
 }
 
 pub enum Answer {
@@ -57,6 +62,8 @@ pub struct Lead {
     pub term: Option<u64> = .None
     /// Where the leader is, if there's one.
     pub url: Option<str> = .None
+    /// If this one leads, but another one should and could: which. See `StepDown`.
+    pub better: u64 = 0
 }
 
 pub struct Job { ops: Vec<Op>, file: Option<FileJob> = .None }
@@ -106,6 +113,8 @@ pub shareable service Office {
     fn did_file(w: FileWritten)
     fn files_written() -> Vec<FileWritten>
     fn close()
+    /// There's something for the keeper to do.
+    fn wake()
 }
 
 struct Desk { standing: Standing = Standing {}, orders: Vec<(u64, Order)> = Vec.new(), lead: Lead = Lead {}, written: Written = Written {}, files: Vec<FileWritten> = Vec.new(),
@@ -163,6 +172,7 @@ pub layer OpenOffice(waker: std.sys.Waker, answers: Vec<std.sync.Channel<Answer>
         waker.wake()
     }
     fn files_written() -> Vec<FileWritten> { std.sync.Shared.with_mutex(desk) { mut d => std.mem.replace<Vec<FileWritten>>(mut d.files, Vec.new()) } }
+    fn wake() { waker.wake() }
     fn close() { jobs.close(); for i in 0..answers.len_linear() { answers[i].close() } }
 }
 
@@ -318,7 +328,7 @@ struct Line {
 
 /// One that another machine made. It says who it is first. That could be a recording, so it only counts (`from`) once
 /// there's a record with the key of this connection.
-struct Ear { fd: i32, from: u64 = 0, hello: Option<Hello> = .None, key: Option<Key> = .None, open: bool = true, since: u64, nodded_at: u64 = 0, rx: std.bytes.Bytes = std.bytes.Bytes.new(), plain: std.bytes.Bytes = std.bytes.Bytes.new() }
+struct Ear { fd: i32, called: bool = false, from: u64 = 0, hello: Option<Hello> = .None, key: Option<Key> = .None, open: bool = true, since: u64, nodded_at: u64 = 0, rx: std.bytes.Bytes = std.bytes.Bytes.new(), plain: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 /// What a machine says first. `seated` is the entry that gave it its place, as far as it knows. It's `new` if it
 /// has never had one.
@@ -383,6 +393,12 @@ struct Keeper {
     vouching: Vec<Awaited> = Vec.new()
     reads: u64 = 0
     said: Lead = Lead {}
+    /// Since when another machine could lead instead, how long that has to be, and until when this one waits for it to.
+    fit_since: u64 = 0
+    steady: u64 = STEADY
+    aside_until: u64 = 0
+    /// What the engine asked for meanwhile.
+    put_off: Vec<(u64, Order)> = Vec.new()
     stood: u64 = 0
     now: u64 = 0
 }
@@ -417,6 +433,8 @@ pub enum KeeperError {
 }
 
 fn say(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes("clot: $text\n")? } catch { _ => () } }
+
+fn say_of(o: KeeperOptions, text: str) needs { std.sys.Stdio } { say(if o.groups == 1 { text.clone() } else { "engine ${o.group}: $text" }) }
 
 fn put_hello(h: Hello) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
@@ -534,9 +552,12 @@ fn ring(mut k: Keeper, mut poll: std.sys.Poller, p: u64) needs { std.sys.Net, st
         .Err(_) => k.lines[p].again_at = k.now + 200
         .Ok(start) => {
             let raw = match move start { .Connected { fd } => std.os.into_raw(move fd), .InProgress { fd } => std.os.into_raw(move fd) }
-            let shake = new_shake(k.secret, std.bytes.of_str(ABOUT), mine)
+            let shake = new_shake(k.secret, std.bytes.of_str(about(k.options)), mine)
             let first = call(mut shake, put_hello(hello_to(k, p)).view_of())
-            k.lines[p] = Line { fd: .Some(raw), shake: .Some(shake), tx: framed(first), wants_write: true, again_at: k.now + DEAF, turned_away: k.lines[p].turned_away, calls: k.lines[p].calls }
+            let tx = std.bytes.Bytes.new()
+            put_call(k.options, mut tx)
+            tx.push_bytes(framed(first).view_of())
+            k.lines[p] = Line { fd: .Some(raw), shake: .Some(shake), tx, wants_write: true, again_at: k.now + DEAF, turned_away: k.lines[p].turned_away, calls: k.lines[p].calls }
             try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: LINES + p }, std.sys.Interest.of(.Readable).with(.Writable))? } catch { _ => hang_up(mut k, p) }
         }
     }
@@ -615,11 +636,46 @@ fn push_out(mut k: Keeper, mut poll: std.sys.Poller, p: u64) needs { std.sys.Net
 fn answer_the_door(mut k: Keeper, mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
     while true {
         let raw = match try std.sys.Net.accept_nonblocking(listener) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => return }
-        let slot = k.ears.len()
-        for i in 0..k.ears.len() { if !k.ears[i].open { slot = i; break } }
-        let ear = Ear { fd: raw, since: k.now }
-        if slot == k.ears.len() { k.ears.push(move ear) } else { k.ears[slot] = move ear }
-        try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: EARS + slot }, std.sys.Interest.of(.Readable))? } catch { _ => cover(mut k, slot) }
+        let _ = lend_ear(mut k, mut poll, Ear { fd: raw, since: k.now, called: k.options.groups == 1 })
+    }
+}
+
+fn lend_ear(mut k: Keeper, mut poll: std.sys.Poller, move ear: Ear) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let raw = ear.fd
+    let slot = k.ears.len()
+    for i in 0..k.ears.len() { if !k.ears[i].open { slot = i; break } }
+    if slot == k.ears.len() { k.ears.push(move ear) } else { k.ears[slot] = move ear }
+    try { std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: EARS + slot }, std.sys.Interest.of(.Readable))? } catch { _ => cover(mut k, slot) }
+    slot
+}
+
+/// Those that came in at another group's keeper.
+fn meet_arrivals(mut k: Keeper, mut poll: std.sys.Poller) needs { Office, Porch, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } {
+    if k.options.groups == 1 { return }
+    for (raw, said) in Porch.arrivals(k.options.group) {
+        let slot = lend_ear(mut k, mut poll, Ear { fd: raw, since: k.now, rx: said.clone() })
+        listen_to(mut k, mut poll, slot)
+    }
+}
+
+/// Finds out whom it wants to talk to. `false` if there's nothing more to do with it here for now.
+fn hear_call_for(mut k: Keeper, mut poll: std.sys.Poller, slot: u64) -> bool needs { Porch, std.sys.Net, std.sys.Poll } {
+    match who_is_called(k.options, k.ears[slot].rx.view_of()) {
+        .Mine => { if k.options.groups > 1 { k.ears[slot].rx.consume(CALL_SIZE) }; k.ears[slot].called = true; true }
+        .More => false
+        .Other { group } => {
+            let raw = k.ears[slot].fd
+            if (try std.sys.Poll.deregister(mut poll, raw)) is .Err(_) { cover(mut k, slot); return false }
+            let said = std.mem.replace<std.bytes.Bytes>(mut k.ears[slot].rx, std.bytes.Bytes.new())
+            k.ears[slot].open = false
+            Porch.let_in(group, raw, said)
+            false
+        }
+        .Nobody => {
+            if k.now >= k.refused_at { k.refused_at = k.now + 60000; k.news.push("something that isn't a machine of this cluster, or has another number of --engines, tried to talk to this machine") }
+            cover(mut k, slot)
+            false
+        }
     }
 }
 
@@ -646,7 +702,7 @@ fn hear_message(mut k: Keeper, m: Message, move kept: Vec<std.bytes.Bytes>) {
 /// The first half of the handshake, and the answer to it. `false` if it's nobody we know.
 fn hear_hello(mut k: Keeper, slot: u64, first: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Random } {
     let .Some(mine) = dice() else { return false }
-    let shake = new_shake(k.secret, std.bytes.of_str(ABOUT), mine)
+    let shake = new_shake(k.secret, std.bytes.of_str(about(k.options)), mine)
     let (said, theirs) = try { hear_call(mut shake, first.view_of())? } catch { _ => {
         if k.now >= k.refused_at { k.refused_at = k.now + 60000; k.news.push("something that doesn't have the same CLOT_SECRET, or another version of clot, tried to talk to this machine") }
         return false
@@ -689,7 +745,7 @@ fn nod(mut k: Keeper, slot: u64) needs { std.sys.Net } {
 
 fn who_of_ear(e: Ear) -> u64 { if e.hello.clone() is .Some(h) { h.who } else { 0 } }
 
-fn listen_to(mut k: Keeper, slot: u64) needs { Office, std.sys.Net, std.sys.Fs, std.sys.Random } {
+fn listen_to(mut k: Keeper, mut poll: std.sys.Poller, slot: u64) needs { Office, Porch, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } {
     if !k.ears[slot].open { return }
     let fd = std.os.from_raw(k.ears[slot].fd)
     let gone = false
@@ -704,6 +760,7 @@ fn listen_to(mut k: Keeper, slot: u64) needs { Office, std.sys.Net, std.sys.Fs, 
         }
     }
     let _ = std.os.into_raw(move fd)
+    if !k.ears[slot].called { if !hear_call_for(mut k, mut poll, slot) { if gone { cover(mut k, slot) }; return } }
     if k.ears[slot].key is .None {
         if take_piece(mut k.ears[slot].rx) is .Some(first) { if !hear_hello(mut k, slot, first) { cover(mut k, slot); return } }
         else if k.ears[slot].rx.len() > 4096 { cover(mut k, slot); return }
@@ -726,7 +783,8 @@ fn listen_to(mut k: Keeper, slot: u64) needs { Office, std.sys.Net, std.sys.Fs, 
             .Ok(.None) => break
             .Ok(.Some(.Parcel { from: said, to, p })) => {
                 if said != from || to != k.options.me { cover(mut k, slot); return }
-                hear_parcel(mut k, from, who, p)
+                if p is .Letter { from: engine, letter } { if is_seated(k.node, from, who) { Porch.bring(k.options.group, engine, letter) } }
+                else { hear_parcel(mut k, from, who, p) }
             }
             .Ok(.Some(.Message { m })) => {
                 if m.from != from || m.who != who || m.to != k.options.me { cover(mut k, slot); return }
@@ -823,7 +881,10 @@ fn stamp(mut k: Keeper) needs { std.sys.Fs } fails { KeeperError } {
 }
 
 fn take_order(mut k: Keeper, desk: u64, move o: Order) needs { Office, std.sys.Fs } fails { KeeperError } {
+    // Whoever has more than the next leader wouldn't vote for it.
+    if is_aside(k) { k.put_off.push((desk, move o)); return }
     match move o {
+        .StepDown { term, ready } => Office.answer(desk, if k.node.role != .Leader || k.node.term != term { .Replaced } else { .Yes { index: if step_down(mut k, ready) { 1 } else { 0 } } })
         .Add { term, contents: b } => {
             if k.node.role != .Leader || k.node.term != term { Office.answer(desk, .Replaced); return }
             let size = b.len()
@@ -877,7 +938,7 @@ fn report(mut k: Keeper) needs { Office } {
         if yes { Office.answer(v.desk, .Yes { index: 0 }) } else if k.node.role != .Leader || k.node.term != v.term { Office.answer(v.desk, .Replaced) } else { k.vouching.push(v) }
     }
     let url = if k.node.leader == 0 { Option<str>.None } else { Option<str>.Some(url_of(k, k.node.leader)) }
-    let now = Lead { term: if is_in_charge(k.node) { .Some(k.node.term) } else { .None }, url }
+    let now = Lead { term: if is_in_charge(k.node) { .Some(k.node.term) } else { .None }, url, better: better_one(mut k) }
     if now != k.said { k.said = now.clone(); Office.announce(now) }
     if k.now >= k.stood + 200 {
         k.stood = k.now
@@ -969,7 +1030,7 @@ fn mind_seats(mut k: Keeper) needs { std.sys.Net } fails { KeeperError } {
 }
 
 /// Runs until something breaks that only a restart can fix. Being killed is fine at any time.
-pub fn run(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Office, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { KeeperError } {
+pub fn run(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Office, Porch, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { KeeperError } {
     let file = options.file.clone()
     try { keep_going(options, raw, mut poll, listener)? } catch {
         KeeperError.Replaced => {
@@ -980,11 +1041,11 @@ pub fn run(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listener:
     }
 }
 
-fn keep_going(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Office, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { KeeperError } {
+fn keep_going(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Office, Porch, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { KeeperError } {
     let seed = std.bytes.Reader.new(std.sys.Random.bytes(8) catch { _ => fail KeeperError.Broken { why: NO_DICE } })
     let k = wake_up(options, raw, std.sys.Clock.now() / 1000000, seed.u64_le() ?? 1)?
     k.secret = stretch(options.secret)
-    if k.node.who != 0 && !is_member(k.node) { say("waits for a place in the cluster. The machine it comes for has to be gone") }
+    if k.node.who != 0 && !is_member(k.node) { say_of(options, "waits for a place in the cluster. The machine it comes for has to be gone") }
     let had_place = is_member(k.node)
     if options.members.len() == 1 { k.own = .Some(Shelves { path: options.file.clone(), now: raw }) }
     try { std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENING }, std.sys.Interest.of(.Readable))? } catch { e => fail KeeperError.Io { error: e.clone() } }
@@ -997,17 +1058,20 @@ fn keep_going(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listen
         for e in events {
             let raw = e.token.raw
             if raw == LISTENING { answer_the_door(mut k, mut poll, listener) }
-            else if raw >= EARS { listen_to(mut k, raw - EARS) }
+            else if raw >= EARS { listen_to(mut k, mut poll, raw - EARS) }
             else if raw > LINES { attend(mut k, mut poll, raw - LINES, e.readable || e.hangup || e.error, e.writable) }
         }
+        meet_arrivals(mut k, mut poll)
+        // In the order they came.
+        if !is_aside(k) { for (desk, o) in move std.mem.replace<Vec<(u64, Order)>>(mut k.put_off, Vec.new()) { take_order(mut k, desk, move o)? } }
         for (desk, o) in move Office.take_orders() { take_order(mut k, desk, move o)? }
         end_flush(mut k)?
         mind_files(mut k)?
         tick(mut k.node, k.now)
         mind_seats(mut k)?
-        if !had_place && counts(k.node, options.me) && is_member(k.node) { had_place = true; say("has everything now, and is in the cluster") }
+        if !had_place && counts(k.node, options.me) && is_member(k.node) { had_place = true; say_of(options, "has everything now, and is in the cluster") }
         arrange_all(mut k)
-        if k.fresh_starts != starts { starts = k.fresh_starts; say("was away for longer than the log goes back, so it starts over from a copy") }
+        if k.fresh_starts != starts { starts = k.fresh_starts; say_of(options, "was away for longer than the log goes back, so it starts over from a copy") }
         start_flush(mut k)
         // It may have been done right there.
         if k.own is .Some(_) { end_flush(mut k)?; arrange_all(mut k) }
@@ -1017,9 +1081,10 @@ fn keep_going(options: KeeperOptions, raw: i32, mut poll: std.sys.Poller, listen
             else if k.lines[p].key is .None && k.now >= k.lines[p].again_at || is_wrong(k, p) || is_deaf(k, p) { hang_up(mut k, p) }
         }
         for i in 0..k.ears.len() { if k.ears[i].open && k.ears[i].from == 0 && k.now > k.ears[i].since + 5000 { cover(mut k, i) } }
+        carry_letters(mut k)
         mail(mut k, mut poll)?
         report(mut k)
-        for what in std.mem.replace<Vec<str>>(mut k.news, Vec.new()) { say(what) }
+        for what in std.mem.replace<Vec<str>>(mut k.news, Vec.new()) { say_of(options, what) }
         if k.node.broken is .Some(why) { fail KeeperError.Broken { why: why.clone() } }
     }
 }

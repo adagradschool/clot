@@ -33,16 +33,21 @@ fn with_ours(s: Server, crew: clot.Crew, calls: u64, theirs: str) -> str {
 }
 
 /// What the cluster knows. `leads` says whether this machine has workflows at all.
-fn of_cluster(leads: bool) -> str needs { replica.Office } {
+fn of_cluster(leads: bool, share: Share) -> str needs { replica.Office } {
+    // Each engine has its own leader, and these can't be added up.
+    let which = if share.of == 1 { "" } else { "engine=\"${share.me}\"" }
+    let and = if share.of == 1 { "" } else { "$which," }
     let b = std.bytes.Bytes.new()
-    clot.gauge(mut b, "clot_leader", "1 on the machine that leads, and 0 on the others. If it's 0 everywhere, nothing works.", if leads { 1 } else { 0 })
+    clot.head(mut b, "clot_leader", "gauge", "1 on the machine that leads, and 0 on the others. If it's 0 everywhere, nothing works.")
+    clot.line(mut b, "clot_leader", which, if leads { "1" } else { "0" })
     let now = replica.Office.standing()
-    clot.gauge(mut b, "clot_term", "Goes up whenever there may be another leader.", now.term)
+    clot.head(mut b, "clot_term", "gauge", "Goes up whenever there may be another leader.")
+    clot.line(mut b, "clot_term", which, "${now.term}")
     if leads {
         clot.head(mut b, "clot_member_silent_seconds", "gauge", "How long ago another machine last said something to the leader.")
-        for m in now.members { clot.line(mut b, "clot_member_silent_seconds", "member=\"${m.member}\"", "${m.silent_ms / 1000}.${(m.silent_ms % 1000) / 100}") }
+        for m in now.members { clot.line(mut b, "clot_member_silent_seconds", "${and}member=\"${m.member}\"", "${m.silent_ms / 1000}.${(m.silent_ms % 1000) / 100}") }
         clot.head(mut b, "clot_member_behind", "gauge", "How many entries of the leader's log another machine doesn't have for certain.")
-        for m in now.members { clot.line(mut b, "clot_member_behind", "member=\"${m.member}\"", "${m.behind}") }
+        for m in now.members { clot.line(mut b, "clot_member_behind", "${and}member=\"${m.member}\"", "${m.behind}") }
     }
     b.to_str() ?? ""
 }

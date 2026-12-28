@@ -59,6 +59,8 @@ pub enum Parcel {
     Gone { id: u64 }
     /// "What you gave me isn't right."
     Bad { id: u64 }
+    /// From the engine of another group, for the one of this group.
+    Letter { from: u64, letter: std.bytes.Bytes }
 }
 
 pub fn put_parcel(mut b: std.bytes.Bytes, p: Parcel) {
@@ -69,6 +71,7 @@ pub fn put_parcel(mut b: std.bytes.Bytes, p: Parcel) {
         .Have { id } => { b.push_byte(10); b.push_u64_le(id) }
         .Gone { id } => { b.push_byte(11); b.push_u64_le(id) }
         .Bad { id } => { b.push_byte(12); b.push_u64_le(id) }
+        .Letter { from, letter } => { b.push_byte(13); b.push_u64_le(from); b.push_u32_le(letter.len().to_u32()); b.push_bytes(letter.view_of()) }
     }
 }
 
@@ -87,6 +90,12 @@ fn take_parcel(what: u64, mut r: std.bytes.Reader) -> Parcel fails { Garbled } {
         10 => .Have { id }
         11 => .Gone { id }
         12 => .Bad { id }
+        13 => {
+            let .Some(what) = r.take(u32_of(mut r)?) else { fail Garbled {} }
+            let letter = std.bytes.Bytes.new()
+            letter.push_bytes(what)
+            .Letter { from: id, letter }
+        }
         _ => fail Garbled {}
     }
 }
@@ -208,6 +217,8 @@ fn hear_parcel(mut k: Keeper, from: u64, who: u64, p: Parcel) needs { Office, st
             send_parcel(mut k, from, if bytes is .Some(b) { .Piece { id, at, bytes: b.clone() } } else { .Gone { id } })
         }
         .Bad { id } => doubt(mut k, id)
+        // Not about files.
+        .Letter { .. } => ()
         .Gone { id } => if k.stock.fetching.clone() is .Some(f) { if f.file.id == id && f.from == from { ask_another(mut k) } }
         .Piece { id, at, bytes } => {
             let .Some(f) = k.stock.fetching.clone() else { return }

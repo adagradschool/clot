@@ -98,3 +98,11 @@ test "one from before that waits on disk is still found by its key" {
         }
     }
 }
+
+test "the clients know as well where everything is" {
+    // From the Python client. The hash is XXH64.
+    let ids = ["a/b", "@alice/x", "order-1", "a name that's longer than thirty-two bytes, so the hash takes the long way"]
+    let homes: Vec<u64> = Vec.new()
+    for id in ids { homes.push(home_of(id, 1000003)) }
+    assert homes == [283936u64, 823690, 248285, 407186]
+}

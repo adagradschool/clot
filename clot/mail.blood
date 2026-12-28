@@ -21,7 +21,28 @@ struct Route { last: u64 = 0, cleared: u64 = 0, out: std.VecDeque<std.bytes.Byte
 
 /// What goes to another engine at once: errands from number `first`, up to where this one has what the other sent, and up to where
 /// the other one said that it has what this one sent.
-pub struct Mail { pub first: u64, pub errands: Vec<std.bytes.Bytes>, pub got: u64, pub had: u64 }
+/// `far` if it came from another machine.
+pub struct Mail { pub first: u64, pub errands: Vec<std.bytes.Bytes>, pub got: u64, pub had: u64, pub far: bool = false }
+
+/// As bytes, for another machine.
+pub fn write_mail(m: Mail) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in [m.first, m.got, m.had, m.errands.len()] { b.push_u64_le(v) }
+    for e in m.errands { b.push_u32_le(e.len().to_u32()); b.push_bytes(e.view_of()) }
+    move b
+}
+
+pub fn read_mail(b: [u8]) -> Option<Mail> {
+    let r = std.bytes.Reader.new(b)
+    let m = Mail { first: r.u64_le() ?? return .None, errands: Vec.new(), got: r.u64_le() ?? return .None, had: r.u64_le() ?? return .None, far: true }
+    for _ in 0..(r.u64_le() ?? return .None) {
+        let size = (r.u32_le() ?? return .None).to_u64()
+        let e = std.bytes.Bytes.new()
+        e.push_bytes(r.take(size) ?? return .None)
+        m.errands.push(move e)
+    }
+    if r.is_empty() { .Some(m) } else { .None }
+}
 
 /// How much of all this is on disk, and how much was handed out.
 struct Mailroom {
@@ -235,6 +256,16 @@ fn bring_mail(mut l: Log, from: u64, m: Mail) needs { Paper } {
     if m.errands.len() > 0 && m.first <= l.mail.told[from] { l.mail.told[from] = m.first - 1 }
 }
 
+/// More than this doesn't go out at once, unless it's one errand. Machines have other things to say to each other as well.
+const MOST_IN_MAIL: u64 = 1048576
+
+/// The engines that haven't said yet that they have everything they were sent, and how far they have got.
+fn unheard_of(l: Log) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    for to in 0..l.mail.sent.len() { if l.mail.sent[to] > l.mail.cleared[to] { out.push((to, l.mail.cleared[to])) } }
+    out
+}
+
 /// What can go out by now, for each engine that has to hear something.
 fn take_mail(mut l: Log) -> Vec<(u64, Mail)> {
     let out: Vec<(u64, Mail)> = Vec.new()
@@ -243,7 +274,13 @@ fn take_mail(mut l: Log) -> Vec<(u64, Mail)> {
         let from = std.num.max(l.mail.sent[to], had)
         if from >= l.mail.safe[to] && l.mail.told[to] >= l.mail.safe_got[to] { continue }
         let errands: Vec<std.bytes.Bytes> = Vec.new()
-        for n in from..std.num.max(std.num.min(l.mail.safe[to], from + 1000), from) { if l.state.routes[to].out.get(n - l.state.routes[to].cleared) is .Some(b) { errands.push(b.to_owned()) } }
+        let bytes = 0u64
+        for n in from..std.num.max(std.num.min(l.mail.safe[to], from + 1000), from) {
+            let .Some(b) = l.state.routes[to].out.get(n - l.state.routes[to].cleared) else { break }
+            bytes += b.len()
+            if bytes > MOST_IN_MAIL && errands.len() > 0 { break }
+            errands.push(b.to_owned())
+        }
         l.mail.sent[to] = from + errands.len()
         l.mail.told[to] = l.mail.safe_got[to]
         out.push((to, Mail { first: from + 1, errands, got: l.mail.safe_got[to], had }))

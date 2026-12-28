@@ -28,6 +28,7 @@ layer ByHand: Office, Hand {
     fn did_file(_w: FileWritten) { }
     fn files_written() -> Vec<FileWritten> { Vec.new() }
     fn close() { }
+    fn wake() { }
 }
 
 fn first_of_three() -> KeeperOptions {
@@ -142,6 +143,7 @@ layer AtOnce(path: str, raw: i32): Office, Hand needs { std.sys.Fs } {
     fn did_file(_w: FileWritten) { }
     fn files_written() -> Vec<FileWritten> { Vec.new() }
     fn close() { }
+    fn wake() { }
 }
 
 fn check_all(k: Keeper, said: std.Map<u64, str>) needs { std.sys.Fs } fails { KeeperError } {

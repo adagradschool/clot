@@ -92,6 +92,8 @@ pub enum Body {
     Append { prev: Spot, entries: Vec<Entry>, commit: u64, round: u64, first: bool }
     /// `upto` is how far the log matches the leader's, or where to try next if it doesn't.
     Answer { ok: bool, upto: u64, round: u64 }
+    /// "You should lead." It came after everything that the leader had.
+    TakeOver
 }
 
 /// `from` and `to` are seats. `who` is the machine that sent it, and an answer is only `meant` for the one that asked.
@@ -455,6 +457,20 @@ pub fn replace(mut n: Node, p: u64, who: u64) -> bool {
     true
 }
 
+/// Whether machine `p` could lead as well as this one.
+pub fn could_lead(n: Node, p: u64) -> bool {
+    can_change(n) && p != n.me && p > 0 && p <= n.count && counts(n, p) && n.now - std.num.min(n.heard_from[p], n.now) < PATIENCE && n.matched[p] + NEARLY >= end(n)
+}
+
+/// Asks `p` to lead from now on. This one goes on until it hears that someone does, so if nothing comes of it, nothing happens.
+/// `p` wins if it gets this and what was sent before, and if nothing is added until then: whoever has more wouldn't vote for it.
+pub fn hand_over(mut n: Node, p: u64) -> bool {
+    if !could_lead(n, p) { return false }
+    if n.next[p] <= end(n) { append_to(mut n, p) }
+    post(mut n, p, n.seats[p - 1].who, n.term, .TakeOver)
+    true
+}
+
 /// How close to the end a new machine has to be. It isn't about safety: if it had to wait for more, so would everyone.
 const NEARLY: u64 = 64
 
@@ -609,6 +625,8 @@ pub fn receive(mut n: Node, m: Message) {
             }
             confirm_reads(mut n)
         }
+        // It doesn't ask first, because the others still hear the leader. Everything else is as in any election.
+        .TakeOver => if !old && n.role == .Follower && n.leader == m.from && !is_damaged(n) && is_member(n) && counts(n, n.me) { ask_vote(mut n) }
         _ => ()
     }
 }

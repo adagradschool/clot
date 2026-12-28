@@ -35,6 +35,8 @@ pub linear struct Courier {
     pub replaced: u64
     /// How many of those it has are the program's own.
     ours: u64
+    /// Takes nothing new.
+    rests: bool = false
     answers: Vec<Answer>
 }
 
@@ -79,16 +81,20 @@ fn hand_over(mut c: Courier, call: Call, now: i64) {
     c.next += 1
 }
 
+pub fn hold_courier(mut c: Courier, yes: bool) { c.rests = yes }
+/// Calls of workflows that haven't been answered.
+pub fn calls_out(c: Courier) -> u64 { c.has.len() - c.ours }
+
 /// Hands over new calls and takes the answers that have come. With nothing else to do, it waits up
 /// to `patience_ns` for one. Call it after `run_due`. Returns how many calls are on their way, or
 /// wait for their turn.
 pub fn exchange(mut c: Courier, patience_ns: u64) -> u64 needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, CourierWontStart, std.sys.IoError } {
     let now = std.sys.Clock.now().to_i64()
-    let calls = Store.take_calls(c.options.most - std.num.min(c.has.len() - c.ours, c.options.most))?
+    let calls = Store.take_calls(if c.rests { 0 } else { c.options.most - std.num.min(c.has.len() - c.ours, c.options.most) })?
     // If it died while it had nothing to do, that's no reason to doubt the next calls.
     if calls.len() > 0 && c.has.len() == 0 && c.here && pull_in(mut c.child, mut c.got, 0) { replace_courier(mut c)? }
     for call in calls { hand_over(mut c, call, now) }
-    if c.has.len() == 0 { return Store.calls_waiting() }
+    if c.has.len() == 0 { return if c.rests { 0 } else { Store.calls_waiting() } }
     push_out(mut c.child, mut c.out, mut c.sent)
     let gone = pull_in(mut c.child, mut c.got, patience_ns)
     let wrong = false

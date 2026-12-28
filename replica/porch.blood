@@ -1,0 +1,90 @@
+/// Several clusters on the same machines, one for each part of the log: a group. Each has its own leader, its own file and its own
+/// keeper, and they share the door where other machines come in. This is what their keepers do for each other.
+///
+/// Whoever calls says first which group it's for:
+///
+///     CALL u8 | group u16 | how many groups there are u16
+///
+/// With one group, nobody says so.
+namespace replica
+
+pub shareable service Porch {
+    /// A connection that came in for `group`, and what it said so far.
+    fn let_in(group: u64, fd: i32, said: std.bytes.Bytes)
+    fn arrivals(group: u64) -> Vec<(i32, std.bytes.Bytes)>
+    /// A letter from the engine of `from` for the one of `group`, wherever that is now. It may get lost.
+    fn send(group: u64, from: u64, letter: std.bytes.Bytes)
+    fn outgoing(group: u64) -> Vec<(u64, std.bytes.Bytes)>
+    /// One that came from another machine.
+    fn bring(group: u64, from: u64, letter: std.bytes.Bytes)
+}
+
+/// For a machine with one group.
+pub layer NoPorch: Porch {
+    fn let_in(_group: u64, _fd: i32, _said: std.bytes.Bytes) { }
+    fn arrivals(_group: u64) -> Vec<(i32, std.bytes.Bytes)> { Vec.new() }
+    fn send(_group: u64, _from: u64, _letter: std.bytes.Bytes) { }
+    fn outgoing(_group: u64) -> Vec<(u64, std.bytes.Bytes)> { Vec.new() }
+    fn bring(_group: u64, _from: u64, _letter: std.bytes.Bytes) { }
+}
+
+const CALL: u64 = 71
+const CALL_SIZE: u64 = 5
+
+fn put_call(o: KeeperOptions, mut b: std.bytes.Bytes) {
+    if o.groups == 1 { return }
+    b.push_byte(CALL.to_u8())
+    b.push_u16_le(o.group.to_u16())
+    b.push_u16_le(o.groups.to_u16())
+}
+
+enum Called { Mine, Other { group: u64 }, More, Nobody }
+
+/// Whom the one who just came in wants to talk to.
+fn who_is_called(o: KeeperOptions, said: [u8]) -> Called {
+    if o.groups == 1 { return .Mine }
+    if said.len > 0 && said[0].to_u64() != CALL { return .Nobody }
+    if said.len < CALL_SIZE { return .More }
+    let group = said[1].to_u64() + said[2].to_u64() * 256
+    let groups = said[3].to_u64() + said[4].to_u64() * 256
+    if groups != o.groups || group >= groups { .Nobody } else if group == o.group { .Mine } else { .Other { group } }
+}
+
+/// Both sides mix this into the handshake, so nobody on the way can change who is called.
+fn about(o: KeeperOptions) -> str { if o.groups == 1 { ABOUT.clone() } else { "$ABOUT ${o.group}/${o.groups}" } }
+
+/// Which machine should lead a group, so that each has about as many.
+fn heir_of(o: KeeperOptions) -> u64 { if o.groups == 1 { 0 } else { o.group % o.members.len() + 1 } }
+
+/// For so long, in ms, another machine has to be fit to lead before it's asked to. If nothing comes of it, it's twice as long next time.
+const STEADY: u64 = 5000
+const LONGEST_STEADY: u64 = 600000
+/// How long a leader that has asked another one adds nothing.
+const ASIDE: u64 = 300
+
+/// The machine that should lead instead of this one and could, or 0.
+fn better_one(mut k: Keeper) -> u64 {
+    let p = heir_of(k.options)
+    if p == 0 || p == k.options.me || !is_in_charge(k.node) { k.fit_since = k.now; k.steady = STEADY; return 0 }
+    if k.now < k.aside_until { return p }
+    if !could_lead(k.node, p) || !can_hear(k.lines[p]) { k.fit_since = k.now; return 0 }
+    if k.now >= k.fit_since + k.steady { p } else { 0 }
+}
+
+/// The engine has nothing under way any more, or with `!ready`, it can't get there. Then it's asked again later.
+fn step_down(mut k: Keeper, ready: bool) -> bool {
+    let p = better_one(mut k)
+    k.fit_since = k.now
+    k.steady = std.num.min(k.steady * 2, LONGEST_STEADY)
+    if !ready || p == 0 || k.now < k.aside_until || !hand_over(mut k.node, p) { return false }
+    k.aside_until = k.now + ASIDE
+    true
+}
+
+fn is_aside(k: Keeper) -> bool { k.now < k.aside_until && k.node.role == .Leader }
+
+/// Letters go to whoever leads.
+fn carry_letters(mut k: Keeper) needs { Porch } {
+    if k.options.groups == 1 { return }
+    for (from, letter) in Porch.outgoing(k.options.group) { let to = k.node.leader; send_parcel(mut k, to, .Letter { from, letter: letter.clone() }) }
+}

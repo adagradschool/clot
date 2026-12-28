@@ -232,33 +232,99 @@ priv layer Bystander: clot.Paper needs { replica.Office } {
     fn confirm(_certain: bool) fails { clot.LogError } { if replica.Office.lead().term is .Some(_) { fail clot.LogError.Replaced } }
 }
 
-fn health(role: str) -> Plan needs { replica.Office } {
+fn health(role: str, share: Share) -> Plan needs { replica.Office } {
     let leader = if replica.Office.lead().url is .Some(url) { quoted(url) } else { "null" }
-    .Json { status: 200, body: "{\"ok\":true,\"role\":\"$role\",\"leader\":$leader}" }
+    let which = if share.of == 1 { "" } else { ",\"engine\":${share.me},\"engines\":${share.of}" }
+    .Json { status: 200, body: "{\"ok\":true,\"role\":\"$role\",\"leader\":$leader$which}" }
 }
 
-priv layer Elsewhere: Front needs { replica.Office } {
+fn is_health(a: Ask) -> bool { a.path.len() == 1 && a.path[0] == "health" }
+
+/// If it's for another engine: the one here knows where that is.
+fn for_another(a: Ask, share: Share) -> Option<Plan> needs { Accent } {
+    let engine = engine_in_other_words(a, share) ?? engine_for(a, share)
+    if engine == share.me { .None } else { .Some(.Elsewhere { engine, ask: a.clone() }) }
+}
+
+priv layer Elsewhere: Front needs { Accent, Here, replica.Office } {
     fn plan(a: Ask) -> Plan {
-        if a.path.len() == 1 && a.path[0] == "health" { return health("follower") }
+        let share = Here.share()
+        if for_another(a, share) is .Some(p) { return p }
+        if is_health(a) { return health("follower", share) }
         // Every machine speaks for itself.
-        if is_for_metrics(a) { return .Text { body: of_cluster(false) } }
-        if replica.Office.lead().url is .Some(url) { .Moved { to: "$url${a.target}" } } else { .Json { status: 503, body: "{\"error\":\"the cluster is choosing a leader\",\"again\":true}" } }
+        if is_for_metrics(a) { return .Text { body: of_cluster(false, share) } }
+        let .Some(url) = replica.Office.lead().url else { return .Json { status: 503, body: "{\"error\":\"the cluster is choosing a leader\",\"again\":true}" } }
+        if onward(a) is .Some(target) { .Moved { to: "$url$target" } } else { refuse(501, "there are too many versions for a cluster with several engines") }
     }
 }
 
 priv layer InCharge: Front needs { Front, Accent, Here, clot.Store, replica.Office } {
     fn plan(a: Ask) -> Plan {
+        let share = Here.share()
+        if for_another(a, share) is .Some(p) { return p }
         if in_other_words(a) is .Some(p) { return p }
-        if a.path.len() == 1 && a.path[0] == "health" { return health("leader") }
-        match Front.plan(a) { .Text { body } if is_for_metrics(a) => .Text { body: "$body${of_cluster(true)}" }, p => p }
+        if is_health(a) { return health("leader", share) }
+        match Front.plan(a) { .Text { body } if is_for_metrics(a) => .Text { body: "$body${of_cluster(true, share)}" }, p => p }
     }
+}
+
+/// The desks in the office. The second is only for `StepDown`, so that its answer doesn't get between those for the log.
+const DESKS: u64 = 2
+
+/// While it leads in `term`.
+layer InSeat(share: Share, term: u64): Here needs { replica.Office } {
+    fn share() -> Share { share }
+    fn should_go() -> bool { let l = replica.Office.lead(); l.better > 0 && l.term == .Some(term) }
+    fn go(ready: bool) { let _ = replica.Office.ask(1, .StepDown { term, ready }) }
+}
+
+/// For an engine that doesn't lead: it sends the letters of the others here to the one that does. If they get lost, they're sent again.
+layer Forwarding(me: u64): Hall needs { Hall, replica.Office, replica.Porch } {
+    fn sit(who: u64, bell: i32) { Hall.sit(who, bell) }
+    fn pass(to: u64, c: Caller) { Hall.pass(to, c) }
+    fn collect(who: u64) -> Vec<Caller> { Hall.collect(who) }
+    fn post(to: u64, from: u64, m: clot.Mail) { Hall.post(to, from, m) }
+    fn letters(who: u64) -> Vec<(u64, clot.Mail)> {
+        // It's about to lead. Then they're for itself.
+        if replica.Office.lead().term is .Some(_) { return Vec.new() }
+        let any = false
+        // What came from another machine was for a leader. This one isn't any more, and it could go around in circles.
+        for (from, m) in Hall.letters(who) { if !m.far { replica.Porch.send(me, from, clot.write_mail(m)); any = true } }
+        if any { replica.Office.wake() }
+        Vec.new()
+    }
+    fn nudge(who: u64) { Hall.nudge(who) }
+    fn moved(engine: u64) { Hall.moved(engine) }
+    fn moves(engine: u64) -> u64 { Hall.moves(engine) }
+    fn has_bells() -> bool { Hall.has_bells() }
+    fn doze(who: u64) -> bool { Hall.doze(who) }
+}
+
+struct Doorstep { came: Vec<(i32, std.bytes.Bytes)> = Vec.new(), goes: Vec<(u64, std.bytes.Bytes)> = Vec.new() }
+
+fn doorsteps(groups: u64) -> std.sync.Shared<std.sync.Mutex<Vec<Doorstep>>> {
+    let all: Vec<Doorstep> = Vec.new()
+    for _ in 0..groups { all.push(Doorstep {}) }
+    std.sync.Shared.new_mutex<Vec<Doorstep>>(move all)
+}
+
+/// What the keepers of this machine have in common.
+layer SharedPorch(groups: u64): replica.Porch needs { Hall } {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<Doorstep>>> = doorsteps(groups)
+    fn let_in(group: u64, fd: i32, said: std.bytes.Bytes) { std.sync.Shared.with_mutex(all) { mut d => d[group].came.push((fd, said.clone())) } }
+    fn arrivals(group: u64) -> Vec<(i32, std.bytes.Bytes)> { std.sync.Shared.with_mutex(all) { mut d => std.mem.replace<Vec<(i32, std.bytes.Bytes)>>(mut d[group].came, Vec.new()) } }
+    fn send(group: u64, from: u64, letter: std.bytes.Bytes) { std.sync.Shared.with_mutex(all) { mut d => d[group].goes.push((from, letter.clone())) } }
+    fn outgoing(group: u64) -> Vec<(u64, std.bytes.Bytes)> { std.sync.Shared.with_mutex(all) { mut d => std.mem.replace<Vec<(u64, std.bytes.Bytes)>>(mut d[group].goes, Vec.new()) } }
+    fn bring(group: u64, from: u64, letter: std.bytes.Bytes) { if from < groups && from != group { if clot.read_mail(letter.view_of()) is .Some(m) { Hall.post(group, from, m) } } }
 }
 
 /// Leads whenever the others agree to it, and otherwise points to whoever does.
 /// `door` is where clients connect.
-fn take_part(options: Options, door: std.os.Fd, file: str, log: clot.Options) needs { replica.Office, Hall, Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+fn take_part(options: Options, share: Share, door: std.os.Fd, file: str, given: clot.Options) needs { replica.Office, replica.Porch, Hall, Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     // Whoever takes over has to be quick. It can make the log shorter while it works.
-    let log = clot.Options { report: log.report, keep: log.keep, keep_kinds: log.keep_kinds.clone(), history: log.history, history_kinds: log.history_kinds.clone(), compact_over: log.compact_over, compact_bytes: log.compact_bytes, compact_first: false, round: log.round, pack_over: log.pack_over, park_over: log.park_over, park_after: log.park_after }
+    let nothing = given.clone()
+    nothing.compact_first = false
+    let log = part_of(nothing, share.me, share.of)
     let engine = options.clone()
     engine.longest_nap = std.time.millis(10)
     let idle = engine.clone()
@@ -266,34 +332,47 @@ fn take_part(options: Options, door: std.os.Fd, file: str, log: clot.Options) ne
     idle.crew.workers = 0
     idle.courier.command = Vec.new()
     while true {
+        let led: Option<u64> = replica.Office.lead().term
         try {
-            if replica.Office.lead().term is .Some(term) {
-                note("leads now, in term $term")
-                provide { At(Share {}), ClusterClock, ClusterLog(term, file, log), clot.Ledger(log), Api, NoWorkflows } { provide { InCharge } { serve(engine, door)? } }
+            if led is .Some(term) {
+                note("${name_of(share)}leads now, in term $term")
+                provide { InSeat(share, term), ClusterClock, ClusterLog(term, file, log), clot.Ledger(log), Api, NoWorkflows } { provide { InCharge } { serve(engine, door)? } }
             } else {
-                provide { At(Share {}), clot.WallClock, Bystander, clot.Ledger(log), Elsewhere, NoWorkflows } { serve(idle, door)? }
+                provide { Forwarding(share.me) } { provide { At(share), clot.WallClock, Bystander, clot.Ledger(nothing), Elsewhere, NoWorkflows } { serve(idle, door)? } }
             }
         } catch {
             clot.LogError.Replaced => ()
+            clot.LogError.Lost { engine: who } => {
+                // If another machine leads by now, that one knows more than this one, and all is well.
+                replica.Office.clear(0)
+                if led is .Some(term) && replica.Office.ask(0, .Vouch { term }) is .Yes { .. } { fail clot.LogError.Lost { engine: who } }
+            }
             _ => ?
         }
     }
 }
 
+fn name_of(share: Share) -> str { if share.of == 1 { "" } else { "engine ${share.me}: " } }
+
 fn note(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes("clot: $text\n")? } catch { _ => () } }
 
-/// Wakes an engine up when it has an answer.
-layer Ringing: replica.Office needs { replica.Office, Hall } {
+/// Wakes engine `me` up when there's something new for it.
+layer Ringing(me: u64): replica.Office needs { replica.Office, Hall } {
     fn ask(desk: u64, move o: replica.Order) -> replica.Answer { replica.Office.ask(desk, move o) }
     fn post(desk: u64, move o: replica.Order) { replica.Office.post(desk, move o) }
     fn reply_to(desk: u64, wait: bool) -> Option<replica.Answer> { replica.Office.reply_to(desk, wait) }
     fn clear(desk: u64) { replica.Office.clear(desk) }
     fn lead() -> replica.Lead { replica.Office.lead() }
     fn take_orders() -> Vec<(u64, replica.Order)> { replica.Office.take_orders() }
-    fn answer(desk: u64, move a: replica.Answer) { replica.Office.answer(desk, move a); Hall.nudge(desk) }
+    fn answer(desk: u64, move a: replica.Answer) { replica.Office.answer(desk, move a); Hall.nudge(me) }
     fn standing() -> replica.Standing { replica.Office.standing() }
     fn stand(move s: replica.Standing) { replica.Office.stand(move s) }
-    fn announce(l: replica.Lead) { replica.Office.announce(l) }
+    fn announce(l: replica.Lead) {
+        let old = replica.Office.lead()
+        replica.Office.announce(l)
+        if old.term != l.term || old.url != l.url { Hall.moved(me) }
+        Hall.nudge(me)
+    }
     fn write(move j: replica.Job) { replica.Office.write(move j) }
     fn written() -> replica.Written { replica.Office.written() }
     fn next_job() -> Option<replica.Job> { replica.Office.next_job() }
@@ -301,28 +380,68 @@ layer Ringing: replica.Office needs { replica.Office, Hall } {
     fn did_file(w: replica.FileWritten) { replica.Office.did_file(w) }
     fn files_written() -> Vec<replica.FileWritten> { replica.Office.files_written() }
     fn close() { replica.Office.close() }
+    fn wake() { replica.Office.wake() }
 }
 
 /// Runs one machine until something breaks. Every thread ends with the program.
-pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.Options) needs { Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
-    let raw = std.os.into_raw(replica.open_shelf(member, replica.new_who()?)?)
+///
+/// With several engines, there's a cluster for each, on the same machines, and each has its own leader. See `replica/porch.blood`.
+pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.Options) needs { Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { replica.KeeperError, clot.LogError, std.sys.IoError } {
+    let engines = options.engines
+    // The first engine's is made last. So if that's there, the others were as well.
+    let made = has_log(member.file)
+    let shelves: Vec<(replica.KeeperOptions, i32)> = Vec.new()
+    for i in 0..engines {
+        let me = engines - 1 - i
+        let its = member.clone()
+        its.file = log_of(member.file, me)
+        its.group = me
+        its.groups = engines
+        if made && !has_log(its.file) {
+            if !member.replace { fail clot.LogError.Lost { engine: me } }
+        }
+        if made { its.first_time = false }
+        shelves.push((its.clone(), std.os.into_raw(replica.open_shelf(its, replica.new_who()?)?)))
+    }
     let front = open_door(options.address)?
     defer { try { std.sys.Net.close(move front)? } catch { _ => () } }
     let door = open_door(member.members[member.me - 1].address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
+    let mine = options.clone()
+    // Each has its own workers, at least one.
+    mine.crew.workers = (options.crew.workers + engines - 1) / engines
+    mine.connections = std.num.max(options.connections / engines, 1)
+    provide { SharedHall(engines) } { provide { SharedPorch(engines) } {
+        scope {
+            let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..shelves.len() {
+                crew.push(fork {
+                    let why = try { run_group(shelves[i].0, shelves[i].1, mine, log, front, door)?; "it ended" } catch { std.sys.IoError { kind, path } => why_io(kind, path) }
+                    note(why)
+                    std.sys.Process.exit(1)
+                })
+            }
+            for t in move crew { t.join_ok() }
+        }
+    } }
+}
+
+/// One engine's share of a machine: the engine, the keeper and the one who writes for it.
+fn run_group(member: replica.KeeperOptions, raw: i32, options: Options, log: clot.Options, front: std.os.Fd, door: std.os.Fd) needs { Accent, Hall, replica.Porch, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let share = Share { me: member.group, of: member.groups, far: member.groups > 1 }
     let poll = std.sys.Poll.open()?
     let waker = poll.waker(replica.WAKE_KEEPER)?
     defer std.sys.Waker.release(move waker)
     let answers = Vec.new_linear<std.sync.Channel<replica.Answer>>()
     defer { for a in move answers { let _ = std.sync.Channel.into_vec<replica.Answer>(move a) } }
-    answers.push(std.sync.Channel.unbounded<replica.Answer>())
+    for _ in 0..DESKS { answers.push(std.sync.Channel.unbounded<replica.Answer>()) }
     let jobs = std.sync.Channel.unbounded<replica.Job>()
     defer { let _ = std.sync.Channel.into_vec<replica.Job>(move jobs) }
-    provide { replica.OpenOffice(waker, answers, jobs), SharedHall(1) } { provide { Ringing } {
+    provide { replica.OpenOffice(waker, answers, jobs) } { provide { Ringing(share.me) } {
         scope {
             let writer = fork { replica.write_all(member.file, raw) }
             let engine = fork {
-                let ended = try { take_part(options, front, member.file, log)?; "it ended" } catch {
+                let ended = try { take_part(options, share, front, member.file, log)?; "it ended" } catch {
                     clot.LogError.InUse => why_log(.InUse)
                     clot.LogError.Damaged { at } => why_log(.Damaged { at })
                     clot.LogError.Broken => why_log(.Broken)
@@ -340,7 +459,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
                     clot.CourierWontStart {} => NO_COURIER
                     std.sys.IoError { kind, path } => why_io(kind, path)
                 }
-                note(ended)
+                note("${name_of(share)}$ended")
                 std.sys.Process.exit(1)
             }
             let why = try { replica.run(member, raw, mut poll, door)?; "it ended" } catch {
@@ -351,7 +470,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
                 replica.KeeperError.DiskFailed { error } => why_keeper(.DiskFailed { error: error.clone() })
                 replica.KeeperError.Broken { why: what } => why_keeper(.Broken { why: what.clone() })
             }
-            note(why)
+            note("${name_of(share)}$why")
             std.sys.Process.exit(1)
             engine.join_ok()
             writer.join_ok()

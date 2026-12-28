@@ -31,6 +31,15 @@ pub fn make_logs(path: str, engines: u64, log: clot.Options) needs { std.sys.Fs,
     }
 }
 
+/// Which engine a request in another way than the API's is for. `.None` if it's one of the API's.
+fn engine_in_other_words(a: Ask, share: Share) -> Option<u64> needs { Accent } {
+    match Accent.hear(a) {
+        .Run { id, key, .. } => .Some(clot.home_of(clot.with_key(id, key), share.of))
+        .Values { key } => .Some(clot.home_of_key(key, share.of))
+        .Usual => .None
+    }
+}
+
 /// What a request in another way than the API's is about. `.None` if it's one of the API's.
 fn in_other_words(a: Ask) -> Option<Plan> needs { Accent, Here, clot.Store } {
     let share = Here.share()

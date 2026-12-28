@@ -98,6 +98,11 @@ struct Server {
     leaving: Vec<Leaving> = Vec.new()
     /// Connections with an answer to send.
     ready: Vec<u64> = Vec.new()
+    /// For each engine. See `remind`.
+    owing: Vec<Owing> = Vec.new()
+    /// Since when it's coming to rest, and whether it has said how that went.
+    going: Option<u64> = .None
+    said_so: bool = false
     now: u64 = 0
 }
 
@@ -123,9 +128,10 @@ fn answer(mut s: Server, slot: u64, status: u64, kind: str, body: str) {
 
 /// The browser rules don't matter here, but `Authorization` does: a client only sends it on if it
 /// knows that machine.
-fn point(mut s: Server, slot: u64, to: str) {
+/// `share` says which engine that's about, so that whoever asked can remember where it is.
+fn point(mut s: Server, slot: u64, to: str, share: Share) {
     let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
-    s.conns[slot].held_back.push_str("HTTP/1.1 307 Temporary Redirect\r\nLocation: $to\r\nContent-Length: 0\r\n$last\r\n")
+    s.conns[slot].held_back.push_str("HTTP/1.1 307 Temporary Redirect\r\nLocation: $to\r\n${if share.of == 1 { "" } else { "Clot-Engine: ${share.me}/${share.of}\r\n" }}Content-Length: 0\r\n$last\r\n")
     s.ready.push(slot)
 }
 
@@ -227,11 +233,11 @@ fn handle(mut s: Server, slot: u64) needs { Front, Here, clot.Store } {
     }
 }
 
-fn carry_out(mut s: Server, slot: u64, a: Ask, p: Plan) needs { clot.Store } {
+fn carry_out(mut s: Server, slot: u64, a: Ask, p: Plan) needs { clot.Store, Here } {
     match p {
         .Elsewhere { engine, ask } => { s.conns[slot].leaves = true; s.leaving.push(Leaving { slot, to: engine, ask: ask.clone() }) }
         .Json { status, body } => answer(mut s, slot, status, "application/json", body)
-        .Moved { to } => point(mut s, slot, to)
+        .Moved { to } => point(mut s, slot, to, Here.share())
         .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
         .Follow { id, status, wait_ns, plain } => {
             let w = Wait { id: id.clone(), until: s.now + wait_ns.to_u64(), status, plain }
@@ -405,7 +411,7 @@ fn take_over(mut s: Server, mut poll: std.sys.Poller, me: u64) needs { std.sys.N
         s.conns[slot].rx = c.rest
         s.conns[slot].last = !c.ask.again
         if (try std.sys.Poll.register(mut poll, c.fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err(_) { close(mut s, slot); continue }
-        if c.ask.path.len() == 1 && c.ask.path[0] == "worker" { take_in(mut s, slot, c.ask, Here.share().of); continue }
+        if c.ask.path.len() == 1 && c.ask.path[0] == "worker" && s.options.guests { take_in(mut s, slot, c.ask, Here.share().of); continue }
         if is_for_people(c.ask) { s.patient.push(Asker { slot, turn: s.conns[slot].turn }); s.conns[slot].held = .Some(c.ask); continue }
         carry_out(mut s, slot, c.ask, Front.plan(c.ask))
     }
@@ -419,6 +425,49 @@ fn send_mail(me: u64) needs { Hall, clot.Store } fails { clot.LogError } {
         more = false
         for (to, m) in clot.Store.take_mail() { Hall.post(to, me, m); more = true }
     }
+}
+
+/// What another engine was sent and hasn't confirmed: up to where it has got, since when, and how long it has for the next.
+@derive(Copy) struct Owing { had: u64 = ALL, since: u64 = 0, patience: u64 = PROMPT, moves: u64 = 0 }
+const ALL: u64 = std.u64.MAX
+const PROMPT: u64 = 500000000
+const PATIENT: u64 = 8000000000
+
+/// What goes to another machine can get lost, together with that machine or on the way.
+fn remind(mut s: Server, share: Share) needs { Hall, clot.Store } {
+    if !share.far { return }
+    while s.owing.len() < share.of { s.owing.push(Owing { moves: Hall.moves(s.owing.len()) }) }
+    let unheard = clot.Store.unheard()
+    for to in 0..share.of {
+        let o = s.owing[to]
+        let moves = Hall.moves(to)
+        // It may be new there, and know of nothing yet. So it's also told again what this one has got.
+        if moves != o.moves { s.owing[to] = Owing { moves, since: s.now }; clot.Store.send_again(to); continue }
+        let owes: Option<u64> = .None
+        for (engine, had) in unheard { if engine == to { owes = .Some(had) } }
+        let had = owes ?? ALL
+        if had != o.had { s.owing[to] = Owing { moves, had, since: s.now }; continue }
+        if owes is .None || s.now < o.since + o.patience { continue }
+        s.owing[to] = Owing { moves, had, since: s.now, patience: std.num.min(o.patience * 2, PATIENT) }
+        clot.Store.send_again(to)
+    }
+}
+
+/// How long the ones who have work can take to finish it before another machine runs this engine.
+const GOODBYE: u64 = 2000000000
+
+/// Whatever is in the middle of a step when an engine moves has to be done again, or nobody knows whether it was done. So first
+/// it comes to rest.
+fn make_way(mut s: Server, mut crew: clot.Crew, calls: u64) needs { Here } {
+    if !Here.should_go() { s.going = .None; s.said_so = false; clot.hold_crew(mut crew, false); return }
+    let since = s.going ?? s.now
+    s.going = .Some(since)
+    clot.hold_crew(mut crew, true)
+    if s.said_so { return }
+    let ready = clot.jobs_given(crew) == 0 && calls == 0
+    if !ready && s.now < since + GOODBYE { return }
+    Here.go(ready)
+    s.said_so = true
 }
 
 /// Answers whoever waited for the workflows that ended.
@@ -576,6 +625,8 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         if share.of > 1 { for (from, m) in Hall.letters(share.me) { clot.Store.bring_mail(from, m) } }
         seat_guests(mut s, mut crew)
         look_around(mut s, crew, calls)
+        make_way(mut s, mut crew, if couriers.len() > 0 { clot.calls_out(couriers[0]) } else { 0 })
+        if couriers.len() > 0 { clot.hold_courier(mut couriers[0], s.going is .Some(_)) }
         ran = if options.crew.workers == 0 && !options.guests { clot.run_due()? } else { clot.run_due_apart(mut crew)? }
         // Also without functions, because there may be nobody else to notice what's due.
         let needs_now = if options.guests { clot.needs_now() } else { Vec.new() }
@@ -586,7 +637,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         }
         brief(mut s, mut crew)
         deliver(mut s)
-        if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew) }
+        if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew); remind(mut s, share) }
         close_gate(mut s)?
         open_gates(mut s, mut poll)?
         see_off(mut s, mut poll)

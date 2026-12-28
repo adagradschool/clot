@@ -35,6 +35,31 @@ fn has_kind(r: Room, kind: str) -> bool { if r.kinds is .Some(some) { some.conta
 @derive(Eq, Show)
 pub struct VersionInfo { pub name: str, pub current: bool, pub unfinished: u64, pub ready: u64, pub workers: u64, pub runs_on: str }
 
+/// As bytes, for another machine.
+pub fn write_versions(all: Vec<VersionInfo>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in all {
+        put_text(mut b, v.name)
+        put_text(mut b, v.runs_on)
+        b.push_byte(if v.current { 1 } else { 0 })
+        for n in [v.unfinished, v.ready, v.workers] { b.push_u64_le(n) }
+    }
+    move b
+}
+
+pub fn read_versions(bytes: [u8]) -> Option<Vec<VersionInfo>> {
+    let r = std.bytes.Reader.new(bytes)
+    let all: Vec<VersionInfo> = Vec.new()
+    try {
+        while !r.is_empty() {
+            let (name, runs_on, current) = (get_text(mut r)?, get_text(mut r)?, get_byte(mut r)? == 1)
+            let (unfinished, ready, workers) = (get_u64(mut r)?, get_u64(mut r)?, get_u64(mut r)?)
+            all.push(VersionInfo { name, current, unfinished, ready, workers, runs_on })
+        }
+        Option<Vec<VersionInfo>>.Some(all)
+    } catch { _ => .None }
+}
+
 fn find_version(s: State, name: str) -> Option<u64> { for i in 0..s.versions.len() { if s.versions[i].name == name { return .Some(i) } }; .None }
 
 fn version_of(mut s: State, name: str) -> u64 {

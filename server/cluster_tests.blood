@@ -44,6 +44,7 @@ layer Pretend: replica.Office, Puppet {
     fn did_file(_w: replica.FileWritten) { }
     fn files_written() -> Vec<replica.FileWritten> { Vec.new() }
     fn close() { }
+    fn wake() { }
 }
 
 /// The first one says only that a term began.
@@ -63,6 +64,7 @@ fn reply(mut x: Strings, o: replica.Order) -> replica.Answer {
         .Offer { term, .. } => if x.term == .Some(term) { x.asked = 0; .Yes { index: 0 } } else { .Replaced }
         .IsStocked { term, id } => { x.asked += 1; if x.asked > 3 && !x.has.contains(id) { x.has.push(id) }; if x.term == .Some(term) { .Yes { index: if x.asked > 3 { 1 } else { 0 } } } else { .Replaced } }
         .Vouch { term } => if x.term == .Some(term) { .Yes { index: 0 } } else { .Replaced }
+        .StepDown { term, .. } => if x.term == .Some(term) { .Yes { index: 1 } } else { .Replaced }
         // Two at a time.
         .Fetch { term, from } => {
             if x.term != .Some(term) { return .Replaced }
@@ -220,7 +222,7 @@ test "a new leader's clock doesn't go back" {
 }
 
 test "a machine that doesn't lead sends everyone on, with their whole request" {
-    provide { Pretend, Elsewhere } {
+    provide { Pretend, NoAccent, At(Share {}), Elsewhere } {
         let .Whole { ask, .. } = hear(std.bytes.of_str("PUT /workflows/a%2Fb?kind=x&key=%20 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"), 100) else { assert false; return }
         assert Front.plan(ask) is .Moved { to } && to == "http://leader/workflows/a%2Fb?kind=x&key=%20"
     }
