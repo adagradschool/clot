@@ -4,7 +4,7 @@
 
 A third finishes, a third fails after a few steps, and a third waits for a letter. Lists are read all the time
 meanwhile. In the end every workflow has to be in the list exactly once and as it is, those that failed still know what
-they did, and they can all start again after the steps that went well. With CLUSTER=3, that's three machines, and with ENGINES=3 three engines in one."""
+they did, and they can all start again after the steps that went well. With CLUSTER=3, that's three machines, and with ENGINES=3 three engines in each."""
 import atexit, glob, json, os, random, socket, subprocess, sys, tempfile, threading, time, urllib.request
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
@@ -138,15 +138,18 @@ def metrics(url):
 end = time.time() + 20
 while True:
     all = [metrics(u) for u in urls]
-    leaders = [m for m in all if m.get("clot_leader", 1)]
+    # Each engine has its own.
+    leads = lambda m, g: m.get("clot_leader" if size == 1 or engines == 1 else f'clot_leader{{engine="{g}"}}', 1)
+    leaders = [m for g in range(engines if size > 1 else 1) for m in all if leads(m, g)]
     late = [m for m in leaders for k, v in m.items() if k.startswith("clot_member_behind") and v > 0 or k.startswith("clot_member_silent") and v > 1]
-    if len(leaders) == 1 and not late: break
+    if len(leaders) == (engines if size > 1 else 1) and not late: break
     if time.time() > end: wrong.append(f"{len(leaders)} lead, {len(late)} are behind"); break
     time.sleep(0.1)
 if leaders:
-    m = leaders[0]
+    # What each machine says is about the engines that it leads.
+    m = {k: sum(x.get(k, 0) for x in ([leaders[0]] if size == 1 else all)) for x in all for k in x}
     if m["clot_waiting_on_disk"] + m["clot_workflows_in_memory"] < total // 3 or m['clot_workers{version=""}'] < 1 or m["clot_flush_seconds_count"] < 1 or m["clot_round_seconds_count"] < 1: wrong.append(f"the numbers are {m}")
-    if size > 1 and sum(k.startswith("clot_member_behind") for k in m) != size - 1: wrong.append("someone is missing in the numbers")
+    if size > 1 and sum(k.startswith("clot_member_behind") for k in m) != (size - 1) * engines: wrong.append("someone is missing in the numbers")
 for p in children: p.kill()
 said.close()
 bad = [l for l in open(said.name) if "clot:" in l and "damag" in l]

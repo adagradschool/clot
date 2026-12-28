@@ -3,13 +3,18 @@
     network_check.py CLOT [COUNT] [SEED] [ONLY]      # needs root: it makes four network namespaces
 
 Each machine has its own network stack, and the kernel's own TCP. This program is the router between them. So a cut link
-is silence, as in real life, and no connection hears that it's broken.
+is silence, as in real life, and no connection hears that it's broken. With ENGINES=3, each machine has three engines, and
+each of those has its own leader. It only works again once all of them do.
 """
 import asyncio, ctypes, fcntl, heapq, http.client, json, os, random, select, shutil, struct, subprocess, sys, tempfile, threading, time
 
 from outcome import judge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "../sdk/python"))
+from clot import _home_of
+
+ENGINES = int(os.environ.get("ENGINES", 1))
 CLOT, COUNT = os.path.abspath(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 1500
 SEED = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(10**6)
 ONLY = sys.argv[4] if len(sys.argv) > 4 else ""
@@ -59,6 +64,8 @@ class Router(threading.Thread):
                     if b[0] >> 4 != 4: continue
                     a, z = b[15], b[19]
                     if (a, z) in self.cut or z not in self.taps or self.dice.random() < self.loss: self.lost += 1; continue
+                    # A reset says that nobody knows this connection any more. It's only sent once, so losing one has to be fine.
+                    if b[9] == 6 and b[(b[0] & 15) * 4 + 13] & 4 and self.dice.random() < 0.5: self.lost += 1; continue
                     n += 1
                     self.count += 1
                     # Packets stay in order, as they mostly do.
@@ -76,22 +83,24 @@ def inside(i, *command, **more): return subprocess.Popen(["ip", "netns", "exec",
 
 def machine(i, new=False):
     members = ",".join(f"{at(j)}:7979=http://{at(j)}:7878" for j in ALL)
-    return inside(i, CLOT, "--member", str(i), "--members", members, *(["--first-time"] if new else []), "--log", f"{d}/{i}.log", "--listen", f"{at(i)}:7878", stdout=open(f"{d}/{i}.out", "a"), stderr=subprocess.STDOUT)
+    return inside(i, CLOT, "--member", str(i), "--members", members, *(["--first-time"] if new else []), "--log", f"{d}/{i}.log", "--listen", f"{at(i)}:7878", "--engines", str(ENGINES), stdout=open(f"{d}/{i}.out", "a"), stderr=subprocess.STDOUT)
 
 
-def leader():
-    terms = [(int(l.split()[-1]), i) for i in ALL for l in open(f"{d}/{i}.out") if "leads now, in term" in l]
+def leader(engine=0):
+    mine = "clot: leads now, in term" if ENGINES == 1 else f"clot: engine {engine}: leads now, in term"
+    terms = [(int(l.split()[-1]), i) for i in ALL for l in open(f"{d}/{i}.out") if l.startswith(mine)]
     return max(terms)[1] if terms else None
 
 
 names = iter(range(10**9))
 
 
-def put(i, wait=2.0):
-    """Starts something at machine i. True if it's acknowledged."""
+def put(i, wait=2.0, engine=0):
+    """Starts something at machine i, for this engine. True if it's acknowledged."""
+    name = next(x for x in (f"told{n}" for n in names) if _home_of(["workflows", x], None, ENGINES) == engine)
     try:
         c = http.client.HTTPConnection(at(i), 7878, timeout=wait)
-        c.request("PUT", f"/workflows/told{next(names)}?kind=nothing", headers={"Authorization": f"Bearer {env['CLOT_TOKEN']}"})
+        c.request("PUT", f"/workflows/{name}?kind=nothing", headers={"Authorization": f"Bearer {env['CLOT_TOKEN']}"})
         return c.getresponse().status in (200, 201)
     except OSError: return False
     except http.client.HTTPException: return False
@@ -99,12 +108,21 @@ def put(i, wait=2.0):
 
 
 def until_led(limit, but=None):
-    began = time.monotonic()
+    began, left = time.monotonic(), set(range(ENGINES))
     while time.monotonic() < began + limit:
         for i in ALL:
-            if i != but and put(i, 0.5): return time.monotonic() - began
+            if i != but: left -= {g for g in left if put(i, 0.5, g)}
+        if not left: return time.monotonic() - began
         time.sleep(0.01)
     sys.exit(f"seed {SEED}: nobody leads after {limit} s\n" + "".join(open(f"{d}/{i}.out").read()[-600:] for i in ALL))
+
+
+def in_turn():
+    """Until each engine is led by the machine whose turn it is."""
+    until = time.monotonic() + 40
+    while ENGINES > 1 and any(leader(g) != g % 3 + 1 for g in range(ENGINES)):
+        if time.monotonic() > until: sys.exit(f"seed {SEED}: the machines don't take turns: {[leader(g) for g in range(ENGINES)]}")
+        time.sleep(0.05)
 
 
 def median(v): return sorted(v)[len(v) // 2]
@@ -123,6 +141,8 @@ def main():
             if ONLY and ONLY not in what: continue
             net.delay, net.jitter, net.loss = delay, jitter, loss
             until_led(20)
+            in_turn()
+            until_led(20)
             before, times, began = leaders(), [], time.monotonic()
             while time.monotonic() < began + 5:
                 t = time.monotonic()
@@ -140,6 +160,7 @@ def main():
         ]:
             if ONLY and ONLY not in what: continue
             until_led(20)
+            in_turn()
             i, before = leader(), leaders()
             if how is None:
                 procs[i].kill(); procs[i].wait()
@@ -159,13 +180,13 @@ def main():
             time.sleep(0.5)
             print(f"{what}: works again after {ms(took)}, {during} new leaders meanwhile. Afterwards, that machine has everything after {ms(back)}", flush=True)
             if took > 3 or back > 5: bad.append(f"{what}: that took too long")
-            if during > 3: bad.append(f"{what}: {during} leaders")
+            if during > 3 * ENGINES: bad.append(f"{what}: {during} leaders")
         if not ONLY or ONLY == "all": bad += all_at_once()
         for i in ALL:
             if procs[i].poll() is not None: bad.append(f"machine {i} ended by itself: {open(f'{d}/{i}.out').read()[-300:]}")
     finally:
         for p in [*procs.values(), *helpers]: p.kill()
-    print(f"seed {SEED}, {net.count} packets, {net.lost} lost:", "ok" if not bad else f"WRONG {bad}")
+    print(f"seed {SEED}, {ENGINES} engines, {net.count} packets, {net.lost} lost:", "ok" if not bad else f"WRONG {bad}")
     return bool(bad)
 
 
@@ -173,15 +194,20 @@ def leaders(): return sum("leads now" in l for i in ALL for l in open(f"{d}/{i}.
 
 
 def behind(i):
-    """Whether the leader has something that machine i hasn't. Or nobody leads."""
-    l = leader()
-    if l == i: return not put(i, 0.5)
+    """Whether a leader has something that machine i hasn't. Or nobody leads."""
+    return any(lacks(i, g) for g in range(ENGINES))
+
+
+def lacks(i, engine):
+    l = leader(engine)
+    if l == i: return not put(i, 0.5, engine)
+    its = f'member="{i}"' if ENGINES == 1 else f'engine="{engine}",member="{i}"'
     try:
         c = http.client.HTTPConnection(at(l), 7878, timeout=1)
         c.request("GET", "/metrics", headers={"Authorization": f"Bearer {env['CLOT_TOKEN']}"})
         text = c.getresponse().read().decode()
-        silent = [float(x.split()[-1]) for x in text.splitlines() if x.startswith("clot_member_silent_seconds{") and f'"{i}"' in x]
-        gap = [float(x.split()[-1]) for x in text.splitlines() if x.startswith("clot_member_behind{") and f'"{i}"' in x]
+        silent = [float(x.split()[-1]) for x in text.splitlines() if x.startswith("clot_member_silent_seconds{" + its)]
+        gap = [float(x.split()[-1]) for x in text.splitlines() if x.startswith("clot_member_behind{" + its)]
         return not silent or silent[0] > 0.5 or gap[0] > 3
     except (OSError, http.client.HTTPException): return True
 

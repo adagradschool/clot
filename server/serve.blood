@@ -183,7 +183,16 @@ fn close(mut s: Server, slot: u64) needs { std.sys.Net } {
     s.conns[slot].held_back = std.bytes.Bytes.new()
     s.free.push(slot)
     s.open -= 1
-    try { std.sys.Net.close(std.os.from_raw(s.conns[slot].fd))? } catch { _ => () }
+    hang_up(std.os.from_raw(s.conns[slot].fd))
+}
+
+/// If something arrived that nobody has read, closing sends one packet that says so, and never again. Should the network lose
+/// that one, the other side waits forever. After reading everything, it's a proper goodbye, which is repeated until it arrives.
+fn hang_up(move fd: std.os.Fd) needs { std.sys.Net } {
+    let rest = std.bytes.Bytes.new()
+    // Someone who never stops talking doesn't get one.
+    for _ in 0..64u64 { rest.clear(); if (try std.sys.Net.recv_upto(fd, mut rest, 65536)) is .Ok(n) && n > 0 { continue }; break }
+    try { std.sys.Net.close(move fd)? } catch { _ => () }
 }
 
 /// What a worker asks for when it connects. The number changes if old workers can't go on.

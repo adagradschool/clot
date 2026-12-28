@@ -1011,6 +1011,16 @@ class _Where:
         return base, to[len(base):]
 
 
+def _stay_awake(s):
+    """If the other side has forgotten this connection, and the network lost the only packet that said so, nobody would ever hear it.
+    So while nothing comes, the system asks every second."""
+    s.setsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)
+    # Not every system has these.
+    for name, value in (("TCP_KEEPIDLE", 2), ("TCP_KEEPALIVE", 2), ("TCP_KEEPINTVL", 1), ("TCP_KEEPCNT", 15)):
+        if hasattr(_socket, name):
+            s.setsockopt(_socket.IPPROTO_TCP, getattr(_socket, name), value)
+
+
 class _Moved(Exception):
     pass
 
@@ -1408,6 +1418,7 @@ class Client:
                 if c is None:
                     c = (_http.HTTPSConnection if at.scheme == "https" else _http.HTTPConnection)(at.hostname, at.port, timeout=2 if cluster else patience)
                     c.connect()
+                    _stay_awake(c.sock)
                 c.sock.settimeout(patience)
                 sent = True
                 c.request(method, at.path + asks, body.encode(), self._headers)
@@ -1415,7 +1426,9 @@ class Client:
                     with _selectors.DefaultSelector() as s:
                         s.register(c.sock, _selectors.EVENT_READ)
                         late = _time.monotonic() + patience
-                        while not s.select(1) and _time.monotonic() < late:
+                        while not s.select(1):
+                            if _time.monotonic() >= late:
+                                raise TimeoutError(f"{here} doesn't answer")
                             if where.gone(here, engine or 0):
                                 raise ConnectionError(f"{here} is gone")
                 r = c.getresponse()

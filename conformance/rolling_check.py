@@ -1,6 +1,6 @@
 """New versions of the code, one after the other, while workflows run and engines and workers get killed.
 
-    rolling_check.py CLOT_SERVER [SECONDS] [SEED]        with CLUSTER=3, that's three machines
+    rolling_check.py CLOT_SERVER [SECONDS] [SEED]        with CLUSTER=3, that's three machines, and with ENGINES=3 each has three engines
 
 For each version, its workers come, it's promoted, and the ones before go once the engine says that nothing of theirs is
 left. Every workflow has to do all its steps, and those of its child, with one version. And whatever is
@@ -35,7 +35,7 @@ said = open(f"{folder}/said", "w")
 def boot(i, first=False):
     # They're idle for so short that many of them are on disk while the version changes. And logs get rewritten.
     more = ["--members", members, "--member", str(i + 1), *(["--first-time"] if first else [])] if SIZE > 1 else []
-    return subprocess.Popen([CLOT, "--log", f"{folder}/{i}.log", "--listen", f"127.0.0.1:{ports[i]}", "--idle", "1s", *more], env=env, stdout=said, stderr=said)
+    return subprocess.Popen([CLOT, "--log", f"{folder}/{i}.log", "--listen", f"127.0.0.1:{ports[i]}", "--idle", "1s", "--engines", os.environ.get("ENGINES", "1"), *more], env=env, stdout=said, stderr=said)
 
 
 def helper(version):

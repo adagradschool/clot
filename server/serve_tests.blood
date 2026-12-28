@@ -52,3 +52,24 @@ test "a function that goes wrong gets more and more rest" {
     assert ended(mut f, 9, .Got { status: 200, body: "" }, now) is .None && f.fails == 0 && f.again == 0 && f.calls.len() == 0
     assert f.went_well == 1 && f.went_badly == 9
 }
+
+/// What the other side hears when this one closes a connection that has something unread in it.
+fn last_words(politely: bool) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
+    let there = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+    defer { try { std.sys.Net.close(move there)? } catch { _ => () } }
+    let here = std.sys.Net.accept(door)?
+    std.sys.Net.set_nonblocking(here, true)?
+    std.sys.Net.send(there, std.bytes.of_str(std.text.repeat("GET / HTTP/1.1\r\n", 9000)))?
+    if politely { hang_up(move here) } else { std.sys.Net.close(move here)? }
+    match try std.sys.Net.recv_upto(there, mut std.bytes.Bytes.new(), 100) { .Ok(n) => "$n bytes", .Err(_) => "a reset" }
+}
+
+test "closing a connection says goodbye, even if something in it was never read" {
+    provide { std.sys.Net.Live } {
+        assert last_words(true)? == "0 bytes"
+        // Otherwise it's one packet that may get lost.
+        assert last_words(false)? == "a reset"
+    }
+}
