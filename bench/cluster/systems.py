@@ -7,7 +7,8 @@ import glob, os, shlex, signal, subprocess, sys, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL = bool(os.environ.get('LOCAL'))
 ALL = (1, 2, 3)
-at = lambda i: f'127.0.0.1{i}' if LOCAL else f'10.77.0.1{i}'
+NEAR = LOCAL and os.environ['LOCAL'] != 'real'  # LOCAL=real uses the servers' own addresses, if this computer has them: some programs are stricter then
+at = lambda i: f'127.0.0.1{i}' if NEAR else f'10.77.0.1{i}'
 OPT = os.environ.get('OPT', '/opt/cb')                              # the programs, on every machine
 home = lambda i: f"{os.environ['HOMES']}/m{i}" if LOCAL else '/var/lib/cb'  # its data
 number = lambda name, other: int(os.environ.get(name, other))
@@ -43,7 +44,7 @@ def each(do, who=ALL):
 def run(i, name, args, env={}, user=''):
     """Starts a program there that goes on. Secrets come over stdin, so that they're in no list of processes."""
     as_user = f'setpriv --reuid {user} --regid {user} --clear-groups ' if user else ''
-    on(i, f'mkdir -p {home(i)}; cd {home(i)}; ulimit -n 1000000 2>/dev/null || ulimit -n $(ulimit -Hn); {"" if LOCAL else "ulimit -l unlimited; "}set -a; . /dev/stdin; set +a; '
+    on(i, f'mkdir -p {home(i)}; cd {home(i)}; ulimit -n 1000000 2>/dev/null || ulimit -n $(ulimit -Hn); set -a; . /dev/stdin; set +a; '
           f'setsid nohup {as_user}{" ".join(map(shlex.quote, args))} >> {home(i)}/{name}.said 2>&1 < /dev/null & echo $! >> {home(i)}/pids',
        ''.join(f'{k}={shlex.quote(str(v))}\n' for k, v in env.items()))
 
@@ -65,16 +66,20 @@ def until(ready, what, limit=180):
         try:
             if ready(): return
         except (OSError, SystemExit, subprocess.SubprocessError) as e: why = e
-        if time.monotonic() > end: raise SystemExit(f'{what}: not after {limit} s. {why}')
+        if time.monotonic() > end: 
+            said = each(lambda i: on(i, f'tail -qn 4 {home(i)}/*.said | cut -c1-400', fine=True))
+            raise SystemExit(f'{what}: not after {limit} s. {why} ' + ' '.join(f'[machine {i}] {t}' for i, t in said.items()))
         time.sleep(0.3)
 
 
 def http(url, body=None, method=None, head={}):
-    import urllib.request
+    import urllib.error, urllib.request
     r = urllib.request.Request(url, body, {'content-type': 'application/json', **head}, method=method)
     class Stay(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *_): return None  # then it's an error, like any other answer that isn't one
-    with urllib.request.build_opener(urllib.request.ProxyHandler({}), Stay).open(r, timeout=20) as f: return f.read()
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), Stay).open(r, timeout=20) as f: return f.read()
+    except urllib.error.HTTPError as e: raise OSError(f'{e.code} {e.read()[:500]}') from None
 
 
 def pin(cores, args): return ['taskset', '-c', cores, *args] if cores else args
@@ -168,7 +173,7 @@ use-multi-db-layout = true
         return all(f'n{i}' in nodes for i in ALL) and parts.count('Leader') >= self.partitions
     def work(self, _):
         self.node([f'{OPT}/restate-app/dist/app.js'], {'RESTATE_SERVICES': 'W,Branch,Counter', 'NODE_PROCESSES': f'{WORKERS}', 'RESTATE_LOGGING': 'WARN'})
-        me = '127.0.0.1' if LOCAL else '10.77.0.14'
+        me = '127.0.0.1' if NEAR else '10.77.0.14'
         until(lambda: http(f'http://{at(1)}:9070/deployments', f'{{"uri":"http://{me}:9080"}}'.encode()), 'Restate finds its services')
         time.sleep(3)
     def flags(self): return ['--system', 'restate', '--restate-ingress', f'http://{at(1)}:8080', '--restate-hosts', ','.join(f'{at(i)}:8080' for i in ALL), '--restate-scope', 'request']
@@ -217,7 +222,7 @@ discovery.seed_hosts: [{", ".join(f'"{at(k)}:9300"' for k in ALL)}]
 cluster.initial_cluster_manager_nodes: [n1, n2, n3]
 path.data: {home(i)}/os-data
 path.logs: {home(i)}/os-logs
-bootstrap.memory_lock: {"false" if LOCAL else "true"}
+bootstrap.memory_lock: false
 ''')
         on(i, f'chown -R cb:cb {conf} {home(i)}/os-data {home(i)}/os-logs')
         run(i, 'opensearch', [f'{OPT}/opensearch/bin/opensearch'], {'OPENSEARCH_PATH_CONF': conf, 'OPENSEARCH_JAVA_OPTS': f'-Xms{heap} -Xmx{heap}', 'HOME': home(i)}, user='cb')

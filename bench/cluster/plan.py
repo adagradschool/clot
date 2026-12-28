@@ -1,6 +1,7 @@
 """All measurements of the comparison, one after the other. What fails is written down, and the next one goes on.
 
     plan.py [STEP...]           tune, w1a, w1b, ..., a1, fault, long; all of them without any
+    CLOT=clot:6 plan.py ...     with this setting, instead of looking for a good one
 """
 import json, os, re, subprocess, sys, time
 
@@ -33,6 +34,7 @@ def do(*a, limit=2400):
 for step in sys.argv[1:] or ORDER:
     if step == 'tune':
         for name, choices in SETTINGS.items():
+            if name.upper() in os.environ: continue
             said, rates = do('tune', 'w1b', FIRST[name]['w1b'] * 0.6, *choices), {}
             for c in choices:
                 if m := re.search(rf'TUNE {c} w1b: (\d+)/s', said): rates[c] = int(m[1])

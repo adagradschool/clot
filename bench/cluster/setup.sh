@@ -1,9 +1,9 @@
 #!/bin/bash
 # Prepares four servers and runs the whole comparison: this one, which has the workers and the load generator, and 10.77.0.11 to 13.
 # cloud-init starts it. Its results can be read at https://ITS-ADDRESS.sslip.io/$PAGE/results.txt, and nothing else gets in.
-#     setup.sh PAGE WHAT...            # what plan.py should do
+#     setup.sh PAGE [NAME=VALUE...] [STEP...]     # what plan.py should do
 set -x; exec > /root/setup.log 2>&1; export HOME=/root DEBIAN_FRONTEND=noninteractive
-PAGE=$1; shift; R=/root/www/$PAGE; mkdir -p $R /opt/cb /root/dl; chmod 755 /root; C=$(cd "$(dirname "$0")/../.." && pwd); O=/opt/cb
+PAGE=$1; shift; while [[ ${1:-} == *=* ]]; do export "$1"; shift; done; R=/root/www/$PAGE; mkdir -p $R /opt/cb /root/dl; chmod 755 /root; C=$(cd "$(dirname "$0")/../.." && pwd); O=/opt/cb
 tell() { echo "$(date -u +%T) setup: $*" >> $R/results.txt; }
 fail() { tell "FAILED at $1"; tail -c 4000 /root/setup.log > $R/setup.txt; chmod 644 $R/*; exit 1; }
 chmod 600 /root/id
@@ -39,10 +39,11 @@ cp node_modules/@restatedev/restate-server-linux-x64*/bin/restate-server node_mo
 SSH="ssh -i /root/id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 -o BatchMode=yes"
 for i in 1 2 3; do
   for n in $(seq 60); do $SSH root@10.77.0.1$i true && break; sleep 3; done
-  (tar cz --exclude=cb/temporal-app --exclude=cb/restate-app --exclude=cb/loadgen -C /opt cb | $SSH root@10.77.0.1$i 'tar xz -C /opt && useradd -r -M cb && sysctl -qw vm.max_map_count=1048575 vm.swappiness=1 net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535" net.core.somaxconn=4096 && for k in 1 2 3; do echo "10.77.0.1$k temporal-machines" >> /etc/hosts; done && touch /opt/cb/ready') &
+  (tar cz --exclude=cb/temporal-app --exclude=cb/restate-app --exclude=cb/loadgen -C /opt cb | $SSH root@10.77.0.1$i 'pkill -KILL -x "clot-server|restate-server|java|temporal-server"; rm -rf /opt/cb /var/lib/cb* && tar xz -C /opt && (id cb || useradd -r -M cb) > /dev/null && sysctl -qw vm.max_map_count=1048575 vm.swappiness=1 net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="10240 65535" net.core.somaxconn=4096 && sed -i /temporal-machines/d /etc/hosts && for k in 1 2 3; do echo "10.77.0.1$k temporal-machines" >> /etc/hosts; done && touch /opt/cb/ready') &
 done; wait
 for i in 1 2 3; do $SSH root@10.77.0.1$i '[ -f /opt/cb/ready ]' || fail "machine $i"; done
-sysctl -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535" net.core.somaxconn=4096
+# Outgoing connections stay away from the ports that something here listens on.
+sysctl -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="10240 65535" net.core.somaxconn=4096
 tell "ready: $(nproc) cores here, $($SSH root@10.77.0.11 'echo $(nproc) cores, $(free -g | sed -n 2p | cut -c1-20) GB, $(lscpu | grep "Model name" | cut -c22-80), $(uname -r)') there, clot $(sha256sum $O/clot-server | cut -c1-12), ping $(ping -c 20 -i 0.1 -q 10.77.0.11 | tail -1)"
 chmod 644 $R/*; ulimit -n 1000000
 OUT=$R LOADGEN_CORES=0-5 WORKER_CORES=6-15 WORKERS=10 python3 $C/bench/cluster/plan.py "$@" > /root/plan.log 2>&1
