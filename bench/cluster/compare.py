@@ -16,7 +16,7 @@ from systems import *
 OUT = os.environ['OUT']
 LOADGEN = os.environ.get('LOADGEN', f'{OPT}/loadgen')
 HOLD = number('HOLD', 60)
-ENTITIES = number('ENTITIES', 100000)
+ENTITIES = number('ENTITIES', 20000)
 
 
 def say(*a):

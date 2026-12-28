@@ -23,6 +23,7 @@ wait; [ -f node.ok ] || fail node; grep -q FAILED $R/results.txt 2>/dev/null && 
 mkdir -p /root/tc $O/temporal $O/cassandra $O/opensearch $O/jre
 tar xzf blood.tgz -C /root/tc; tar xzf go.tgz -C /root; tar xJf $N.tar.xz -C /root; tar xzf temporal.tgz -C $O/temporal
 for x in cassandra opensearch jre; do tar xzf $x.tgz -C $O/$x --strip-components=1 || fail $x; done
+chmod -R a+rX $O/opensearch  # its Java is closed to the user it has to run as
 export PATH=/root/tc:/root/$N/bin:/root/go/bin:$PATH
 tell "downloads done"
 for i in 1 2 3; do echo "10.77.0.1$i temporal-machines" >> /etc/hosts; done
