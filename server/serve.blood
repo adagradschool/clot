@@ -445,21 +445,28 @@ const PATIENT: u64 = 8000000000
 /// What goes to another machine can get lost, together with that machine or on the way.
 fn remind(mut s: Server, share: Share) needs { Hall, clot.Store } {
     if !share.far { return }
-    while s.owing.len() < share.of { s.owing.push(Owing { moves: Hall.moves(s.owing.len()) }) }
-    let unheard = clot.Store.unheard()
-    for to in 0..share.of {
-        let o = s.owing[to]
-        let moves = Hall.moves(to)
+    let moves: Vec<u64> = Vec.new()
+    for to in 0..share.of { moves.push(Hall.moves(to)) }
+    for to in to_remind(mut s.owing, clot.Store.unheard(), moves, s.now) { clot.Store.send_again(to) }
+}
+
+/// The engines that should be sent everything again that they haven't confirmed. `unheard` says how far each of those has got that
+/// haven't confirmed everything, and `moves` how often each engine has moved.
+fn to_remind(mut owing: Vec<Owing>, unheard: Vec<(u64, u64)>, moves: Vec<u64>, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    while owing.len() < moves.len() { owing.push(Owing {}) }
+    for to in 0..moves.len() {
+        let o = owing[to]
         // It may be new there, and know of nothing yet. So it's also told again what this one has got.
-        if moves != o.moves { s.owing[to] = Owing { moves, since: s.now }; clot.Store.send_again(to); continue }
-        let owes: Option<u64> = .None
-        for (engine, had) in unheard { if engine == to { owes = .Some(had) } }
-        let had = owes ?? ALL
-        if had != o.had { s.owing[to] = Owing { moves, had, since: s.now }; continue }
-        if owes is .None || s.now < o.since + o.patience { continue }
-        s.owing[to] = Owing { moves, had, since: s.now, patience: std.num.min(o.patience * 2, PATIENT) }
-        clot.Store.send_again(to)
+        if moves[to] != o.moves { owing[to] = Owing { moves: moves[to], since: now }; out.push(to); continue }
+        let had = ALL
+        for (engine, its) in unheard { if engine == to { had = its } }
+        if had != o.had { owing[to] = Owing { moves: o.moves, had, since: now }; continue }
+        if had == ALL || now < o.since + o.patience { continue }
+        owing[to] = Owing { moves: o.moves, had, since: now, patience: std.num.min(o.patience * 2, PATIENT) }
+        out.push(to)
     }
+    out
 }
 
 /// How long the ones who have work can take to finish it before another machine runs this engine.

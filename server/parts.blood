@@ -4,6 +4,9 @@
 namespace server
 
 /// Where engine `me` keeps everything. The first one's is where a single engine's would be.
+/// More than that is a mistake.
+pub const MOST_ENGINES: u64 = 64
+
 pub fn log_of(path: str, me: u64) -> str { if me == 0 { path.clone() } else { "$path.$me" } }
 
 fn part_of(log: clot.Options, me: u64, of: u64) -> clot.Options {

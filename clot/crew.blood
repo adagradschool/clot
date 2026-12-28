@@ -91,6 +91,7 @@ fn team_of(mut crew: Crew, version: str, kinds: Option<Vec<str>>) -> u64 {
 
 /// Gives nobody anything new until it's told otherwise. What they have goes on.
 pub fn hold_crew(mut crew: Crew, yes: bool) { crew.rests = yes }
+pub fn is_held(crew: Crew) -> bool { crew.rests }
 
 pub fn jobs_given(crew: Crew) -> u64 { let n = 0u64; for t in crew.trays { n += t.jobs.len() }; n }
 

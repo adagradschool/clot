@@ -783,7 +783,7 @@ fn listen_to(mut k: Keeper, mut poll: std.sys.Poller, slot: u64) needs { Office,
             .Ok(.None) => break
             .Ok(.Some(.Parcel { from: said, to, p })) => {
                 if said != from || to != k.options.me { cover(mut k, slot); return }
-                if p is .Letter { from: engine, letter } { if is_seated(k.node, from, who) { Porch.bring(k.options.group, engine, letter) } }
+                if p is .Letter { from: engine, letter } { hear_letter(k, from, who, engine, letter) }
                 else { hear_parcel(mut k, from, who, p) }
             }
             .Ok(.Some(.Message { m })) => {

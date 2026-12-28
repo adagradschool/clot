@@ -604,6 +604,7 @@ python3 conformance/limit_check.py ./clot-server                       # never m
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
 python3 conformance/pause_check.py ./clot-server                       # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3
 python3 conformance/upgrade_check.py OLD_SERVER ./clot-server 6000 OLD_SDK   # going on where an older version of clot stopped
+python3 conformance/parts_check.py ./clot-server                       # a cluster with several engines, started the wrong way
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush. With a 3 at the end, for three engines
 ```
 

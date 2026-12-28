@@ -375,3 +375,32 @@ test "letters go to whoever leads, but not what came from another machine" {
         assert there.len() == 1 && there[0].0 == 0 && there[0].1.first == 4 && there[0].1.far
     } }
 }
+
+test "the others hear when an engine may have moved" {
+    provide { std.sys.Net.Live, SharedHall(2), Pretend } {
+        let first = Hall.moves(1)
+        let lead = replica.Office.lead()
+        provide { Ringing(1) } {
+            replica.Office.announce(lead.clone())
+            assert Hall.moves(1) == first
+            replica.Office.announce(replica.Lead { term: .None, url: lead.url.clone() })
+            assert Hall.moves(1) == first + 1 && Hall.moves(0) == 0
+            replica.Office.announce(replica.Lead { term: lead.term, url: .Some("http://another") })
+            assert Hall.moves(1) == first + 2
+        }
+    }
+}
+
+fn counted(engines: u64, unfinished: bool) -> str needs { std.sys.Fs } {
+    match try count_logs("log", engines, unfinished) { .Ok(_) => "fine", .Err(clot.LogError.Engines { of }) => "for $of", .Err(clot.LogError.Lost { engine }) => "without $engine", .Err(_) => "?" }
+}
+
+test "a machine only starts with a log for each engine" {
+    provide { std.sys.MemFs } {
+        for f in ["log", "log.1", "log.2"] { std.sys.write_text(f, "something")? }
+        assert counted(3, false) == "fine" && counted(2, false) == "for 3" && counted(1, false) == "for 3" && counted(4, false) == "for 3"
+        assert counted(4, true) == "fine" && counted(2, true) == "for 3"
+        std.sys.write_text("log.1", "")?
+        assert counted(3, false) == "without 1" && counted(2, false) == "without 1" && counted(3, true) == "fine"
+    }
+}

@@ -383,6 +383,16 @@ layer Ringing(me: u64): replica.Office needs { replica.Office, Hall } {
     fn wake() { replica.Office.wake() }
 }
 
+/// Whether there's a log for each engine, and none too many. With `unfinished`, this machine is still on its way into the cluster, so some may not have been made yet.
+fn count_logs(file: str, engines: u64, unfinished: bool) needs { std.sys.Fs } fails { clot.LogError } {
+    let there = 0u64
+    for i in 0..MOST_ENGINES { if has_log(log_of(file, i)) { there = i + 1 } }
+    let missing: Option<u64> = .None
+    for i in 0..there { if missing is .None && !has_log(log_of(file, i)) { missing = .Some(i) } }
+    if missing is .None && there != engines && (there > engines || !unfinished) { fail clot.LogError.Engines { of: there } }
+    if missing is .Some(engine) && !unfinished { fail clot.LogError.Lost { engine } }
+}
+
 /// Runs one machine until something breaks. Every thread ends with the program.
 ///
 /// With several engines, there's a cluster for each, on the same machines, and each has its own leader. See `replica/porch.blood`.
@@ -390,6 +400,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
     let engines = options.engines
     // The first engine's is made last. So if that's there, the others were as well.
     let made = has_log(member.file)
+    if made { count_logs(member.file, engines, member.replace)? }
     let shelves: Vec<(replica.KeeperOptions, i32)> = Vec.new()
     for i in 0..engines {
         let me = engines - 1 - i
@@ -397,9 +408,6 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
         its.file = log_of(member.file, me)
         its.group = me
         its.groups = engines
-        if made && !has_log(its.file) {
-            if !member.replace { fail clot.LogError.Lost { engine: me } }
-        }
         if made { its.first_time = false }
         shelves.push((its.clone(), std.os.into_raw(replica.open_shelf(its, replica.new_who()?)?)))
     }
@@ -491,7 +499,7 @@ fn why_log(e: clot.LogError) -> str {
         .Io { error } => "can't use the log: $error"
         .Replaced => "another machine leads now"
         .Engines { of } => "this log was made for $of engine${if of == 1 { "" } else { "s" }}. That can't change, so start it with --engines $of"
-        .Lost { engine } => "the logs of the engines don't belong together: the one of engine $engine, or this one, is older than it should be. They have to be backed up and put back together"
+        .Lost { engine } => "the logs of the engines don't belong together: the one of engine $engine, or this one, is missing or older than it should be. They have to be backed up and put back together"
         .Results { id } => "the results in file $id are damaged or missing. Without them, some workflows could run twice"
     }
 }

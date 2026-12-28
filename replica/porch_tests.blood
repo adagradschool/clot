@@ -21,7 +21,10 @@ test "whoever calls gets the group it wants, even a byte at a time" {
     let wild = std.bytes.Bytes.new()
     for v in [CALL, 7, 0, 3, 0] { wild.push_byte(v.to_u8()) }
     assert who_is_called(one_of(0, 3), wild.view_of()) is .Nobody
+    // "G" is the same byte as `CALL`.
     assert who_is_called(one_of(0, 3), std.bytes.of_str("GET / HTTP/1.1")) is .Nobody
+    // Whoever starts with something else isn't waited for.
+    assert who_is_called(one_of(0, 3), std.bytes.of_str("P")) is .Nobody && who_is_called(one_of(0, 3), []) is .More
     // A cluster with one group speaks as it always did.
     let b = std.bytes.Bytes.new()
     put_call(one_of(0, 1), mut b)
@@ -119,5 +122,39 @@ test "while a leader makes way, it adds nothing, and if nobody comes, it goes on
         assert better_one(mut k) == 0
         pass(mut k, STEADY + 100)?
         assert better_one(mut k) == 2
+    }
+}
+
+shareable service Mat { fn lies_there() -> Vec<(u64, u64)>; fn lay_out(from: u64) }
+
+/// Remembers what came in, and has something to go out.
+layer Doormat: Porch, Mat {
+    let came: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>> = std.sync.Shared.new_mutex<Vec<(u64, u64)>>(Vec.new())
+    let goes: std.sync.Shared<std.sync.Mutex<Vec<(u64, std.bytes.Bytes)>>> = std.sync.Shared.new_mutex<Vec<(u64, std.bytes.Bytes)>>(Vec.new())
+    fn lies_there() -> Vec<(u64, u64)> { std.sync.Shared.with_mutex(came) { mut c => std.mem.replace<Vec<(u64, u64)>>(mut c, Vec.new()) } }
+    fn lay_out(from: u64) { std.sync.Shared.with_mutex(goes) { mut g => g.push((from, std.bytes.Bytes.new())) } }
+    fn let_in(_group: u64, _fd: i32, _said: std.bytes.Bytes) { }
+    fn arrivals(_group: u64) -> Vec<(i32, std.bytes.Bytes)> { Vec.new() }
+    fn send(_group: u64, _from: u64, _letter: std.bytes.Bytes) { }
+    fn outgoing(_group: u64) -> Vec<(u64, std.bytes.Bytes)> { std.sync.Shared.with_mutex(goes) { mut g => std.mem.replace<Vec<(u64, std.bytes.Bytes)>>(mut g, Vec.new()) } }
+    fn bring(group: u64, from: u64, _letter: std.bytes.Bytes) { std.sync.Shared.with_mutex(came) { mut c => c.push((group, from)) } }
+}
+
+test "letters go to the leader, and only members can send some" {
+    provide { std.sys.MemFs, ByHand, Doormat } {
+        let k = leads_for_another()?
+        let who = k.node.seats[1].who
+        hear_letter(k, 2, who, 7, std.bytes.Bytes.new())
+        assert Mat.lies_there() == [(1u64, 7u64)].to_vec()
+        // It was replaced. Or never was one.
+        hear_letter(k, 2, who + 1, 7, std.bytes.Bytes.new())
+        hear_letter(k, 9, who, 7, std.bytes.Bytes.new())
+        assert Mat.lies_there().len() == 0
+        // On the way out.
+        k.node.leader = 2
+        let before = k.lines[2].out.len()
+        Mat.lay_out(1)
+        carry_letters(mut k)
+        assert k.lines[2].out.len() > before && k.lines[3].out.len() == 0
     }
 }

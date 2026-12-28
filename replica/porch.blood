@@ -88,3 +88,8 @@ fn carry_letters(mut k: Keeper) needs { Porch } {
     if k.options.groups == 1 { return }
     for (from, letter) in Porch.outgoing(k.options.group) { let to = k.node.leader; send_parcel(mut k, to, .Letter { from, letter: letter.clone() }) }
 }
+
+/// A machine that was replaced may still have an engine that believes it leads.
+fn hear_letter(k: Keeper, from: u64, who: u64, engine: u64, letter: std.bytes.Bytes) needs { Porch } {
+    if is_seated(k.node, from, who) { Porch.bring(k.options.group, engine, letter) }
+}

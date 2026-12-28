@@ -52,9 +52,12 @@ const workflows: Record<string, Workflow> = {
       const got: string[] = [];
       for (let m; (m = await ctx.wait("m")) !== "end"; ) got.push(m!);
       await ctx.set("got", JSON.stringify(got));
+      // With several engines, this one is often at another, so what they tell each other has to arrive.
+      if ((await ctx.answer(await ctx.start("echo", "echo", name, { key: `e${name}` }))) !== name) throw new Failure("the echo is wrong");
       if (name.endsWith("7")) throw new Failure("seven");
       return got;
     },
+    echo: (_, name) => name,
     spin: () => { for (;;); },
     nap: ctx => ctx.run("nap", { retry: "safe" }, () => sleep(500).then(() => "ok")),
     once: ctx => ctx.run("once", { retry: "never" }, () => sleep(300).then(() => "ok")),

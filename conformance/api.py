@@ -22,9 +22,16 @@ def collect(ctx, name):
     while (m := ctx.wait("m")) != "end":
         got.append(m)
     ctx.set("got", json.dumps(got))
+    # With several engines, this one is often at another, so what they tell each other has to arrive.
+    if ctx.answer(ctx.start("echo", "echo", name, key=f"e{name}")) != name:
+        raise clot.Failure("the echo is wrong")
     if name.endswith("7"):
         raise clot.Failure("seven")
     return got
+
+
+def echo(ctx, name):
+    return name
 
 
 def spin(ctx, _):
@@ -93,8 +100,8 @@ def client(url, count):
 
 
 if sys.argv[1] == "worker":
-    clot.serve({"collect": collect})
+    clot.serve({"collect": collect, "echo": echo})
 elif sys.argv[1] == "far":
-    clot.connect({"collect": collect, "spin": spin, "nap": nap, "once": once, "big": big}, sys.argv[2].split(","), at_once=int(sys.argv[3]))
+    clot.connect({"collect": collect, "echo": echo, "spin": spin, "nap": nap, "once": once, "big": big}, sys.argv[2].split(","), at_once=int(sys.argv[3]))
 else:
     client(sys.argv[2], sys.argv[3])

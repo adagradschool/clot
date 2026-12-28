@@ -10,6 +10,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CLOT = os.path.abspath(sys.argv[1])
 KIND, INPUT = os.environ.get("KIND", "seq"), os.environ.get("INPUT", "3")
 KILLS = int(os.environ.get("KILLS", "6"))
+# With several, each machine leads some of them, so every request may have to go somewhere else.
+ENGINES = int(os.environ.get("ENGINES", "1"))
 
 
 def ports(n):
@@ -29,7 +31,7 @@ class Cluster:
         self.helpers = [subprocess.Popen(["node", f"{HERE}/app.ts"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(2)]
 
     def machine(self, i, new=False):
-        args = [CLOT, "--log", f"{self.d}/{i}.log", "--listen", f"127.0.0.1:{self.web[i]}"]
+        args = [CLOT, "--log", f"{self.d}/{i}.log", "--listen", f"127.0.0.1:{self.web[i]}", *(["--engines", str(ENGINES)] if ENGINES > 1 else [])]
         if self.n > 1:
             args += ["--member", str(i + 1), "--members", ",".join(f"127.0.0.1:{p}=http://127.0.0.1:{w}" for p, w in zip(self.peer, self.web)), *(["--first-time"] if new else [])]
         return subprocess.Popen(args, env=self.env, stdout=open(f"{self.d}/{i}.out", "a"), stderr=subprocess.STDOUT)

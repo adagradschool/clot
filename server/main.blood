@@ -92,7 +92,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--private" => g.private.push(value)
             "--function" => g.functions.push(function_of(value, g.functions)?)
             "--function-calls" => g.most_calls = count(name, value, 1000)?
-            "--engines" => g.engines = count(name, value, 64)?
+            "--engines" => g.engines = count(name, value, server.MOST_ENGINES)?
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
         }

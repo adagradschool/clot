@@ -73,3 +73,70 @@ test "closing a connection says goodbye, even if something in it was never read"
         assert last_words(false)? == "a reset"
     }
 }
+
+test "another engine is reminded if it says nothing, less and less often, and at once if it moved" {
+    let ms = 1000000u64
+    let owing: Vec<Owing> = Vec.new()
+    let still = [0u64, 0, 0].to_vec()
+    let nothing: Vec<(u64, u64)> = Vec.new()
+    let some = [(2u64, 5u64)].to_vec()
+    assert to_remind(mut owing, nothing, still, 1000 * ms).len() == 0
+    assert to_remind(mut owing, some, still, 1000 * ms).len() == 0 && to_remind(mut owing, some, still, 1499 * ms).len() == 0
+    let now = 1000 * ms
+    let gaps: Vec<u64> = Vec.new()
+    let last = now
+    while gaps.len() < 6 {
+        now += 100 * ms
+        if to_remind(mut owing, some, still, now) == [2u64].to_vec() { gaps.push((now - last) / ms); last = now }
+    }
+    assert gaps == [500, 1000, 2000, 4000, 8000, 8000]
+    // It has got further, so it's there.
+    let more = [(2u64, 6u64)].to_vec()
+    assert to_remind(mut owing, more, still, now).len() == 0 && to_remind(mut owing, more, still, now + 499 * ms).len() == 0
+    assert to_remind(mut owing, more, still, now + 500 * ms) == [2u64].to_vec()
+    // Engine 1 moved. Nobody owes it anything, but it may have forgotten what it was told.
+    assert to_remind(mut owing, nothing, [0u64, 1, 0].to_vec(), now) == [1u64].to_vec() && to_remind(mut owing, nothing, [0u64, 1, 0].to_vec(), now).len() == 0
+}
+
+shareable service Boss { fn want(yes: bool); fn said() -> Vec<bool> }
+struct Wish { go: bool = false, said: Vec<bool> = Vec.new() }
+
+layer Asked: Here, Boss {
+    let w: std.sync.Shared<std.sync.Mutex<Wish>> = std.sync.Shared.new_mutex<Wish>(Wish {})
+    fn want(yes: bool) { std.sync.Shared.with_mutex(w) { mut w => w.go = yes } }
+    fn said() -> Vec<bool> { std.sync.Shared.with_mutex(w) { mut w => std.mem.replace<Vec<bool>>(mut w.said, Vec.new()) } }
+    fn share() -> Share { Share {} }
+    fn should_go() -> bool { std.sync.Shared.with_mutex(w) { mut w => w.go } }
+    fn go(ready: bool) { std.sync.Shared.with_mutex(w) { mut w => w.said.push(ready) } }
+}
+
+test "an engine comes to rest before it moves, and goes on if it doesn't" {
+    provide { std.sys.Process.Test, Asked } {
+        let s = Server { options: Options { address: std.sys.SocketAddr.localhost(0), crew: clot.CrewOptions { command: Vec.new(), workers: 0 }, courier: clot.CourierOptions { command: Vec.new() } } }
+        let crew = clot.assemble(s.options.crew)?
+        defer { clot.dismiss(move crew) }
+        s.now = 1000000000
+        make_way(mut s, mut crew, 0)
+        assert !clot.is_held(crew) && Boss.said().len() == 0
+        // A call is under way.
+        Boss.want(true)
+        make_way(mut s, mut crew, 1)
+        assert clot.is_held(crew) && Boss.said().len() == 0
+        s.now += GOODBYE - 1
+        make_way(mut s, mut crew, 1)
+        assert Boss.said().len() == 0
+        make_way(mut s, mut crew, 0)
+        make_way(mut s, mut crew, 0)
+        assert clot.is_held(crew) && Boss.said() == [true].to_vec()
+        // Nobody took over.
+        Boss.want(false)
+        make_way(mut s, mut crew, 0)
+        assert !clot.is_held(crew)
+        // Next time the call takes too long.
+        Boss.want(true)
+        make_way(mut s, mut crew, 1)
+        s.now += GOODBYE
+        make_way(mut s, mut crew, 1)
+        assert Boss.said() == [false].to_vec()
+    }
+}
