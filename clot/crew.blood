@@ -359,12 +359,13 @@ pub fn guest_has(crew: Crew, i: u64) -> u64 { crew.trays[i].jobs.len() }
 /// Its connection is gone. The next `run_due_apart` gives what it didn't finish to others.
 pub fn guest_left(mut crew: Crew, i: u64) { crew.trays[i].gone = true }
 
-/// It works in order, so only the first one can have been begun.
+/// It works in order. But what it answered last can get lost along with the connection, and if only the connection broke, it still
+/// goes on with what it has. So it may have begun any of them. The first one is the most likely to have crashed it.
 fn take_back(mut crew: Crew, i: u64, why: str) needs { Store } {
     let jobs = std.mem.replace<std.VecDeque<u64>>(mut crew.trays[i].jobs, std.VecDeque.new())
     let first = true
     while jobs.pop_front() is .Some(who) {
-        if first { Store.lost(who, why, crew.options.most_crashes) } else { Store.give_back(who) }
+        if first { Store.lost(who, why, crew.options.most_crashes) } else { Store.doubt(who) }
         first = false
     }
 }

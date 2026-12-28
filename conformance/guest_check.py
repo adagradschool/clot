@@ -182,7 +182,18 @@ with tempfile.TemporaryDirectory() as d:
         g = Guest(s)
         jobs = {whose[j[:8]]: j for j in (g.job(), g.job())}
         check("cut off: not granted again", not is_fresh(jobs[whose[a[:8]]]))
-        check("only waited in line: still granted", is_fresh(jobs[whose[b[:8]]]))
+        # What it said about the first may have got lost with the connection, so the second may have begun as well.
+        check("behind it: not granted again either", not is_fresh(jobs[whose[b[:8]]]))
+        g.say(reply(ENDED, 0) * 2)
+        # After a goodbye it's certain that nothing was begun.
+        s.begin("polite"); s.begin("polite-too")
+        for _ in range(2): g.job()
+        g.say(reply(SAVING, 3, fresh=FRESH, records=BEGUN) * 2)
+        check("granted to a polite one", all(is_fresh(g.job()) for _ in range(2)))
+        g.say(b"\xff\xff\xff\xff")
+        check("the polite one leaves", g.hung_up(2))
+        g = Guest(s)
+        check("given back after a goodbye: still granted", all(is_fresh(g.job()) for _ in range(2)))
         g.say(reply(ENDED, 0) * 2)
         # Too late: the connection is closed, and three in a row set it aside.
         s.begin("late")

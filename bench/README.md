@@ -145,8 +145,7 @@ WARM_RATE=1 IDLE_RATE=1 NODE_PROCESSES=1 bench/run.py max temporal w4 3
 The first is clot with nothing idle for long enough to go to disk. These ran while tests used the other cores, one signal at a time, and the
 files were in the page cache. A disk that has to be read takes longer, and the engine does nothing else meanwhile.
 
-
-## A long queue
+### A long queue
 
 `backlog.py` starts workflows while there's no worker, and then lets two Python processes catch up. One engine, on a machine with 4 cores (28 December 2026):
 

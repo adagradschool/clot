@@ -113,7 +113,7 @@ def check(clot, name, seed):
         p = run("7")
         p.stdout.readline()
         q = subprocess.run([*cmd, "0"], cwd=d, env=env, capture_output=True, text=True, timeout=30)
-        if q.returncode == 0 or "use" not in q.stderr: wrong.append(f"a second one: {q.returncode} {q.stderr[-200:]}")
+        if q.returncode == 0 or "another clot has this log open" not in q.stderr: wrong.append(f"a second one: {q.returncode} {q.stderr[-200:]}")
         p.wait(30)
         p = run()
         try:

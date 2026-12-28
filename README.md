@@ -325,6 +325,7 @@ CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command:
 
 - **Workers connect to the engine**, never the other way around. So only the engine needs an address, and workers can be behind a firewall. [Functions](#functions-that-only-run-when-theres-work) get called first, and then do the same.
 - **It's the same as over a pipe after that**: one workflow at a time for each connection, and the same rules when one crashes. A broken connection counts as a crash, because nobody can tell the difference.
+- **If one vanishes, more steps can end as `Interrupted` than over a pipe.** Its last answers may have got lost, so nobody knows how far it got with the jobs it had, at most 256. Only `never` steps that they were about to do are affected.
 - **Stopping one is safe.** On SIGTERM it finishes the steps it's on, and the engine gives the rest to others. So you can replace workers while everything runs.
 - **They connect again by themselves**, after the engine or the network was away.
 - **Let something restart them**, like systemd or Kubernetes. If a workflow never pauses for longer than `--limit`, its worker ends itself.
@@ -638,6 +639,7 @@ python3 conformance/network_check.py ./clot-server                     # three n
 python3 conformance/peer_check.py ./clot-server                        # strangers, recordings and nonsense between machines. Needs `pip install noiseprotocol`
 CLUSTER=3 python3 conformance/forget_check.py ./clot-server            # and with machines that are away for long
 python3 conformance/results_check.py ./clot-server                     # results on disk, with `kill -9`. With CLUSTER=3, disks damage files too
+python3 conformance/queue_check.py ./clot-server                       # a queue that's too long for memory, with `kill -9`. Also with CLUSTER=3 and ENGINES=3
 python3 conformance/park_check.py ./clot-server                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
 python3 conformance/rolling_check.py ./clot-server                     # one new version after the other, with `kill -9`. Also with CLUSTER=3
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript

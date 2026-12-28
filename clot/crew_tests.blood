@@ -252,3 +252,26 @@ test "a step that was tried before keeps its count" {
         assert !fits(l.state, .Spare { who: 0, lane: 0, step: 1 })
     }
 }
+
+test "whatever a worker may have begun isn't tried again, but only a crash counts as one" {
+    for vanished in [true, false] {
+        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            let _ = start("a", "order", "tea")?
+            let _ = signal("a", "approval", "yes")?
+            // Until it's about to send the email, however often that takes a worker.
+            for _ in 0..40u64 {
+                for j in Store.take_ready(1) {
+                    let packed = Store.hand_out(j.who, NOWHERE, false)
+                    let had = World.seen().emails
+                    if had == 0 { if vanished { Store.doubt(j.who) } else { Store.give_back(j.who) } }
+                    for k in Store.take_ready(1) { Store.hand_in(k.who, run_job(Store.hand_out(k.who, NOWHERE, false).view_of()).view_of()) }
+                    let _ = packed
+                }
+                Store.save()?
+            }
+            // It never counts as a crash, however often it happens.
+            assert status("a")? is .Some(.Done { .. })
+            assert World.seen().emails == if vanished { 0 } else { 1 }
+        } }
+    }
+}

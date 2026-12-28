@@ -243,6 +243,8 @@ pub service Store {
     fn lost(who: u64, why: str, most: u64)
     /// A worker had it, but never started on it.
     fn give_back(who: u64)
+    /// A worker had it, and nobody knows whether it started on it. Unlike `lost`, this doesn't count as a crash.
+    fn doubt(who: u64)
     /// Call this last, when no worker has anything any more. It notes which `.Never` steps nobody has started on.
     /// Otherwise the next process can't know, and has to say that they were interrupted.
     fn part() fails { LogError }
@@ -422,6 +424,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply); settle_pool(mut l, who) } } }
     fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => { lost(mut l, who, why, most); settle_pool(mut l, who) } } }
     fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who); settle_pool(mut l, who) } } }
+    fn doubt(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { if is_running(l.state, who) { nothing_fresh(mut l.state, who) }; came_back(mut l.state, who); wake(mut l.state, who); settle_pool(mut l, who) } } }
     fn part() fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => { spare_all(mut l); timed_save(mut l)? } } }
     fn take_calls(most: u64) -> Vec<Call> fails { LogError } {
         std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { timed_save(mut l)? }; calls } }
@@ -866,12 +869,16 @@ fn hand_in(mut l: Log, who: u64, reply: [u8]) needs { Paper } {
     if missed { wake(mut l.state, who) }
 }
 
+/// It may have been in the middle of an effect, so nothing it had begun is surely untried.
+fn nothing_fresh(mut s: State, who: u64) {
+    for lane in 0..s.all[who].lanes.len() { for i in 0..s.all[who].lanes[lane].history.len() { s.all[who].lanes[lane].history[i].fresh = false } }
+    s.all[who].changed = true
+}
+
 fn lost(mut l: Log, who: u64, why: str, most: u64) {
     if !is_running(l.state, who) { l.state.all[who].away = false; return }
-    // It may have been in the middle of an effect, so nothing it had begun is surely untried.
-    for lane in 0..l.state.all[who].lanes.len() { for i in 0..l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[i].fresh = false } }
+    nothing_fresh(mut l.state, who)
     l.state.all[who].crashes += 1
-    l.state.all[who].changed = true
     came_back(mut l.state, who)
     if l.state.all[who].crashes < most { wake(mut l.state, who); return }
     l.state.all[who].crashes = 0
