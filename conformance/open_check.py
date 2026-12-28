@@ -134,7 +134,8 @@ def check(clot, name, seed):
         began, again = collections.Counter(lines(d + "/began")), set(lines(d + "/told"))
         if any(n > 1 for n in began.values()): wrong.append("ran twice")
         if len(set(began) | again) != COUNT * STEPS: wrong.append("some were lost")
-        if len(again) > 5 * AT_ONCE: wrong.append(f"{len(again)} reported as interrupted, for {5 * AT_ONCE} at most")
+        # Each connection has at most four that it could have begun.
+        if len(again) > 5 * AT_ONCE * 4: wrong.append(f"{len(again)} reported as interrupted, for {5 * AT_ONCE * 4} at most")
         # And one whose engine isn't there says so.
         q = subprocess.run([*cmd, "0"], cwd=d, env={**env, "CLOT_ENGINE": "/no/engine"}, capture_output=True, text=True, timeout=30)
         if q.returncode == 0 or "can't start /no/engine" not in q.stderr: wrong.append(f"without an engine: {q.stderr[-200:]}")

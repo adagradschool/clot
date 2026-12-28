@@ -220,6 +220,7 @@ Two frames without contents are new:
 - **When a connection breaks, the engine counts its first unanswered job as crashed.** The others go to
   other workers without a mark against them. But an answer can get lost with the connection, and the worker may still go on with
   what it has. So the steps in them that mustn't be repeated are no longer fresh. After a goodbye they still are.
+- **It gets at most four jobs with fresh steps at a time**, so that no more than these are in doubt. The next ones come when it answers.
 - **After `Clot-Limit-Ms` without an answer, the engine hangs up**, but it can't stop the process. The worker
   should see to that itself, also if a workflow never pauses.
 - **The engine keeps nothing about a connection that's closed.** Workflows it had kept there are sent whole to the next one.

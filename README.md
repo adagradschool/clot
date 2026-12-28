@@ -325,7 +325,7 @@ CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command:
 
 - **Workers connect to the engine**, never the other way around. So only the engine needs an address, and workers can be behind a firewall. [Functions](#functions-that-only-run-when-theres-work) get called first, and then do the same.
 - **It's the same as over a pipe after that**: one workflow at a time for each connection, and the same rules when one crashes. A broken connection counts as a crash, because nobody can tell the difference.
-- **If one vanishes, more steps can end as `Interrupted` than over a pipe.** Its last answers may have got lost, so nobody knows how far it got with the jobs it had, at most 256. Only `never` steps that they were about to do are affected.
+- **If one vanishes, more steps can end as `Interrupted` than over a pipe.** Its last answers may have got lost, so nobody knows how far it got. That's why each connection has at most four workflows at a time that are about to do a `never` step.
 - **Stopping one is safe.** On SIGTERM it finishes the steps it's on, and the engine gives the rest to others. So you can replace workers while everything runs.
 - **They connect again by themselves**, after the engine or the network was away.
 - **Let something restart them**, like systemd or Kubernetes. If a workflow never pauses for longer than `--limit`, its worker ends itself.

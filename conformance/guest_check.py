@@ -195,6 +195,21 @@ with tempfile.TemporaryDirectory() as d:
         g = Guest(s)
         check("given back after a goodbye: still granted", all(is_fresh(g.job()) for _ in range(2)))
         g.say(reply(ENDED, 0) * 2)
+        # Only four at a time can be about to do such a step, so that no more than these are in doubt. The rest come when it answers.
+        for i in range(9): s.begin(f"many{i}")
+        for i in range(9): g.job()
+        g.say(reply(SAVING, 3, fresh=FRESH, records=BEGUN) * 9)
+        check("four risky ones", all(is_fresh(g.job()) for _ in range(4)) and g.job(0.3) is None)
+        g.say(reply(ENDED, 0))
+        check("one more for one that's done", is_fresh(g.job()) and g.job(0.3) is None)
+        # Others aren't held up.
+        s.begin("harmless")
+        check("a harmless one", (j := g.job()) is not None and about(j, "harmless"))
+        g.s.close()
+        g = Guest(s)
+        again = [is_fresh(g.job()) for _ in range(9)]
+        check("four in doubt, four never sent, one new", sum(again) == 4, again)
+        g.say(reply(ENDED, 0) * 9)
         # Too late: the connection is closed, and three in a row set it aside.
         s.begin("late")
         for i in range(3):

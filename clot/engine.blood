@@ -179,7 +179,15 @@ pub enum Status {
 
 /// A workflow that has something to do.
 /// `room` says which of those that `take_for` was given it's for.
-pub struct Job { who: u64, kind: str, input: str, version: str = "", room: u64 = 0 }
+pub struct Job {
+    who: u64
+    kind: str
+    input: str
+    version: str = ""
+    room: u64 = 0
+    /// It's about to do something that mustn't be repeated.
+    risky: bool = false
+}
 
 /// The engine's side of the log. Programs use the functions below instead.
 pub service Store {

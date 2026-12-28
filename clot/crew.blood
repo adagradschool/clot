@@ -25,8 +25,17 @@ pub struct CrewOptions {
 }
 
 /// What one worker has been given and hasn't answered yet, first one first.
+@derive(Copy) struct Given { who: u64, risky: bool }
+struct HeldBack { who: u64, packed: std.bytes.Bytes }
+
+/// So many steps that mustn't be repeated a guest can be about to do. If it vanishes, nobody knows about any of them.
+/// The next ones wait here, so they can't have been begun.
+const MOST_RISKY: u64 = 4
+
 struct Tray {
-    jobs: std.VecDeque<u64> = std.VecDeque.new()
+    jobs: std.VecDeque<Given> = std.VecDeque.new()
+    risky: u64 = 0
+    held: std.VecDeque<HeldBack> = std.VecDeque.new()
     /// When it started on the first of them.
     since: u64 = 0
     out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -93,13 +102,15 @@ fn team_of(mut crew: Crew, version: str, kinds: Option<Vec<str>>) -> u64 {
 pub fn hold_crew(mut crew: Crew, yes: bool) { crew.rests = yes }
 pub fn is_held(crew: Crew) -> bool { crew.rests }
 
-pub fn jobs_given(crew: Crew) -> u64 { let n = 0u64; for t in crew.trays { n += t.jobs.len() }; n }
+pub fn jobs_given(crew: Crew) -> u64 { let n = 0u64; for t in crew.trays { n += burden(t) }; n }
+
+fn burden(t: Tray) -> u64 { t.jobs.len() + t.held.len() }
 
 /// Whether it can be given anything. It first has to say hello, because only then it's clear what it can run.
 fn takes_work(t: Tray) -> bool { t.here && !t.empty && !t.dismissed && !t.gone }
 
 /// How many more it can be given.
-fn room_in(crew: Crew, i: u64) -> u64 { let most = std.num.min(crew.options.ahead, crew.trays[i].ahead); most - std.num.min(crew.trays[i].jobs.len(), most) }
+fn room_in(crew: Crew, i: u64) -> u64 { let most = std.num.min(crew.options.ahead, crew.trays[i].ahead); most - std.num.min(burden(crew.trays[i]), most) }
 
 /// The worker with the least to do, or the one that knows this workflow, if that isn't much busier.
 /// There has to be one in this team.
@@ -110,10 +121,10 @@ fn who_takes(crew: Crew, who: u64, team: u64) -> u64 {
     for k in 0..crew.trays.len() {
         if !takes_work(crew.trays[k]) || crew.trays[k].team != team { continue }
         let room = room_in(crew, k) > 0
-        if least == crew.trays.len() || room && full || room != full && crew.trays[k].jobs.len() < crew.trays[least].jobs.len() { least = k; full = !room }
+        if least == crew.trays.len() || room && full || room != full && burden(crew.trays[k]) < burden(crew.trays[least]) { least = k; full = !room }
         if has_it(crew.trays[k], who) { knows = .Some(k) }
     }
-    if knows is .Some(k) && room_in(crew, k) > 0 && crew.trays[k].jobs.len() <= crew.trays[least].jobs.len() + crew.options.ahead / 4 { k } else { least }
+    if knows is .Some(k) && room_in(crew, k) > 0 && burden(crew.trays[k]) <= burden(crew.trays[least]) + crew.options.ahead / 4 { k } else { least }
 }
 
 /// The first thing a worker sends.
@@ -178,6 +189,9 @@ pub fn run_due_apart(mut crew: Crew) -> u64 needs { Store, std.sys.Process, std.
 pub fn run_until_idle_apart(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fails { LogError, WorkersWontStart, std.sys.IoError } { while run_due_apart(mut crew)? > 0 { } }
 
 fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    for i in crew.children.len_linear()..crew.trays.len() {
+        while crew.trays[i].risky < MOST_RISKY && crew.trays[i].held.pop_front() is .Some(h) { give(mut crew, i, h.who, true, h.packed) }
+    }
     if crew.rests { for i in 0..crew.children.len_linear() { deal(mut crew, i) }; return }
     let (rooms, teams) = rooms_here(crew)
     let places = 0u64
@@ -199,13 +213,20 @@ fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fa
             }
             // A worker that has an old copy mustn't use it later.
             for k in 0..crew.trays.len() { if k != i && has_it(crew.trays[k], job.who) { crew.trays[k].keeps[place] = NOWHERE } }
-            if crew.trays[i].jobs.len() == 0 { crew.trays[i].since = std.sys.Clock.now() }
-            crew.trays[i].jobs.push_back(job.who)
-            crew.trays[i].out.push_u32_le(packed.len().to_u32())
-            crew.trays[i].out.push_bytes(packed.view_of())
+            // What a child answered is in the pipe even if it dies, so then only one can be in doubt.
+            if job.risky && crew.trays[i].guest && crew.trays[i].risky >= MOST_RISKY { crew.trays[i].held.push_back(HeldBack { who: job.who, packed }) }
+            else { give(mut crew, i, job.who, job.risky, packed) }
         }
     }
     for i in 0..crew.children.len_linear() { deal(mut crew, i) }
+}
+
+fn give(mut crew: Crew, i: u64, who: u64, risky: bool, packed: std.bytes.Bytes) needs { std.sys.Clock } {
+    if crew.trays[i].jobs.len() == 0 { crew.trays[i].since = std.sys.Clock.now() }
+    crew.trays[i].jobs.push_back(Given { who, risky })
+    if risky { crew.trays[i].risky += 1 }
+    crew.trays[i].out.push_u32_le(packed.len().to_u32())
+    crew.trays[i].out.push_bytes(packed.view_of())
 }
 
 /// Writes what fits in the pipe. A worker that's gone is noticed when its answers end.
@@ -287,8 +308,9 @@ fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.
         if guest && size == GOODBYE { say_goodbye(mut crew, i); return true }
         if size > BIGGEST || crew.trays[i].jobs.len() == 0 { wrong = true; break }
         if got.len() - at - 4 < size { break }
-        let who = crew.trays[i].jobs.pop_front() ?? 0
-        Store.hand_in(who, got.view_of()[at + 4..at + 4 + size])
+        let .Some(job) = crew.trays[i].jobs.pop_front() else { break }
+        if job.risky { crew.trays[i].risky -= 1 }
+        Store.hand_in(job.who, got.view_of()[at + 4..at + 4 + size])
         at += 4 + size
         crew.trays[i].since = std.sys.Clock.now()
         any = true
@@ -314,8 +336,8 @@ fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.
             crew.no_shows += 1
             if crew.no_shows > crew.options.workers * 3 { fail WorkersWontStart {} }
         }
-        let jobs = std.mem.replace<std.VecDeque<u64>>(mut crew.trays[i].jobs, std.VecDeque.new())
-        while jobs.pop_front() is .Some(who) {
+        let jobs = std.mem.replace<std.VecDeque<Given>>(mut crew.trays[i].jobs, std.VecDeque.new())
+        while jobs.pop_front() is .Some(Given { who, .. }) {
             if first { Store.lost(who, why, crew.options.most_crashes) } else { Store.give_back(who) }
             first = false
         }
@@ -362,13 +384,17 @@ pub fn guest_left(mut crew: Crew, i: u64) { crew.trays[i].gone = true }
 /// It works in order. But what it answered last can get lost along with the connection, and if only the connection broke, it still
 /// goes on with what it has. So it may have begun any of them. The first one is the most likely to have crashed it.
 fn take_back(mut crew: Crew, i: u64, why: str) needs { Store } {
-    let jobs = std.mem.replace<std.VecDeque<u64>>(mut crew.trays[i].jobs, std.VecDeque.new())
+    let jobs = std.mem.replace<std.VecDeque<Given>>(mut crew.trays[i].jobs, std.VecDeque.new())
     let first = true
-    while jobs.pop_front() is .Some(who) {
+    while jobs.pop_front() is .Some(Given { who, .. }) {
         if first { Store.lost(who, why, crew.options.most_crashes) } else { Store.doubt(who) }
         first = false
     }
+    give_back_held(mut crew, i)
 }
+
+/// It never got these.
+fn give_back_held(mut crew: Crew, i: u64) needs { Store } { while crew.trays[i].held.pop_front() is .Some(h) { Store.give_back(h.who) } }
 
 enum Hello { More, Wrong, Whole { size: u64, team: Team } }
 
@@ -411,7 +437,8 @@ fn read_version(bytes: [u8]) -> Option<str> {
 }
 
 fn say_goodbye(mut crew: Crew, i: u64) needs { Store } {
-    while crew.trays[i].jobs.pop_front() is .Some(who) { Store.give_back(who) }
+    while crew.trays[i].jobs.pop_front() is .Some(job) { Store.give_back(job.who) }
+    give_back_held(mut crew, i)
     crew.trays[i] = Tray { guest: true, dismissed: true, gone: crew.trays[i].gone }
 }
 
