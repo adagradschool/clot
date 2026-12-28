@@ -1,9 +1,10 @@
 #!/bin/bash
 # Prepares the fourth server and runs the whole test there. cloud-init starts it. Its results can be read at
 # https://ITS-ADDRESS.sslip.io/$PAGE/results.txt, and nothing else gets in.
-#     setup.sh PAGE PHASE...
+#     setup.sh PAGE PHASE...               # ENGINES=3 as a phase sets that for all of them
 set -x; exec > /root/setup.log 2>&1; export HOME=/root DEBIAN_FRONTEND=noninteractive
-PAGE=$1; shift; R=/root/www/$PAGE; mkdir -p $R; chmod 755 /root; C=$(cd "$(dirname "$0")/../.." && pwd)
+PAGE=$1; shift; export ENGINES=1; case ${1:-} in ENGINES=*) export "$1"; shift;; esac
+R=/root/www/$PAGE; mkdir -p $R; chmod 755 /root; C=$(cd "$(dirname "$0")/../.." && pwd)
 tell() { echo "$(date -u +%T) setup: $*" >> $R/results.txt; }
 fail() { tell "FAILED at $1"; tail -c 3000 /root/setup.log > $R/setup.txt; chmod 644 $R/*; exit 1; }
 chmod 600 /root/id
@@ -21,5 +22,6 @@ git clone -q --depth 1 https://github.com/restatedev/durable-execution-benchmark
 sysctl -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535"
 tell "ready, $(nproc) cores, clot $(sha256sum /root/clot-server | cut -c1-12)"; chmod 644 $R/*
 # Each phase starts where the one before ended.
+ulimit -n 65536
 python3 conformance/servers/drive.py /root/clot-server $R "$@" > /root/drive.log 2>&1
 chmod -R a+rX $R; tail -c 5000 /root/drive.log > $R/drive.txt; tell END
