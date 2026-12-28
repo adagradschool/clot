@@ -496,6 +496,20 @@ def one_or_several(label):
     fresh(given)
 
 
+def most(label):
+    """As much as they can do: more and more clients, 950 for each engine at most, because it doesn't take more than 1000."""
+    global ENGINES
+    given = ENGINES
+    say("== one leader or several, with more and more clients")
+    for e in (1, 3) if LOCAL else (1, 3, 3, 1):
+        fresh(e)
+        say(f"  {e} engine{'s' * (e > 1)}, led by {' '.join(map(str, leaders()))}:")
+        before, who = term(), leaders()
+        quick(URLS, PINNED=1, **({} if LOCAL else {"NODES": 8, "PROCESSES": 10, "SECONDS": 8}), CLIENTS=",".join(str(n * (1 if LOCAL else 10)) for n in ((45, 95) if e == 1 else (45, 95, 190, 285)) if not LOCAL or n < 99))
+        if term() != before or leaders() != who: say("    NOT COUNTING: the leaders changed meanwhile, now", " ".join(map(str, leaders())))
+    fresh(given)
+
+
 def big(label):
     """One machine for everything but the load: clot and its Node.js. With one engine and with several."""
     global ENGINES
@@ -517,7 +531,7 @@ def big(label):
         ENGINES = e
         on(1, f"kill -KILL $({which}); sleep 0.2; rm -rf {home(1)}-big; mkdir -p {home(1)}-big; ulimit -n 65536; set -a; . /dev/stdin; set +a; setsid nohup {program(1)} --log {home(1)}-big/log --listen {at(1)}:7879 --engines {e} --workers {workers} -- {node} {top}/bench/app.ts > {home(1)}-big/said 2>&1 < /dev/null & sleep 2", f"CLOT_TOKEN={KEYS['CLOT_TOKEN']}\n".encode())
         say(f"  {e} engine{'s' * (e > 1)}, {workers} processes of Node.js on the same machine:")
-        quick(f"http://{at(1)}:7879", (1,), which, NODES=0)
+        quick(f"http://{at(1)}:7879", (1,), which, NODES=0, PINNED=1, **({} if LOCAL else {"PROCESSES": 12, "SECONDS": 8, "CLIENTS": ",".join(str(950 * k) for k in (1, 2, 4) if k <= e)}))
     on(1, f"kill -KILL $({which})")
     ENGINES = given
 
@@ -573,7 +587,7 @@ def move(i):
     return do
 
 
-PHASES = {"chaos": lambda label: case("trouble at random", 1, 620, chaos), "start": first, "gaps": gaps, "check": check, "faults": faults, "speed": speed, "leaders": one_or_several, "big": big, "move2": move(2), "move3": move(3)}
+PHASES = {"chaos": lambda label: case("trouble at random", 1, 620, chaos), "start": first, "gaps": gaps, "check": check, "faults": faults, "speed": speed, "leaders": one_or_several, "most": most, "big": big, "move2": move(2), "move3": move(3)}
 try:
     for p in sys.argv[3:]:
         name, _, label = p.partition(":")

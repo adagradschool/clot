@@ -4,7 +4,8 @@
     speed.py steady URLS RATE SECONDS            # that many a second. Prints when each was asked for and done, and by which engine, as JSON
 
 ENGINES says how many the servers have. CLIENTS=200,800 are those at a time, from PROCESSES processes, with NODES of Node.js and
-STEPS steps. SECONDS is for each. Before each measurement it prints a line that begins with "now".
+STEPS steps. SECONDS is for each. With PINNED=1, each client only has a connection to one engine, and only starts what belongs there. That way there
+can be more of them than an engine takes connections. Before each measurement it prints a line that begins with "now".
 """
 import asyncio, json, multiprocessing, os, resource, subprocess, sys, time
 
@@ -17,6 +18,7 @@ hosts = [(u.split("/")[2].split(":")[0], int(u.rsplit(":", 1)[1])) for u in urls
 RUN, AUTH = os.urandom(4).hex(), os.environ["CLOT_TOKEN"]
 number = lambda name, other: int(os.environ.get(name, other))
 ENGINES, PROCESSES, NODES, STEPS, SECONDS = number("ENGINES", 1), number("PROCESSES", 1), number("NODES", 2), number("STEPS", 3), number("SECONDS", 10)
+PINNED = number("PINNED", 0) and ENGINES > 1
 now = [0] * ENGINES
 home = lambda id: _home_of(["workflows", id], None, ENGINES) if ENGINES > 1 else 0
 
@@ -47,7 +49,8 @@ class Line:
 async def load(clients, seconds, tag, rate=None, part=0, parts=1, began=None):
     """This process's part of it."""
     done, began, n = [], began or time.time(), [part]
-    async def one():
+    async def one(k):
+        mine = (k * parts + part) % ENGINES
         lines = [Line(e) for e in range(ENGINES)]
         while time.time() < began + seconds:
             i = n[0]; n[0] += parts
@@ -55,13 +58,14 @@ async def load(clients, seconds, tag, rate=None, part=0, parts=1, began=None):
             if asked >= began + seconds: n[0] -= parts; break
             await asyncio.sleep(max(0, asked - time.time()))
             id = f"{RUN}{tag}{i}"
+            while PINNED and home(id) != mine: id += "x"
             # Short waits, so that a dead machine is noticed soon.
             got, engine = "", home(id)
             while '"done"' not in got: got = await lines[engine].ask("PUT", f"/workflows/{id}?kind=seq&wait=1", f"{STEPS}")
             done.append((asked, time.time(), engine))
         for l in lines:
             if l.w: l.w.close()
-    await asyncio.gather(*(one() for _ in range(clients)))
+    await asyncio.gather(*(one(k) for k in range(clients)))
     return done, (n[0] - part) // parts
 
 
