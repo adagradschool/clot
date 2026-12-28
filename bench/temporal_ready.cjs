@@ -3,7 +3,7 @@ const { Connection, Client } = require(require.resolve('@temporalio/client', { p
 (async () => {
   for (let i = 0; ; i++) {
     try {
-      const connection = await Connection.connect({ address: '127.0.0.1:7233', connectTimeout: 2000 });
+      const connection = await Connection.connect({ address: process.argv[3] ?? '127.0.0.1:7233', connectTimeout: 2000 });
       const day = { seconds: 86400, nanos: 0 };
       await connection.workflowService.registerNamespace({ namespace: 'default', workflowExecutionRetentionPeriod: day })
         .catch((e) => { if (e.code !== 6) throw e; });  // it's there already

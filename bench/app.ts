@@ -33,6 +33,13 @@ const workflows: Record<string, Workflow> = {
     return json(out);
   },
   branch: (ctx, i) => threeSteps(ctx, Number(i)),
+  // W2a, W2b: each step is a workflow of its own, so that a worker somewhere else could have it
+  async seqRemote(ctx, n) {
+    let r = "";
+    for (let i = 0; i < Number(n); i++) r = await ctx.answer(await ctx.start(`s${i}`, "one", `${i}`));
+    return json(r);
+  },
+  one: (_, i) => Promise.resolve(step(Number(i))),
   // A1
   async init(ctx, vals) {
     for (const [i, v] of vals.split(",").entries()) await ctx.set(`c${i}`, v);
