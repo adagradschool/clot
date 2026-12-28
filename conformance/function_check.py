@@ -3,7 +3,7 @@
 
     python3 conformance/function_check.py ./clot-server [python|node|bun ...]
 """
-import collections, http.client, os, random, signal, socket, subprocess, sys, tempfile, time
+import collections, http.client, os, random, signal, socket, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../sdk/python"))
@@ -103,6 +103,15 @@ def orderly(name, path):
             time.sleep(1.6)
             os.remove(f"{d}/down")
             w.check("goes on once it works again", c.result("later", timeout=10) == "")
+            # A worker that only has other workflows doesn't make up for a function.
+            w.quiet()
+            with socket.create_connection(("127.0.0.1", w.at), timeout=10) as s:
+                s.sendall(b"GET /worker HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: clot-worker-1\r\nAuthorization: Bearer secret\r\n\r\nELLK" + struct.pack("<III", 0, 1, 5) + b"other")
+                w.check("a partial worker gets in", b" 101 " in s.recv(4096))
+                time.sleep(0.2)
+                c.start("beside", "steps", "1 0")
+                try: w.check("called next to a partial worker", c.result("beside", timeout=5) == "")
+                except clot.TimedOut: w.check("called next to a partial worker", False)
             log = open(f"{d}/engine").read()
             w.check("says what's wrong, and doesn't hurry", 1 <= log.count("down for maintenance") <= 3, log.count("down for maintenance"))
             began = w.lines("began")

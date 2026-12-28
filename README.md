@@ -319,8 +319,22 @@ CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command:
 - **They connect again by themselves**, after the engine or the network was away.
 - **Let something restart them**, like systemd or Kubernetes. If a workflow never pauses for longer than `--limit`, its worker ends itself.
 - **`atOnce` (`at_once`) runs several workflows at once in one process**, for steps that wait a lot. Then a crash takes down as many, and after three in a row the engine may set aside one that did nothing wrong. `ctx.fetch` doesn't need it.
-- **All workers of a [version](#changing-the-code) have to have all its workflows.** The engine doesn't look at which one has what.
+- **Each worker gets every workflow**, unless [it says which ones it has](#workers-that-only-have-some-workflows).
 - **The engine speaks no TLS.** Put a proxy that does in front of it, one that lets `Upgrade` through, or use a private network. The token lets workers and clients in alike.
+
+### Workers that only have some workflows
+
+One program can handle the payments and another one the mails, in another language if you like. Each says that it's `partial`:
+
+```ts
+await connect({ pay }, url, { token, partial: true });     // clot.connect({"mail": mail}, url, token, partial=True) in Python
+```
+
+- **They still work together.** An order can start a payment and a mail, and wait for both, wherever those run.
+- **All of them have to say it.** A worker that doesn't gets every workflow, and those it doesn't have get [stuck](#workflows-in-typescript-and-python) there.
+- **If nobody has a workflow, it waits** until a worker comes that does, also if its name is only a typo. `GET /workflows?status=running&kind=...` shows those. It doesn't hold up the others.
+- **[Versions](#changing-the-code) work as before.** Each program of a version says what it has. A workflow, and those that it starts, stay on one version, so give all programs the new one before you promote it.
+- **It works with `serve` too**, but not for [functions](#functions-that-only-run-when-theres-work): the engine can't tell what a function has before it calls it.
 
 ## Functions that only run when there's work
 
@@ -617,6 +631,7 @@ python3 conformance/rolling_check.py ./clot-server                     # one new
 python3 conformance/move_check.py ./clot-server python                 # moving workflows between versions, and commands with one. Or typescript
 python3 conformance/function_check.py ./clot-server                    # functions on a pretend platform: how many get called, with `kill -9` for all
 python3 conformance/open_check.py ./clot-server                        # programs with clot inside, with `kill -9` for them and for the engine
+python3 conformance/partial_check.py ./clot-server python,typescript,bun   # workers that each only have one workflow, with `kill -9`. Also with ENGINES=3 and CLUSTER=3
 python3 conformance/engines_check.py ./clot-server 3 typescript        # three engines that need each other, with `kill -9`. Or python, or bun
 python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files. Also with ENGINES=3 and 2000 files
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
@@ -647,5 +662,4 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Next, towards what Restate can do
 
-1. Workers that only have some of the workflows
-2. Making clusters bigger or smaller, and a number that lets others refuse a replaced leader. See [DISTRIBUTED.md](DISTRIBUTED.md)
+1. Making clusters bigger or smaller, and a number that lets others refuse a replaced leader. See [DISTRIBUTED.md](DISTRIBUTED.md)

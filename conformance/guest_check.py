@@ -232,6 +232,22 @@ with tempfile.TemporaryDirectory() as d:
         plain = Guest(s)
         s.begin("versioned2")
         check("nothing for others", other.job(0.4) is None and plain.job(0.1) is None)
+        # Those that only have some of the workflows only get these, however the greeting arrives.
+        def some(*kinds, version="v2"): return b"ELLK" + text(version) + struct.pack("<I", len(kinds)) + b"".join(text(k) for k in kinds)
+        for what, bad in {"none": some(), "too many": some(*map(str, range(1001))), "bad text": some("ab").replace(b"ab", b"\xff\xfe"), "bad version": some("a", version="a b"), "endless": b"ELLK" + text("") + b"\1\0\0\0\xff\xff\xff\x7f"}.items():
+            check(f"some workflows, {what}", refused(s, bad))
+        for x in (g, other, plain): x.s.close()
+        time.sleep(0.2)
+        g, h = Guest(s, hello=b""), Guest(s, hello=some("b", "c", version="é" * 100))
+        for b in some("a", "é" * 50, "a", version="é" * 100): g.say(bytes([b])); time.sleep(0.001)
+        for i in range(12): s.http("PUT", f"/workflows/some{i}?kind={'abcd'[i % 4]}")
+        got = [[], []]
+        for x, mine in ((g, got[0]), (h, got[1])):
+            while (j := x.job(0.5)) is not None:
+                mine.append(next(k for k in "abcd" if text(k) in j))
+                x.say(reply(ENDED, 0, "ok"))
+        check("each gets what it has", [sorted(x) for x in got] == [["a"] * 3, ["b"] * 3 + ["c"] * 3], got)
+        check("nobody has `d`", s.how("some3") == ("running", ""))
         check("both servers are up", s.p.poll() is None and t.p.poll() is None)
     finally:
         s.p.kill(); t.p.kill()

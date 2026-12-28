@@ -1,6 +1,7 @@
 """New versions of the code, one after the other, while workflows run and engines and workers get killed.
 
-    rolling_check.py CLOT_SERVER [SECONDS] [SEED]        with CLUSTER=3, that's three machines, and with ENGINES=3 each has three engines
+    rolling_check.py CLOT_SERVER [SECONDS] [SEED]        with CLUSTER=3, that's three machines, and with ENGINES=3 each has three engines.
+        With PARTIAL=1, one worker of each version only has the orders, and the other one only their children.
 
 For each version, its workers come, it's promoted, and the ones before go once the engine says that nothing of theirs is
 left. Every workflow has to do all its steps, and those of its child, with one version. And whatever is
@@ -38,12 +39,13 @@ def boot(i, first=False):
     return subprocess.Popen([CLOT, "--log", f"{folder}/{i}.log", "--listen", f"127.0.0.1:{ports[i]}", "--idle", "1s", "--engines", os.environ.get("ENGINES", "1"), *more], env=env, stdout=said, stderr=said)
 
 
-def helper(version):
-    return subprocess.Popen([sys.executable, f"{HERE}/rolling.py", ",".join(urls), version], env=env, stdout=said, stderr=said)
+def helper(version, i):
+    only = [("order", "kid")[i]] if os.environ.get("PARTIAL") else []
+    return subprocess.Popen([sys.executable, f"{HERE}/rolling.py", ",".join(urls), version, *only], env=env, stdout=said, stderr=said)
 
 
 machines = [boot(i, True) for i in range(SIZE)]
-fleets, lock = {1: [helper("v1"), helper("v1")]}, threading.Lock()
+fleets, lock = {1: [helper("v1", 0), helper("v1", 1)]}, threading.Lock()
 wrong, least, killed, over = [], {}, {"machines": 0, "workers": 0}, threading.Event()
 confirmed, newest, retired = 1, 1, 0
 
@@ -90,7 +92,7 @@ def trouble():
                 fleets[v][i].kill()
                 fleets[v][i].wait()
                 killed["workers"] += 1
-                fleets[v][i] = helper(f"v{v}")
+                fleets[v][i] = helper(f"v{v}", i)
 
 
 began = time.time()
@@ -125,7 +127,7 @@ while time.time() < began + SECONDS:
     retire()
     if len(fleets) < 6:
         newest += 1
-        with lock: fleets[newest] = [helper(f"v{newest}"), helper(f"v{newest}")]
+        with lock: fleets[newest] = [helper(f"v{newest}", 0), helper(f"v{newest}", 1)]
         ready(f"v{newest}")
         confirmed = newest
 over.set()

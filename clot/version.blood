@@ -204,8 +204,8 @@ fn pin_some(mut l: Log, most: u64) {
     let rooms = l.rooms.clone()
     for r in rooms {
         if r.version != now || r.workers == 0 { continue }
-        // Each kind by itself, or many of one could keep all the others waiting.
-        if r.kinds is .Some(some) { for k in some { pin_these(mut l, v, .Some([k.clone()].to_vec()), most) } } else { pin_these(mut l, v, .None, most) }
+        // For each room by itself, or many of one kind could keep those waiting that others have room for.
+        pin_these(mut l, v, r.kinds, most)
     }
 }
 

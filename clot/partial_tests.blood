@@ -54,6 +54,20 @@ test "each worker only gets what it has" {
     }
 }
 
+test "nobody is busy with what began at a worker that's gone" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        Store.meet("v1", false)
+        assert start("b", "b", "")?
+        let _ = who_gets([room("v1", ["b"], 9)].to_vec())
+        Store.save()?
+        assert who_gets([room("v1", ["b"], 9)].to_vec()) == ["0b"]
+        // Only one with other workflows of this version is left.
+        assert who_gets([room("v1", ["a"], 9)].to_vec()).len() == 0
+        assert !Store.has_more() && next_wake() is .None
+        assert who_gets([room("v1", ["a"], 9), room("v1", ["b"], 9)].to_vec()) == ["1b"]
+    }
+}
+
 test "many of one kind don't keep the others waiting" {
     for version in ["", "v1"] {
         provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options { round: 10 }), Ledger(Options { round: 10 }) } {

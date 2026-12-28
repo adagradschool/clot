@@ -1,14 +1,14 @@
 """The workers of `rolling_check.py`. Every version does the same steps under different names, so a workflow that
 runs on another version than before gets stuck.
 
-    rolling.py URL VERSION
+    rolling.py URL VERSION [KIND]        with KIND, it only has that one, and other workers have the other
 """
 import os, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../sdk/python"))
 import clot
 
-URL, VERSION = sys.argv[1:]
+URL, VERSION, *ONLY = sys.argv[1:]
 
 
 def order(ctx, _):
@@ -26,4 +26,5 @@ def kid(ctx, _):
     return ctx.run(f"{VERSION} pack", lambda key: VERSION, retry="safe")
 
 
-clot.connect({"order": order, "kid": kid}, URL.split(","), at_once=2, version=VERSION)
+workflows = {"order": order, "kid": kid}
+clot.connect({k: workflows[k] for k in ONLY or workflows}, URL.split(","), at_once=2, version=VERSION, partial=bool(ONLY))
