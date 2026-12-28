@@ -478,7 +478,7 @@ An engine is one thread. With `--engines 4`, there are four, each with its own p
 
 Nothing changes for workflows and clients. They reach every workflow and every key, whichever engine has it.
 
-- **When it helps:** when `clot-server` keeps one core busy. Before that, one engine is quicker, because every engine flushes for itself. [Numbers](bench/README.md#several-engines-on-one-machine)
+- **When it helps:** when `clot-server` keeps one core busy. With 16 cores, 8 engines did [3.5 times as much](bench/README.md#several-engines-on-real-servers-28-december-2026) as one. Before that, one engine is quicker, because every engine flushes for itself. [Numbers](bench/README.md#several-engines-on-one-machine)
 - **You can't change the number later**, because it decides where everything is. Clot refuses to start with another one. More engines than cores cost little.
 - **Back up and restore all the logs together**, and their folders with results. If one is older than what the others know, Clot says so and stops.
 - **One busy key doesn't get faster**: everything with that key runs at one engine, one after the other.
@@ -533,7 +533,7 @@ where otherwise two only keep copies:
 - **`GET /metrics` only has what the asked machine leads.** Add up those of all machines.
 - **Give all machines the same number of engines, and never change it.** Clot refuses to start with fewer or more than it has logs for, and machines
   with different numbers don't talk to each other.
-- **It pays when one engine isn't enough**, or the machine that leads is busy. Every message between engines may have to go to another machine now.
+- **It pays when one engine isn't enough**: three small servers did [2.2 times as much](bench/README.md#several-engines-on-real-servers-28-december-2026) as with one leader. Every message between engines may have to go to another machine now.
   When everything runs on one small computer, it's [slower than one engine](bench/README.md#when-the-leader-dies).
 
 ### Replacing a machine
@@ -640,7 +640,7 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Limits
 
-- In a [cluster](#running-a-cluster), the engine is one thread: more machines make it safer, not faster. On one machine there can be [several](#using-more-cores). A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
+- An engine is one thread, and without `--engines` there's only one, in a [cluster](#running-a-cluster) too: more machines alone make it safer, not faster. There can be several [on one machine](#using-more-cores) and [in a cluster](#several-engines-in-a-cluster). A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
 - [Some workflows that wait](#workflows-that-wait) stay in memory, however long that takes: mostly those with children. The results of a workflow's children stay in memory until it ends.
 - Without [versions](#changing-the-code), changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.

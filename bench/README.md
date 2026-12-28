@@ -202,7 +202,8 @@ These are from before the key was part of the name. Afterwards, the first and th
 from before: 8,000 a second took 2.6–2.8 ms with one engine and 3.9 ms with two, and the counters 0.5–0.6 ms and 0.6–0.7 ms. That's no slower.
 
 **So on 4 cores, several engines don't help with TypeScript.** Node.js and the load generator need the cores, and one engine isn't busy yet. Each
-engine flushes for itself, so two of them do more work for the same workflows. A bigger computer is needed to see where it starts to help.
+engine flushes for itself, so two of them do more work for the same workflows. [With 16 cores](#several-engines-on-real-servers-28-december-2026), 8 engines did
+3.5 times as much as one.
 
 Before this, one log for all engines was tried. It stopped at about twice as much as one engine: 53,600, 97,500, 103,000 and 111,000 a second for 1 to 4.
 Its thread was busy for only about a third of the time; the engines waited for one flush after another.
@@ -242,7 +243,7 @@ That's four kills each, with little else going on. The next table has everything
 | Something new done after a kill, 18 kills each | 0.2–1.0 s | 0.2–0.9 s |
 
 **So here, three leaders are slower than one.** All three machines, Node.js and the load generator share 4 cores, so there's no spare
-core for the other leaders to use, and each of them flushes and sends for itself. Whether it pays with a computer for each machine hasn't been measured.
+core for the other leaders to use, and each of them flushes and sends for itself. With a computer for each machine [it's the other way around](#several-engines-on-real-servers-28-december-2026).
 
 When a machine loses power or its network, nobody hears that
 its connections are gone. That's in the next part.
@@ -309,3 +310,53 @@ after 0.4–1.0 s in one place and 0.9–2.2 s in the cities when the leader was
 
 It was one afternoon, on one kind of server, with small workflows. No disk was damaged there, and the network didn't lose packets by itself: that's only been simulated.
 It isn't Restate's failover test either, which is much larger.
+
+## Several engines on real servers, 28 December 2026
+
+At Hetzner again, with three steps of TypeScript for each workflow. The load, and Node.js where it says so, ran on another server with 16 shared cores (CPX62).
+All that was printed is in [real-servers/](real-servers), runs 6 to 8.
+
+**A cluster of three** (CCX23, 4 dedicated cores each, all in one place, Node.js on the load's server). Each was measured twice, taking turns:
+
+| Clients at a time | [One leader](../README.md#running-a-cluster) | [A leader on each machine](../README.md#several-engines-in-a-cluster) |
+|---|---|---|
+| 450 | 27,900–28,900 a second, half within 15–16 ms | 39,600–40,100 a second, half within 11 ms |
+| 950 | 29,600–31,500 a second, 28–30 ms | 56,500–56,900 a second, 16 ms |
+| 1,900 | more than one engine takes | 68,600–69,000 a second, 27 ms |
+| 2,850 | | 62,400–64,000 a second, 43–44 ms |
+
+- **That's 2.2 times as much at best.** The one leader's engine was busy for 0.83 of a core, and with three leaders it was 0.8 on each machine, so both were near their limit.
+- **With few clients it matters less:** 200 at a time did 17,300–19,100 a second with one leader and 20,900–21,300 with three. One workflow alone takes the same time, 3 to 4 ms.
+- **Six engines on these machines were no better than one**, with up to 800 clients.
+- In this test each client only talks to one engine. An engine takes 1000 connections, so that one with a connection to each couldn't be tried with as many.
+
+**One machine** (CCX43, 16 dedicated cores, with Node.js on it):
+
+| Engines | At best | Half within | The busiest engine |
+|---|---|---|---|
+| 1 | 33,900–34,100 a second | 27 ms | 0.75–0.83 of a core |
+| 2 | 55,300 | 16 ms | 0.76 |
+| 4 | 87,500–91,400 | 20–39 ms | 0.76–0.86 |
+| 8 | 120,500 | 28 ms | 0.65 |
+
+With 8, the load was at its own limit (0.92 of a core for each of its processes), so there may be more. 1 and 4 engines were tried three times, 2 and 8 once.
+4 or 8 processes of Node.js made no clear difference.
+
+**The same things were broken as the day before, with three engines on each machine.** Nothing acknowledged was lost, and nothing that mustn't be repeated ran twice:
+
+| What was broken | All engines accept new work again after |
+|---|---|
+| A machine's process killed | 0.23–0.27 s |
+| A machine loses power | 0.46–0.97 s |
+| A machine cut off, completely or in one direction | 0.32–0.48 s |
+| A machine freezes | 0.5 s |
+| Only one machine is left, so everything waits until a second one is back | 0.35 s after that |
+| All three lose power at once | 12–19 s, most of it for starting the machines again |
+| Ten minutes of all that at random, 25 times | never more than 1.0 s without |
+
+At 17,900 workflows a second for two minutes, with six kills and one loss of power, all 2,146,080 were done. New work was *done* by the engines of the
+broken machine after 0.21–0.29 s, and after 3.3 s when it had lost its power.
+
+Those times are for clients that connect anew for each request. One that keeps its connection noticed nothing of a killed process (less than 0.05 s), but waited 2.1–2.9 s
+when the machine at the other end lost its power, froze or was cut off completely, because nothing tells it that the machine is gone. In the two minutes at
+17,900 a second, the slowest workflow took 5.7 s.

@@ -1,0 +1,149 @@
+08:38:24 setup: ready, 16 cores, clot 6a65b00c7f47
+08:38:26 machine 1: 6a65b00c7f47 6.8.0-155-generic 4 ext4   rw,relatime 
+08:38:27 machine 2: 6a65b00c7f47 6.8.0-155-generic 4 ext4   rw,relatime 
+08:38:28 machine 3: 6a65b00c7f47 6.8.0-155-generic 4 ext4   rw,relatime 
+08:38:30 cluster with 3 engines: led by 1 2 2 - everyone has everything after 18 ms
+08:38:30 PHASE start done
+08:38:30 == one leader or several, with more and more clients
+08:38:33   1 engine, led by 2:
+08:38:41     one at a time 3.1 ms each (p99 5.4)
+08:38:52     450 at a time 27,944 a second, half within 15.6 ms, 99% within 26.1 ms, the busiest client process used 25% of a core
+08:38:52         the load, with its Node.js: 3.9 of 16 cores
+08:38:52         machine 1: 0.3 of 4 cores, clot 0.2, its busiest thread 0.14
+08:38:52         machine 2: 1.4 of 4 cores, clot 1.1, its busiest thread 0.78
+08:38:52         machine 3: 0.3 of 4 cores, clot 0.2, its busiest thread 0.12
+08:39:03     950 at a time 29,579 a second, half within 30.2 ms, 99% within 56.9 ms, the busiest client process used 24% of a core
+08:39:03         the load, with its Node.js: 3.8 of 16 cores
+08:39:03         machine 1: 0.2 of 4 cores, clot 0.2, its busiest thread 0.12
+08:39:03         machine 2: 1.3 of 4 cores, clot 1.1, its busiest thread 0.82
+08:39:03         machine 3: 0.2 of 4 cores, clot 0.2, its busiest thread 0.10
+08:39:11   3 engines, led by 1 2 3:
+08:39:19     one at a time 3.3 ms each (p99 6.3)
+08:39:30     450 at a time 40,146 a second, half within 10.8 ms, 99% within 19.4 ms, the busiest client process used 41% of a core
+08:39:30         the load, with its Node.js: 6.4 of 16 cores
+08:39:30         machine 1: 2.0 of 4 cores, clot 1.8, its busiest thread 0.68
+08:39:30         machine 2: 1.8 of 4 cores, clot 1.5, its busiest thread 0.60
+08:39:30         machine 3: 1.8 of 4 cores, clot 1.5, its busiest thread 0.58
+08:39:41     950 at a time 56,479 a second, half within 16.3 ms, 99% within 27.0 ms, the busiest client process used 48% of a core
+08:39:41         the load, with its Node.js: 7.2 of 16 cores
+08:39:41         machine 1: 2.0 of 4 cores, clot 1.8, its busiest thread 0.77
+08:39:41         machine 2: 1.8 of 4 cores, clot 1.6, its busiest thread 0.72
+08:39:41         machine 3: 1.8 of 4 cores, clot 1.6, its busiest thread 0.69
+08:39:52     1900 at a time 68,985 a second, half within 26.8 ms, 99% within 43.4 ms, the busiest client process used 55% of a core
+08:39:52         the load, with its Node.js: 7.9 of 16 cores
+08:39:52         machine 1: 1.9 of 4 cores, clot 1.7, its busiest thread 0.81
+08:39:52         machine 2: 1.9 of 4 cores, clot 1.6, its busiest thread 0.81
+08:39:52         machine 3: 1.8 of 4 cores, clot 1.5, its busiest thread 0.78
+08:40:03     2850 at a time 62,394 a second, half within 44.1 ms, 99% within 73.9 ms, the busiest client process used 54% of a core
+08:40:03         the load, with its Node.js: 7.8 of 16 cores
+08:40:03         machine 1: 1.8 of 4 cores, clot 1.5, its busiest thread 0.84
+08:40:03         machine 2: 1.6 of 4 cores, clot 1.4, its busiest thread 0.83
+08:40:03         machine 3: 1.6 of 4 cores, clot 1.4, its busiest thread 0.81
+08:40:12   3 engines, led by 1 2 3:
+08:40:20     one at a time 3.3 ms each (p99 5.4)
+08:40:31     450 at a time 39,585 a second, half within 11.0 ms, 99% within 19.7 ms, the busiest client process used 39% of a core
+08:40:31         the load, with its Node.js: 6.3 of 16 cores
+08:40:31         machine 1: 2.0 of 4 cores, clot 1.7, its busiest thread 0.66
+08:40:31         machine 2: 1.8 of 4 cores, clot 1.5, its busiest thread 0.59
+08:40:31         machine 3: 1.7 of 4 cores, clot 1.5, its busiest thread 0.57
+08:40:42     950 at a time 56,875 a second, half within 16.2 ms, 99% within 26.5 ms, the busiest client process used 48% of a core
+08:40:42         the load, with its Node.js: 7.3 of 16 cores
+08:40:42         machine 1: 2.1 of 4 cores, clot 1.8, its busiest thread 0.77
+08:40:42         machine 2: 1.9 of 4 cores, clot 1.6, its busiest thread 0.71
+08:40:42         machine 3: 1.9 of 4 cores, clot 1.6, its busiest thread 0.71
+08:40:53     1900 at a time 68,577 a second, half within 27.0 ms, 99% within 41.9 ms, the busiest client process used 53% of a core
+08:40:53         the load, with its Node.js: 7.7 of 16 cores
+08:40:53         machine 1: 1.9 of 4 cores, clot 1.6, its busiest thread 0.80
+08:40:53         machine 2: 1.8 of 4 cores, clot 1.5, its busiest thread 0.80
+08:40:53         machine 3: 1.8 of 4 cores, clot 1.5, its busiest thread 0.79
+08:41:04     2850 at a time 64,006 a second, half within 43.4 ms, 99% within 71.6 ms, the busiest client process used 53% of a core
+08:41:04         the load, with its Node.js: 7.7 of 16 cores
+08:41:04         machine 1: 1.8 of 4 cores, clot 1.5, its busiest thread 0.83
+08:41:04         machine 2: 1.7 of 4 cores, clot 1.4, its busiest thread 0.83
+08:41:04         machine 3: 1.6 of 4 cores, clot 1.4, its busiest thread 0.82
+08:41:07   1 engine, led by 2:
+08:41:15     one at a time 3.1 ms each (p99 4.9)
+08:41:26     450 at a time 28,910 a second, half within 14.8 ms, 99% within 25.4 ms, the busiest client process used 22% of a core
+08:41:26         the load, with its Node.js: 3.8 of 16 cores
+08:41:26         machine 1: 0.3 of 4 cores, clot 0.3, its busiest thread 0.15
+08:41:26         machine 2: 1.4 of 4 cores, clot 1.2, its busiest thread 0.77
+08:41:26         machine 3: 0.3 of 4 cores, clot 0.3, its busiest thread 0.14
+08:41:37     950 at a time 31,508 a second, half within 28.3 ms, 99% within 53.7 ms, the busiest client process used 25% of a core
+08:41:37         the load, with its Node.js: 4.2 of 16 cores
+08:41:37         machine 1: 0.3 of 4 cores, clot 0.2, its busiest thread 0.12
+08:41:37         machine 2: 1.3 of 4 cores, clot 1.1, its busiest thread 0.83
+08:41:37         machine 3: 0.2 of 4 cores, clot 0.2, its busiest thread 0.11
+08:41:46 PHASE most done
+08:41:46 READY for a bigger machine 1
+08:43:00 machine 1: 6a65b00c7f47 6.8.0-155-generic 16 ext4   rw,relatime,mb_optimize_scan=0 
+08:43:12 == several engines on one bigger machine
+08:43:15   1 engine, 8 processes of Node.js on the same machine:
+08:43:23     one at a time 4.9 ms each (p99 13.3)
+08:43:34     950 at a time 34,093 a second, half within 26.6 ms, 99% within 53.4 ms, the busiest client process used 23% of a core
+08:43:34         the load, with its Node.js: 2.3 of 16 cores
+08:43:34         machine 1: 2.6 of 16 cores, clot 0.8, its busiest thread 0.75
+08:43:36   4 engines, 8 processes of Node.js on the same machine:
+08:43:44     one at a time 3.7 ms each (p99 6.3)
+08:43:55     950 at a time 73,922 a second, half within 11.8 ms, 99% within 25.5 ms, the busiest client process used 53% of a core
+08:43:55         the load, with its Node.js: 5.5 of 16 cores
+08:43:55         machine 1: 5.5 of 16 cores, clot 2.5, its busiest thread 0.64
+08:44:07     1900 at a time 87,457 a second, half within 20.1 ms, 99% within 43.4 ms, the busiest client process used 54% of a core
+08:44:07         the load, with its Node.js: 5.9 of 16 cores
+08:44:07         machine 1: 6.4 of 16 cores, clot 3.1, its busiest thread 0.78
+08:44:18     3800 at a time 85,397 a second, half within 40.5 ms, 99% within 83.0 ms, the busiest client process used 60% of a core
+08:44:18         the load, with its Node.js: 6.3 of 16 cores
+08:44:18         machine 1: 6.5 of 16 cores, clot 3.4, its busiest thread 0.86
+08:44:21   2 engines, 8 processes of Node.js on the same machine:
+08:44:29     one at a time 4.0 ms each (p99 6.7)
+08:44:40     950 at a time 55,290 a second, half within 16.0 ms, 99% within 34.6 ms, the busiest client process used 49% of a core
+08:44:40         the load, with its Node.js: 4.5 of 16 cores
+08:44:40         machine 1: 4.1 of 16 cores, clot 1.5, its busiest thread 0.76
+08:44:51     1900 at a time 52,110 a second, half within 33.4 ms, 99% within 73.1 ms, the busiest client process used 48% of a core
+08:44:51         the load, with its Node.js: 4.1 of 16 cores
+08:44:51         machine 1: 4.0 of 16 cores, clot 1.7, its busiest thread 0.86
+08:44:54   8 engines, 8 processes of Node.js on the same machine:
+08:45:02     one at a time 3.8 ms each (p99 6.0)
+08:45:13     950 at a time 88,503 a second, half within 10.2 ms, 99% within 19.5 ms, the busiest client process used 76% of a core
+08:45:13         the load, with its Node.js: 7.9 of 16 cores
+08:45:13         machine 1: 6.7 of 16 cores, clot 3.6, its busiest thread 0.46
+08:45:25     1900 at a time 110,081 a second, half within 15.7 ms, 99% within 36.0 ms, the busiest client process used 93% of a core
+08:45:25         the load, with its Node.js: 9.9 of 16 cores
+08:45:25         machine 1: 8.2 of 16 cores, clot 4.5, its busiest thread 0.57
+08:45:36     3800 at a time 120,543 a second, half within 28.0 ms, 99% within 152.2 ms, the busiest client process used 92% of a core
+08:45:36         the load, with its Node.js: 10.5 of 16 cores
+08:45:36         machine 1: 9.5 of 16 cores, clot 5.2, its busiest thread 0.65
+08:45:39   4 engines, 8 processes of Node.js on the same machine:
+08:45:47     one at a time 3.5 ms each (p99 6.0)
+08:45:58     950 at a time 77,696 a second, half within 11.3 ms, 99% within 23.5 ms, the busiest client process used 52% of a core
+08:45:58         the load, with its Node.js: 5.4 of 16 cores
+08:45:58         machine 1: 5.7 of 16 cores, clot 2.6, its busiest thread 0.66
+08:46:10     1900 at a time 86,152 a second, half within 20.7 ms, 99% within 40.8 ms, the busiest client process used 54% of a core
+08:46:10         the load, with its Node.js: 5.7 of 16 cores
+08:46:10         machine 1: 6.4 of 16 cores, clot 3.1, its busiest thread 0.78
+08:46:21     3800 at a time 91,411 a second, half within 38.6 ms, 99% within 76.9 ms, the busiest client process used 59% of a core
+08:46:21         the load, with its Node.js: 6.1 of 16 cores
+08:46:21         machine 1: 6.8 of 16 cores, clot 3.4, its busiest thread 0.86
+08:46:24   1 engine, 8 processes of Node.js on the same machine:
+08:46:32     one at a time 3.7 ms each (p99 6.1)
+08:46:43     950 at a time 33,886 a second, half within 26.5 ms, 99% within 57.1 ms, the busiest client process used 26% of a core
+08:46:43         the load, with its Node.js: 2.6 of 16 cores
+08:46:43         machine 1: 2.7 of 16 cores, clot 0.8, its busiest thread 0.76
+08:46:45   1 engine, 4 processes of Node.js on the same machine:
+08:46:54     one at a time 3.4 ms each (p99 7.7)
+08:47:04     950 at a time 34,068 a second, half within 26.9 ms, 99% within 47.5 ms, the busiest client process used 22% of a core
+08:47:04         the load, with its Node.js: 2.2 of 16 cores
+08:47:04         machine 1: 2.3 of 16 cores, clot 0.8, its busiest thread 0.83
+08:47:07   4 engines, 4 processes of Node.js on the same machine:
+08:47:15     one at a time 2.9 ms each (p99 5.1)
+08:47:26     950 at a time 77,165 a second, half within 11.4 ms, 99% within 23.8 ms, the busiest client process used 54% of a core
+08:47:26         the load, with its Node.js: 5.6 of 16 cores
+08:47:26         machine 1: 4.8 of 16 cores, clot 2.5, its busiest thread 0.65
+08:47:38     1900 at a time 87,496 a second, half within 20.1 ms, 99% within 42.7 ms, the busiest client process used 51% of a core
+08:47:38         the load, with its Node.js: 5.7 of 16 cores
+08:47:38         machine 1: 5.6 of 16 cores, clot 3.0, its busiest thread 0.76
+08:47:49     3800 at a time 77,418 a second, half within 47.3 ms, 99% within 83.5 ms, the busiest client process used 66% of a core
+08:47:49         the load, with its Node.js: 6.0 of 16 cores
+08:47:49         machine 1: 5.8 of 16 cores, clot 3.1, its busiest thread 0.79
+08:47:49 PHASE big done
+08:47:49 FINISHED: ok
+08:47:49 setup: END

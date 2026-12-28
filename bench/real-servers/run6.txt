@@ -1,0 +1,194 @@
+08:03:08 setup: ready, 16 cores, clot 6a65b00c7f47
+08:03:10 machine 1: 6a65b00c7f47 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+08:03:11 machine 2: 6a65b00c7f47 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+08:03:13 machine 3: 6a65b00c7f47 6.8.0-155-generic 4 ext4   rw,relatime,mb_optimize_scan=0 
+08:03:15 cluster with 3 engines: led by 2 1 2 - everyone has everything after 17 ms
+08:03:15 PHASE start done
+08:03:20 checks, nothing broken: 473 workflows, 0 signals and 0 steps unsure, 920 acknowledged starts all there
+08:03:21 checks, with a step done twice and one lost start planted: both noticed
+08:03:21 PHASE check done
+08:03:21 == one leader or several
+08:03:25   machine 1: a flush takes (typical, p99) 0.25 0.49 ms; round trips to 2: 0.407 ms to 3: 0.182 ms to 4: 0.465 ms
+08:03:30   machine 2: a flush takes (typical, p99) 0.21 0.49 ms; round trips to 1: 0.171 ms to 3: 0.472 ms to 4: 0.372 ms
+08:03:34   machine 3: a flush takes (typical, p99) 0.24 0.38 ms; round trips to 1: 0.151 ms to 2: 0.183 ms to 4: 0.502 ms
+08:03:37   1 engine, led by 1, 3 steps each:
+08:03:46     one at a time 3.6 ms each (p99 7.1)
+08:03:58     200 at a time 17,328 a second, half within 11.0 ms, 99% within 19.1 ms, the busiest client process used 28% of a core
+08:03:58         the load, with its Node.js: 3.2 of 16 cores
+08:03:58         machine 1: 1.2 of 4 cores, clot 1.0, its busiest thread 0.60
+08:03:58         machine 2: 0.3 of 4 cores, clot 0.2, its busiest thread 0.13
+08:03:58         machine 3: 0.3 of 4 cores, clot 0.2, its busiest thread 0.13
+08:04:12     800 at a time 30,097 a second, half within 25.7 ms, 99% within 39.6 ms, the busiest client process used 44% of a core
+08:04:12         the load, with its Node.js: 4.7 of 16 cores
+08:04:12         machine 1: 1.4 of 4 cores, clot 1.2, its busiest thread 0.83
+08:04:12         machine 2: 0.3 of 4 cores, clot 0.2, its busiest thread 0.13
+08:04:12         machine 3: 0.2 of 4 cores, clot 0.2, its busiest thread 0.12
+08:04:21   3 engines, led by 1 2 3, 3 steps each:
+08:04:29     one at a time 3.8 ms each (p99 7.2)
+08:04:42     200 at a time 20,887 a second, half within 9.0 ms, 99% within 19.0 ms, the busiest client process used 48% of a core
+08:04:42         the load, with its Node.js: 5.0 of 16 cores
+08:04:42         machine 1: 1.9 of 4 cores, clot 1.7, its busiest thread 0.51
+08:04:42         machine 2: 1.7 of 4 cores, clot 1.5, its busiest thread 0.44
+08:04:42         machine 3: 1.8 of 4 cores, clot 1.6, its busiest thread 0.45
+08:04:55     800 at a time 37,359 a second, half within 20.7 ms, 99% within 32.9 ms, the busiest client process used 65% of a core
+08:04:55         the load, with its Node.js: 6.7 of 16 cores
+08:04:55         machine 1: 1.9 of 4 cores, clot 1.6, its busiest thread 0.59
+08:04:55         machine 2: 1.8 of 4 cores, clot 1.5, its busiest thread 0.56
+08:04:55         machine 3: 1.8 of 4 cores, clot 1.5, its busiest thread 0.54
+08:05:03   3 engines, led by 1 2 3, 3 steps each:
+08:05:11     one at a time 3.9 ms each (p99 7.7)
+08:05:24     200 at a time 21,336 a second, half within 8.9 ms, 99% within 17.2 ms, the busiest client process used 44% of a core
+08:05:24         the load, with its Node.js: 4.9 of 16 cores
+08:05:24         machine 1: 2.0 of 4 cores, clot 1.6, its busiest thread 0.51
+08:05:24         machine 2: 1.7 of 4 cores, clot 1.5, its busiest thread 0.46
+08:05:24         machine 3: 1.8 of 4 cores, clot 1.6, its busiest thread 0.46
+08:05:38     800 at a time 34,538 a second, half within 22.6 ms, 99% within 34.3 ms, the busiest client process used 60% of a core
+08:05:38         the load, with its Node.js: 6.1 of 16 cores
+08:05:38         machine 1: 1.9 of 4 cores, clot 1.6, its busiest thread 0.57
+08:05:38         machine 2: 1.8 of 4 cores, clot 1.5, its busiest thread 0.52
+08:05:38         machine 3: 1.7 of 4 cores, clot 1.5, its busiest thread 0.50
+08:05:41   1 engine, led by 2, 3 steps each:
+08:05:49     one at a time 3.2 ms each (p99 6.3)
+08:06:02     200 at a time 19,121 a second, half within 10.0 ms, 99% within 17.2 ms, the busiest client process used 31% of a core
+08:06:02         the load, with its Node.js: 3.4 of 16 cores
+08:06:02         machine 1: 0.4 of 4 cores, clot 0.3, its busiest thread 0.14
+08:06:02         machine 2: 1.3 of 4 cores, clot 1.1, its busiest thread 0.64
+08:06:02         machine 3: 0.3 of 4 cores, clot 0.3, its busiest thread 0.14
+08:06:15     800 at a time 31,625 a second, half within 24.4 ms, 99% within 39.5 ms, the busiest client process used 44% of a core
+08:06:15         the load, with its Node.js: 4.8 of 16 cores
+08:06:15         machine 1: 0.3 of 4 cores, clot 0.2, its busiest thread 0.13
+08:06:15         machine 2: 1.4 of 4 cores, clot 1.2, its busiest thread 0.83
+08:06:15         machine 3: 0.3 of 4 cores, clot 0.2, its busiest thread 0.13
+08:06:19   1 engine, led by 1, 3 steps each:
+08:06:27     one at a time 3.7 ms each (p99 5.6)
+08:06:40     200 at a time 18,499 a second, half within 10.4 ms, 99% within 17.6 ms, the busiest client process used 29% of a core
+08:06:40         the load, with its Node.js: 3.4 of 16 cores
+08:06:40         machine 1: 1.4 of 4 cores, clot 1.1, its busiest thread 0.65
+08:06:40         machine 2: 0.3 of 4 cores, clot 0.3, its busiest thread 0.14
+08:06:40         machine 3: 0.3 of 4 cores, clot 0.3, its busiest thread 0.13
+08:06:53     800 at a time 28,337 a second, half within 27.4 ms, 99% within 43.5 ms, the busiest client process used 39% of a core
+08:06:53         the load, with its Node.js: 4.2 of 16 cores
+08:06:53         machine 1: 1.3 of 4 cores, clot 1.1, its busiest thread 0.82
+08:06:53         machine 2: 0.2 of 4 cores, clot 0.2, its busiest thread 0.11
+08:06:53         machine 3: 0.2 of 4 cores, clot 0.2, its busiest thread 0.11
+08:07:01   3 engines, led by 1 2 3, 3 steps each:
+08:07:09     one at a time 3.6 ms each (p99 6.8)
+08:07:22     200 at a time 21,168 a second, half within 8.9 ms, 99% within 18.4 ms, the busiest client process used 48% of a core
+08:07:22         the load, with its Node.js: 5.4 of 16 cores
+08:07:22         machine 1: 1.9 of 4 cores, clot 1.6, its busiest thread 0.50
+08:07:22         machine 2: 1.7 of 4 cores, clot 1.5, its busiest thread 0.45
+08:07:22         machine 3: 1.8 of 4 cores, clot 1.5, its busiest thread 0.45
+08:07:36     800 at a time 36,680 a second, half within 21.1 ms, 99% within 32.4 ms, the busiest client process used 60% of a core
+08:07:36         the load, with its Node.js: 6.3 of 16 cores
+08:07:36         machine 1: 1.8 of 4 cores, clot 1.6, its busiest thread 0.59
+08:07:36         machine 2: 1.8 of 4 cores, clot 1.5, its busiest thread 0.55
+08:07:36         machine 3: 1.8 of 4 cores, clot 1.5, its busiest thread 0.53
+08:07:39   1 engine, led by 1, 10 steps each:
+08:07:47     one at a time 8.9 ms each (p99 14.3)
+08:08:00     200 at a time 6,732 a second, half within 28.9 ms, 99% within 41.5 ms, the busiest client process used 23% of a core
+08:08:00         the load, with its Node.js: 4.1 of 16 cores
+08:08:00         machine 1: 1.3 of 4 cores, clot 1.0, its busiest thread 0.55
+08:08:00         machine 2: 0.3 of 4 cores, clot 0.3, its busiest thread 0.15
+08:08:00         machine 3: 0.3 of 4 cores, clot 0.3, its busiest thread 0.15
+08:08:13     800 at a time 12,835 a second, half within 60.9 ms, 99% within 96.6 ms, the busiest client process used 24% of a core
+08:08:13         the load, with its Node.js: 5.5 of 16 cores
+08:08:13         machine 1: 1.5 of 4 cores, clot 1.3, its busiest thread 0.79
+08:08:13         machine 2: 0.3 of 4 cores, clot 0.3, its busiest thread 0.17
+08:08:13         machine 3: 0.3 of 4 cores, clot 0.3, its busiest thread 0.17
+08:08:21   3 engines, led by 1 2 3, 10 steps each:
+08:08:29     one at a time 10.4 ms each (p99 14.8)
+08:08:42     200 at a time 7,748 a second, half within 24.6 ms, 99% within 42.3 ms, the busiest client process used 32% of a core
+08:08:42         the load, with its Node.js: 5.7 of 16 cores
+08:08:42         machine 1: 1.9 of 4 cores, clot 1.7, its busiest thread 0.48
+08:08:42         machine 2: 1.8 of 4 cores, clot 1.5, its busiest thread 0.42
+08:08:42         machine 3: 1.8 of 4 cores, clot 1.6, its busiest thread 0.41
+08:08:55     800 at a time 15,628 a second, half within 48.1 ms, 99% within 118.7 ms, the busiest client process used 41% of a core
+08:08:55         the load, with its Node.js: 7.5 of 16 cores
+08:08:55         machine 1: 2.0 of 4 cores, clot 1.7, its busiest thread 0.56
+08:08:55         machine 2: 1.8 of 4 cores, clot 1.5, its busiest thread 0.47
+08:08:55         machine 3: 1.8 of 4 cores, clot 1.5, its busiest thread 0.47
+08:09:03   6 engines, led by 1 2 3 1 2 3, 3 steps each:
+08:09:11     one at a time 3.9 ms each (p99 7.2)
+08:09:24     200 at a time 18,114 a second, half within 10.5 ms, 99% within 20.8 ms, the busiest client process used 40% of a core
+08:09:24         the load, with its Node.js: 4.8 of 16 cores
+08:09:24         machine 1: 2.8 of 4 cores, clot 2.5, its busiest thread 0.37
+08:09:24         machine 2: 2.6 of 4 cores, clot 2.3, its busiest thread 0.34
+08:09:24         machine 3: 2.5 of 4 cores, clot 2.3, its busiest thread 0.32
+08:09:38     800 at a time 29,416 a second, half within 26.1 ms, 99% within 43.9 ms, the busiest client process used 56% of a core
+08:09:38         the load, with its Node.js: 6.3 of 16 cores
+08:09:38         machine 1: 2.7 of 4 cores, clot 2.5, its busiest thread 0.41
+08:09:38         machine 2: 2.6 of 4 cores, clot 2.2, its busiest thread 0.37
+08:09:38         machine 3: 2.5 of 4 cores, clot 2.2, its busiest thread 0.34
+08:09:46 PHASE leaders done
+08:09:46 == speed, one place, 3 engines
+08:09:51   machine 1: a flush takes (typical, p99) 0.26 1.32 ms; round trips to 2: 0.215 ms to 3: 0.317 ms to 4: 0.659 ms
+08:09:55   machine 2: a flush takes (typical, p99) 0.23 0.33 ms; round trips to 1: 0.217 ms to 3: 0.317 ms to 4: 0.585 ms
+08:10:00   machine 3: a flush takes (typical, p99) 0.21 0.30 ms; round trips to 1: 0.187 ms to 2: 0.176 ms to 4: 0.506 ms
+08:10:00   three machines, led by 1 2 3
+08:10:08     one at a time 3.7 ms each (p99 6.5)
+08:10:21     200 at a time 20,871 a second, half within 9.0 ms, 99% within 18.5 ms, the busiest client process used 49% of a core
+08:10:21         the load, with its Node.js: 5.0 of 16 cores
+08:10:21         machine 1: 2.0 of 4 cores, clot 1.7, its busiest thread 0.53
+08:10:21         machine 2: 1.7 of 4 cores, clot 1.5, its busiest thread 0.44
+08:10:21         machine 3: 1.7 of 4 cores, clot 1.5, its busiest thread 0.44
+08:10:34     800 at a time 35,768 a second, half within 21.4 ms, 99% within 38.3 ms, the busiest client process used 63% of a core
+08:10:34         the load, with its Node.js: 6.5 of 16 cores
+08:10:34         machine 1: 2.0 of 4 cores, clot 1.7, its busiest thread 0.63
+08:10:34         machine 2: 1.7 of 4 cores, clot 1.5, its busiest thread 0.52
+08:10:34         machine 3: 1.7 of 4 cores, clot 1.5, its busiest thread 0.51
+08:12:48   17,884 a second for 120 s, with a leader killed 6 times and losing power once: 2,146,080 asked, 0 not done; new work done after 251 ms 237 ms 213 ms 217 ms 229 ms 289 ms 3288 ms; slowest of all 5695 ms
+08:12:48 PHASE speed done
+08:12:48 == faults, once each, seed 665618
+08:14:07   nothing broken [1/1]: machine 1 led engine 0; longest gap 105 ms, all caught up 21 ms after it was mended, 0 new terms; 10590 workflows, 0 signals and 0 steps unsure, 20456 acknowledged starts all there
+08:14:08     clients that keep their connection: 20456 acknowledged, longest gap 27 ms, 0.1 s in
+08:14:25   the leader's process is killed [1/3]: machine 1 led engine 0; something new after 230 ms, longest gap 232 ms, all caught up 268 ms after it was mended, 2 new terms; 1784 workflows, 1 signals and 1 steps unsure, 4202 acknowledged starts all there
+08:14:25     clients that keep their connection: 4202 acknowledged, longest gap 48 ms, 2.8 s in
+08:14:42   the leader's process is killed [2/3]: machine 2 led engine 1; something new after 247 ms, longest gap 252 ms, all caught up 170 ms after it was mended, 2 new terms; 2134 workflows, 1 signals and 0 steps unsure, 4184 acknowledged starts all there
+08:14:42     clients that keep their connection: 4184 acknowledged, longest gap 37 ms, 5.0 s in
+08:14:59   the leader's process is killed [3/3]: machine 3 led engine 2; something new after 266 ms, longest gap 271 ms, all caught up 253 ms after it was mended, 2 new terms; 2110 workflows, 4 signals and 1 steps unsure, 4222 acknowledged starts all there
+08:14:59     clients that keep their connection: 4222 acknowledged, longest gap 39 ms, 2.9 s in
+08:15:54   the leader loses power [1/3]: machine 1 led engine 0; something new after 462 ms, longest gap 511 ms, all caught up 326 ms after it was mended, 2 new terms; 7033 workflows, 3 signals and 0 steps unsure, 13276 acknowledged starts all there
+08:15:54     clients that keep their connection: 13276 acknowledged, longest gap 2748 ms, 3.1 s in
+08:16:49   the leader loses power [2/3]: machine 2 led engine 1; something new after 974 ms, longest gap 1023 ms, all caught up 122 ms after it was mended, 2 new terms; 6810 workflows, 1 signals and 0 steps unsure, 13263 acknowledged starts all there
+08:16:49     nothing new engine 1, from 3.1 to 4.2 s (2 x machine 2 connecting: TimeoutError, 1 x machine 3 says 503, 1 x machine 1 says 503, 1 x machine 3 says 307)
+08:16:49     clients that keep their connection: 13263 acknowledged, longest gap 2858 ms, 3.2 s in
+08:17:44   the leader loses power [3/3]: machine 3 led engine 2; something new after 464 ms, longest gap 516 ms, all caught up 348 ms after it was mended, 2 new terms; 6627 workflows, 2 signals and 1 steps unsure, 13258 acknowledged starts all there
+08:17:44     clients that keep their connection: 13258 acknowledged, longest gap 2061 ms, 4.0 s in
+08:18:35   all three lose power at once [1/3]: machine 1 led engine 0; longest gap 19390 ms, all caught up 205 ms after it was mended, 5 new terms; 3577 workflows, 0 signals and 0 steps unsure, 8053 acknowledged starts all there
+08:18:35     nothing new engine 0, from 3.1 to 22.0 s (1161 x machine 3 connecting: ConnectionRefusedError 111, 1145 x machine 2 connecting: ConnectionRefusedError 111, 1028 x machine 1 connecting: ConnectionRefusedError 111, 128 x machine 1 says 503, 15 x machine 2 says 503)
+08:18:35     nothing new engine 1, from 3.1 to 22.2 s (1165 x machine 3 connecting: ConnectionRefusedError 111, 1142 x machine 2 connecting: ConnectionRefusedError 111, 1026 x machine 1 connecting: ConnectionRefusedError 111, 134 x machine 1 says 503, 20 x machine 2 says 503)
+08:18:35     nothing new engine 2, from 2.8 to 22.2 s (1135 x machine 3 connecting: ConnectionRefusedError 111, 1110 x machine 2 connecting: ConnectionRefusedError 111, 993 x machine 1 connecting: ConnectionRefusedError 111, 137 x machine 1 says 503, 24 x machine 2 says 503)
+08:18:35     clients that keep their connection: 8053 acknowledged, longest gap 19135 ms, 3.0 s in
+08:19:28   all three lose power at once [2/3]: machine 2 led engine 1; longest gap 12022 ms, all caught up 254 ms after it was mended, 5 new terms; 5045 workflows, 3 signals and 1 steps unsure, 10229 acknowledged starts all there
+08:19:28     nothing new engine 0, from 2.8 to 14.7 s (494 x machine 3 connecting: ConnectionRefusedError 111, 463 x machine 2 connecting: ConnectionRefusedError 111, 324 x machine 1 connecting: ConnectionRefusedError 111, 168 x machine 1 says 503, 30 x machine 2 says 503)
+08:19:28     nothing new engine 1, from 2.8 to 14.9 s (489 x machine 3 connecting: ConnectionRefusedError 111, 462 x machine 2 connecting: ConnectionRefusedError 111, 322 x machine 1 connecting: ConnectionRefusedError 111, 166 x machine 1 says 503, 27 x machine 2 says 503)
+08:19:28     nothing new engine 2, from 2.8 to 14.8 s (486 x machine 3 connecting: ConnectionRefusedError 111, 464 x machine 2 connecting: ConnectionRefusedError 111, 326 x machine 1 connecting: ConnectionRefusedError 111, 159 x machine 1 says 503, 20 x machine 2 says 503)
+08:19:28     clients that keep their connection: 10229 acknowledged, longest gap 12106 ms, 2.8 s in
+08:20:21   all three lose power at once [3/3]: machine 3 led engine 2; longest gap 12146 ms, all caught up 288 ms after it was mended, 4 new terms; 5233 workflows, 3 signals and 1 steps unsure, 10034 acknowledged starts all there
+08:20:21     nothing new engine 0, from 2.9 to 14.9 s (515 x machine 3 connecting: ConnectionRefusedError 111, 480 x machine 2 connecting: ConnectionRefusedError 111, 371 x machine 1 connecting: ConnectionRefusedError 111, 144 x machine 1 says 503, 35 x machine 2 says 503)
+08:20:21     nothing new engine 1, from 2.9 to 14.9 s (506 x machine 3 connecting: ConnectionRefusedError 111, 479 x machine 2 connecting: ConnectionRefusedError 111, 371 x machine 1 connecting: ConnectionRefusedError 111, 134 x machine 1 says 503, 27 x machine 2 says 503)
+08:20:21     nothing new engine 2, from 2.9 to 15.0 s (498 x machine 3 connecting: ConnectionRefusedError 111, 463 x machine 2 connecting: ConnectionRefusedError 111, 355 x machine 1 connecting: ConnectionRefusedError 111, 143 x machine 1 says 503, 34 x machine 2 says 503)
+08:20:21     clients that keep their connection: 10034 acknowledged, longest gap 13383 ms, 2.8 s in
+08:20:43   the leader is cut off [1/1]: machine 1 led engine 0; something new after 479 ms, longest gap 511 ms, all caught up 1387 ms after it was mended, 2 new terms; 2386 workflows, 2 signals and 0 steps unsure, 4612 acknowledged starts all there
+08:20:43     clients that keep their connection: 4612 acknowledged, longest gap 2674 ms, 3.1 s in
+08:22:07   the leader is cut off for a minute [1/1]: machine 1 led engine 0; something new after 483 ms, longest gap 515 ms, all caught up 2003 ms after it was mended, 2 new terms; 10715 workflows, 2 signals and 0 steps unsure, 20949 acknowledged starts all there
+08:22:07     clients that keep their connection: 20949 acknowledged, longest gap 2617 ms, 2.7 s in
+08:22:32   nobody hears the leader [1/1]: machine 1 led engine 0; something new after 319 ms, longest gap 320 ms, all caught up 1486 ms after it was mended, 2 new terms; 2780 workflows, 0 signals and 0 steps unsure, 6095 acknowledged starts all there
+08:22:32     clients that keep their connection: 6095 acknowledged, longest gap 52 ms, 2.6 s in
+08:22:56   the leader hears nobody [1/1]: machine 1 led engine 0; something new after 435 ms, longest gap 443 ms, all caught up 1253 ms after it was mended, 2 new terms; 3124 workflows, 3 signals and 0 steps unsure, 6046 acknowledged starts all there
+08:22:56     clients that keep their connection: 6046 acknowledged, longest gap 51 ms, 2.7 s in
+08:23:28   the leader and one other don't reach each other [1/1]: machine 1 led engine 0; something new after 6 ms, longest gap 31 ms, all caught up 691 ms after it was mended, 0 new terms; 1658 workflows, 0 signals and 0 steps unsure, 8021 acknowledged starts all there
+08:23:28     clients that keep their connection: 8021 acknowledged, longest gap 32 ms, 0.0 s in
+08:23:50   only one is left [1/1]: machine 1 led engine 0; something new after 349 ms, longest gap 9802 ms, all caught up 316 ms after it was mended, 6 new terms; 1189 workflows, 10 signals and 1 steps unsure, 2982 acknowledged starts all there
+08:23:50     nothing new engine 0, from 3.5 to 13.2 s (1045 x machine 3 connecting: ConnectionRefusedError 111, 1044 x machine 1 says 503, 1018 x machine 2 connecting: ConnectionRefusedError 111, 27 x machine 2 says 503, 1 x machine 1 answering: RemoteDisconnected)
+08:23:50     nothing new engine 1, from 3.5 to 13.3 s (1059 x machine 3 connecting: ConnectionRefusedError 111, 1033 x machine 1 says 503, 1025 x machine 2 connecting: ConnectionRefusedError 111, 33 x machine 2 says 503, 26 x machine 1 says 307)
+08:23:50     nothing new engine 2, from 3.5 to 13.2 s (1042 x machine 3 connecting: ConnectionRefusedError 111, 1027 x machine 2 connecting: ConnectionRefusedError 111, 1019 x machine 1 says 503, 23 x machine 1 says 307, 14 x machine 2 says 503)
+08:23:50     clients that keep their connection: 2982 acknowledged, longest gap 9793 ms, 3.4 s in
+08:24:16   the leader freezes for 10 s [1/1]: machine 1 led engine 0; something new after 506 ms, longest gap 511 ms, all caught up 27 ms after it was mended, 2 new terms; 3067 workflows, 5 signals and 0 steps unsure, 5838 acknowledged starts all there
+08:24:16     clients that keep their connection: 5838 acknowledged, longest gap 2719 ms, 2.6 s in
+08:34:28   chaos, seed 665618: isolated reset reset isolated one_way reset no_pair isolated isolated no_pair reset one_way isolated one_way isolated reset killed reset no_pair reset one_way one_way one_way isolated frozen
+08:36:34   trouble at random [1/1]: machine 1 led engine 0; longest gap 1021 ms, all caught up 21 ms after it was mended, 44 new terms; 85519 workflows, 37 signals and 5 steps unsure, 176866 acknowledged starts all there
+08:36:34     nothing new engine 1, from 410.9 to 411.9 s (2 x machine 2 connecting: TimeoutError, 1 x machine 3 says 503, 1 x machine 1 says 503)
+08:36:34     clients that keep their connection: 176866 acknowledged, longest gap 2867 ms, 181.4 s in
+08:36:34 PHASE faults:once each done
+08:36:34 READY for a bigger machine 1
