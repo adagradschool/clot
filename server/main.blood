@@ -29,7 +29,7 @@ one, it waits for workers to connect. They can also do that next to those it sta
                          lost its log. It has the same --member as that one
     --engines N          how many threads share the workflows, each with its own log (1). It can't change later.
                          In a cluster, each has a leader of its own, on another machine if possible.
-                         With more than one, there's no cluster, no --function, no --embedded and no limits yet
+                         With more than one, there's no --function, no --embedded and no limits yet
     --function URL       calls it when there's work, and then it connects as a worker until there's none. With
                          versions, one for each: --function v1=URL. Needs CLOT_TOKEN
     --function-calls N   how many calls each function may have at once (10)
