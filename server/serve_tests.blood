@@ -187,9 +187,12 @@ test "only connections that nobody uses are idle" {
     let c = Conn { fd: -1, turn: 0, since: now - IDLE - 1 }
     assert is_idle(c, now) && !is_idle(c, now - 1)
     let busy: Vec<Conn> = Vec.new()
-    for n in 0..6u64 {
+    for n in 0..8u64 {
         let b = Conn { fd: -1, turn: 0, since: 0 }
-        match n { 0 => b.rx.push_str("G"), 1 => b.tx.push_str("H"), 2 => b.held_back.push_str("H"), 3 => b.tray = .Some(0), 4 => b.open = false, _ => b.leaves = true }
+        match n { 0 => b.rx.push_str("G"), 1 => b.tx.push_str("H"), 2 => b.held_back.push_str("H"), 3 => b.tray = .Some(0), 4 => b.open = false, 5 => b.leaves = true
+            6 => b.wait = .Some(Wait { id: "a", until: 0, plain: false, status: 200 })
+            _ => match hear(std.bytes.of_str("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n"), 10) { .Whole { ask, .. } => b.held = .Some(ask), _ => assert false }
+        }
         busy.push(b)
     }
     for b in busy { assert !is_idle(b, now) }
@@ -215,4 +218,26 @@ test "whoever can't stay hears that it's saved, and when to come back" {
         send_off(mut s, 2, Wait { id: "x7", until: 0, plain: false, status: 200 })
         assert told(s, 2).contains("\"later_ms\":10000") && s.sent_off == 3 && s.conns[2].last
     }
+}
+
+test "a connection that only just fits gets one answer, and nobody waits in it" {
+    let o = clot.Options {}
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, clot.WallClock, clot.FileLog("/clot.log", o), clot.Ledger(o), At(Share {}), SharedHall(1) } { provide { Api } {
+        assert clot.start("a", "x", "")?
+        let s = some_server(80)
+        assert usual_most(s.options) == 70
+        for _ in 0..80u64 { assert Hall.enter(80) }
+        for n in 0..4u64 {
+            let c = Conn { fd: -1, turn: n, since: 0, extra: n != 2 }
+            c.rx.push_str("GET /workflows/a${if n > 0 { "?wait=5" } else { "" }} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            s.conns.push(move c)
+            // The last one has become an ordinary one by the time it asks.
+            if n == 3 { Hall.leave(11) }
+            handle(mut s, n)
+        }
+        assert told(s, 0).starts_with("HTTP/1.1 200 ") && told(s, 0).contains("Connection: close\r\n") && !told(s, 0).contains("later_ms")
+        assert told(s, 1).contains("later_ms") && s.conns[1].last && s.conns[1].wait is .None
+        assert told(s, 2) == "" && s.conns[2].wait is .Some(_) && !s.conns[2].last
+        assert told(s, 3) == "" && s.conns[3].wait is .Some(_) && !s.conns[3].last && s.waiting == 2 && s.sent_off == 1
+    } }
 }
