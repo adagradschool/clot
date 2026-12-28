@@ -2,6 +2,7 @@
 
     plan.py [STEP...]           tune, w1a, w1b, ..., a1, fault, long; all of them without any
     CLOT=clot:6 plan.py ...     with this setting, instead of looking for a good one
+    ONLY=clot plan.py ...       only these systems
 """
 import json, os, re, subprocess, sys, time
 
@@ -14,6 +15,7 @@ FIRST = {'clot': dict(w1a=6000, w1b=4000, w2a=2000, w2b=800, w3a=4000, w3b=2000,
 SETTINGS = {'clot': ['clot:1', 'clot:3', 'clot:6'], 'restate': ['restate:12', 'restate:24', 'restate:48'], 'temporal': ['temporal:128', 'temporal:512']}
 best, held = {'clot': 'clot:3', 'restate': 'restate:12', 'temporal': 'temporal:512'}, {}
 for k in best: best[k] = os.environ.get(k.upper(), best[k])
+if 'ONLY' in os.environ: best = {k: v for k, v in best.items() if k in os.environ['ONLY'].split(',')}
 
 
 def say(text):
@@ -34,7 +36,7 @@ def do(*a, limit=2400):
 for step in sys.argv[1:] or ORDER:
     if step == 'tune':
         for name, choices in SETTINGS.items():
-            if name.upper() in os.environ: continue
+            if name.upper() in os.environ or name not in best: continue
             said, rates = do('tune', 'w1b', FIRST[name]['w1b'] * 0.6, *choices), {}
             for c in choices:
                 if m := re.search(rf'TUNE {c} w1b: (\d+)/s', said): rates[c] = int(m[1])
