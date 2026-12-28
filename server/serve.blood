@@ -451,7 +451,9 @@ fn usual_most(o: Options) -> u64 { o.connections - o.connections / 8 }
 
 /// Looks at the door again once some of those who were too many have left.
 fn listen_again(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Hall, std.sys.Poll } {
-    if !s.deaf || !Hall.has_room(s.options.connections) { return }
+    if !s.deaf { return }
+    // It stays crowded for as long as that takes, or nobody would make way.
+    if !Hall.has_room(s.options.connections) { Hall.crowd(s.now); return }
     s.deaf = (try std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))) is .Err(_)
 }
 

@@ -206,6 +206,16 @@ A workflow that has done nothing for a minute goes to a file in the same folder,
 
 `--idle 10m` keeps them in memory for longer. These always stay there: workflows that have started others, those that wait for others or are waited for, and those that share a key with another one that hasn't ended.
 
+### More than the workers can do
+
+When workflows come in faster than they get done, the queue goes to disk as well. For each kind, about 8 to 16 MB of them stay in memory, and the rest wait in files until it's nearly their turn. So [a million in line](bench/README.md#a-long-queue) take 35 MB of memory, and a kind that no worker has isn't in anyone's way.
+
+- **They still go in order, more or less.** Up to 32,768 share a file, and within one file the order is lost. Workflows that have begun go first.
+- **These stay in memory:** those in line for a [limit](#limiting-how-many-run-at-once) or behind another one with the same key.
+- **There's an end to it.** With `--most-waiting N` (10 million, for each engine) in line, starting a new workflow is refused with `503` and `"busy":true`. It didn't start then. Both SDKs try again for as long as the client's `patience`.
+
+**The same goes for clients that wait for a result.** Each takes a connection. When places get short, the server tells some of them that their workflow is safe and when to ask again, in `later_ms`, and they leave. Both SDKs do that by themselves. If still more come, connections that nobody has used for a second are closed, and newcomers wait until there's a place. How many fit depends on how many files the program may open: check `ulimit -n`, and raise it if `clot_waits_sent_off_total` keeps growing.
+
 ### The log
 
 The log is rewritten once it has doubled, while everything goes on: each round writes some of what's still needed to a new file, which replaces the old one in the end. If the disk is too full for that, clot carries on with the old one.
@@ -435,7 +445,7 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `PUT /keys/KEY/NAME` | Set it to the body. If a workflow has the key, the answer is 202, with its id as `after`: the change waits for it |
 | `DELETE /keys/KEY/NAME`, `DELETE /keys/KEY` | Remove one, or all. The same goes for that |
 
-If a workflow has a key, everything about it takes `key=KEY`, or its full id (`%40alice%2Forder-1`). The first two take `wait=SECONDS`, up to 60, to answer as soon as it ended. Both SDKs have a client:
+If a workflow has a key, everything about it takes `key=KEY`, or its full id (`%40alice%2Forder-1`). The first two take `wait=SECONDS`, up to 60, to answer as soon as it ended. If the answer has `later_ms`, the server is too crowded for you to wait there: ask again after that long. A `503` with `"again":true` means nothing happened, so try again after a moment. Both SDKs have a client:
 
 ```ts
 const clot = new Client();                             // or clot.Client() in Python
@@ -474,7 +484,9 @@ await client.restart("order-1", "order-1b", { steps: 1 });    // once the bug is
 | | |
 |---|---|
 | `clot_workflows_stuck_total` | Goes up when a workflow needs someone to look at it |
-| `clot_workflows_ready` | Keeps growing when there are too few workers |
+| `clot_workflows_ready`, `clot_workflows_ready_on_disk` | Keep growing when there are too few workers |
+| `clot_starts_refused_total` | There were `--most-waiting` in line, so new workflows didn't start |
+| `clot_waits_sent_off_total`, `clot_connections_reclaimed_total` | Go up when more clients want to connect than there are places for |
 | `clot_workflow_seconds`, `clot_workflows_ended_total` | How long each kind of workflow takes, and how many fail |
 | `clot_limit`, `clot_limit_running`, `clot_limit_waiting` | For each [limit](#limiting-how-many-run-at-once): how many may run, do, and would like to |
 | `clot_flush_seconds`, `clot_round_seconds` | A slow disk, or an engine that's too busy |
@@ -633,6 +645,7 @@ python3 conformance/function_check.py ./clot-server                    # functio
 python3 conformance/open_check.py ./clot-server                        # programs with clot inside, with `kill -9` for them and for the engine
 python3 conformance/partial_check.py ./clot-server python,typescript,bun   # workers that each only have one workflow, with `kill -9`. Also with ENGINES=3 and CLUSTER=3
 python3 conformance/engines_check.py ./clot-server 3 typescript        # three engines that need each other, with `kill -9`. Or python, or bun
+python3 conformance/busy_check.py ./clot-server                        # more work and more clients than there's room for, with both SDKs. Also with ENGINES=3
 python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files. Also with ENGINES=3 and 2000 files
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3

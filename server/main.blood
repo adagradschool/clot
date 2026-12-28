@@ -18,6 +18,8 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --history WHICH      whose steps to keep for as long as their result: failed (what you get without
                          this), all or none. KIND=WHICH is only for one kind of workflow, like above
     --idle TIME          how long a workflow waits in memory, before it only waits on disk (1m)
+    --most-waiting N     how many workflows may wait for a worker (10000000). The queue is on disk, so this is only so that
+                         it doesn't fill up. After that, clients hear that they have to try again. With --engines, for each
     --private KIND       only let other workflows start this kind, and not clients. Can be repeated
     --memory MB          how much memory a copy may use (512)
     --member N           which machine of a cluster this is, from 1
@@ -75,7 +77,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--history" | "--idle" | "--private" | "--member" | "--members" | "--function" | "--function-calls" | "--engines" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--history" | "--idle" | "--most-waiting" | "--private" | "--member" | "--members" | "--function" | "--function-calls" | "--engines" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -90,6 +92,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--keep" => keep_what(value, mut g.keep)?
             "--history" => history_of(value, mut g.keep)?
             "--idle" => g.keep.park_after = length(value)?
+            "--most-waiting" => g.keep.most_ready = count(name, value, 1000000000)?
             "--private" => g.private.push(value)
             "--function" => g.functions.push(function_of(value, g.functions)?)
             "--function-calls" => g.most_calls = count(name, value, 1000)?

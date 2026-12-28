@@ -145,6 +145,18 @@ WARM_RATE=1 IDLE_RATE=1 NODE_PROCESSES=1 bench/run.py max temporal w4 3
 The first is clot with nothing idle for long enough to go to disk. These ran while tests used the other cores, one signal at a time, and the
 files were in the page cache. A disk that has to be read takes longer, and the engine does nothing else meanwhile.
 
+
+## A long queue
+
+`backlog.py` starts workflows while there's no worker, and then lets two Python processes catch up. One engine, on a machine with 4 cores (28 December 2026):
+
+| In line | Memory with the queue in memory | Memory with the queue on disk | On disk | Done after |
+|---|---|---|---|---|
+| 300,000 | 233 MB | 30 MB | 43 MB | 6 s (5 s in memory) |
+| 1,000,000 | not measured | 35 MB | 143 MB | 9 s |
+
+While it catches up, it takes at most 56 MB. After a `kill -9` with a million in line, it answers again within 0.05 s. These workflows do nothing but return, and their input is 40 bytes long. With longer ones, there's more on disk, but not in memory.
+
 ## Workflows in Blood
 
 What clot can do when the workflows are compiled. **This isn't a comparison of like with like:** clot runs Blood, inside the engine or in 3

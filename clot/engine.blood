@@ -313,7 +313,7 @@ pub struct Options {
     pub queue_over: u64 = 16777216
     pub queue_least: u64 = 4096
     /// Once this many could go on but have no worker, `has_room` says so.
-    pub most_ready: u64 = 1000000
+    pub most_ready: u64 = 10000000
     /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
     pub round: u64 = 1000
     /// Whether to keep a list for `Store.take_finished`.

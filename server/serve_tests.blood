@@ -151,5 +151,68 @@ test "all engines together have one limit for connections" {
         // It's never less than nobody.
         Hall.leave(9)
         assert Hall.enter(1) && !Hall.enter(1)
+        assert !Hall.has_room(1) && Hall.has_room(2)
+        // When it was full, for all of them, and it's never earlier than someone else said.
+        Hall.crowd(5000000)
+        Hall.crowd(3000000)
+        assert Hall.crowded() == 5000000
+    }
+}
+
+test "engines that sleep hear that others need places" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, SharedHall(2) } {
+        let (near, far) = hang_bell()?
+        Hall.sit(1, near)
+        let ear = std.os.from_raw(far)
+        defer { try { std.sys.Net.close(move ear)? } catch { _ => () }; try { std.sys.Net.close(std.os.from_raw(near))? } catch { _ => () } }
+        let b = std.bytes.Bytes.new()
+        assert Hall.doze(1)
+        Hall.crowd(9000000)
+        std.sys.Clock.sleep(std.time.millis(20))
+        assert std.sys.Net.recv_upto(ear, mut b, 10)? == 1
+        // Not again and again for the same thing.
+        assert Hall.doze(1)
+        Hall.crowd(9000001)
+        std.sys.Clock.sleep(std.time.millis(20))
+        assert (try std.sys.Net.recv_upto(ear, mut b, 10)) is .Err(_)
+    }
+}
+
+fn some_server(connections: u64) -> Server {
+    Server { options: Options { address: std.sys.SocketAddr.localhost(0), connections, crew: clot.CrewOptions { command: Vec.new(), workers: 0 }, courier: clot.CourierOptions { command: Vec.new() } }, now: 100 * SECOND }
+}
+
+test "only connections that nobody uses are idle" {
+    let now = 10 * SECOND
+    let c = Conn { fd: -1, turn: 0, since: now - IDLE - 1 }
+    assert is_idle(c, now) && !is_idle(c, now - 1)
+    let busy: Vec<Conn> = Vec.new()
+    for n in 0..6u64 {
+        let b = Conn { fd: -1, turn: 0, since: 0 }
+        match n { 0 => b.rx.push_str("G"), 1 => b.tx.push_str("H"), 2 => b.held_back.push_str("H"), 3 => b.tray = .Some(0), 4 => b.open = false, _ => b.leaves = true }
+        busy.push(b)
+    }
+    for b in busy { assert !is_idle(b, now) }
+    assert usual_most(some_server(800).options) == 700 && usual_most(some_server(3).options) == 3
+}
+
+fn told(s: Server, slot: u64) -> str { try { std.text.from_utf8(std.slice.to_vec(s.conns[slot].held_back.view_of()))? } catch { _ => "" } }
+
+test "whoever can't stay hears that it's saved, and when to come back" {
+    let o = clot.Options {}
+    provide { std.sys.MemFs, std.sys.Clock.Live, clot.WallClock, clot.FileLog("/clot.log", o), clot.Ledger(o) } {
+        for i in 0..5000u64 { assert clot.start("x$i", "x", "")? }
+        let s = some_server(100)
+        for n in 0..3u64 { s.conns.push(Conn { fd: -1, turn: n, since: 0 }) }
+        s.pace = 1000
+        send_off(mut s, 0, Wait { id: "x7", until: 0, plain: false, status: 201 })
+        assert told(s, 0).starts_with("HTTP/1.1 201 ") && told(s, 0).contains("Retry-After: 5\r\n") && told(s, 0).contains("Connection: close\r\n") && told(s, 0).contains("\"later_ms\":5000") && told(s, 0).contains("running")
+        // Never at once, and never very late.
+        s.pace = 1000000
+        send_off(mut s, 1, Wait { id: "x7", until: 0, plain: true, status: 200 })
+        assert told(s, 1).starts_with("HTTP/1.1 202 ") && told(s, 1).contains("Retry-After: 1\r\n") && told(s, 1).ends_with("\r\n\r\nnull")
+        s.pace = 0
+        send_off(mut s, 2, Wait { id: "x7", until: 0, plain: false, status: 200 })
+        assert told(s, 2).contains("\"later_ms\":10000") && s.sent_off == 3 && s.conns[2].last
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""More connections than the server may have open files: it has to turn some away, and go on working for the others.
+"""More connections than the server may have open files: the others have to wait, but it goes on working, and connections that nobody uses make way.
 
     python3 conformance/crowd_check.py ./clot-server [FILES] [WORKFLOWS]
 
@@ -16,6 +16,23 @@ def ask(c, method, path, body=b""):
     return c.recv(4096)[9:12].decode()
 
 
+class Guest:
+    """Keeps its connection until the server says that it's the last answer, like any client."""
+    conn, slowest = None, 0
+
+    def ask(self, *what):
+        t = time.monotonic()
+        if not self.conn: self.conn = connect()
+        try: self.conn.sendall(b"")
+        except OSError: self.conn = connect()
+        c, (method, path, body) = self.conn, (*what, b"")[:3]
+        c.sendall(f"{method} {path} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: {len(body)}\r\n\r\n".encode() + body)
+        got = c.recv(4096)
+        if b"Connection: close" in got: c.close(); self.conn = None
+        self.slowest = max(self.slowest, time.monotonic() - t)
+        return got[9:12].decode()
+
+
 with tempfile.TemporaryDirectory() as d, socket.socket() as s:
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
@@ -24,7 +41,7 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as s:
                          preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (FILES, FILES)))
     connect = lambda: socket.create_connection(("127.0.0.1", port), timeout=10)
     for _ in range(100):
-        try: early = connect(); break
+        try: connect().close(); break
         except OSError: time.sleep(0.05)
     wrong, crowd, began = [], [], time.monotonic()
     # Two of three places are taken by those who all want the same workflow, and so the same engine.
@@ -40,11 +57,13 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as s:
         time.sleep(0.5)
         used = len(os.listdir(f"/proc/{p.pid}/fd"))
         if used > FILES - 50: wrong.append(f"it has {used} of {FILES} files open")
+        early = Guest()
         # Enough of them that it needs new files for results.
         for i in range(COUNT):
-            got = ask(early, "PUT", f"/workflows/{i}?kind=x", b"x" * 1000), ask(early, "POST", f"/workflows/{i}/kill")
+            got = early.ask("PUT", f"/workflows/{i}?kind=x", b"x" * 1000), early.ask("POST", f"/workflows/{i}/kill")
             if got != ("201", "200"): wrong.append(f"workflow {i}: {got}"); break
             if time.monotonic() > began + 60: wrong.append(f"only {i} workflows in a minute"); break
+        if early.slowest > 5: wrong.append(f"someone had to wait for {early.slowest:.1f} s")
         for c in crowd: c.close()
         time.sleep(0.5)
         if ask(connect(), "PUT", "/workflows/after?kind=x") != "201": wrong.append("nobody gets in afterwards")
