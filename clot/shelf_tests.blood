@@ -151,3 +151,83 @@ test "how many may wait is limited" {
         assert Store.has_room()
     }
 }
+
+fn count_down(n: u64) -> std.sync.Shared<std.sync.Mutex<u64>> { std.sync.Shared.new_mutex<u64>(n) }
+
+/// The disk has no room for the first few files.
+layer Stuffed(times: u64): Paper needs { Paper } {
+    let left: std.sync.Shared<std.sync.Mutex<u64>> = count_down(times)
+    fn box_new() -> bool {
+        let stuffed = std.sync.Shared.with_mutex(left) { mut n => if n > 0 { n -= 1; true } else { false } }
+        !stuffed && Paper.box_new()
+    }
+    fn load() -> Log fails { LogError } { Paper.load()? }
+    fn add(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError } { Paper.add(number, at, records, boxes)? }
+    fn confirm(certain: bool) fails { LogError } { Paper.confirm(certain)? }
+    fn add_later(number: u64, at: u64, records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> u64 fails { LogError } { Paper.add_later(number, at, records, boxes)? }
+    fn landed(wait: bool) -> u64 fails { LogError } { Paper.landed(wait)? }
+    fn is_big() -> bool { Paper.is_big() }
+    fn begin_copy(end: u64) -> bool { Paper.begin_copy(end) }
+    fn add_copy(records: std.bytes.Bytes, boxes: Vec<BoxNote>) -> bool { Paper.add_copy(records, boxes) }
+    fn box_add(bytes: std.bytes.Bytes) -> bool { Paper.box_add(bytes) }
+    fn box_done(id: u64, size: u64) -> bool { Paper.box_done(id, size) }
+    fn box_ready(id: u64) -> bool { Paper.box_ready(id) }
+    fn box_read(id: u64, at: u64, size: u64) -> std.bytes.Bytes fails { LogError } { Paper.box_read(id, at, size)? }
+    fn box_drop(id: u64) { Paper.box_drop(id) }
+    fn box_only(ids: Vec<u64>) { Paper.box_only(ids) }
+    fn end_copy() -> Option<u64> fails { LogError } { Paper.end_copy()? }
+}
+
+fn wait_for_room() needs { Paper, Now, Calendar, Dice } fails { LogError } { provide { Stuffed(3) } { fill_the_disk()? } }
+
+fn fill_the_disk() needs { Paper, Now, Calendar, Dice } fails { LogError } {
+    provide { Ledger(shelves()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+        for i in 0..1000u64 { assert start("x$i", "x", "$i")? }
+        settle_down()?
+        assert Store.counts().1 == 0 && Store.ready() == 1000
+        // It tries again after a while.
+        for _ in 0..4u64 { Calendar.pass(HOUR / 60); settle_down()? }
+        assert Store.counts().1 > 900 && Store.ready() == 1000
+        let seen: Vec<str> = Vec.new()
+        while Store.has_more() { seen.append_move(run_a_few(3)?) }
+        seen.sort()
+        seen.dedup()
+        assert seen.len() == 1000 && Store.counts() == (0, 0)
+    }
+}
+
+test "while there's no room on the disk, the queue stays in memory, and everyone still gets their turn" {
+    provide { std.sys.MemFs, TestTime, Seeded(1) } { provide { FileLog("/clot.log", shelves()) } { wait_for_room()? } }
+}
+
+test "a position in the queue that someone else has by now doesn't get them into the wrong file" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", shelves()), Ledger(shelves()) } {
+        // All before the first save, so that none of them is on disk yet.
+        for i in 0..1000u64 { assert start("a$i", "a", "$i")? }
+        for i in 500..1000u64 { assert kill("a$i")? }
+        for i in 0..500u64 { assert start("b$i", "b", "$i")? }
+        settle_down()?
+        // A few of those that were stopped still have a place in the queue until it's their turn.
+        assert Store.ready() >= 1000 && Store.ready() < 1020
+        // The only worker has nothing for the others.
+        let got = 0u64
+        for _ in 0..300u64 { for j in Store.take_for([room("", ["b"], 9)].to_vec()) { assert j.kind == "b"; got += 1 }; Store.save()? }
+        assert got == 500 && Store.ready() >= 500 && Store.ready() < 520
+    }
+}
+
+test "those that have begun don't go to disk with the ones that haven't" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", shelves()), Ledger(shelves()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            for i in 0..30u64 { assert start("first$i", "letter", "")? }
+            run_until_idle()?
+            for i in 0..2000u64 { assert start("x$i", "letter", "")? }
+            // They're the last in line, when a lot has to go.
+            for i in 0..30u64 { assert signal("first$i", "msg", "go")? }
+            settle_down()?
+            assert Store.counts().1 > 1900
+            for _ in 0..40u64 { let _ = run_a_few(5)? }
+            for i in 0..30u64 { assert status("first$i")? == .Some(.Done { result: "got go" }) }
+        }
+    }
+}

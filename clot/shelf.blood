@@ -104,6 +104,14 @@ fn end_shelf(mut l: Log) {
     l.park = Parking {}
     for q in 0..l.state.ready.queues.len() { l.state.ready.queues[q].moving = 0 }
     count_shelves(mut l)
+    // If it didn't work, all of the queue is in memory again, so all of it can go the next time.
+    for q in 0..l.state.ready.queues.len() { if l.state.ready.queues[q].on_disk == 0 { close_gap(mut l.state.ready, q) } }
+}
+
+/// Nobody is between the front and those behind now.
+fn close_gap(mut l: Line, q: u64) {
+    l.queues[q].full = false
+    while l.queues[q].behind.pop_front() is .Some(w) { l.queues[q].waiting.push_back(w) }
 }
 
 /// Those that were to go to disk but didn't: something changed, or there's no room. They still wait.
@@ -166,11 +174,8 @@ fn unshelve(mut l: Log, round: u64) needs { Paper } {
         }
         count_shelves(mut l)
         l.state.ready.in_front = false
-        // Unless some are just on their way there, nobody is between the front and those behind now.
-        if l.state.ready.queues[q].on_disk == 0 && !(l.parking && l.park.shelf && l.park.kind == kind) {
-            l.state.ready.queues[q].full = false
-            while l.state.ready.queues[q].behind.pop_front() is .Some(w) { l.state.ready.queues[q].waiting.push_back(w) }
-        }
+        // Unless some are just on their way there.
+        if l.state.ready.queues[q].on_disk == 0 && !(l.parking && l.park.shelf && l.park.kind == kind) { close_gap(mut l.state.ready, q) }
     }
 }
 
