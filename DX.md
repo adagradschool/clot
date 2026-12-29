@@ -65,7 +65,25 @@ await clot.get(order, "order-1").send(approval, true);      // from outside
 
 **After a crash, a step runs again, unless it says `once`:** `step("text", sendSms, { once: true })`, `@clot.step(once=True)`. With `once`, the workflow hears that nobody knows whether it happened. `key()` is the same every time a step runs, so the other side can spot a repeat. The docs never show a payment without it, not in level 1 either. `retry: "safe" | "never"` goes.
 
-**A workflow's `key` is called `lock`:** `start(order, "order-1", item, { lock: "alice" })`, `lock="alice"`. Only one workflow has it at a time, from beginning to end, also while it waits. The others get it first come, first served, which the docs have to say, because locks elsewhere don't promise that. In `clot list`: `for lock "alice", held by order-1`.
+**A lock goes around the part of a workflow that needs it.** It replaces the `key` that a workflow is started with, so a workflow's address is only its id.
+
+```python
+with clot.lock("dune"):
+    reserve(item)
+    charge(item)
+```
+
+```ts
+await lock("dune", async () => {
+  await reserve(item);
+  await charge(item);
+});
+```
+
+- **Only one workflow has it at a time**, also through crashes and while it waits inside. It's released when the part ends, however it ends, and when the workflow ends or is killed. A workflow that's stuck keeps it.
+- **First come, first served**, counted from when they get to the lock. The docs have to say so, because locks elsewhere don't promise that.
+- **One at a time.** A lock inside a lock is refused, so two workflows can't wait for each other.
+- In `clot list`: `for lock "dune", held by order-1`.
 
 **The SDKs don't have the values that a key keeps today** (`ctx.get`, `set`, `values`, `remove`, `clear`, and the client's). People have a database, and a step can write there, with `key()` to spot a repeat. The engine keeps them, in case someone asks.
 
@@ -134,6 +152,7 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 - **A step's input**, next to its name. The SDK compares, since it has both. The reason for `stuck` says what it was and what it is.
 - **Every worker says which workflows it has, and their signals.** Today only `partial` ones do, and only the names of the workflows. So then the engine can refuse what doesn't exist, and `partial` can go. To decide: what happens before any worker has connected.
 - **The last error of a step that's tried again**, in the API. It's in the log already, but `history` leaves it out.
+- **Locks that a workflow takes and gives back while it runs.** Today a key lasts from beginning to end. Nobody has tried this yet, also not with several engines.
 - **`retrying`, `waiting` and `no worker` in the list**, with since when and why. Today all of them are `running`.
 - Not `the code changed at step 1`, because often it didn't.
 
@@ -145,17 +164,17 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 
 These fit what's decided, but they aren't.
 
-**A handle for everything about one workflow**, from outside and for children. Then the lock is only said once, and there's no `clot.signal(id, …)` next to it:
+**A handle for everything about one workflow**, from outside and for children, so there's no `clot.signal(id, …)` next to it:
 
 ```ts
-const h = await clot.start(order, "order-1", item, { lock: "alice" });
+const h = await clot.start(order, "order-1", item);
 await h.send(approval, "yes");
 const receipt = await h.result();
 ```
 
 **Signals are listed on the workflow**, so that the engine knows them: `workflow("order", { signals: [approval] }, …)`, `@clot.workflow(signals=[approval])`.
 
-**A workflow that waits for its own child with the same lock** never ends today. It should fail with an error that says so. And if a workflow isn't found, the error says that it may have a lock.
+**A workflow that waits for a child, while the child waits for its lock,** never ends. Clot should see that and say so.
 
 **Failing.** Any error in a step is tried again, and the workflow doesn't see it. `Failure` is final and reaches the `catch`. The docs say when to throw it: only if the workflow can't go on without this step. A receipt that bounces doesn't undo a paid order, so that step returns `"not sent"`:
 
@@ -199,7 +218,6 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **Is a lock given at the start, or does it go around a part of the workflow?** `with clot.lock("alice"):` wouldn't be held while waiting for an approval, and wouldn't be part of the workflow's address. The engine can't do that yet. Don't build `lock` before this is settled.
 - **What reads the time in a workflow?** `now()`, or a step.
 - **How do private inputs stay out of the log and the dashboard?**
 - **The name of the package.**
