@@ -25,6 +25,8 @@ pub struct Options {
     pub longest_nap: std.time.Duration = std.time.seconds(1)
     /// What to call when there's work. Needs a courier.
     pub functions: Vec<Function> = Vec.new()
+    /// Where to send traces.
+    pub traces: Option<TraceTarget> = .None
     /// How many calls each of them may have at once.
     pub most_calls: u64 = 10
     /// How many threads share the workflows. For a log that's there already, this can't change.
@@ -77,6 +79,7 @@ struct Leaving { slot: u64, to: u64, ask: Ask }
 struct Server {
     options: Options
     functions: Vec<Calling> = Vec.new()
+    post: Post = Post {}
     /// Something waits for a worker.
     hurry: bool = false
     conns: Vec<Conn> = Vec.new()
@@ -710,6 +713,9 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
     let couriers = Vec.new_linear<clot.Courier>()
     defer { for c in move couriers { clot.dismiss_courier(move c) } }
     if options.courier.command.len() > 0 { couriers.push(clot.call_courier(options.courier)?) }
+    let postmen = Vec.new_linear<clot.Courier>()
+    defer { for c in move postmen { clot.dismiss_courier(move c) } }
+    if options.traces is .Some(t) { postmen.push(clot.call_courier(t.courier)?); clot.hold_courier(mut postmen[0], true) }
     let share = Here.share()
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
@@ -744,7 +750,11 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
             if e.readable || e.hangup || e.error { receive(mut s, mut crew, slot) }
             if e.writable && s.conns[slot].open { transmit(mut s, mut poll, slot); handle(mut s, slot) }
         }
-        if Hall.closes() { part(mut s, mut crew)?; return }
+        if Hall.closes() {
+            part(mut s, mut crew)?
+            if options.traces is .Some(t) { send_last_spans(mut s, mut postmen[0], t)? }
+            return
+        }
         take_over(mut s, mut poll, share.me)
         if share.of > 1 { for (from, m) in Hall.letters(share.me) { clot.Store.bring_mail(from, m) } }
         seat_guests(mut s, mut crew)
@@ -759,6 +769,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
             call_functions(mut s, mut couriers[0], crew, needs_now)
             calls = clot.exchange(mut couriers[0], 0)?
         }
+        if options.traces is .Some(t) { send_spans(mut s, mut postmen[0], t, false); let _ = clot.exchange(mut postmen[0], 0)? }
         brief(mut s, mut crew)
         deliver(mut s)
         if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew); remind(mut s, share) }

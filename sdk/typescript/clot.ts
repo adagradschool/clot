@@ -145,9 +145,10 @@ class Desk {
   cancelled = false;
   count = 0;
   saved = 0;
-  now = 0n;
   asked = 0;
   stop: Stop | undefined;
+  /** What it's part of, if it's traced: see `Context.traceparent`. */
+  trace = "";
   line: Line;
   constructor(line: Line) {
     this.line = line;
@@ -165,6 +166,21 @@ class Desk {
     else if (c.tag === 45) w.text(c.name);
     else if (c.tag === 13) w.text(c.answer).u64(c.tries);
     this.apply(lane, step, c);
+  }
+
+  /** What time it is at the engine, in nanoseconds. */
+  get now(): bigint {
+    return this.line.at(performance.now());
+  }
+
+  /** Whether anyone wants to know how long things take. */
+  get sampled(): boolean {
+    return this.trace !== "" && (parseInt(this.trace.slice(53), 16) & 1) === 1;
+  }
+
+  /** From when to when it was busy with a step, on the engine's clock. Belongs right before the step itself. */
+  took(lane: number, step: number, from: number) {
+    this.line.pending.u8(58).u32(lane).u32(step).u64(this.line.at(from)).u64(this.now);
   }
 
   apply(lane: number, step: number, c: Change) {
@@ -233,6 +249,8 @@ export class Context {
   #over = false;
   #run: number;
   #stopped: () => void = () => {};
+  /** It's inside a step right now. */
+  #inside = false;
 
   /** @internal */
   constructor(desk: Desk, lane = 0, knows = false, past = false) {
@@ -242,6 +260,16 @@ export class Context {
     this.#desk = desk;
     this.#lane = lane;
     this.#run = desk.run;
+  }
+
+  /** For OpenTelemetry: what everything done here is part of, as a W3C `traceparent`. Inside a step it's that step, and
+   * otherwise the workflow. `undefined` if it isn't traced. `ctx.fetch` and workflows started from here pass it on by themselves. */
+  get traceparent(): string | undefined {
+    const t = this.#desk.trace;
+    if (t === "") return undefined;
+    const trace = t.slice(3, 35);
+    const name = this.#inside ? `${trace} ${this.id} ${this.#lane} ${this.#step}` : `${trace} ${this.id}`;
+    return `00-${trace}-${(hash(Buffer.from(name), 0n) || 1n).toString(16).padStart(16, "0")}-${t.slice(53)}`;
   }
 
   // ---- Steps
@@ -262,20 +290,29 @@ export class Context {
 
   async #act<T>(what: string, once: boolean, backoff: Nanos, act: (key: string) => T | Promise<T>): Promise<T> {
     let answer: string;
+    const from = performance.now();
+    this.#inside = true;
     try {
       answer = asJson(await act(this.#key()));
     } catch (why) {
+      this.#inside = false;
       this.#alive();
       if (why instanceof Misuse) throw why;
       const reason = (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
-      if (why instanceof Failure) return this.#giveUp(what, fromFailure(why, reason));
+      if (why instanceof Failure) {
+        if (this.#desk.sampled) this.#desk.took(this.#lane, this.#step, from);
+        return this.#giveUp(what, fromFailure(why, reason));
+      }
       if (once && !(why instanceof NotDone)) {
+        if (this.#desk.sampled) this.#desk.took(this.#lane, this.#step, from);
         this.#set(what, "", Step.Lost);
         throw new Interrupted(`interrupted at step ${this.#step}`, { cause: why });
       }
       return this.#again(what, reason, backoff, why instanceof Error ? why.name : "threw");
     }
+    this.#inside = false;
     this.#alive();
+    if (this.#desk.sampled) this.#desk.took(this.#lane, this.#step, from);
     this.#set(what, answer, Step.Done);
     // What a later run gets too.
     return JSON.parse(answer);
@@ -981,6 +1018,26 @@ class Line {
   now: Desk | undefined;
   /** Workflows that the engine asked to keep. */
   desks = new Map<number, Desk>();
+  #ahead: bigint | undefined;
+  #sent = 0n;
+  #read = 0;
+
+  /** A job says when it was sent, but it may have waited here behind others, and steps take time too. Without counting
+   * that, a sleep after them would end too soon. The job that waited least knows best. */
+  hear(sent: bigint) {
+    const read = performance.now();
+    const fresh = sent - toNanos(read);
+    // Clocks don't run at exactly the same speed, so what was known only holds for a while.
+    const known = this.#ahead === undefined ? fresh : this.#ahead - toNanos((read - this.#read) / 4096);
+    // Jobs come in order, so if this was sent earlier than the last one, the engine's clock was set back.
+    this.#ahead = sent < this.#sent || fresh > known ? fresh : known;
+    [this.#sent, this.#read] = [sent, read];
+  }
+
+  /** What time it was at the engine when `performance.now()` was `ms` here. */
+  at(ms: number): bigint {
+    return toNanos(ms) + (this.#ahead ?? 0n);
+  }
 }
 
 class Reader {
@@ -1030,6 +1087,9 @@ function unpack(r: Reader, line: Line): Desk {
     } else if (tag === 16) {
       r.u64();
       d.cancelled = true;
+    } else if (tag === 57) {
+      r.u64();
+      d.trace = r.text();
     } else {
       r.u64();
       const [lane, step, what] = [r.u32(), r.u32(), r.text()];
@@ -1049,7 +1109,9 @@ async function runJob(r: Reader, line: Line, workflows: Record<string, Workflow>
   r.u64();
   line.pending.clear();
   line.asks.clear();
-  const [place, now, carryOn] = [r.u32(), r.u64(), r.u8()];
+  const place = r.u32();
+  line.hear(r.u64());
+  const carryOn = r.u8();
   let d: Desk;
   if (carryOn) {
     d = line.desks.get(place)!;
@@ -1061,7 +1123,7 @@ async function runJob(r: Reader, line: Line, workflows: Record<string, Workflow>
     if (place !== NOWHERE) line.desks.set(place, d);
   }
   line.now = d;
-  [d.now, d.saved] = [now, d.count];
+  d.saved = d.count;
   d.run++;
   let [status, text] = [3, ""];
   try {
@@ -1582,13 +1644,13 @@ export class Client {
    * With `after`, it only begins after that many milliseconds, rounded up to a second. With `keep`, its result
    * is remembered for that many milliseconds once it has ended, instead of a day or whatever the server was
    * told. After that, starting it again runs it again. With `pool`, limits for that pool count for it, and not
-   * those for its kind. */
-  async start(id: string, kind: string, input: unknown = "", { key = "", after = 0, keep = undefined as number | undefined, pool = "" } = {}): Promise<boolean> {
+   * those for its kind. With `traceparent`, it's part of that OpenTelemetry trace. */
+  async start(id: string, kind: string, input: unknown = "", { key = "", after = 0, keep = undefined as number | undefined, pool = "", traceparent = undefined as string | undefined } = {}): Promise<boolean> {
     const query = {
       kind, ...(key && { key }), ...(pool && { pool }), ...(after > 0 && { after: `${Math.ceil(after / 1000)}` }),
       ...(keep !== undefined && { keep: `${Math.ceil(Math.max(keep, 0) / 1000)}` }),
     };
-    return (await this.#call("PUT", ["workflows", id], query, asText(input))).status === 201;
+    return (await this.#send("PUT", ["workflows", id], query, asText(input), [], traceparent ? { ...this.#headers, traceparent } : this.#headers)).status === 201;
   }
 
   /** How it's doing, or `undefined` if there's no such workflow. */
@@ -1733,7 +1795,11 @@ export class Client {
     return JSON.parse((await this.#call("DELETE", ["keys", key, ...(name === undefined ? [] : [name])], {})).text).after;
   }
 
-  async #call(method: string, path: string[], query: Record<string, string>, body?: string, ...fine: number[]): Promise<{ status: number; text: string }> {
+  #call(method: string, path: string[], query: Record<string, string>, body?: string, ...fine: number[]): Promise<{ status: number; text: string }> {
+    return this.#send(method, path, query, body, fine, this.#headers);
+  }
+
+  async #send(method: string, path: string[], query: Record<string, string>, body: string | undefined, fine: number[], headers: Record<string, string>): Promise<{ status: number; text: string }> {
     const asked = new URLSearchParams(query).toString();
     const target = `/${path.map(encodeURIComponent).join("/")}${asked && `?${asked}`}`;
     const where = this.#where;
@@ -1754,7 +1820,7 @@ export class Client {
         const look = where.all.length > 1 ? setInterval(async () => (await where.gone(at, engine)) && stop.abort(new Error(`${at} is gone`)), 1000) : undefined;
         let r: Awaited<ReturnType<typeof fetch>>;
         try {
-          r = await fetch(at + asks, { method, body, headers: this.#headers, keepalive: false, redirect: "manual", signal: stop.signal });
+          r = await fetch(at + asks, { method, body, headers, keepalive: false, redirect: "manual", signal: stop.signal });
           [status, text] = [r.status, await r.text()];
         } finally {
           clearTimeout(patience);

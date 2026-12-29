@@ -108,7 +108,7 @@ test "a cancelled workflow is told at its next wait, whatever it waits for, and 
                     provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }) } {
                         if part == 0 { let _ = start("w", "undoing", op)? }
                         if part == 1 { assert cancel("w")? && cancel("w")? }
-                        if apart { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { idle_apart()? } }
+                        if apart { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { idle_apart()? } }
                         else { provide { LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { run_until_idle()? } }
                         if part == 1 {
                             // It cleans up for an hour. Cancelling again doesn't interrupt that.
@@ -181,7 +181,7 @@ test "a workflow that's killed in the middle of its run stays that way" {
 }
 
 test "a stuck workflow can be killed, and its answer comes too late if a worker has it" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } {
         // The second does nothing but end.
         for (id, kind) in [("w", "lasts"), ("v", "?")] {
             let _ = start(id, kind, "0")?
@@ -247,7 +247,7 @@ test "races" {
                         if hour == 2 { let _ = signal("w", "go", "now")? }
                         if hour == 3 { let _ = signal("w", "sig1", "b")? }
                         if hour == 4 { let _ = signal("w", "sig0", "a")? }
-                        if apart { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { idle_apart()? } }
+                        if apart { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { idle_apart()? } }
                         else { provide { LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { run_until_idle()? } }
                         // The loser's call never goes out.
                         assert how == "calls" || Store.calls_waiting() == 0

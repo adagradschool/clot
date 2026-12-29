@@ -52,7 +52,7 @@ fn idle_apart() needs { Store, Seat, Workflows, Dice } fails { LogError } { prov
 test "a worker can't change anyone else's history" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         let l = Log {}
-        for id in ["mine", "yours"] { let _ = add(mut l, id, "", "order", "tea", 0, -1, 0, "") }
+        for id in ["mine", "yours"] { let _ = add(mut l, id, "", "order", "tea", 0, -1, 0, "", "") }
         let set = Record.Set { who: 0, lane: 0, step: 1, what: "charge", answer: "1", state: .Done }
         // `0` is what a worker calls its own. The engine turns that into the real number.
         assert admit(l.state, 1, set) is .Some(.Set { who: 1, .. })
@@ -78,7 +78,7 @@ test "a worker can't change anyone else's history" {
 
 test "nonsense from a worker sets only that workflow aside" (seed: u64) {
     provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(seed), FileLog("/clot.log", Options {}), Ledger(Options {}) } {
-        provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             for id in ["a", "b"] { let _ = start(id, "order", "tea")? }
             let jobs = Store.take_ready(1)
             let reply = run_job(Store.hand_out(jobs[0].who, NOWHERE, false).view_of())
@@ -120,7 +120,7 @@ test "a workflow that keeps killing its worker is set aside, and can be tried ag
 
 test "a signal that comes while a worker has the workflow isn't missed" {
     provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1), FileLog("/clot.log", Options {}), Ledger(Options {}) } {
-        provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             let _ = start("a", "order", "tea")?
             idle_apart()?
             let _ = signal("a", "other", "")?
@@ -138,7 +138,7 @@ test "a signal that comes while a worker has the workflow isn't missed" {
 
 test "an effect that was put off isn't taken for one that was interrupted" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
-        provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             let _ = start("a", "order", "tea")?
             let _ = signal("a", "approval", "yes")?
             for _ in 0..10u64 {
@@ -166,11 +166,11 @@ test "branches that follow branches wait for what those did" {
     commit(mut l, .Set { who: 0, lane: 2, step: 1, what: "charge", answer: "2", state: .Done })
     commit(mut l, .Fork { who: 0, lane: 0, step: 2, what: split, count: 2 })
     let office = Office {}
-    let at = seat(mut office, pack_job(mut l, 0, 0, 0, false).view_of())?
+    let at = seat(mut office, pack_job(mut l, 0, 0, 0, false).view_of(), 0)?
     // The first branch was saved. The new ones did nothing yet, but they'd act on what the second did.
     assert at == 1 && !held(office, 1) && held(office, 2) && held(office, 3) && held(office, 4)
     l.saved = l.state.count
-    let _ = seat(mut office, pack_job(mut l, 0, 0, 0, false).view_of())?
+    let _ = seat(mut office, pack_job(mut l, 0, 0, 0, false).view_of(), 0)?
     for lane in 0..5u64 { assert !held(office, lane) }
 }
 
@@ -180,7 +180,7 @@ test "a step that nobody started on isn't interrupted, if the engine can say goo
         // It stops after so many rounds, and the rest happens in another process.
         let politely = n % 2 == 0
         provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(seed) } {
-            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
                 let _ = start("a", "order", "tea")?
                 let _ = signal("a", "approval", "yes")?
                 for _ in 0..n / 2 {
@@ -189,7 +189,7 @@ test "a step that nobody started on isn't interrupted, if the engine can say goo
                 }
                 if politely { Store.part()? }
             } }
-            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
                 idle_apart()?
                 assert status("a")? is .Some(.Done { .. })
             } }
@@ -202,7 +202,7 @@ test "a step that nobody started on isn't interrupted, if the engine can say goo
 }
 
 test "a step that a worker has isn't spared" {
-    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
         let _ = start("a", "order", "tea")?
         let _ = signal("a", "approval", "yes")?
         // Every farewell but the last finds it with nobody, so the email begins again and again.
@@ -220,7 +220,7 @@ test "a step that a worker has isn't spared" {
 test "a step that a worker may have done isn't spared, so it's never done twice" {
     for done in 0..8u64 {
         provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(done) } {
-            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
                 let _ = start("a", "order", "tea")?
                 let _ = signal("a", "approval", "yes")?
                 for _ in 0..done {
@@ -231,7 +231,7 @@ test "a step that a worker may have done isn't spared, so it's never done twice"
                 for j in Store.take_ready(1) { let _ = run_job(Store.hand_out(j.who, NOWHERE, false).view_of()) }
                 Store.part()?
             } }
-            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+            provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
                 idle_apart()?
                 assert status("a")? is .Some(.Done { .. })
             } }
@@ -243,7 +243,7 @@ test "a step that a worker may have done isn't spared, so it's never done twice"
 test "a step that was tried before keeps its count" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         let l = Log {}
-        let _ = add(mut l, "a", "", "order", "tea", 0, -1, 0, "")
+        let _ = add(mut l, "a", "", "order", "tea", 0, -1, 0, "", "")
         let begun = Record.Set { who: 0, lane: 0, step: 1, what: "book", answer: "", state: .Begun }
         commit(mut l, begun)
         assert fits(l.state, .Spare { who: 0, lane: 0, step: 1 }) && !fits(l.state, .Spare { who: 0, lane: 0, step: 2 }) && !fits(l.state, .Spare { who: 0, lane: 1, step: 1 })
@@ -255,7 +255,7 @@ test "a step that was tried before keeps its count" {
 
 test "whatever a worker may have begun isn't tried again, but only a crash counts as one" {
     for vanished in [true, false] {
-        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
+        provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, ShopWorkflows } {
             let _ = start("a", "order", "tea")?
             let _ = signal("a", "approval", "yes")?
             // Until it's about to send the email, however often that takes a worker.

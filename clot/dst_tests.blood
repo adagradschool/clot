@@ -458,7 +458,7 @@ fn visit(x: u64) needs { Outside, Store, Dice, Calendar } fails { LogError } {
     v.tried += 1
     v.unsure = true
     Outside.set_visits(x, v)
-    let new = Store.start_at("v$x", "room$x", "visit", "", if Dice.roll(3) == 0 { now + HOUR } else { 0 }, keep, "")
+    let new = Store.start_at("v$x", "room$x", "visit", "", if Dice.roll(3) == 0 { now + HOUR } else { 0 }, keep, "", ["", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"][Dice.roll(2)])
     Store.save()?
     if new && !earlier && now < v.until { Outside.complain("v$x was let in again too early") }
     if new { v.accepted += 1; v.until = now + keep; v.unsure = false } else if !earlier { v.tried -= 1; v.unsure = false } else { v.tried -= 1 }
@@ -484,7 +484,7 @@ fn watched(count: u64, calm: bool, apart: bool, options: Options) -> bool needs 
 
 fn engine(count: u64, calm: bool, apart: bool, options: Options) -> bool needs { std.sys.Fs, Paper, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Ledger(options) } {
-        if apart { provide { WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
+        if apart { provide { SameTime, WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
         else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } { one_life(count, calm)? } }
     }
 }

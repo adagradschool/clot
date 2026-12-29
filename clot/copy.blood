@@ -39,7 +39,7 @@ fn new_copy(s: State, frames: u64) -> Copying {
 /// Call this before `r` changes anything.
 fn before_change(mut c: Copying, s: State, r: Record) {
     match r {
-        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } => copy_workflow(mut c, s, who)
+        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Traced { who, .. } | .Pause { who, .. } => copy_workflow(mut c, s, who)
         .Signal { to, .. } => copy_workflow(mut c, s, to)
         .Watched { who, .. } => copy_workflow(mut c, s, who)
         .Send { who, to, .. } | .Call { who, to, .. } => { copy_workflow(mut c, s, who); copy_workflow(mut c, s, to) }
@@ -66,7 +66,7 @@ fn before_change(mut c: Copying, s: State, r: Record) {
         // Results never change. None goes into a box, and no box is dropped, until the copy is done.
         .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Seal | .Box { .. } | .Emptied | .Unbox { .. } | .Park { .. } | .There { .. } => ()
         // The copy begins with these.
-        .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Split { .. } | .Route { .. } | .Post { .. } | .Got { .. } | .Cleared { .. } => ()
+        .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Split { .. } | .Route { .. } | .Post { .. } | .Got { .. } | .Cleared { .. } | .Took { .. } => ()
     }
 }
 
@@ -89,6 +89,7 @@ fn tell_workflow(s: State, who: u64) -> Vec<Record> {
     // Before anything could wake it. And whoever lists workflows only reads as far as the version.
     if w.paused { out.push(.Pause { who, on: true }) }
     if w.pool != "" { out.push(.Pool { who, pool: w.pool.clone() }) }
+    if w.trace != "" { out.push(.Traced { who, parent: w.trace.clone() }) }
     if w.version is .Some(v) { out.push(.Pin { who, version: s.versions[v].name.clone(), back: false }) }
     if in_line { out.push(.Lined { who, turn: w.turn }) }
     if w.keep_ns >= 0 { out.push(.Hold { who, keep_ns: w.keep_ns }) }

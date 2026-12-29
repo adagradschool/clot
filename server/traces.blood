@@ -1,0 +1,147 @@
+/// Sends what `clot/trace.blood` noted to an OpenTelemetry collector: OTLP over HTTP, as JSON.
+/// See https://opentelemetry.io/docs/specs/otlp/#otlphttp.
+namespace server
+
+pub struct TraceTarget {
+    /// Like `http://localhost:4318/v1/traces`.
+    pub url: str
+    pub headers: Vec<(str, str)> = Vec.new()
+    pub service: str = "clot"
+    /// Makes only these calls. The other one has rules about where workflows may call, and this address isn't from a workflow.
+    pub courier: clot.CourierOptions
+}
+
+/// Spans on their way. Without a `number`, they have to be sent again.
+struct Batch { number: Option<u64>, body: str, spans: u64 }
+
+struct Post {
+    batches: Vec<Batch> = Vec.new()
+    /// When the last ones were taken.
+    took: u64 = 0
+    fails: u64 = 0
+    again: u64 = 0
+    sent: u64 = 0
+    lost: u64 = 0
+}
+
+const SPANS_AT_ONCE: u64 = 1024
+const BATCHES: u64 = 4
+const SPANS_REST: u64 = 1000000000
+const LAST_WORDS: u64 = 1500000000
+
+/// What to do about an answer.
+@derive(Copy, Eq, Show) enum Verdict { Fine, Again, Never }
+
+fn judge_status(status: u64) -> (Verdict, str) {
+    if status >= 200 && status < 300 { return (.Fine, "") }
+    (match status { 429 | 502 | 503 | 504 => Verdict.Again, _ => Verdict.Never }, "answered $status")
+}
+
+fn judge(r: clot.Response) -> (Verdict, str) {
+    match r {
+        .Got { status, .. } => judge_status(status)
+        .GotOther { status } => judge_status(status)
+        .NotSent { reason } => (.Again, "can't be reached: $reason")
+        .Unsure { reason } => (.Again, "didn't answer: $reason")
+    }
+}
+
+fn send_spans(mut s: Server, mut postman: clot.Courier, target: TraceTarget, all: bool) needs { clot.Store, std.sys.Clock, std.sys.Stdio } {
+    for a in clot.take_answers(mut postman) {
+        let left: Vec<Batch> = Vec.new()
+        for b in std.mem.replace<Vec<Batch>>(mut s.post.batches, Vec.new()) {
+            if b.number != .Some(a.number) { left.push(b.clone()); continue }
+            let (verdict, why) = judge(a.response)
+            match verdict {
+                .Fine => { s.post.sent += b.spans; s.post.fails = 0; s.post.again = 0 }
+                .Never => { s.post.lost += b.spans; complain("${target.url} $why, so ${b.spans} spans are lost") }
+                .Again => {
+                    if s.post.fails % 20 == 0 { complain("${target.url} $why. Until it works, spans wait here, and may get lost") }
+                    s.post.fails += 1
+                    s.post.again = s.now + std.num.min(1000000000u64 << std.num.min(s.post.fails - 1, 5), 30000000000)
+                    left.push(Batch { number: .None, body: b.body.clone(), spans: b.spans })
+                }
+            }
+        }
+        s.post.batches = move left
+    }
+    if s.now < s.post.again && !all { return }
+    for i in 0..s.post.batches.len() {
+        if s.post.batches[i].number is .None { s.post.batches[i].number = .Some(post_spans(mut postman, target, s.post.batches[i].body)) }
+    }
+    while s.post.batches.len() < BATCHES {
+        let (waiting, _) = clot.Store.span_counts()
+        if waiting == 0 || waiting < SPANS_AT_ONCE && !all && s.now - s.post.took < SPANS_REST { return }
+        s.post.took = s.now
+        let spans = clot.Store.take_spans(SPANS_AT_ONCE)
+        let body = write_spans(spans, target.service)
+        s.post.batches.push(Batch { number: .Some(post_spans(mut postman, target, body)), body, spans: spans.len() })
+    }
+}
+
+fn post_spans(mut postman: clot.Courier, target: TraceTarget, body: str) -> u64 needs { std.sys.Clock } {
+    let headers = target.headers.clone()
+    headers.push(("Content-Type", "application/json"))
+    clot.call_for_us(mut postman, "", clot.Request { method: "POST", url: target.url.clone(), headers, body: body.clone(), timeout: std.time.seconds(10), most_bytes: 65536 })
+}
+
+/// The program ends. Whatever isn't there in a moment is lost.
+fn send_last_spans(mut s: Server, mut postman: clot.Courier, target: TraceTarget) needs { clot.Store, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.CourierWontStart, std.sys.IoError } {
+    let until = std.sys.Clock.now() + LAST_WORDS
+    while true {
+        s.now = std.sys.Clock.now()
+        send_spans(mut s, mut postman, target, true)
+        if s.post.batches.len() == 0 || s.now >= until || s.post.fails > 2 { return }
+        let _ = clot.exchange(mut postman, 20000000)?
+    }
+}
+
+/// Reasons can be long, and collectors have limits.
+fn shorter(text: str) -> str {
+    let end = std.num.min(text.len(), 1000)
+    while end > 0 && end < text.len() && text.byte(end) & 192 == 128 { end -= 1 }
+    text[0..end].clone()
+}
+
+fn put_about(mut b: std.bytes.Bytes, about: Vec<(str, str)>) {
+    b.push_str("[")
+    for i in 0..about.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_str("{\"key\":${quoted(about[i].0)},\"value\":{\"stringValue\":${quoted(shorter(about[i].1))}}}")
+    }
+    b.push_str("]")
+}
+
+fn write_spans(spans: Vec<clot.Span>, service: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"resourceSpans\":[{\"resource\":{\"attributes\":")
+    put_about(mut b, [("service.name", service.clone())].to_vec())
+    b.push_str("},\"scopeSpans\":[{\"scope\":{\"name\":\"clot\"},\"spans\":[")
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if i > 0 { b.push_str(",") }
+        b.push_str("{\"traceId\":\"${s.trace}\",\"spanId\":\"${s.id}\",")
+        if s.parent != "" { b.push_str("\"parentSpanId\":\"${s.parent}\",") }
+        let kind: u64 = match s.kind { .Internal => 1, .Server => 2, .Client => 3, .Producer => 4 }
+        // 64-bit numbers are text in this format.
+        b.push_str("\"name\":${quoted(shorter(s.name))},\"kind\":$kind,\"startTimeUnixNano\":\"${s.from_ns}\",\"endTimeUnixNano\":\"${s.to_ns}\",\"attributes\":")
+        put_about(mut b, s.about)
+        if s.error is .Some(why) { b.push_str(",\"status\":{\"code\":2,\"message\":${quoted(shorter(why))}}") }
+        b.push_str("}")
+    }
+    b.push_str("]}]}]}")
+    b.to_str() ?? ""
+}
+
+/// `name=value,name=value`, with `%` for what can't be in there: OTEL_EXPORTER_OTLP_HEADERS.
+pub fn trace_headers(text: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = Vec.new()
+    for pair in text.split(",") {
+        if pair.trim() == "" { continue }
+        let i = pair.find("=") ?? return .None
+        let name = pair[0..i].trim()
+        if name == "" { return .None }
+        out.push((name.clone(), decoded(pair[i + 1..pair.len()].trim(), false) ?? return .None))
+    }
+    .Some(out)
+}

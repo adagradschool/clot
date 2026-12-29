@@ -161,7 +161,7 @@ fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.s
 
 pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     match std.sys.Env.arg(0) ?? "" {
-        "worker" => provide { EditionOf(std.sys.Env.var("EDITION") ?? "1"), clot.WorkerDesk, clot.DurableTimers, clot.DurableSignals, clot.DurableWorkers, clot.DurableValues, clot.DurableWeb, Programs(std.sys.Env.var("SLOW_SERVER") ?? "") } { clot.work_as(std.sys.Env.var("CLOT_VERSION") ?? "")? }
+        "worker" => provide { EditionOf(std.sys.Env.var("EDITION") ?? "1"), Hands(std.sys.Env.var("FROZEN") is .Some(_)), clot.WorkerDesk, clot.DurableTimers, clot.DurableSignals, clot.DurableWorkers, clot.DurableValues, clot.DurableWeb, Programs(std.sys.Env.var("SLOW_SERVER") ?? "") } { clot.work_as(std.sys.Env.var("CLOT_VERSION") ?? "")? }
         "courier" => provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(courier.Rules { allow_http: true, allow_private: true })? }
         "run" => {
             let command: Vec<str> = Vec.new()
@@ -172,3 +172,6 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         _ => ()
     }
 }
+
+/// With FROZEN, no time passes, so that everyone says the same.
+layer Hands(still: bool): clot.Watch needs { std.sys.Clock } { fn ns() -> i64 { if still { 0 } else { std.sys.Clock.now().to_i64() } } }

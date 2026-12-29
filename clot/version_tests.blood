@@ -53,7 +53,7 @@ fn rooms_of(names: [str]) -> Vec<Room> {
     out
 }
 
-fn run_as(who: u64, version: str) -> std.bytes.Bytes needs { Store, WhoRan } { provide { WorkerDesk, DurableTimers, DurableSignals, DurableWorkers, Walks(version) } { run_job(Store.hand_out(who, NOWHERE, false).view_of()) } }
+fn run_as(who: u64, version: str) -> std.bytes.Bytes needs { Store, WhoRan } { provide { SameTime, WorkerDesk, DurableTimers, DurableSignals, DurableWorkers, Walks(version) } { run_job(Store.hand_out(who, NOWHERE, false).view_of()) } }
 
 /// They have come, and have no time yet.
 fn are_here(names: [str]) needs { Store } {

@@ -335,7 +335,7 @@ pub fn limits() -> Vec<LimitInfo> needs { Store } { Store.limits() }
 
 /// Starts a workflow in a pool.
 pub fn start_in(pool: str, id: str, key: str, kind: str, input: str) -> bool needs { Store } fails { LogError } {
-    let new = Store.start_at(id, key, kind, input, 0, -1, pool)
+    let new = Store.start_at(id, key, kind, input, 0, -1, pool, "")
     Store.save()?
     new
 }

@@ -390,7 +390,7 @@ test "a child elsewhere has the version and the pool of the errand" {
         enter(mut c, 1)
         let id = "@${key_at(1, 2)}//p/kid"
         let errands: Vec<std.bytes.Bytes> = Vec.new()
-        errands.push(write_errand(.Begin { asker: Asker { engine: 0, ticket: 1 }, id: id.clone(), key: key_at(1, 2), kind: "waits", input: "", at_ns: 0, version: "v7", pool: "slow" }))
+        errands.push(write_errand(.Begin { asker: Asker { engine: 0, ticket: 1 }, id: id.clone(), key: key_at(1, 2), kind: "waits", input: "", at_ns: 0, version: "v7", pool: "slow", trace: "" }))
         Store.bring_mail(0, Mail { first: 1, errands, got: 0, had: 0 })
         Store.save()?
         assert left_on("v7") == 1

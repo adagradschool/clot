@@ -6,7 +6,7 @@ import os, subprocess, sys
 
 report, words = sys.argv[1], sys.argv[2:]
 cut = words.index("--")
-both = [subprocess.Popen(c, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for c in (words[:cut], words[cut + 1:])]
+both = [subprocess.Popen(c, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={**os.environ, "FROZEN": "1"}) for c in (words[:cut], words[cut + 1:])]
 
 
 def frame(f):

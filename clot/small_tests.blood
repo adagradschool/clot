@@ -303,7 +303,7 @@ test "whatever happens, nobody changes a value while a workflow has its key" (se
                     let k = Dice.roll(3)
                     let line = keys[k].line.len()
                     match Dice.roll(8) {
-                        0 | 1 => { assert Store.start_at("w$n", "k$k", "adds", "", 0, -1, ""); keys[k].line.push("@k$k/w$n"); n += 1 }
+                        0 | 1 => { assert Store.start_at("w$n", "k$k", "adds", "", 0, -1, "", ""); keys[k].line.push("@k$k/w$n"); n += 1 }
                         2 | 3 => {
                             let value: Option<u64> = if Dice.roll(4) == 0 { .None } else { .Some(100 * Dice.roll(9)) }
                             let who = if value is .Some(v) { set_value("k$k", "n", "$v")? } else if Dice.roll(2) == 0 { remove_value("k$k", "n")? } else { clear_values("k$k")? }

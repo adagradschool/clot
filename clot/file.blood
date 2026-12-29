@@ -352,6 +352,8 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             b.push_u64_le(who)
             put_text(mut b, pool)
         }
+        .Traced { who, parent } => { b.push_byte(57); b.push_u64_le(who); put_text(mut b, parent) }
+        .Took { lane, step, from_ns, to_ns } => { b.push_byte(58); b.push_u32_le(lane.to_u32()); b.push_u32_le(step.to_u32()); b.push_u64_le(from_ns); b.push_u64_le(to_ns) }
         .Pause { who, on } => {
             b.push_byte(44)
             b.push_u64_le(who)
@@ -521,6 +523,8 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             .Reroute { from, to: get_text(mut r)? }
         }
         39 => .At { ns: get_u64(mut r)?.to_i64() }
+        57 => { let who = get_u64(mut r)?; .Traced { who, parent: get_text(mut r)? } }
+        58 => { let lane = get_u32(mut r)?; let step = get_u32(mut r)?; let from_ns = get_u64(mut r)?; .Took { lane, step, from_ns, to_ns: get_u64(mut r)? } }
         40 => .Tell { who: get_u64(mut r)? }
         42 => {
             let who = get_u64(mut r)?
@@ -744,6 +748,7 @@ pub struct Log {
     keep: std.time.Duration = ONE_DAY
     keep_kinds: Vec<(str, std.time.Duration)> = Vec.new()
     most_bytes: u64 = std.u64.MAX
+    tracing: Tracing = Tracing {}
     history: History = .Failed
     history_kinds: Vec<(str, History)> = Vec.new()
     /// Positions that can be used again, and those that someone may still have in hand.
@@ -796,6 +801,7 @@ fn commit(mut l: Log, r: Record) {
 /// The same, if what time it is has been said already.
 fn commit_as_is(mut l: Log, r: Record) {
     take_note(mut l.tally, l.state, r, l.now)
+    if l.tracing.how.on { note_spans(mut l, r) }
     commit_quietly(mut l, r)
 }
 

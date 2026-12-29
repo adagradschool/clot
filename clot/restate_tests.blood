@@ -615,7 +615,7 @@ fn finish_revisions() needs { Store } fails { LogError } {
         Store.save()?
         let jobs = Store.take_for([Room { version: "v1", places: 9, workers: 1 }, Room { version: "v2", places: 9, workers: 1 }].to_vec())
         if jobs.len() == 0 && !Store.has_more() { return }
-        for j in jobs { provide { WorkerDesk, DurableSignals, DurableValues, Revision(j.version) } { Store.hand_in(j.who, run_job(Store.hand_out(j.who, NOWHERE, false).view_of()).view_of()) } }
+        for j in jobs { provide { SameTime, WorkerDesk, DurableSignals, DurableValues, Revision(j.version) } { Store.hand_in(j.who, run_job(Store.hand_out(j.who, NOWHERE, false).view_of()).view_of()) } }
     }
 }
 

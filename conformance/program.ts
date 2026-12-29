@@ -2,6 +2,9 @@
 import { appendFileSync } from "node:fs";
 import { type Backoff, type Context, Failure, Interrupted, NotDone, type Retry, serve } from "../sdk/typescript/clot.ts";
 
+// No time passes, so that everyone says the same.
+if (process.env.FROZEN) performance.now = () => 0;
+
 const { SLOW_SERVER = "", EFFECTS } = process.env;
 
 async function leave(line: string, answer: string): Promise<number> {

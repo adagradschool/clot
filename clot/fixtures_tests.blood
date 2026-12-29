@@ -143,6 +143,9 @@ layer EditedWorkflows: Workflows needs { DurableShop } {
 
 /// Time only moves forwards.
 shareable service Calendar { fn set(ns: i64); fn pass(ns: i64); fn today() -> i64 }
+/// No time passes while a worker does something.
+layer SameTime: Watch { fn ns() -> i64 { 0 } }
+
 layer TestTime: Now, Calendar {
     let t: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0)
     fn ns() -> i64 { std.sync.Shared.with_mutex(t) { mut n => n } }

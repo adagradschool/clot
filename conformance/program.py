@@ -4,6 +4,10 @@ import os, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../sdk/python"))
 import clot
 
+if os.environ.get("FROZEN"):
+    # No time passes, so that everyone says the same.
+    time.monotonic_ns = lambda: 0
+
 URL, EFFECTS = os.environ.get("SLOW_SERVER", ""), os.environ.get("EFFECTS")
 EDITION = os.environ.get("EDITION", "1")
 

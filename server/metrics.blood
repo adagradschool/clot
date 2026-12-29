@@ -2,7 +2,7 @@
 namespace server
 
 /// Puts the server's own numbers behind the others.
-fn with_ours(s: Server, crew: clot.Crew, calls: u64, theirs: str) -> str {
+fn with_ours(s: Server, crew: clot.Crew, calls: u64, theirs: str) -> str needs { clot.Store } {
     let b = std.bytes.Bytes.new()
     b.push_str(theirs)
     clot.head(mut b, "clot_workers", "gauge", "Workers that are ready for work, and the version they have.")
@@ -24,6 +24,10 @@ fn with_ours(s: Server, crew: clot.Crew, calls: u64, theirs: str) -> str {
             clot.line(mut b, "clot_function_calls_total", "${clot.label("version", f.version)},ended=\"well\"", "${f.went_well}")
             clot.line(mut b, "clot_function_calls_total", "${clot.label("version", f.version)},ended=\"badly\"", "${f.went_badly}")
         }
+    }
+    if s.options.traces is .Some(_) {
+        clot.counter(mut b, "clot_spans_sent_total", "Spans that the collector has.", s.post.sent)
+        clot.counter(mut b, "clot_spans_lost_total", "Spans that the collector didn't want, or that didn't fit here while they waited for it.", s.post.lost + clot.Store.span_counts().1)
     }
     clot.gauge(mut b, "clot_connections", "Open connections, connected workers included.", s.open)
     clot.counter(mut b, "clot_waits_sent_off_total", "Clients that were told to come back for a result, because too few connections were left.", s.sent_off)

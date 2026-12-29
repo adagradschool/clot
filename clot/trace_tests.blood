@@ -1,0 +1,164 @@
+/// Traces: what's in them, and that they survive what workflows survive.
+namespace clot
+
+const PARENT: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+const UNSAMPLED: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"
+
+layer Greeters: Workflows needs { Journal, Timers, Signals, Workers, Web } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "greet" => { let g = Journal.record("greeting", "hi $input")?; Timers.sleep(hours(1))?; g }
+            "asks" => { let kid = Workers.start("kid", "k", "greet", "you")?; let said = Workers.answer(kid)?; Signals.wait("go")?; said }
+            "calls" => { let _ = Web.fetch(Request { url: "https://shop.example/a?token=secret" }, .Safe)?; "ok" }
+            "fails" => { let _ = Journal.record("a", "")?; fail Failure { reason: "no $input" } }
+            "waits" => Signals.wait("go")?
+            _ => "ok"
+        }
+    }
+}
+
+fn traced() -> Options { let o = parks(); o.trace = TraceOptions { on: true }; o }
+fn begin_traced(id: str, kind: str, parent: str) needs { Store } { assert Store.start_at(id, "", kind, "x", 0, -1, "", parent) }
+fn spans_now() -> Vec<Span> needs { Store } { Store.take_spans(1000) }
+fn named(all: Vec<Span>, name: str) -> Span { for s in all { if s.name == name { return s.clone() } }; assert name == "among them"; all[0].clone() }
+fn about_of(s: Span, name: str) -> str { for (n, v) in s.about { if n == name { return v.clone() } }; "" }
+
+fn parent_in(c: Call) -> str {
+    let .Some(r) = read_request(c.request) else { return "unreadable" }
+    if r.headers.len() == 0 { return "no headers" }
+    for (n, v) in r.headers { if n == "traceparent" { return v.clone() } }
+    "other headers"
+}
+
+// Like Restate's TracingTest: a parent from outside, and a span for the workflow and for what it does.
+test "TracingTest: shouldGenerateTraces" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", traced()), Ledger(traced()), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+        begin_traced("g", "greet", PARENT)
+        run_until_idle()?
+        Calendar.pass(HOUR)
+        run_until_idle()?
+        let all = spans_now()
+        assert all.map({ s => s.name.clone() }) == ["greeting", "sleep", "greet"]
+        for s in all { assert s.trace == "0af7651916cd43dd8448eb211c80319c" && about_of(s, "clot.workflow.id") == "g" && about_of(s, "clot.workflow.kind") == "greet" && s.error is .None }
+        assert all[2].parent == "b7ad6b7169203331" && all[2].kind == .Server && all[2].from_ns == 0 && all[2].to_ns == HOUR
+        assert all[0].parent == all[2].id && all[1].parent == all[2].id && all[1].to_ns - all[1].from_ns == HOUR
+        assert all[0].id != all[1].id && all[0].id != all[2].id
+        assert spans_now().len() == 0
+    } }
+}
+
+test "a trace goes on with what a workflow starts, waits for and calls" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", traced()), Ledger(traced()), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+        begin_traced("p", "asks", "")
+        run_until_idle()?
+        Calendar.pass(HOUR)
+        run_until_idle()?
+        assert Store.signal("p", "go", "", false)
+        begin_traced("c", "calls", PARENT)
+        run_until_idle()?
+        let calls = Store.take_calls(10)?
+        let header = parent_in(calls[0])
+        Store.call_done(calls[0], write_response(.Got { status: 200, body: "" }))
+        run_until_idle()?
+        let all = spans_now()
+        let (root, start, kid) = (named(all, "asks"), named(all, "start greet"), named(all, "greet"))
+        assert root.parent == "" && root.trace.len() == 32 && start.parent == root.id && start.kind == .Producer && kid.parent == start.id && kid.trace == root.trace
+        assert named(all, "result").to_ns - named(all, "result").from_ns == HOUR && about_of(kid, "clot.workflow.key") == "k"
+        let fetch = named(all, "fetch GET")
+        assert header == "00-0af7651916cd43dd8448eb211c80319c-${fetch.id}-01" && fetch.kind == .Client
+        assert about_of(fetch, "clot.step") == "fetch GET https://shop.example/a"
+    } }
+}
+
+test "what went wrong is in the trace, and what nobody wants isn't" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", traced()), Ledger(traced()), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+        begin_traced("f", "fails", PARENT)
+        begin_traced("u", "fails", UNSAMPLED)
+        run_until_idle()?
+        let all = spans_now()
+        assert all.map({ s => s.name.clone() }) == ["a", "fails"] && all[0].error is .None && all[1].error == .Some("no x") && about_of(all[1], "clot.workflow.id") == "f"
+        begin_traced("w", "waits", PARENT)
+        run_until_idle()?
+        assert Store.cancel_one("w")
+        run_until_idle()?
+        let ended = spans_now()
+        assert named(ended, "wait go").error == .Some("cancelled") && named(ended, "waits").error == .Some("cancelled")
+    } }
+}
+
+test "without tracing nothing is kept, but a parent still gets passed on" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+        begin_traced("c", "calls", PARENT)
+        begin_traced("d", "calls", "")
+        run_until_idle()?
+        let calls = Store.take_calls(10)?
+        assert calls.len() == 2 && parent_in(calls[0]).starts_with("00-0af7651916cd43dd8448eb211c80319c-") && parent_in(calls[1]) == "no headers"
+        assert spans_now().len() == 0 && Store.span_counts() == (0, 0)
+    } }
+}
+
+test "a trace outlives crashes, rewritten logs and a rest on disk" {
+    provide { std.sys.MemFs, TestTime } {
+        let own = ""
+        provide { FileLog("/l", traced()), Ledger(traced()), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+            begin_traced("w", "waits", PARENT)
+            begin_traced("x", "waits", "")
+            run_until_idle()?
+            // Long enough that it's put away.
+            for _ in 0..50 { Calendar.pass(HOUR); run_until_idle()?; Store.save()? }
+            assert spans_now().len() == 0
+        }
+        provide { FileLog("/l", traced()), Ledger(traced()), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+            assert Store.signal("w", "go", "yes", false) && Store.signal("x", "go", "yes", false)
+            run_until_idle()?
+            let all = spans_now()
+            assert all.len() == 4
+            for s in all { if s.name == "waits" { let x = about_of(s, "clot.workflow.id") == "x"; assert s.parent == (if x { "" } else { "b7ad6b7169203331" }) && s.from_ns == 0 && s.to_ns == 50 * HOUR } }
+            for s in all { if s.name == "wait go" { assert s.to_ns - s.from_ns == 50 * HOUR } }
+        }
+    }
+}
+
+test "if nobody takes spans, the oldest go" {
+    let t = Tracing {}
+    for i in 0..MOST_SPANS + 3 { add_span(mut t, Span { trace: "", id: "$i", parent: "", name: "", from_ns: 0, to_ns: 0 }) }
+    assert t.spans.len() == MOST_SPANS && t.lost == 3 && t.spans.pop_front() is .Some(s) && s.id == "3"
+}
+
+test "only a real traceparent counts" {
+    assert read_parent(PARENT) == .Some(PARENT) && read_parent("cc${PARENT[2..55]}-more") == .Some(PARENT)
+    for bad in ["", "00", PARENT[0..54], "$PARENT-more", "${PARENT}0", "ff${PARENT[2..55]}", "00-00000000000000000000000000000000-b7ad6b7169203331-01", "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01", "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01", "00_0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"] { assert read_parent(bad) is .None }
+    assert is_sampled(PARENT) && !is_sampled(UNSAMPLED) && !is_sampled("") && is_sampled("${PARENT[0..53]}ff")
+}
+
+test "a share of the workflows is traced" {
+    let some = traced()
+    some.trace.sampled = 250000
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", some), Ledger(some), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+        for i in 0..400u64 { begin_traced("w$i", "other", "") }
+        run_until_idle()?
+        let n = spans_now().len()
+        assert n > 60 && n < 140
+        // Whoever asked for one gets it.
+        begin_traced("mine", "other", PARENT)
+        run_until_idle()?
+        assert spans_now().len() == 1
+    } }
+}
+
+test "a worker knows what time it is after waiting and working" {
+    let e = Estimate {}
+    hear_time(mut e, 1000, 100)
+    assert e.ahead == 900
+    // This one waited here for 50.
+    hear_time(mut e, 1010, 160)
+    assert e.ahead == 900 && 160 + e.ahead == 1060
+    hear_time(mut e, 1100, 199)
+    assert e.ahead == 901
+    // The engine's clock was set back.
+    hear_time(mut e, 500, 300)
+    assert e.ahead == 200
+    // Its clock is a bit faster than the engine's.
+    hear_time(mut e, 500 + 4096000, 300 + 4096100)
+    assert e.ahead == 100
+}

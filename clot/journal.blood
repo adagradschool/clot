@@ -311,7 +311,7 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: 
     if elsewhere(l.state, id) is .Some(e) {
         let version = if at_ns == 0 && l.state.all[l.run.who].version is .Some(v) { l.state.versions[v].name.clone() } else { "" }
         let asker = asker_for(l.state, e)
-        ask_there(mut l, what, e, asker, .Begin { asker, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, version, pool: pool.clone() })
+        ask_there(mut l, what, e, asker, .Begin { asker, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, version, pool: pool.clone(), trace: pass_on(l.state, l.run.who, l.run.lane, l.run.step) })
     } else if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
         // This workflow may ask how it ended for as long as it runs. A box doesn't wait for that.
         if !l.state.past.contains(id) { commit(mut l, .Recall { id: id.clone(), past: p }) }

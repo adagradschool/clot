@@ -68,6 +68,7 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     let w = l.state.all[who].clone()
     let key = if w.key is .Some(k) { l.state.keys[k].name.clone() } else { "" }
     encode(mut b, .Start { who: NEXT, id: w.id.clone(), key: key.clone(), kind: w.kind.clone(), input: w.input.clone(), at_ns: 0 })
+    if w.trace != "" { encode(mut b, .Traced { who: 0, parent: w.trace.clone() }) }
     if w.key is .Some(k) { for (name, value) in l.state.keys[k].values { encode(mut b, .Keep { key: key.clone(), name: name.clone(), value: value.clone() }) } }
     let steps: Vec<Record> = Vec.new()
     write_lanes(l.state, who, 0, .None, mut steps)
@@ -77,17 +78,39 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     move b
 }
 
-struct Desk { who: u64 = NOWHERE, log: Log = Log {}, asks: Vec<Ask> = Vec.new(), now: i64 = 0 }
+struct Desk { who: u64 = NOWHERE, log: Log = Log {}, asks: Vec<Ask> = Vec.new(), now: i64 = 0, began: i64 = 0 }
 
 /// The desk that was used last is `now_at`. The others are workflows it may have to carry on with.
-struct Office { desks: Vec<Desk> = Vec.new(), now_at: u64 = 0 }
+struct Office { desks: Vec<Desk> = Vec.new(), now_at: u64 = 0, time: Estimate = Estimate {} }
+
+/// What a worker's clock says. Only how much passes on it matters, not what time it shows.
+pub shareable service Watch { fn ns() -> i64 }
+pub layer OwnWatch: Watch needs { std.sys.Clock } { fn ns() -> i64 { std.sys.Clock.now().to_i64() } }
+
+/// What time it is at the engine. A job says when it was sent, but it may have waited here behind others, and steps take time
+/// too. Without counting that, a sleep after them would end too soon.
+struct Estimate { known: bool = false, ahead: i64 = 0, sent: i64 = 0, read: i64 = 0 }
+
+/// The job that waited least knows best. Clocks don't run at exactly the same speed, so that only holds for a while.
+fn hear_time(mut e: Estimate, sent: i64, watch: i64) {
+    let fresh = sent - watch
+    // Jobs come in order, so if this was sent earlier than the last one, the engine's clock was set back.
+    e.ahead = if !e.known || sent < e.sent { fresh } else { std.num.max(fresh, e.ahead - (watch - e.read) / 4096) }
+    e.known = true
+    e.sent = sent
+    e.read = watch
+}
+
+fn tick(mut o: Office, watch: i64) { o.desks[o.now_at].now = std.num.max(o.desks[o.now_at].now, watch + o.time.ahead) }
 
 /// Finds or makes the desk for a job, and gives its number.
-fn seat(mut o: Office, bytes: [u8]) -> u64 fails { Unreadable } {
+fn seat(mut o: Office, bytes: [u8], watch: i64) -> u64 fails { Unreadable } {
     let r = std.bytes.Reader.new(bytes)
     let who = get_u64(mut r)?
     let place = get_u32(mut r)?
-    let now = get_u64(mut r)?.to_i64()
+    let sent = get_u64(mut r)?.to_i64()
+    hear_time(mut o.time, sent, watch)
+    let now = watch + o.time.ahead
     // Desk 0 is for those that aren't kept.
     let at = if place == NOWHERE { 0 } else { place + 1 }
     while o.desks.len() <= at { o.desks.push(Desk {}) }
@@ -181,16 +204,16 @@ service Seat {
 }
 
 /// A worker's journal. It has no file: the engine has the log.
-pub layer WorkerDesk: Journal, Seat, Now {
+pub layer WorkerDesk: Journal, Seat, Now needs { Watch } {
     let desk: std.sync.Shared<std.sync.Mutex<Office>> = std.sync.Shared.new_mutex<Office>(Office {})
 
-    fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted, Failure } { std.sync.Shared.with_mutex(desk) { mut o => begin(mut o.desks[o.now_at].log, what, retry, o.desks[o.now_at].now)? } }
-    fn failed(what: str, why: str, backoff: Backoff) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => failed(mut o.desks[o.now_at].log, what, why, backoff, o.desks[o.now_at].now)? } }
-    fn finish(what: str, answer: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => finish(mut o.desks[o.now_at].log, what, answer)? } }
+    fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); let known = begin(mut o.desks[o.now_at].log, what, retry, o.desks[o.now_at].now)?; if known is .None { o.desks[o.now_at].began = o.desks[o.now_at].now }; known } } }
+    fn failed(what: str, why: str, backoff: Backoff) fails { Stop, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); failed(mut o.desks[o.now_at].log, what, why, backoff, o.desks[o.now_at].now)? } } }
+    fn finish(what: str, answer: str) fails { Stop, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); say_took(mut o.desks[o.now_at]); finish(mut o.desks[o.now_at].log, what, answer)? } } }
     fn record(what: str, answer: str) -> str fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => record(mut o.desks[o.now_at].log, what, answer)? } }
-    fn outside(what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_outside(mut o.desks[o.now_at], what, request, limit_ns, retry, backoff)? } }
-    fn suspend(until_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => suspend(mut o.desks[o.now_at].log, until_ns)? } }
-    fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => wait(mut o.desks[o.now_at].log, name, timeout_ns, o.desks[o.now_at].now)? } }
+    fn outside(what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); desk_outside(mut o.desks[o.now_at], what, request, limit_ns, retry, backoff)? } } }
+    fn suspend(until_ns: i64) fails { Stop, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); suspend(mut o.desks[o.now_at].log, until_ns)? } } }
+    fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); wait(mut o.desks[o.now_at].log, name, timeout_ns, o.desks[o.now_at].now)? } } }
     fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_send(mut o.desks[o.now_at], to, name, payload)? } }
     fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_call(mut o.desks[o.now_at], id, key, kind, input, at_ns, pool)? } }
     fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_cancel(mut o.desks[o.now_at], id)? } }
@@ -210,16 +233,22 @@ pub layer WorkerDesk: Journal, Seat, Now {
     fn child(name: str, key: str, kind: str) -> str { std.sync.Shared.with_mutex(desk) { mut o => child_id(o.desks[o.now_at].log, name, key, kind) } }
     fn key() -> str { std.sync.Shared.with_mutex(desk) { mut o => step_key(o.desks[o.now_at].log) } }
     /// The engine's time, so a worker's clock doesn't matter.
-    fn ns() -> i64 { std.sync.Shared.with_mutex(desk) { mut o => o.desks[o.now_at].now } }
+    fn ns() -> i64 { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); o.desks[o.now_at].now } } }
 
     fn sit(job: [u8]) -> Option<Job> {
+        let t = Watch.ns()
         std.sync.Shared.with_mutex(desk) { mut o =>
-            let at = try { seat(mut o, job)? } catch { _ => return Option<Job>.None }
+            let at = try { seat(mut o, job, t)? } catch { _ => return Option<Job>.None }
             o.now_at = at
             Option<Job>.Some(Job { who: 0, kind: o.desks[at].log.state.all[0].kind.clone(), input: o.desks[at].log.state.all[0].input.clone() })
         }
     }
     fn rise(ended: Status) -> std.bytes.Bytes { std.sync.Shared.with_mutex(desk) { mut o => pack_reply(mut o.desks[o.now_at], ended) } }
+}
+
+/// For traces: from when to when it was busy with this step.
+fn say_took(mut d: Desk) {
+    if is_sampled(d.log.state.all[0].trace) { encode(mut d.log.pending, .Took { lane: d.log.run.lane, step: d.log.run.step, from_ns: d.began.to_u64(), to_ns: d.now.to_u64() }) }
 }
 
 fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
@@ -339,7 +368,9 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         }
     }
     while !r.is_empty() {
-        let .Some(real) = admit(l.state, who, decode(mut r)?) else { fail Unreadable {} }
+        let said = decode(mut r)?
+        if said is .Took { lane, step, from_ns, to_ns } { hear_took(mut l, lane, step, from_ns, to_ns); continue }
+        let .Some(real) = admit(l.state, who, said) else { fail Unreadable {} }
         commit(mut l, real)
     }
     for lane in 0..l.state.all[who].lanes.len() { for i in 0..l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[i].fresh = false } }

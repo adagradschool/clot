@@ -91,6 +91,10 @@ enum Record {
     Tell { who: u64 }
     /// It isn't in the pool that's named after its kind.
     Pool { who: u64, pool: str }
+    /// What it's part of: see `trace.blood`.
+    Traced { who: u64, parent: str }
+    /// From when to when a worker was busy with a step. Only in what workers say, right before the step itself.
+    Took { lane: u64, step: u64, from_ns: u64, to_ns: u64 }
     /// Its last step in this lane was begun, but nobody ever started on it. So it's as if it wasn't there.
     Spare { who: u64, lane: u64, step: u64 }
     /// It does nothing as long as this is `on`.
@@ -130,6 +134,8 @@ struct Entry {
     tries: u64 = 0
     /// When it got to be like this, or 0 if that's from before the log said so.
     at_ns: i64 = 0
+    /// When it was first there, if that's known, or else the same.
+    from_ns: i64 = 0
 }
 
 /// In place of a position: the first one that has never been used.
@@ -209,6 +215,10 @@ struct Workflow {
     far: Vec<Asker> = Vec.new()
     /// See `weight.blood`.
     bytes: u64 = 0
+    /// See `trace.blood`. Empty if it isn't traced.
+    trace: str = ""
+    /// When a worker last got it.
+    handed_ns: i64 = 0
 }
 
 /// What's left of a workflow that has ended. `mark` stands for what it was started with. `story` is empty, or the
@@ -375,9 +385,10 @@ fn deliver(mut s: State, to: u64, name: str, payload: str, bad: bool) {
 }
 
 fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: str, state: Step) {
-    let entry = Entry { what: what.clone(), answer: answer.clone(), state, at_ns: s.clock }
+    let entry = Entry { what: what.clone(), answer: answer.clone(), state, at_ns: s.clock, from_ns: s.clock }
     if step <= s.all[who].lanes[lane].history.len() {
         entry.tries = s.all[who].lanes[lane].history[step - 1].tries
+        entry.from_ns = s.all[who].lanes[lane].history[step - 1].from_ns
         let old = s.all[who].lanes[lane].history[step - 1]
         if old.state == .Posted { let _ = s.errands.remove(ticket_of(old)) }
         resize(mut s, who, weigh_entry(entry), weigh_entry(old))
@@ -531,7 +542,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -548,6 +559,8 @@ fn apply(mut s: State, r: Record) {
         .At { ns } => s.clock = ns
         .Tell { who } => s.all[who].told = true
         .Pool { who, pool } => s.all[who].pool = pool.clone()
+        .Traced { who, parent } => s.all[who].trace = parent.clone()
+        .Took { .. } => ()
         .Limit { pool, most } => set_limit(mut s, pool, most)
         .Pause { who, on } => {
             s.all[who].paused = on
@@ -623,6 +636,7 @@ fn apply(mut s: State, r: Record) {
         .Call { who, lane, step, what, to, id, key, kind, input, at_ns } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
             begin_workflow(mut s, to, id, key, kind, input, at_ns, if at_ns == 0 { s.all[who].version } else { .None })
+            if s.all[who].trace != "" { s.all[if to == NEXT { s.all.len() - 1 } else { to }].trace = pass_on(s, who, lane, step) }
         }
         .Put { who, lane, step, what, name, value } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
@@ -697,6 +711,8 @@ fn fits(s: State, r: Record) -> bool {
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
         .Close { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Hold { who, .. } | .Pin { who, .. } | .Pool { who, .. } | .Pause { who, .. } => is_there(s, who)
+        .Traced { who, parent } => is_there(s, who) && read_parent_again(parent)
+        .Took { .. } => false
         .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0
         .Keep { .. } | .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Emptied | .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Edit { .. } => true
         .Seal => s.sealed.len() == 0

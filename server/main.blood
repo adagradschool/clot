@@ -37,6 +37,9 @@ one, it waits for workers to connect. They can also do that next to those it sta
                          versions, one for each: --function v1=URL. Needs CLOT_TOKEN
     --function-calls N   how many calls each function may have at once (10). With --engines, that's split
                          between them, but each may have one
+    --traces URL         sends OpenTelemetry traces there, like http://localhost:4318/v1/traces. It uses
+                         OTEL_EXPORTER_OTLP_HEADERS and OTEL_SERVICE_NAME, if they're set
+    --traced PERCENT     how many workflows get a trace if nobody gave them a traceparent (100)
     --embedded           for a program that has clot as a part of itself, like the SDKs' `open`. It says
                          where it listens on stdout, and ends once stdin has. Needs CLOT_TOKEN
     --allow-http         let `fetch` use http://, which isn't secret
@@ -48,7 +51,7 @@ should be random, for example from `openssl rand -hex 32`."
 
 pub struct Usage { pub why: str }
 
-struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, first_time: bool, replace: bool, embedded: bool, private: Vec<str>, functions: Vec<Function>, most_calls: u64, engines: u64, command: Vec<str> }
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, traces: str, first_time: bool, replace: bool, embedded: bool, private: Vec<str>, functions: Vec<Function>, most_calls: u64, engines: u64, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? 0
@@ -64,7 +67,7 @@ fn function_of(text: str, others: Vec<Function>) -> Function fails { Usage } {
     Function { version, url: text[start..text.len()].clone() }
 }
 fn understand(args: Vec<str>) -> Given fails { Usage } {
-    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, members: Vec.new(), first_time: false, replace: false, embedded: false, private: Vec.new(), functions: Vec.new(), most_calls: 10, engines: 1, command: Vec.new() }
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, traces: "", members: Vec.new(), first_time: false, replace: false, embedded: false, private: Vec.new(), functions: Vec.new(), most_calls: 10, engines: 1, command: Vec.new() }
     let i = 0u64
     while i < args.len() {
         let name = args[i].clone()
@@ -79,7 +82,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--workflow-memory" | "--keep" | "--history" | "--idle" | "--most-waiting" | "--private" | "--member" | "--members" | "--function" | "--function-calls" | "--engines" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--workflow-memory" | "--keep" | "--history" | "--idle" | "--most-waiting" | "--private" | "--member" | "--members" | "--function" | "--function-calls" | "--engines" | "--traces" | "--traced" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -100,6 +103,8 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--function-calls" => g.most_calls = count(name, value, 1000)?
             "--engines" => g.engines = count(name, value, server.MOST_ENGINES)?
             "--workflow-memory" => g.keep.most_bytes = 1048576 * count(name, value, 1048576)?
+            "--traces" => { g.traces = value; g.keep.trace.on = true }
+            "--traced" => g.keep.trace.sampled = percent(value)?
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
         }
@@ -112,6 +117,26 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
     for f in g.functions { if !g.allow_http && !f.url.starts_with("https://") { fail Usage { why: "${f.url} isn't https://, so anyone on the way could read the token. If that's fine, add --allow-http" } } }
     if g.embedded && g.command.len() > 0 { fail Usage { why: "with --embedded, there can't be a command, because the workers connect" } }
     g
+}
+
+/// In millionths.
+fn percent(text: str) -> u64 fails { Usage } {
+    let why = "$text isn't a percentage like 100, 5 or 0.1"
+    let parts = text.replace("%", "").split(".")
+    let whole = std.num.parse_u64(parts[0]) ?? fail Usage { why }
+    if parts.len() > 2 || whole > 100 || parts.len() == 2 && (parts[1].len() == 0 || parts[1].len() > 4) { fail Usage { why } }
+    let rest = if parts.len() == 2 { std.num.parse_u64("${parts[1]}0000"[0..4]) ?? fail Usage { why } } else { 0 }
+    let all = whole * 10000 + rest
+    if all > 1000000 { fail Usage { why } }
+    all
+}
+
+/// Where to send traces, if anywhere.
+fn target_of(url: str, exe: str) -> Option<TraceTarget> needs { std.sys.Env } fails { Usage } {
+    if url == "" { return .None }
+    if !url.starts_with("http://") && !url.starts_with("https://") { fail Usage { why: "$url isn't a URL like http://localhost:4318/v1/traces" } }
+    let headers = server.trace_headers(std.sys.Env.var("OTEL_EXPORTER_OTLP_HEADERS") ?? "") ?? fail Usage { why: "OTEL_EXPORTER_OTLP_HEADERS isn't like name=value,name=value" }
+    .Some(TraceTarget { url: url.clone(), headers, service: std.sys.Env.var("OTEL_SERVICE_NAME") ?? "clot", courier: clot.CourierOptions { command: [exe.clone(), "courier", "--allow-http", "--allow-private"].to_vec() } })
 }
 
 /// A number and a unit, like `90s`, `15m`, `6h` or `30d`.
@@ -166,7 +191,9 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     let courier: Vec<str> = [std.sys.Fs.resolve("/proc/self/exe")?, "courier"]
     if g.allow_http { courier.push("--allow-http") }
     if g.allow_private { courier.push("--allow-private") }
+    let traces = target_of(g.traces, courier[0])?
     let options = Options {
+        traces
         address: g.address, token, guests: true, private: g.private.clone(), embedded: g.embedded, functions: g.functions.clone(), most_calls: g.most_calls, engines: g.engines
         crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }

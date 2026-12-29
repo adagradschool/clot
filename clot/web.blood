@@ -194,9 +194,19 @@ fn take_calls(mut l: Log, most: u64) -> Vec<Call> {
             commit(mut l, .Set { who: c.who, lane: c.lane, step: c.step, what, answer: "", state: .Begun })
             l.state.all[c.who].lanes[c.lane].history[c.step - 1].out = true
         }
+        c.request = with_trace(c.request, pass_on(l.state, c.who, c.lane, c.step))
         out.push(c)
     }
     out
+}
+
+/// Unless the workflow says something else.
+fn with_trace(request: str, trace: str) -> str {
+    if trace == "" { return request.clone() }
+    let r = read_request(request) ?? return request.clone()
+    if r.headers.any({ h => h.0.lower() == "traceparent" }) { return request.clone() }
+    r.headers.push(("traceparent", trace.clone()))
+    write_request(r)
 }
 
 /// Whether the workflow still waits for this call.

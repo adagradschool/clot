@@ -269,7 +269,7 @@ fn about_parked(item: Found) -> Listed fails { Unreadable } {
             .At { ns } => { if started { return w }; now = ns }
             .Start { key, kind, .. } => { w.key = key.clone(); w.kind = kind.clone(); w.began_ns = now; started = true }
             .Pause { on, .. } => w.paused = on
-            .Pool { .. } => ()
+            .Pool { .. } | .Traced { .. } => ()
             .Pin { version, .. } => { w.version = version.clone(); return w }
             _ => if started { return w }
         }
@@ -384,7 +384,7 @@ fn restart(mut l: Log, id: str, called: str, steps: u64) -> Option<str> needs { 
     s.all[0].lanes[0].history.truncate(steps)
     let kept: Vec<Record> = Vec.new()
     write_lanes(s, 0, 0, .Some(0), mut kept)
-    let _ = add(mut l, new, p.about.key, kind, input, 0, -1, l.now, s.all[0].pool)
+    let _ = add(mut l, new, p.about.key, kind, input, 0, -1, l.now, s.all[0].pool, s.all[0].trace)
     let .Some(who) = l.state.by_id.get_cloned(new) else { return .Some("it can't start") }
     for r in kept { commit_as_is(mut l, at_place(r, who)) }
     .None

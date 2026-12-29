@@ -244,7 +244,7 @@ test "whatever happens, never more than the limit, and nobody waits for nothing"
                             let own = (kind == "asks" || kind == "naps") && Dice.roll(3) == 0
                             let key = if Dice.roll(4) == 0 { "key" } else { "" }
                             let id = with_key("${ids.len()}:${if own { kind } else { pool.replace("/", "-") }}", key)
-                            let _ = Store.start_at(id, key, kind, "", 0, -1, if own { "" } else { pool })
+                            let _ = Store.start_at(id, key, kind, "", 0, -1, if own { "" } else { pool }, "")
                             ids.push(id)
                         }
                         3 | 4 | 5 => for _ in 0..Dice.roll(4) { if j.out.len() > 0 {
@@ -445,7 +445,7 @@ test "one with no worker doesn't keep its place between two steps" {
 }
 
 test "a child that a worker starts gets its pool" {
-    provide { std.sys.MemFs, TestTime, Seeded(1), FileLog("/l", Options {}), Ledger(Options {}) } { provide { WorkerDesk, DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers, Memory, Apart(1000000) } {
+    provide { std.sys.MemFs, TestTime, Seeded(1), FileLog("/l", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers, Memory, Apart(1000000) } {
         let _ = start("f", "fan", "")?
         for _ in 0..20u64 { let _ = Runs.due()? }
         assert tale("f/0").pool == "scope/key"

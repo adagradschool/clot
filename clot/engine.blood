@@ -193,7 +193,7 @@ pub struct Job {
 pub service Store {
     fn start(id: str, key: str, kind: str, input: str) -> bool
     /// `at_ns` is 0 for now. `keep_ns` is how long to keep the result, or less than 0 for as long as usual.
-    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str) -> bool
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str, trace: str) -> bool
     fn cancel_one(id: str) -> bool
     fn kill_one(id: str) -> bool
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool
@@ -269,6 +269,10 @@ pub service Store {
     /// Whoever had this call died. If they may have `began`, nobody knows whether it happened.
     fn call_lost(c: Call, began: bool)
     fn unread() -> Vec<(str, str)>
+    /// See `trace.blood`.
+    fn take_spans(most: u64) -> Vec<Span>
+    /// How many there are, and how many there was no space for.
+    fn span_counts() -> (u64, u64)
     /// Those that finished or got stuck since the last call. Only tell anyone after `save`.
     fn take_finished() -> Vec<(str, Status)>
     fn value(key: str, name: str) -> Option<str>
@@ -329,6 +333,8 @@ pub struct Options {
     pub queue_least: u64 = 4096
     /// A workflow that takes more memory than this isn't run any more. See `weight.blood`.
     pub most_bytes: u64 = 67108864
+    /// Whether to keep spans for `Store.take_spans`.
+    pub trace: TraceOptions = TraceOptions {}
     /// Once this many could go on but have no worker, `has_room` says so.
     pub most_ready: u64 = 10000000
     /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
@@ -388,8 +394,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn child(name: str, key: str, kind: str) -> str { std.sync.Shared.with_mutex(log) { mut l => child_id(l, name, key, kind) } }
     fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
 
-    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); add(mut l, full, its, kind, input, 0, -1, now, "") } } }
-    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); add(mut l, full, its, kind, input, at_ns, keep_ns, now, pool) } } }
+    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); add(mut l, full, its, kind, input, 0, -1, now, "", "") } } }
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str, trace: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); add(mut l, full, its, kind, input, at_ns, keep_ns, now, pool, trace) } } }
     fn cancel_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; cancel_by_id(mut l, id) } } }
     fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; kill_by_id(mut l, id) } } }
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
@@ -439,7 +445,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn promise_save() { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); l.saved = l.state.count } } }
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; pack_job(mut l, who, now, place, has_it) } }
+        std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; l.state.all[who].handed_ns = now; pack_job(mut l, who, now, place, has_it) } }
     }
     fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply); settle_pool(mut l, who) } } }
     fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => { lost(mut l, who, why, most); settle_pool(mut l, who) } } }
@@ -456,6 +462,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     }
     fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => { call_lost(mut l, c, began); settle_pool(mut l, c.who) } } }
     fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(mut l) } }
+    fn take_spans(most: u64) -> Vec<Span> { std.sync.Shared.with_mutex(log) { mut l => take_spans(mut l, most) } }
+    fn span_counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut l => (l.tracing.spans.len(), l.tracing.lost) } }
     fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
     fn list(f: Filter, from: u64, most: u64) -> Page fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; list_page(mut l, f, from, most)? } } }
     fn limit(pool: str, most: Option<u64>) -> Option<str> {
@@ -504,6 +512,7 @@ fn open_engine(options: Options) -> Log needs { Paper, Now } fails { LogError } 
     l.keep = options.keep
     l.keep_kinds = options.keep_kinds.clone()
     l.most_bytes = options.most_bytes
+    l.tracing.how = options.trace
     l.history = options.history
     l.history_kinds = options.history_kinds.clone()
     let p = options.part
@@ -588,7 +597,7 @@ fn given(mut l: Log, id: str, key: str) -> (str, str) needs { Paper } {
     (name, its)
 }
 
-fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64, pool: str) -> bool needs { Paper } {
+fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64, pool: str, trace: str) -> bool needs { Paper } {
     l.now = now
     if is_known(mut l, id) { return false }
     fetch_key(mut l, key)
@@ -596,6 +605,8 @@ fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns
     commit(mut l, .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })
     if keep_ns >= 0 { commit(mut l, .Hold { who, keep_ns }) }
     if pool != "" { commit(mut l, .Pool { who, pool: pool.clone() }) }
+    let trace = if trace == "" { new_trace(l, id) } else { trace.clone() }
+    if trace != "" { commit(mut l, .Traced { who, parent: trace }) }
     true
 }
 
@@ -959,14 +970,14 @@ pub fn start_with_key(id: str, key: str, kind: str, input: str) -> bool needs { 
 /// Starts a workflow that only begins after `wait`. `key` is `""` for none. It gets in line for its
 /// key when it's due.
 pub fn start_after(wait: std.time.Duration, id: str, key: str, kind: str, input: str) -> bool needs { Store, Now } fails { LogError } {
-    let new = Store.start_at(id, key, kind, input, later(Now.ns(), wait), -1, "")
+    let new = Store.start_at(id, key, kind, input, later(Now.ns(), wait), -1, "", "")
     Store.save()?
     new
 }
 
 /// Starts a workflow and says how long to remember it once it has ended, instead of `Options.keep`.
 pub fn start_kept(keep: std.time.Duration, id: str, key: str, kind: str, input: str) -> bool needs { Store } fails { LogError } {
-    let new = Store.start_at(id, key, kind, input, 0, std.num.max(keep.ns, 0), "")
+    let new = Store.start_at(id, key, kind, input, 0, std.num.max(keep.ns, 0), "", "")
     Store.save()?
     new
 }

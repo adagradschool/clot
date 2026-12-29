@@ -1,0 +1,207 @@
+/// What happened when, for OpenTelemetry. The server sends it: see `server/traces.blood`.
+///
+/// Whoever starts a workflow can say what it's part of, as a `traceparent` (https://www.w3.org/TR/trace-context/). That's kept
+/// with the workflow, so it outlives crashes, and goes on to what it starts and calls. The ids of spans come from names, so
+/// everyone can work them out: workers, other engines, and this one after a restart.
+///
+/// The spans themselves are only in memory. A crash can lose some, but never holds a workflow up.
+namespace clot
+
+/// How something is called in https://opentelemetry.io/docs/specs/otel/trace/api/#spankind.
+@derive(Copy, Eq, Show) pub enum SpanKind { Internal, Server, Client, Producer }
+
+@derive(Eq, Show)
+pub struct Span {
+    pub trace: str
+    pub id: str
+    /// Empty if nothing is above it.
+    pub parent: str
+    pub name: str
+    pub kind: SpanKind = .Internal
+    pub from_ns: i64
+    pub to_ns: i64
+    /// Why it failed, if it did.
+    pub error: Option<str> = .None
+    pub about: Vec<(str, str)> = Vec.new()
+}
+
+/// With `sampled`, a millionth of the workflows that nobody gave a `traceparent` are traced for each.
+@derive(Copy, Eq, Show) pub struct TraceOptions { pub on: bool = false, pub sampled: u64 = 1000000 }
+
+struct Tracing {
+    how: TraceOptions = TraceOptions {}
+    spans: std.VecDeque<Span> = std.VecDeque.new()
+    lost: u64 = 0
+    /// What a worker said about the step that comes next in its answer.
+    took: Option<Took> = .None
+}
+@derive(Copy) struct Took { lane: u64, step: u64, from_ns: i64, to_ns: i64 }
+
+/// If nobody takes them, so many are kept.
+const MOST_SPANS: u64 = 20000
+const NO_PARENT: str = "0000000000000000"
+
+fn hex16(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_hex(n, 16, .Lower); b.to_str() ?? "" }
+fn span_id(name: str) -> str { let n = std.hash.xxh64(std.bytes.of_str(name), 0); hex16(if n == 0 { 1 } else { n }) }
+
+/// What's usable of a `traceparent`, or nothing.
+pub fn read_parent(text: str) -> Option<str> {
+    if text.len() < 55 || text.len() > 55 && (text.starts_with("00") || text[55..56] != "-") { return .None }
+    for i in 0..55u64 {
+        let c = text.byte(i)
+        let good = if i == 2 || i == 35 || i == 52 { c == 45 } else { c >= 48 && c <= 57 || c >= 97 && c <= 102 }
+        if !good { return .None }
+    }
+    if text.starts_with("ff") || text[3..35] == "$NO_PARENT$NO_PARENT" || text[36..52] == NO_PARENT { return .None }
+    .Some("00-${text[3..55]}")
+}
+
+/// Whether the log can have this. Those that began here have no parent.
+fn read_parent_again(t: str) -> bool { t.len() == 55 && t.starts_with("00-") }
+
+fn trace_of(t: str) -> str { t[3..35].clone() }
+fn flags_of(t: str) -> str { t[53..55].clone() }
+/// The last bit says so.
+fn is_sampled(t: str) -> bool { t != "" && match t[54..55] { "1" | "3" | "5" | "7" | "9" | "b" | "d" | "f" => true, _ => false } }
+
+fn flow_span(t: str, id: str) -> str { span_id("${trace_of(t)} $id") }
+fn step_span(t: str, id: str, lane: u64, step: u64) -> str { span_id("${trace_of(t)} $id $lane $step") }
+
+/// What a step of `who` gives to whatever it starts or calls, or "".
+fn pass_on(s: State, who: u64, lane: u64, step: u64) -> str {
+    let t = s.all[who].trace
+    if t == "" { "" } else { "00-${trace_of(t)}-${step_span(t, s.all[who].id, lane, step)}-${flags_of(t)}" }
+}
+
+/// For a workflow that nobody said anything about.
+fn new_trace(l: Log, id: str) -> str {
+    if !l.tracing.how.on { return "" }
+    let n = std.hash.xxh64(std.bytes.of_str("$id ${l.now} ${l.state.count}"), 0)
+    let trace = "${hex16(n)}${span_id("$n $id")}"
+    "00-$trace-$NO_PARENT-${if n % 1000000 < l.tracing.how.sampled { "01" } else { "00" }}"
+}
+
+fn add_span(mut t: Tracing, s: Span) {
+    if t.spans.len() >= MOST_SPANS { let _ = t.spans.pop_front(); t.lost += 1 }
+    t.spans.push_back(s.clone())
+}
+
+fn about_flow(s: State, who: u64) -> Vec<(str, str)> {
+    let w = s.all[who]
+    let out: Vec<(str, str)> = Vec.new()
+    out.push(("clot.workflow.id", w.id.clone()))
+    out.push(("clot.workflow.kind", w.kind.clone()))
+    if w.key is .Some(k) { out.push(("clot.workflow.key", s.keys[k].name.clone())) }
+    if w.version is .Some(v) && s.versions[v].name != "" { out.push(("clot.workflow.version", s.versions[v].name.clone())) }
+    move out
+}
+
+fn end_of(e: Entry) -> i64 { if e.what.starts_with("sleep ") && e.state == .Done { std.num.max(std.num.parse_i64(e.answer) ?? 0, e.at_ns) } else { e.at_ns } }
+
+/// Call this before `r` changes anything.
+fn note_spans(mut l: Log, r: Record) {
+    match r {
+        .Set { who, lane, step, what, answer, state } => {
+            step_over(mut l, who, lane, step)
+            if state == .Begun || state == .Asked || state == .Posted || state == .Patched { return }
+            // Only which branch won.
+            if what.starts_with(RACE) && step > 1 && split_size(l.state.all[who].lanes[lane].history[step - 2].what) is .Some(_) { return }
+            // Its span comes when it's over.
+            if what.starts_with("sleep ") && state == .Done { return }
+            let bad: Option<str> = match state { .Failed => .Some(read_failure(answer).reason), .Lost => .Some("interrupted"), .Cancelled => .Some("cancelled"), _ => .None }
+            // It was started at another engine.
+            let calls = what.starts_with("call ") && has_entry(l.state, who, lane, step)
+            note_step(mut l, who, lane, step, what, if calls { .None } else { bad })
+        }
+        .Take { who, lane, step, what, name } => {
+            step_over(mut l, who, lane, step)
+            let bad: Option<str> = if find_letter(l.state, who, name) is .Some(i) && l.state.all[who].inbox[i].bad { .Some(l.state.all[who].inbox[i].payload.clone()) } else { .None }
+            note_step(mut l, who, lane, step, what, bad)
+        }
+        .Call { who, lane, step, what, .. } => { step_over(mut l, who, lane, step); note_step(mut l, who, lane, step, what, .None) }
+        .Again { who, lane, step, .. } | .Send { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } | .Drop { who, lane, step, .. } => step_over(mut l, who, lane, step)
+        .Close { who, status, .. } => note_end(mut l, who, status)
+        _ => ()
+    }
+}
+
+fn has_entry(s: State, who: u64, lane: u64, step: u64) -> bool { step <= s.all[who].lanes[lane].history.len() }
+
+/// If this step is new and a sleep was before it, that's over.
+fn step_over(mut l: Log, who: u64, lane: u64, step: u64) {
+    if !is_sampled(l.state.all[who].trace) || step < 2 || has_entry(l.state, who, lane, step) { return }
+    note_sleep(mut l, who, lane, step - 1)
+}
+
+fn note_sleep(mut l: Log, who: u64, lane: u64, step: u64) {
+    let e = l.state.all[who].lanes[lane].history[step - 1].clone()
+    if !e.what.starts_with("sleep ") || e.state != .Done { return }
+    let w = l.state.all[who]
+    add_span(mut l.tracing, Span { trace: trace_of(w.trace), id: step_span(w.trace, w.id, lane, step), parent: flow_span(w.trace, w.id), name: "sleep", from_ns: e.at_ns, to_ns: std.num.min(end_of(e), std.num.max(l.now, e.at_ns)), about: about_flow(l.state, who) })
+}
+
+fn note_step(mut l: Log, who: u64, lane: u64, step: u64, what: str, error: Option<str>) {
+    let took = l.tracing.took
+    l.tracing.took = .None
+    let w = l.state.all[who]
+    if !is_sampled(w.trace) { return }
+    let history = w.lanes[lane].history
+    // Since when it could have been going on.
+    let (from, to): (i64, i64) = if step <= history.len() && (history[step - 1].tries > 0 || took is .None) { (history[step - 1].from_ns, l.now) }
+        else if took is .Some(t) && t.lane == lane && t.step == step { (t.from_ns, t.to_ns) }
+        else { (std.num.max(if step > 1 && step - 1 <= history.len() { end_of(history[step - 2]) } else { w.began_ns }, if waits_long(what) { 0 } else { w.handed_ns }), l.now) }
+    let (name, kind) = short_name(what)
+    let about = about_flow(l.state, who)
+    if name != what { about.push(("clot.step", without_query(what))) }
+    if step <= history.len() && history[step - 1].tries > 0 { about.push(("clot.tries", "${history[step - 1].tries + 1}")) }
+    add_span(mut l.tracing, Span { trace: trace_of(w.trace), id: step_span(w.trace, w.id, lane, step), parent: flow_span(w.trace, w.id), name, kind, from_ns: std.num.min(from, to), to_ns: to, error: error.clone(), about })
+}
+
+/// Those that a worker doesn't have to be there for.
+fn waits_long(what: str) -> bool { what.starts_with("wait ") || what.starts_with("result ") }
+
+/// A short name without what's different each time, because whoever reads this counts by name.
+fn short_name(what: str) -> (str, SpanKind) {
+    let words = what.split(" ")
+    if what.starts_with("fetch ") && words.len() >= 3 { return ("fetch ${words[1]}", .Client) }
+    if what.starts_with("call ") && words.len() >= 3 { return ("start ${words[words.len() - 1]}", .Producer) }
+    if what.starts_with("result ") { return ("result", .Internal) }
+    if what.starts_with("cancel ") { return ("cancel", .Internal) }
+    (plainly(what), .Internal)
+}
+
+/// There may be secrets in there.
+fn without_query(what: str) -> str {
+    if !what.starts_with("fetch ") { return what.clone() }
+    let b = std.bytes.of_str(what)
+    for i in 0..b.len() { if b[i] == 63 || b[i] == 35 { return what[0..i].clone() } }
+    what.clone()
+}
+
+fn note_end(mut l: Log, who: u64, status: Status) {
+    if !is_sampled(l.state.all[who].trace) { return }
+    let ends = !(status is .Stuck { .. })
+    if ends { for lane in 0..l.state.all[who].lanes.len() { let n = l.state.all[who].lanes[lane].history.len(); if n > 0 { note_sleep(mut l, who, lane, n) } } }
+    let w = l.state.all[who]
+    let error: Option<str> = match status { .Failed { reason, .. } | .Stuck { reason } => .Some(reason.clone()), _ => .None }
+    let above = w.trace[36..52].clone()
+    let own = flow_span(w.trace, w.id)
+    let trace = trace_of(w.trace)
+    let about = about_flow(l.state, who)
+    // A stuck one may still go on, so its own span comes later.
+    if ends { add_span(mut l.tracing, Span { trace, id: own, parent: if above == NO_PARENT { "" } else { above }, name: w.kind.clone(), kind: .Server, from_ns: std.num.min(w.began_ns, l.now), to_ns: l.now, error, about }) }
+    else { add_span(mut l.tracing, Span { trace, id: span_id("$trace ${w.id} stuck ${l.state.count}"), parent: own, name: "stuck", from_ns: l.now, to_ns: l.now, error, about }) }
+}
+
+/// What a worker measured. It goes by the time that was in its job, so its own clock can be wrong.
+fn hear_took(mut l: Log, lane: u64, step: u64, from_ns: u64, to_ns: u64) {
+    // What it thinks can be a little more than what it is.
+    let (from, to) = (std.num.min(from_ns.to_i64(), l.now), std.num.min(to_ns.to_i64(), l.now))
+    l.tracing.took = if from <= 0 || from > to { .None } else { .Some(Took { lane, step, from_ns: from, to_ns: to }) }
+}
+
+fn take_spans(mut l: Log, most: u64) -> Vec<Span> {
+    let out: Vec<Span> = Vec.new()
+    while out.len() < most { let Some(s) = l.tracing.spans.pop_front() else { break }; out.push(s) }
+    move out
+}

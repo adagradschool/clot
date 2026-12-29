@@ -151,9 +151,22 @@ class _Desk:
 
     def __init__(self):
         self.lanes, self.inbox, self.values = [_Lane()], [], {}
-        self.count = self.saved = self.now = 0
+        self.count = self.saved = 0
         self.pending, self.asks = bytearray(), bytearray()
         self.asked, self.stop, self.cancelled = 0, None, False
+        # What it's part of, if it's traced.
+        self.trace, self.clock = "", None
+
+    @property
+    def now(self):
+        """What time it is at the engine, in nanoseconds."""
+        return _time.monotonic_ns() + self.clock.ahead
+
+    def took(self, lane, step, began):
+        """From when to when it was busy with a step, on the engine's clock, if anyone wants to know. Belongs right before the
+        step itself."""
+        if self.trace and int(self.trace[53:], 16) & 1:
+            self.pending += _struct.pack("<BIIQQ", 58, lane, step, began + self.clock.ahead, self.now)
 
     def change(self, tag, lane, step, what, *rest):
         """Applies a record, the way the engine will, and sends it along."""
@@ -227,8 +240,20 @@ class Context:
         # It has been told that it's cancelled. That follows from its history.
         self._knows = knows
         self._desk, self._lane, self._step, self._busy = desk, lane, 0, False
+        # It's inside a step right now.
+        self._inside = False
         #: The workflow's id.
         self.id = desk.id
+
+    @property
+    def traceparent(self):
+        """For OpenTelemetry: what everything done here is part of, as a W3C `traceparent`. Inside a step it's that step, and
+        otherwise the workflow. `None` if it isn't traced. `ctx.fetch` and workflows started from here pass it on by themselves."""
+        t = self._desk.trace
+        if not t:
+            return None
+        name = f"{t[3:35]} {self.id} {self._lane} {self._step}" if self._inside else f"{t[3:35]} {self.id}"
+        return f"00-{t[3:35]}-{_hash(name.encode(), 0) or 1:016x}-{t[53:]}"
 
     # ---- Steps
 
@@ -245,18 +270,22 @@ class Context:
         if e is not None:
             return _json.loads(e)
         key = self._key()
-        self._busy = True
+        self._busy = self._inside = True
+        began = _time.monotonic_ns()
         try:
             answer = _json.dumps(do(key), ensure_ascii=False, separators=(",", ":"))
         except Failure as why:
+            self._desk.took(self._lane, self._step, began)
             self._give_up(what, why._text())
         except Exception as why:
             if never and not isinstance(why, NotDone):
+                self._desk.took(self._lane, self._step, began)
                 self._set(what, "", _LOST)
                 raise Interrupted(self._step) from why
             self._again(what, str(why) or type(why).__name__, backoff, type(why).__name__)
         finally:
-            self._busy = False
+            self._busy = self._inside = False
+        self._desk.took(self._lane, self._step, began)
         self._set(what, answer, _DONE)
         # What a later run gets too.
         return _json.loads(answer)
@@ -778,6 +807,9 @@ def _unpack(r):
         elif tag == 16:
             r.take("Q")
             d.cancelled = True
+        elif tag == 57:
+            r.take("Q")
+            d.trace = r.text()
         else:
             _, lane, step = r.take("QII")
             what = r.text()
@@ -798,9 +830,26 @@ def _unpack(r):
     return d
 
 
-def _run_job(job, desks, workflows):
+class _Clock:
+    """What time it is at the engine. A job says when it was sent, but it may have waited here behind others, and steps take
+    time too. Without counting that, a sleep after them would end too soon. The job that waited least knows best."""
+
+    def __init__(self):
+        self.ahead, self.sent, self.read = None, 0, 0
+
+    def hear(self, sent):
+        read = _time.monotonic_ns()
+        fresh = sent - read
+        # Clocks don't run at exactly the same speed, so what was known only holds for a while. And jobs come in order, so if
+        # this was sent earlier than the last one, the engine's clock was set back.
+        self.ahead = fresh if self.ahead is None or sent < self.sent else max(fresh, self.ahead - (read - self.read) // 4096)
+        self.sent, self.read = sent, read
+
+
+def _run_job(job, desks, workflows, clock):
     r = _Reader(job)
-    who, place, now, carry_on = r.take("QIQB")
+    who, place, sent, carry_on = r.take("QIQB")
+    clock.hear(sent)
     if carry_on:
         d = desks[place]
         d.pending, d.asks, d.asked, d.stop = bytearray(), bytearray(), 0, None
@@ -811,7 +860,7 @@ def _run_job(job, desks, workflows):
         d = _unpack(r)
         if place != _NOWHERE:
             desks[place] = d
-    d.now, d.saved = now, d.count
+    d.saved, d.clock = d.count, clock
     try:
         if d.kind not in workflows:
             raise LookupError(f"no workflow called {d.kind!r}")
@@ -866,7 +915,7 @@ def serve(workflows, version=None, partial=False):
     _os.dup2(nothing, 0)
     _os.close(nothing)
     _say(says, hello)
-    desks, have = {}, bytearray()
+    desks, clock, have = {}, _Clock(), bytearray()
     while data := _os.read(hears, 1 << 20):
         have += data
         at = 0
@@ -874,7 +923,7 @@ def serve(workflows, version=None, partial=False):
             size = int.from_bytes(have[at:at + 4], "little")
             if len(have) - at - 4 < size:
                 break
-            out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, workflows)
+            out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, workflows, clock)
             # Before the next one starts, because that might be the last thing this process does.
             _say(says, _struct.pack("<I", len(out)) + out)
             at += 4 + size
@@ -1164,7 +1213,7 @@ class _Line:
             s.close()
 
     def work(self, s, have):
-        desks, heard = {}, _time.monotonic()
+        desks, clock, heard = {}, _Clock(), _time.monotonic()
         spoke = heard
         # In a cluster another machine takes over in less than a second, so then it looks more often.
         often = 1 if len(self.where.all) > 1 else 5
@@ -1179,7 +1228,7 @@ class _Line:
                     self.since = _time.monotonic()
                     if self.tally:
                         self.tally.start()
-                    out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, self.workflows)
+                    out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, self.workflows, clock)
                     self.since = None
                     if self.tally:
                         self.tally.did(1)
@@ -1273,16 +1322,16 @@ class Client:
         self._engines = 1  # As far as it knows.
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
-    def start(self, id, kind, input="", *, key="", after=0, keep=None, pool=""):
+    def start(self, id, kind, input="", *, key="", after=0, keep=None, pool="", traceparent=None):
         """Starts a workflow. `False` if it was there already, so it's safe to repeat. If there's a different
         one with this id and key, that's `Refused`. One with a `key` waits until those before it with that key ended.
         With `after`, it only begins after that many seconds, rounded up. With `keep`, its result is remembered
         for that many seconds once it has ended, instead of a day or whatever the server was told. After that,
         starting it again runs it again. With `pool`, limits for that pool count for it, and not those for
-        its kind."""
+        its kind. With `traceparent`, it's part of that OpenTelemetry trace."""
         query = {"kind": kind, **({"key": key} if key else {}), **({"pool": pool} if pool else {}), **({"after": str(-int(-after // 1))} if after > 0 else {}),
                  **({} if keep is None else {"keep": str(-int(-max(keep, 0) // 1))})}
-        return self._call("PUT", ["workflows", id], query, _as_text(input))[0] == 201
+        return self._call("PUT", ["workflows", id], query, _as_text(input), headers={"traceparent": traceparent} if traceparent else None)[0] == 201
 
     def status(self, id, *, key=""):
         """`{"id": ..., "status": "running"}`, or `done` with a `result`, or `failed` or `stuck` with a `reason`.
@@ -1413,7 +1462,7 @@ class Client:
         """The same, to remove one. Without `name`, that's all of them."""
         return _json.loads(self._call("DELETE", ["keys", key] + ([] if name is None else [name]), {}, "")[1]).get("after")
 
-    def _call(self, method, path, query, body, *fine):
+    def _call(self, method, path, query, body, *fine, headers=None):
         target = "".join("/" + _urls.quote(p, safe="") for p in path) + ("?" + _urls.urlencode(query) if query else "")
         # What it asked the server to wait for doesn't count, or one lost answer would use up all the patience.
         where, end, pause, sent_on = self._where, _time.monotonic() + self._patience + float(query.get("wait", 0)), 0.05, 0
@@ -1438,7 +1487,7 @@ class Client:
                     _stay_awake(c.sock)
                 c.sock.settimeout(patience)
                 sent = True
-                c.request(method, at.path + asks, body.encode(), self._headers)
+                c.request(method, at.path + asks, body.encode(), {**self._headers, **(headers or {})})
                 if cluster:
                     with _selectors.DefaultSelector() as s:
                         s.register(c.sock, _selectors.EVENT_READ)
