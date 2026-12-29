@@ -115,7 +115,8 @@ for again in (False, True):
 if not wrong:
     ran = open(os.path.join(folder, "ran")).read().splitlines()
     # One that was cut off may be missing, and nobody may be there twice.
-    if len(set(ran)) != len(ran) or len(ran) < total - 20 * killed: wrong.append(f"{len(ran)} lines for {total}, {len(set(ran))} different")
+    # Each of the two workers has up to 256 at once, and those are in doubt when it dies.
+    if len(set(ran)) != len(ran) or len(ran) < total - 2 * 256 * killed: wrong.append(f"{len(ran)} lines for {total}, {len(set(ran))} different")
     if most < 3: wrong.append("there were hardly any files")
 sizes = [(len(files(i)), sum(os.path.getsize(f) for f in files(i)) >> 20, os.path.getsize(logs[i]) >> 20) for i in range(size)]
 for p in children: p.kill(); p.wait()

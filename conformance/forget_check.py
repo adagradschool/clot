@@ -100,13 +100,16 @@ while True:
     if len(set(ran) | asked) >= total or time.time() > until: break
     time.sleep(0.2)
 time.sleep(4)
-if len(ran) != len(set(ran)) or len(set(ran) | asked) != total or len(asked) > 20 * kills: wrong.append(f"{total} workflows, {len(ran)} lines, {len(set(ran))} different, {len(asked)} unsure")
+if len(ran) != len(set(ran)): wrong.append(f"{len(ran) - len(set(ran))} ran twice")
+if len(set(ran) | asked) != total: wrong.append(f"{total - len(set(ran) | asked)} are lost")
+# Each of the two workers has up to 256 at once, and those are in doubt when it dies.
+if len(asked) > 2 * 256 * kills: wrong.append(f"{len(asked)} are unsure")
 if patiently(lambda: c.status(f"w{total - 1}")) is not None: wrong.append("the last one is still remembered")
 memory = max(next(int(l.split()[1]) for l in open(f"/proc/{x.pid}/status") if l.startswith("VmRSS")) // 1024 for x in children)
 for x in children: x.kill(); x.wait()
 if size > 1:
     left = [os.path.getsize(l) for l in logs]
     if max(left) > 3 * min(left) + 3e6: wrong.append(f"one log is much longer: {left}")
-print("wrong: " + "; ".join(wrong[:5]) if wrong else "ok", f"- {total} workflows in {time.time() - begun:.0f} s, {killed} kills{f", {absent} of them away for long" if size > 1 else ""}, rewritten at least {rewritten} times, "
+print("wrong: " + "; ".join(wrong[:5]) if wrong else "ok", f"- {total} workflows, {len(asked)} unsure, in {time.time() - begun:.0f} s, {killed} kills{f", {absent} of them away for long" if size > 1 else ""}, rewritten at least {rewritten} times, "
       f"log at most {biggest / 1e6:.1f} MB, {memory} MB of memory in the end")
 sys.exit(bool(wrong))
