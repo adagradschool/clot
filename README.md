@@ -176,6 +176,7 @@ await client.limits();                        // [{ pool: "payment", most: 10, r
 - **Those that have begun go before those that haven't.** Otherwise whoever came first goes first.
 - **Limits are in the log**, so set them once. They can change at any time. Lowering one doesn't stop anyone who's running. `undefined` takes it away, and 0 holds everyone back.
 - **`history` says `doing: "limited"`** and which pool it's `behind`. `clot_limit_waiting` in `/metrics` says how many that are.
+- **With [several engines](#using-more-cores), "first come, first served" is about engines**: a free place goes to the engine that has waited longest, which then chooses. When a machine takes over an engine, it can take up to 3 seconds before that one lends places again, if another engine can't be reached.
 - After a crash or when another machine takes over, workers and calls of the old engine may still be busy for a moment. The new one can't know about them, so there can be more than the limit until they're done.
 - **Those that wait for room stay in memory.**
 
@@ -514,7 +515,8 @@ Nothing changes for workflows and clients. They reach every workflow and every k
   engines' logs, so that a crash loses nothing and nothing happens twice. Children without a key stay with their parent.
 - If a workflow has no key, `restart` only takes a new id that begins with the old one and a `/`.
 - **In a cluster, each engine has a leader of its own.** See [below](#several-engines-in-a-cluster).
-- **Not yet with several engines:** `--function`, `open` in the SDKs, and limits.
+- **Limits hold for all engines together.** One of them keeps the places of each pool and lends them to the others, which takes a message each time that a place moves. So without limits it's faster.
+- **`open` takes `engines` too**, and with `--function`, each engine calls the function when it has work. A function that was called works for all of them.
 
 ## Running a cluster
 

@@ -207,6 +207,8 @@ struct Workflow {
     asked: u64 = 0
     /// See `mail.blood`.
     far: Vec<Asker> = Vec.new()
+    /// See `weight.blood`.
+    bytes: u64 = 0
 }
 
 /// What's left of a workflow that has ended. `mark` stands for what it was started with. `story` is empty, or the
@@ -231,6 +233,8 @@ struct Key {
     edits: Vec<Edit> = Vec.new()
     /// Which record last changed any of this.
     stamp: u64 = 0
+    /// See `weight.blood`.
+    bytes: u64 = 0
 }
 
 @derive(Copy, Eq, Ord) struct Alarm { at_ns: i64, who: u64 }
@@ -242,6 +246,8 @@ struct State {
     /// Those that have, unless they're in a box by now. Only what's in `past` can get more.
     past: std.Map<str, Past> = std.Map.new()
     past_weight: u64 = 0
+    /// All workflows that haven't ended, and all keys.
+    bytes: u64 = 0
     /// What's being put into boxes, and the boxes, oldest first.
     sealed: std.Map<str, Past> = std.Map.new()
     boxes: Vec<BoxNote> = Vec.new()
@@ -362,7 +368,9 @@ fn wake_after_save(mut s: State, who: u64) {
 fn deliver(mut s: State, to: u64, name: str, payload: str, bad: bool) {
     s.all[to].changed = true
     s.all[to].stamp = s.count
-    s.all[to].inbox.push(Letter { name: name.clone(), payload: payload.clone(), bad })
+    let m = Letter { name: name.clone(), payload: payload.clone(), bad }
+    resize(mut s, to, weigh_letter(m), 0)
+    s.all[to].inbox.push(move m)
     wake(mut s, to)
 }
 
@@ -372,8 +380,10 @@ fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: 
         entry.tries = s.all[who].lanes[lane].history[step - 1].tries
         let old = s.all[who].lanes[lane].history[step - 1]
         if old.state == .Posted { let _ = s.errands.remove(ticket_of(old)) }
+        resize(mut s, who, weigh_entry(entry), weigh_entry(old))
         s.all[who].lanes[lane].history[step - 1] = move entry
     } else {
+        resize(mut s, who, weigh_entry(entry), 0)
         s.all[who].lanes[lane].history.push(move entry)
     }
     s.all[who].lanes[lane].last = s.count
@@ -386,6 +396,7 @@ fn key_of(mut s: State, name: str) -> u64 {
     let _ = s.by_key.insert(name.clone(), k)
     if k == s.keys.len() { s.keys.push(Key { name: name.clone() }) } else { s.keys[k] = Key { name: name.clone() } }
     s.keys[k].stamp = s.count
+    resize_key(mut s, k, KEY_BYTES + 2 * name.len(), 0)
     k
 }
 
@@ -399,17 +410,26 @@ fn put(mut s: State, k: u64, name: str, value: str) {
     s.keys[k].stamp = s.count
     for i in 0..s.keys[k].values.len() {
         if s.keys[k].values[i].0 == name {
+            resize_key(mut s, k, value.len(), s.keys[k].values[i].1.len())
             s.keys[k].values[i].1 = value.clone()
             return
         }
     }
+    resize_key(mut s, k, weigh_value(name, value), 0)
     s.keys[k].values.push((name.clone(), value.clone()))
 }
 
 fn edit(mut s: State, k: u64, e: Edit) {
     s.keys[k].stamp = s.count
-    let .Some(name) = e.name else { s.keys[k].values.clear(); return }
-    if e.value is .Some(value) { put(mut s, k, name, value) } else { s.keys[k].values.retain({ v => v.0 != name }) }
+    let .Some(name) = e.name else { empty_key(mut s, k); return }
+    if e.value is .Some(value) { put(mut s, k, name, value); return }
+    for i in 0..s.keys[k].values.len() { if s.keys[k].values[i].0 == name { resize_key(mut s, k, 0, weigh_value(name, s.keys[k].values[i].1)) } }
+    s.keys[k].values.retain({ v => v.0 != name })
+}
+
+fn empty_key(mut s: State, k: u64) {
+    resize_key(mut s, k, KEY_BYTES + 2 * s.keys[k].name.len(), s.keys[k].bytes)
+    s.keys[k].values.clear()
 }
 
 fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: str, at_ns: i64, version: Option<u64>) {
@@ -421,6 +441,7 @@ fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: st
     let lanes: Vec<Lane> = Vec.new()
     lanes.push(Lane { last: s.count })
     s.all[who] = Workflow { id: id.clone(), born: s.count, key: k, kind: kind.clone(), input: input.clone(), lanes: move lanes, due_ns: at_ns, wake_ns: at_ns, version, stamp: s.count, began_ns: s.clock }
+    resize(mut s, who, FLOW_BYTES + 2 * id.len() + kind.len() + input.len() + LANE_BYTES, 0)
     if version is .Some(v) { s.versions[v].here += 1 }
     if k is .Some(i) { s.keys[i].users += 1 }
     if at_ns != 0 { s.alarms.push(std.Reverse { value: Alarm { at_ns, who } }); return }
@@ -446,6 +467,7 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     let version = if s.all[who].version is .Some(v) { s.versions[v].name.clone() } else { "" }
     let about = About { kind: s.all[who].kind.clone(), key, version, began_ns: s.all[who].began_ns, ended_ns: s.clock }
     remember(mut s, id, Past { mark, status: status.clone(), until_ns, about, story: move story })
+    s.bytes -= s.all[who].bytes
     let old = std.mem.replace<Workflow>(mut s.all[who], nobody())
     // Someone may still hold on to the position, so this much stays until nobody does.
     s.all[who].id = id
@@ -481,6 +503,7 @@ fn leave_key(mut s: State, k: u64, who: u64) {
 fn drop_key(mut s: State, k: u64) {
     if s.keys[k].values.len() > 0 { return }
     let _ = s.by_key.remove(s.keys[k].name)
+    resize_key(mut s, k, 0, s.keys[k].bytes)
     s.free_keys.push(k)
 }
 
@@ -532,7 +555,11 @@ fn apply(mut s: State, r: Record) {
             // Whatever would have woken it didn't. If it can't begin yet, that's still to come.
             if !on { wake(mut s, who) }
         }
-        .Spare { who, lane, .. } => { let _ = try s.all[who].lanes[lane].history.pop() }
+        .Spare { who, lane, .. } => {
+            let n = s.all[who].lanes[lane].history.len()
+            if n > 0 { resize(mut s, who, 0, weigh_entry(s.all[who].lanes[lane].history[n - 1])) }
+            let _ = try s.all[who].lanes[lane].history.pop()
+        }
         .Drop { who, lane, step, what, name } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
             if s.all[who].key is .Some(k) { edit(mut s, k, Edit { name: name.clone(), value: .None }) }
@@ -578,6 +605,7 @@ fn apply(mut s: State, r: Record) {
         }
         .Take { who, lane, step, what, name } => if find_letter(s, who, name) is .Some(i) {
             write_entry(mut s, who, lane, step, what, "${if s.all[who].inbox[i].bad { "!" } else { "+" }}${s.all[who].inbox[i].payload}", .Done)
+            resize(mut s, who, 0, weigh_letter(s.all[who].inbox[i]))
             let _ = try s.all[who].inbox.remove(i)
         }
         .Send { who, lane, step, what, to, name, payload } => {
@@ -590,6 +618,7 @@ fn apply(mut s: State, r: Record) {
             let last = s.all[who].lanes[lane].last
             write_entry(mut s, who, lane, step, what, "${s.all[who].lanes.len()}", .Done)
             for _ in 0..count { s.all[who].lanes.push(Lane { last }) }
+            resize(mut s, who, count * LANE_BYTES, 0)
         }
         .Call { who, lane, step, what, to, id, key, kind, input, at_ns } => {
             write_entry(mut s, who, lane, step, what, "", .Done)

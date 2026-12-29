@@ -1552,6 +1552,8 @@ export type History = Listed & {
   behind?: string;
   waits_for?: string[];
   cancelled?: boolean;
+  /** About how much memory it takes, with the values of its key. */
+  bytes?: number;
   input?: string;
   steps?: Step[];
   /** Those it hasn't read. */

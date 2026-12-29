@@ -144,6 +144,7 @@ fn metrics_of(l: Log) -> str {
     let shelved = 0u64
     for i in 0..l.garages.len() { if l.garages[i].shelf is .Some(_) { shelved += l.state.parks[i].left } }
     gauge(mut b, "clot_workflows_in_memory", "Workflows that haven't ended and are in memory.", l.state.by_id.len())
+    gauge(mut b, "clot_workflows_bytes", "About how much memory they take, with the values of keys.", l.state.bytes)
     gauge(mut b, "clot_waiting_on_disk", "Workflows that haven't ended, and keys that no workflow has, that are only on disk.", parked)
     gauge(mut b, "clot_workflows_ready", "Workflows that could go on but have no worker yet. If this keeps growing, there are too few.", all_ready(l))
     gauge(mut b, "clot_workflows_ready_on_disk", "Those of them that are only on disk.", shelved)

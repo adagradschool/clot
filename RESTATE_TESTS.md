@@ -43,5 +43,5 @@ Counted per test in the original (`@Test`, not per parameter).
 | BackwardCompatibilityTest, ForwardCompatibilityTest | 16 | 0 | a log format that has shipped |
 | ConcurrencyLimitTest, PreemptionTest, ScopeIsolationTest | 3 | 2 | doesn't apply: in Restate the same id can be used once in every scope. In clot an id is one workflow, whatever its pool |
 | AwakeableLeaderTransferTest | 1 | 0 | replication |
-| InvokerMemoryTest | 5 | 0 | memory limits |
+| InvokerMemoryTest | 4 | 4 | clot has a limit for each workflow, but none for all of them together: those that wait go to disk instead |
 | KafkaTest, OpenAPITest, TracingTest | 7 | 0 | Kafka, OpenAPI, tracing |

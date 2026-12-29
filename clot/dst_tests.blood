@@ -491,6 +491,7 @@ fn engine(count: u64, calm: bool, apart: bool, options: Options) -> bool needs {
 
 fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     start_programs(count)?
+    check_weights()
     if calm {
         for i in 0..count { let _ = resume(program_id(i))? }
         // Nothing breaks any more: everything has to finish, going only by `next_wake`.
@@ -509,7 +510,15 @@ fn one_life(count: u64, calm: bool) -> bool needs { std.sys.Fs, Store, Runs, Van
     false
 }
 
+/// However it came about, it's counted right.
+fn check_weights() needs { Store, Outside } {
+    let l = Store.swap(empty_log())
+    if !weighs_right(l.state) { Outside.complain("memory was counted wrong") }
+    let _ = Store.swap(move l)
+}
+
 fn do_anything(count: u64) needs { Store, Runs, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
+    check_weights()
     match Dice.roll(9) {
         8 => for i in 0..count { match Dice.roll(4) { 0 => { let _ = pause(program_id(i))? }, 1 => { let _ = resume(program_id(i))? }, _ => () } }
         7 => { let _ = limit(["program", "child", "count", "visit"][Dice.roll(4)], if Dice.roll(3) == 0 { .None } else { .Some(1 + Dice.roll(2)) })? }

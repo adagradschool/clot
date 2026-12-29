@@ -9,7 +9,7 @@ fn key_at(engine: u64, of: u64) -> str { for i in 0..1000u64 { if home_of_key("k
 fn all_there(of: u64, options: Options) -> Cast needs { std.sys.Fs, Store, Turn, Desks, Paper, Now, Calendar } fails { LogError } {
     Calendar.pass(HOUR)
     let _ = try std.sys.Fs.make_dir_all("/db")
-    let c = Cast { of, count: 0, now: of, up: Vec.filled<bool>(of, true), logs: Vec.new(), options: options.clone() }
+    let c = Cast { of, count: 0, now: of, up: Vec.filled<bool>(of, true), logs: Vec.new(), options: options.clone(), lives: 0 }
     for _ in 0..(of + 1) { c.logs.push(empty_log()) }
     for i in 0..of { come_back(mut c, i)? }
     move c
@@ -19,7 +19,8 @@ fn come_back(mut c: Cast, i: u64) needs { Store, Turn, Desks, Paper, Now } fails
     enter(mut c, i)
     Desks.shut(i)
     let options = c.options.clone()
-    options.part = Part { me: i, of: c.of }
+    c.lives += 1
+    options.part = Part { me: i, of: c.of, session: c.lives }
     Desks.open(i)?
     let _ = Store.swap(open_engine(options)?)
     for k in 0..c.of { Store.send_again(k) }

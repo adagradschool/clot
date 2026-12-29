@@ -52,6 +52,7 @@ fn count_bits(all: Vec<u64>) -> u64 {
 
 /// Takes a workflow out of memory, and its key if it has one.
 fn move_out(mut s: State, who: u64) {
+    s.bytes -= s.all[who].bytes
     let old = std.mem.replace<Workflow>(mut s.all[who], nobody())
     if old.version is .Some(v) { s.versions[v].here -= 1; s.versions[v].parked += 1 }
     let _ = s.by_id.remove(old.id)
@@ -59,7 +60,7 @@ fn move_out(mut s: State, who: u64) {
 }
 
 fn move_key_out(mut s: State, k: u64) {
-    s.keys[k].values.clear()
+    empty_key(mut s, k)
     s.keys[k].line.clear()
     s.keys[k].edits.clear()
     s.keys[k].users = 0
@@ -157,22 +158,6 @@ fn can_park_key(s: State, k: u64, before: u64) -> bool {
     s.keys[k].users == 0 && s.keys[k].values.len() > 0 && s.keys[k].stamp <= before
 }
 
-/// About how much memory it takes.
-fn weigh_workflow(s: State, who: u64) -> u64 {
-    let w = s.all[who]
-    let n = 600 + 2 * w.id.len() + w.kind.len() + w.input.len()
-    for lane in w.lanes { n += 64; for e in lane.history { n += 80 + e.what.len() + e.answer.len() } }
-    for m in w.inbox { n += 60 + m.name.len() + m.payload.len() }
-    if w.key is .Some(k) { n += weigh_key(s, k) }
-    n
-}
-
-fn weigh_key(s: State, k: u64) -> u64 {
-    let n = 200 + 2 * s.keys[k].name.len()
-    for (name, value) in s.keys[k].values { n += 48 + name.len() + value.len() }
-    n
-}
-
 /// Looks at up to `most` of them. `true` once that was all.
 fn list_some(mut p: Parking, s: State, soon: i64, most: u64) -> bool {
     let left = most
@@ -192,7 +177,7 @@ fn list_some(mut p: Parking, s: State, soon: i64, most: u64) -> bool {
         } else {
             let k = at - flows
             if !can_park_key(s, k, p.before) { continue }
-            p.weight += weigh_key(s, k)
+            p.weight += s.keys[k].bytes
             p.all.push((hash_of("k${s.keys[k].name}"), 2 * n))
             p.items.push(Item { at: k, flow: false, stamp: s.keys[k].stamp, wake_ns: 0, name: s.keys[k].name.clone() })
         }

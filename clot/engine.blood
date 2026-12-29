@@ -197,6 +197,11 @@ pub service Store {
     fn cancel_one(id: str) -> bool
     fn kill_one(id: str) -> bool
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool
+    /// Whether a workflow can take so many more bytes from outside, and whether a key can have this value.
+    fn has_space(id: str, more: u64) -> bool
+    fn has_key_space(key: str, name: str, value: str) -> bool
+    /// About how much memory everything that hasn't ended takes.
+    fn bytes() -> u64
     fn retry(id: str) -> bool
     /// `false` if there's no unfinished workflow with this id.
     fn pause(id: str, on: bool) -> bool
@@ -322,6 +327,8 @@ pub struct Options {
     /// the first `queue_least`.
     pub queue_over: u64 = 16777216
     pub queue_least: u64 = 4096
+    /// A workflow that takes more memory than this isn't run any more. See `weight.blood`.
+    pub most_bytes: u64 = 67108864
     /// Once this many could go on but have no worker, `has_room` says so.
     pub most_ready: u64 = 10000000
     /// How many workflows share a flush. It's also how many effects a crash can leave in doubt.
@@ -386,6 +393,9 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn cancel_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; cancel_by_id(mut l, id) } } }
     fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; kill_by_id(mut l, id) } } }
     fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
+    fn has_space(id: str, more: u64) -> bool { std.sync.Shared.with_mutex(log) { mut l => has_space(mut l, id, more) } }
+    fn has_key_space(key: str, name: str, value: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => has_key_space(mut l, key, name, value) } }
+    fn bytes() -> u64 { std.sync.Shared.with_mutex(log) { mut l => l.state.bytes } }
     fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
     fn pause(id: str, on: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => pause_by_id(mut l, id, on) } }
     fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(mut l, id) } } }
@@ -493,6 +503,7 @@ fn open_engine(options: Options) -> Log needs { Paper, Now } fails { LogError } 
     l.now = Now.ns()
     l.keep = options.keep
     l.keep_kinds = options.keep_kinds.clone()
+    l.most_bytes = options.most_bytes
     l.history = options.history
     l.history_kinds = options.history_kinds.clone()
     let p = options.part
@@ -811,7 +822,7 @@ fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> needs { Paper } {
     let jobs: Vec<Job> = Vec.new()
     let _ = take_jobs(mut l.state, .None, Room { version: "", places: most, workers: 1 }, 0, most, mut jobs)
     for v in 0..l.state.versions.len() { let _ = take_jobs(mut l.state, .Some(v), Room { version: l.state.versions[v].name.clone(), places: most, workers: 1 }, 0, most - jobs.len(), mut jobs) }
-    jobs
+    without_big(mut l, move jobs)
 }
 
 fn wake_all_due(mut l: Log, now: i64, most: u64) needs { Paper } {

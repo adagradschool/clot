@@ -160,12 +160,21 @@ def killed(name):
                     p.send_signal(signal.SIGKILL); p.wait(); w.platform(at=at)
                 else:
                     w.p.kill(); w.p.wait(); w.engine()
-            for i in range(count): c.result(f"w{i}", timeout=60)
+            aside = 0
+            for i in range(count):
+                while True:
+                    try: c.result(f"w{i}", timeout=60); break
+                    except clot.Stuck as e:
+                        # It was what a function was on three times in a row when it was killed. Nobody can tell that from a crash.
+                        if "crashed" not in str(e): raise
+                        aside += 1
+                        c.retry(f"w{i}")
             began, told = collections.Counter(w.lines("began")), set(w.lines("told"))
             w.check("nothing twice", max(began.values()) == 1, began.most_common(3))
+            w.check("few set aside", aside <= 3, aside)
             w.check("nothing lost", len(set(began) | told) == count * steps, len(set(began) | told))
         finally: w.stop()
-        print(f"{name}: 8 kills, {len(w.lines('calls'))} calls, {len(told)} of {count * steps} steps reported as interrupted:", "ok" if not w.wrong else f"WRONG {w.wrong}", flush=True)
+        print(f"{name}: 8 kills, {len(w.lines('calls'))} calls, {len(told)} of {count * steps} steps reported as interrupted, {aside} set aside:", "ok" if not w.wrong else f"WRONG {w.wrong}", flush=True)
         return not w.wrong
 
 
@@ -217,7 +226,7 @@ def cluster(name):
                     try:
                         h = http.client.HTTPConnection("127.0.0.1", p, timeout=2)
                         h.request("GET", "/metrics", headers={"Authorization": "Bearer secret"})
-                        return re.search("\nclot_leader [1-9]", h.getresponse().read().decode())
+                        return re.search(r"\nclot_leader(\{[^}]*\})? 1", h.getresponse().read().decode())
                     except OSError: return False
                 for i in range(3):
                     if leads(at[i]):

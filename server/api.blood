@@ -229,7 +229,7 @@ fn values(a: Ask) -> Plan needs { clot.Store } {
     let name: Option<str> = .Some(a.path[2].clone())
     match a.method {
         "GET" => if clot.Store.value(key, a.path[2]) is .Some(value) { .Text { body: value } } else { refuse(404, "there's no such value") }
-        "PUT" => changed(clot.Store.edit(key, name, .Some(a.body.clone())))
+        "PUT" => if !clot.Store.has_key_space(key, a.path[2], a.body) { refuse(413, "a key can't have that much") } else { changed(clot.Store.edit(key, name, .Some(a.body.clone()))) }
         "DELETE" => changed(clot.Store.edit(key, name, .None))
         _ => refuse(405, "only GET, PUT and DELETE work here")
     }
@@ -413,6 +413,7 @@ fn write_story(t: clot.Story) -> str {
         b.push_str("]")
     }
     if t.cancelled { b.push_str(",\"cancelled\":true") }
+    if t.bytes > 0 { b.push_str(",\"bytes\":${t.bytes}") }
     b.push_str(",\"input\":${quoted(t.input)},\"steps\":[")
     for i in 0..t.steps.len() {
         let s = t.steps[i]
@@ -472,6 +473,7 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
         }
         4 if a.path[2] == "signals" || a.path[2] == "rejections" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
+            if !clot.Store.has_space(id, a.path[3].len() + a.body.len() + 60) { return refuse(413, "it has no memory left for this") }
             if clot.Store.signal(id, a.path[3], a.body, a.path[2] == "rejections") { return .Json { status: 202, body: "{\"ok\":true}" } }
             if clot.Store.status(id) is .None { unknown(a) } else { refuse(409, "it isn't running any more") }
         }

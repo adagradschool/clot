@@ -22,6 +22,8 @@ one, it waits for workers to connect. They can also do that next to those it sta
                          it doesn't fill up. After that, clients hear that they have to try again. With --engines, for each
     --private KIND       only let other workflows start this kind, and not clients. Can be repeated
     --memory MB          how much memory a copy may use (512)
+    --workflow-memory MB how much one workflow may take in the engine, with its steps, unread signals and the values
+                         of its key (64). A bigger one is set aside, until someone retries it
     --member N           which machine of a cluster this is, from 1
     --members LIST       all of them, the same everywhere: PEER=URL,PEER=URL,...
                          PEER is where the others reach it, like 10.0.0.1:7979, and URL is
@@ -77,7 +79,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
             }
-            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--keep" | "--history" | "--idle" | "--most-waiting" | "--private" | "--member" | "--members" | "--function" | "--function-calls" | "--engines" => ()
+            "--log" | "--listen" | "--workers" | "--limit" | "--memory" | "--workflow-memory" | "--keep" | "--history" | "--idle" | "--most-waiting" | "--private" | "--member" | "--members" | "--function" | "--function-calls" | "--engines" => ()
             _ => fail Usage { why: "$name isn't an option" }
         }
         if i == args.len() { fail Usage { why: "$name needs a value" } }
@@ -97,6 +99,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--function" => g.functions.push(function_of(value, g.functions)?)
             "--function-calls" => g.most_calls = count(name, value, 1000)?
             "--engines" => g.engines = count(name, value, server.MOST_ENGINES)?
+            "--workflow-memory" => g.keep.most_bytes = 1048576 * count(name, value, 1048576)?
             "--limit" => g.limit = count(name, value, 86400)?
             _ => g.memory = count(name, value, 1048576)?
         }

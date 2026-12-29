@@ -1,0 +1,166 @@
+/// No workflow takes too much memory.
+namespace clot
+
+fn big(n: u64) -> str { "x".repeat(n) }
+
+layer Heavies: Workflows needs { Timers, Signals, Values, Journal } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "result" => { let r = Journal.record("load", big(65536))?; Timers.sleep(hours(1))?; "${r.len()}" }
+            "huge" => { let r = Journal.record("load", big(600000))?; Timers.sleep(hours(1))?; let _ = Signals.wait("go")?; "${r.len()}" }
+            "store" => { Values.set("a", big(32768))?; Values.set("b", big(32768))?; "ok" }
+            "read" => { Timers.sleep(hours(1))?; "${(Values.get("a")? ?? "").len() + (Values.get("b")? ?? "").len()}" }
+            "one" => { Timers.sleep(hours(1))?; "${(Values.get("a")? ?? "").len()}" }
+            "change" => { Values.set("a", "1")?; Values.set("a", input)?; Values.remove("b")?; let _ = Signals.wait("go")?; Values.clear()?; "ok" }
+            "loop" => { for i in 0..100000u64 { let _ = Journal.record("$i", big(1000))?; Timers.sleep(hours(1))? }; "never" }
+            _ => Signals.wait("go")?
+        }
+    }
+}
+
+/// Like Restate's test: 528 KiB each.
+fn tight() -> Options { Options { most_bytes: 540672 } }
+fn weights_fit() -> bool needs { Store } {
+    let l = Store.swap(empty_log())
+    let right = weighs_right(l.state)
+    let _ = Store.swap(move l)
+    right
+}
+fn is_set_aside(id: str) -> bool needs { Store } { Store.status(id) is .Some(.Stuck { reason }) && reason.starts_with("it takes ") }
+
+test "InvokerMemoryTest: allInvocationsCompleteUnderMemoryPressure" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", tight()), Ledger(tight()), DurableTimers, DurableSignals, DurableValues, Heavies } {
+        for i in 0..50u64 { assert start("w$i", "result", "")? }
+        run_until_idle()?
+        assert Store.bytes() > 50 * 65536 && weights_fit()
+        Calendar.pass(HOUR)
+        assert run_due()? == 50
+        for i in 0..50u64 { assert status("w$i")? == .Some(.Done { result: "65536" }) }
+        assert Store.bytes() == 0 && weights_fit()
+    } }
+}
+
+test "InvokerMemoryTest: allStatefulInvocationsCompleteUnderMemoryPressure" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", tight()), Ledger(tight()), DurableTimers, DurableSignals, DurableValues, Heavies } {
+        for i in 0..50u64 { assert start_with_key("s$i", "obj-$i", "store", "")? }
+        run_until_idle()?
+        let before = Store.bytes()
+        assert before > 50 * 65536 && weights_fit()
+        for i in 0..50u64 { assert start_with_key("r$i", "obj-$i", "read", "")? }
+        run_until_idle()?
+        Calendar.pass(HOUR)
+        assert run_due()? == 50
+        for i in 0..50u64 { assert status("@obj-$i/r$i")? == .Some(.Done { result: "65536" }) }
+        assert Store.bytes() == before && weights_fit()
+        // Without the values, nothing is left.
+        for i in 0..50u64 { let _ = Store.edit("obj-$i", .None, .None) }
+        assert Store.bytes() == 0 && weights_fit()
+    } }
+}
+
+test "InvokerMemoryTest: invocationPausedWhenRunExceedsMessageSizeLimit, and it goes on once it may" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", tight()), Ledger(tight()), DurableTimers, DurableSignals, DurableValues, Heavies } {
+            assert start("w", "huge", "")? && start("small", "wait", "")?
+            run_until_idle()?
+            Calendar.pass(HOUR)
+            let _ = run_due()?
+            assert is_set_aside("w")
+            assert tale("w").bytes > 600000
+            // That alone doesn't help. Others don't notice.
+            assert retry("w")?
+            run_until_idle()?
+            assert is_set_aside("w") && next_wake() is .None
+            assert signal("small", "go", "ok")?
+            run_until_idle()?
+            assert status("small")? == .Some(.Done { result: "ok" })
+        }
+        provide { FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableValues, Heavies } {
+            assert is_set_aside("w") && weights_fit()
+            assert retry("w")?
+            run_until_idle()?
+            assert signal("w", "go", "")?
+            run_until_idle()?
+            assert status("w")? == .Some(.Done { result: "600000" })
+        }
+    }
+}
+
+test "InvokerMemoryTest: invocationPausedWhenStateExceedsMemoryLimit" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", tight()), Ledger(tight()), DurableTimers, DurableSignals, DurableValues, Heavies } {
+        // Someone from outside can fill a key up, but no further.
+        let left = 540672 - KEY_BYTES - 2 * "k".len()
+        assert Store.has_key_space("k", "a", big(left - 49)) && !Store.has_key_space("k", "a", big(left - 48))
+        assert Store.edit("k", .Some("a"), .Some(big(left - 49))) is .None
+        assert !Store.has_key_space("k", "b", "") && Store.has_key_space("k", "a", big(left - 49)) && !Store.has_key_space("k", "a", big(left))
+        assert start_with_key("w", "k", "one", "")? && start_with_key("x", "other", "one", "")?
+        run_until_idle()?
+        assert is_set_aside("@k/w") && !is_set_aside("@other/x")
+        // It has the key, so nobody can change the values under it. Without it, the next one can go on.
+        assert Store.edit("k", .Some("a"), .Some("abc")) == .Some("@k/w")
+        assert start_with_key("next", "k", "one", "")? && Store.kill_one("@k/w")
+        run_until_idle()?
+        Calendar.pass(HOUR)
+        let _ = run_due()?
+        assert status("@k/next")? == .Some(.Done { result: "3" }) && weights_fit()
+    } }
+}
+
+test "a workflow that never ends gets set aside, and gives up its place in a pool" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", tight()), Ledger(tight()), DurableTimers, DurableSignals, DurableValues, Heavies } {
+        assert limit("loop", .Some(1))? is .None
+        assert start("w", "loop", "")? && start("x", "loop", "")?
+        for _ in 0..1000u64 {
+            run_until_idle()?
+            if is_set_aside("w") && is_set_aside("x") { break }
+            Calendar.pass(HOUR)
+            let _ = run_due()?
+        }
+        assert is_set_aside("w") && is_set_aside("x") && weights_fit()
+        assert info_of("loop") == LimitInfo { pool: "loop", most: 1, running: 0, waiting: 0 }
+        let size = tale("w").bytes
+        assert size > 540672 && size < 540672 + 3000
+        assert Store.kill_one("w") && Store.kill_one("x") && Store.bytes() == 0
+    } }
+}
+
+test "signals from outside only come in while there's space, and an unread one that came from inside counts too" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", tight()), Ledger(tight()), DurableTimers, DurableSignals, DurableValues, Heavies } {
+        assert start("w", "wait", "")? && Store.has_space("nobody", 1000000)
+        run_until_idle()?
+        let had = tale("w").bytes
+        assert Store.has_space("w", 540672 - had) && !Store.has_space("w", 540673 - had)
+        assert signal("w", "other", big(540672 - had - 65))? && tale("w").bytes == 540672
+        run_until_idle()?
+        assert !is_set_aside("w") && !Store.has_space("w", 1)
+        assert signal("w", "other", "")?
+        run_until_idle()?
+        assert is_set_aside("w") && weights_fit()
+    } }
+}
+
+test "values that change, go away or come back from disk are counted right" {
+    let options = parks()
+    options.most_bytes = 540672
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", options), Ledger(options), DurableTimers, DurableSignals, DurableValues, Heavies } {
+            let _ = Store.edit("k", .Some("b"), .Some(big(1000)))
+            assert start_with_key("w", "k", "change", big(300000))?
+            run_until_idle()?
+            assert weights_fit() && Store.bytes() > 600000
+            assert is_set_aside("@k/w") == false
+            let _ = signal("@k/w", "other", "")?
+            run_until_idle()?
+            assert is_set_aside("@k/w")
+            for _ in 0..5u64 { settle_down()? }
+            assert Store.counts() == (0, 1) && Store.bytes() == 0 && weights_fit()
+        }
+        options.most_bytes = 67108864
+        provide { FileLog("/l", options), Ledger(options), DurableTimers, DurableSignals, DurableValues, Heavies } {
+            assert is_set_aside("@k/w") && tale("@k/w").bytes > 600000
+            assert retry("@k/w")? && signal("@k/w", "go", "")?
+            run_until_idle()?
+            assert status("@k/w")? == .Some(.Done { result: "ok" }) && Store.bytes() == 0 && weights_fit()
+        }
+    }
+}

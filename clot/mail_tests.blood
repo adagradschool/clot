@@ -292,6 +292,7 @@ fn perform(steps: u64, s: Seats, options: Options) needs { Store, Turn, Desks, P
         for i in 0..s.of { if begin_engine(mut c, i) is .Some(why) { Outside.complain("can't recover: $why") } }
         be_calm(mut c)
     }
+    for i in 0..s.of { if c.up[i] { enter(mut c, i); check_weights() } }
     for i in 0..s.of { crash(mut c, i) }
 }
 

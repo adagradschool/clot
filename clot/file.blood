@@ -743,6 +743,7 @@ pub struct Log {
     in_run: bool = false
     keep: std.time.Duration = ONE_DAY
     keep_kinds: Vec<(str, std.time.Duration)> = Vec.new()
+    most_bytes: u64 = std.u64.MAX
     history: History = .Failed
     history_kinds: Vec<(str, History)> = Vec.new()
     /// Positions that can be used again, and those that someone may still have in hand.

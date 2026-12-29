@@ -55,6 +55,8 @@ pub struct Story {
     pub told: bool = false
     pub input: str = ""
     pub cancelled: bool = false
+    /// About how much memory it takes, with the values of its key, or 0 once it has ended.
+    pub bytes: u64 = 0
     pub steps: Vec<Told> = Vec.new()
     /// Signals it hasn't read: the name, what's in it, and whether it's a rejection.
     pub unread: Vec<(str, str, bool)> = Vec.new()
@@ -320,13 +322,14 @@ fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
     let s = try { retell(p.story)? } catch { _ => return .Some(Story { about }) }
     let t = tell_story(s, 0, l.now)
     t.about = about
+    t.bytes = 0
     t.waits_for = Vec.new()
     .Some(t)
 }
 
 fn tell_story(s: State, who: u64, now: i64) -> Story {
     let w = s.all[who]
-    let t = Story { about: about_workflow(s, who), told: true, pool: w.pool.clone(), input: w.input.clone(), cancelled: w.cancelled }
+    let t = Story { about: about_workflow(s, who), told: true, pool: w.pool.clone(), input: w.input.clone(), cancelled: w.cancelled, bytes: weigh_workflow(s, who) }
     for lane in 0..w.lanes.len() {
         for i in 0..w.lanes[lane].history.len() {
             let e = w.lanes[lane].history[i]
