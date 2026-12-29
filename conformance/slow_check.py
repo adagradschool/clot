@@ -1,0 +1,149 @@
+"""Steps that take a while, while engines and workers get killed: is each of them done, and those that mustn't be repeated only once?
+
+    python3 conformance/slow_check.py CLOT_SERVER [python|typescript|bun] [WORKFLOWS] [KILLS] [SEED]
+
+Each workflow has steps of up to 400 ms, one after another and side by side. Each says when it begins and when it ends. Half of the
+workers are started by the server, and half connect.
+
+With POLITE=1, workers are only told to stop, and the server isn't touched. Then nothing is cut off, and nothing is done twice.
+CLUSTER=3 is for three machines, and ENGINES for several engines.
+"""
+import atexit, collections, json, os, random, signal, socket, subprocess, sys, tempfile, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "sdk", "python"))
+import clot
+
+if len(sys.argv) > 1 and sys.argv[1] == "work":
+    folder = sys.argv[2]
+
+    def note(line):
+        with open(f"{folder}/did", "a") as f: f.write(line + "\n")
+
+    def step(ctx, p):
+        def do(key):
+            note(f"B {key}")
+            time.sleep(p["ms"] / 1000)
+            note(f"E {key}")
+            return p["id"]
+        try: return ctx.run(p["id"], do, retry="never" if p["once"] else "safe")
+        except clot.Interrupted: return "?"
+
+    def mix(ctx, input):
+        before, beside, after = json.loads(input)
+        said = [step(ctx, p) for p in before]
+        said += ctx.all([lambda own, p=p: step(own, p) for p in beside])
+        return " ".join(said + [step(ctx, p) for p in after])
+    if len(sys.argv) > 3: clot.connect({"mix": mix}, sys.argv[3].split(","), at_once=2)
+    else: clot.serve({"mix": mix})
+    sys.exit()
+
+args = sys.argv[1:] + ["python", "600", "12", str(random.randrange(10**6))][len(sys.argv) - 2:]
+CLOT, LANGUAGE = os.path.abspath(args[0]), args[1]
+COUNT, KILLS, SEED = (int(a) for a in args[2:5])
+SIZE, ENGINES, POLITE = int(os.environ.get("CLUSTER", "1")), int(os.environ.get("ENGINES", "1")), os.environ.get("POLITE") == "1"
+dice, folder = random.Random(SEED), tempfile.mkdtemp()
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+
+
+PORTS = [port() for _ in range(SIZE)]
+URL = [f"http://127.0.0.1:{p}" for p in PORTS]
+MEMBERS = ",".join(f"127.0.0.1:{port()}={u}" for u in URL)
+env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()} | {"CLOT_TOKEN": "a token for this check", "CLOT_SECRET": "a secret for this check"}
+said, wrong = open(f"{folder}/said", "w"), []
+open(f"{folder}/did", "w").close()
+program = {"python": [sys.executable, os.path.abspath(__file__), "work", folder], "typescript": ["node", "--no-warnings", f"{HERE}/slow.ts", folder], "bun": ["bun", f"{HERE}/slow.ts", folder]}[LANGUAGE]
+
+
+def boot(i, first=False):
+    more = ["--members", MEMBERS, "--member", str(i + 1), *(["--first-time"] if first else [])] if SIZE > 1 else []
+    if ENGINES > 1: more += ["--engines", str(ENGINES)]
+    # A run may only take a second, but slow steps don't count.
+    return subprocess.Popen([CLOT, "--log", f"{folder}/{i}.log", "--listen", f"127.0.0.1:{PORTS[i]}", *more, "--limit", "2", "--workers", str(max(ENGINES, 2)), "--", *program], env=env, stdout=said, stderr=said)
+
+
+def helper(): return subprocess.Popen([*program, ",".join(URL)], env=env, stdout=said, stderr=said)
+
+
+def ask(what):
+    until = time.time() + 60
+    while True:
+        try: return what()
+        except clot.Refused: raise
+        except Exception:
+            if time.time() > until: raise
+            time.sleep(0.02)
+
+
+servers, workers = [boot(i, True) for i in range(SIZE)], [helper(), helper()]
+def part(i, n): return {"id": f"s{i}.{n}", "ms": dice.choice([0, 0, 10, 100, 400]), "once": dice.random() < 0.5}
+work = []
+for i in range(COUNT):
+    n = [dice.randrange(3), dice.randrange(5), dice.randrange(3)]
+    parts = [part(i, k) for k in range(sum(n))]
+    work.append([parts[:n[0]], parts[n[0]:n[0] + n[1]], parts[n[0] + n[1]:]])
+answers = {}
+
+
+def visit(t):
+    c = clot.Client(URL, token=env["CLOT_TOKEN"])
+    try:
+        for i in range(t, COUNT, 32):
+            ask(lambda: c.start(f"w{i}", "mix", json.dumps(work[i])))
+            answers[i] = ask(lambda: c.result(f"w{i}", timeout=60)).split()
+    except Exception as e: wrong.append(f"{t}: {e!r}")
+
+
+def stop_all():
+    for p in [*servers, *workers]: p.kill(); p.wait()
+
+
+atexit.register(stop_all)
+began, stopped = time.time(), collections.Counter()
+threads = [threading.Thread(target=visit, args=(t,)) for t in range(32)]
+for t in threads: t.start()
+while any(t.is_alive() for t in threads):
+    time.sleep(dice.uniform(0.2, 1))
+    for i, s in enumerate(servers):
+        if s.poll() is not None: wrong.append(f"a server ended by itself with {s.returncode}"); servers[i] = boot(i)
+    if sum(stopped.values()) < KILLS:
+        if not POLITE and dice.random() < 0.5:
+            i = dice.randrange(SIZE)
+            servers[i].kill(); servers[i].wait()
+            if SIZE > 1: time.sleep(dice.uniform(0, 1))
+            servers[i] = boot(i)
+            stopped["servers"] += 1
+        else:
+            i = dice.randrange(2)
+            workers[i].send_signal(signal.SIGTERM if POLITE else signal.SIGKILL)
+            if (code := workers[i].wait(10)) != 0 and POLITE: wrong.append(f"a worker that was told to stop ended with {code}")
+            workers[i] = helper()
+            stopped["workers"] += 1
+    if time.time() - began > 100: wrong.append("took too long"); break
+# Whatever still goes on may end.
+time.sleep(0.6)
+did = collections.Counter(open(f"{folder}/did").read().split("\n"))
+unsure = again = steps = 0
+for i, w in enumerate(work):
+    if i not in answers: continue
+    lanes = [(0, n + 1, p) for n, p in enumerate(w[0])] + [(n + 1, 1, p) for n, p in enumerate(w[1])] + [(0, len(w[0]) + 2 + n, p) for n, p in enumerate(w[2])]
+    for (lane, step, p), a in zip(lanes, answers[i], strict=True):
+        steps += 1
+        key = f"w{i}#{lane}.{step}" if lane else f"w{i}#{step}"
+        b, e = did[f"B {key}"], did[f"E {key}"]
+        if p["once"]:
+            if b > 1: wrong.append(f"{key} was begun {b} times")
+            if a == "?": unsure += 1
+            elif a != p["id"] or e != 1: wrong.append(f"{key} said {a}, and ended {e} times")
+        else:
+            again += b > 1
+            if a != p["id"] or e < 1: wrong.append(f"{key} said {a}, and ended {e} times")
+if POLITE and (unsure or again): wrong.append(f"{unsure} cut off and {again} repeated, but nobody was killed")
+for s in servers: s.send_signal(signal.SIGTERM)
+for s in servers: s.wait()
+for w in workers: w.kill(); w.wait()
+print(f"{LANGUAGE}, {SIZE} machines, {ENGINES} engines: {COUNT} workflows with {steps} steps, {time.time() - began:.0f} s, stopped {dict(stopped)}, {unsure} unsure, {again} repeated, seed {SEED}: {'; '.join(wrong[:5]) or 'nothing wrong'}")
+if wrong: print("see", folder)
+sys.exit(bool(wrong))
