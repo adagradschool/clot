@@ -236,6 +236,32 @@ class Desk {
   }
 }
 
+// ---- OpenTelemetry, if this program has it. Its API keeps these two symbols the same in all of its versions, so nothing has to be imported.
+
+type Active = { getValue(key: symbol): unknown; setValue(key: symbol, value: unknown): Active };
+type Holder = { active(): Active; with<T>(context: Active, act: () => T): T };
+const OTEL = Symbol.for("opentelemetry.js.api.1");
+const SPAN = Symbol.for("OpenTelemetry Context Key SPAN");
+const holder = () => (globalThis as { [OTEL]?: { context?: Holder } })[OTEL]?.context;
+
+/** What the program is in the middle of, as a W3C `traceparent`. */
+function runningTrace(): string | undefined {
+  const span = holder()?.active().getValue(SPAN) as { spanContext(): { traceId: string; spanId: string; traceFlags: number } } | undefined;
+  if (!span) return undefined;
+  const { traceId, spanId, traceFlags } = span.spanContext();
+  return /^0*$/.test(traceId) || /^0*$/.test(spanId) ? undefined : `00-${traceId}-${spanId}-${(traceFlags & 255).toString(16).padStart(2, "0")}`;
+}
+
+/** Does it as a part of this `traceparent`. The engine reports that span itself, so what's put in place here only has its name. */
+function within<T>(traceparent: string | undefined, act: () => T): T {
+  const h = holder();
+  if (!h || !traceparent) return act();
+  const its = { traceId: traceparent.slice(3, 35), spanId: traceparent.slice(36, 52), traceFlags: parseInt(traceparent.slice(53), 16), isRemote: true };
+  const span: Record<string, unknown> = { spanContext: () => its, isRecording: () => false, end() {}, recordException() {} };
+  for (const f of ["setAttribute", "setAttributes", "addEvent", "addLink", "addLinks", "setStatus", "updateName"]) span[f] = () => span;
+  return h.with(h.active().setValue(SPAN, span), act);
+}
+
 /** What a workflow uses to do things that last. */
 export class Context {
   /** The workflow's id. */
@@ -298,7 +324,7 @@ export class Context {
     const from = performance.now();
     this.#inside = true;
     try {
-      const value = act(this.#key());
+      const value = within(this.traceparent, () => act(this.#key()));
       if (value instanceof Promise && !(await isSoon(value, this.#lane === 0))) this.#handOver(what, once, backoff, limit, value, from);
       answer = asJson(await value);
     } catch (why) {
@@ -1765,7 +1791,7 @@ export class Client {
       kind, ...(key && { key }), ...(pool && { pool }), ...(after > 0 && { after: `${Math.ceil(after / 1000)}` }),
       ...(keep !== undefined && { keep: `${Math.ceil(Math.max(keep, 0) / 1000)}` }),
     };
-    return (await this.#send("PUT", ["workflows", id], query, asText(input), [], traceparent ? { ...this.#headers, traceparent } : this.#headers)).status === 201;
+    return (await this.#send("PUT", ["workflows", id], query, asText(input), [], (traceparent ??= runningTrace()) ? { ...this.#headers, traceparent } : this.#headers)).status === 201;
   }
 
   /** How it's doing, or `undefined` if there's no such workflow. */

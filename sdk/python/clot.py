@@ -247,6 +247,37 @@ class _Desk:
         return out + _struct.pack("<I", self.asked) + self.asks + self.pending
 
 
+# ---- OpenTelemetry, if this program has it. If nobody has imported it, nothing is traced here, so it isn't imported for that.
+
+def _otel():
+    return _sys.modules.get("opentelemetry.trace")
+
+
+def _running_trace():
+    """What the program is in the middle of, as a W3C `traceparent`."""
+    t = _otel()
+    its = t and t.get_current_span().get_span_context()
+    return f"00-{its.trace_id:032x}-{its.span_id:016x}-{its.trace_flags:02x}" if its and its.is_valid else None
+
+
+class _Within:
+    """Does it as a part of this `traceparent`. The engine reports that span itself, so what's put in place here only has its name."""
+
+    def __init__(self, traceparent):
+        self.of = traceparent
+
+    def __enter__(self):
+        self.token, t = None, self.of and _otel()
+        if t:
+            its = t.SpanContext(int(self.of[3:35], 16), int(self.of[36:52], 16), True, t.TraceFlags(int(self.of[53:], 16)))
+            self.context = _sys.modules["opentelemetry.context"]
+            self.token = self.context.attach(t.set_span_in_context(t.NonRecordingSpan(its)))
+
+    def __exit__(self, *_):
+        if self.token is not None:
+            self.context.detach(self.token)
+
+
 class Context:
     """What a workflow uses to do things that last."""
 
@@ -295,7 +326,9 @@ class Context:
         hands.enter(step)
         why = None
         try:
-            how, text = 0, _json.dumps(do(step.key), ensure_ascii=False, separators=(",", ":"))
+            with _Within(self.traceparent):
+                got = do(step.key)
+            how, text = 0, _json.dumps(got, ensure_ascii=False, separators=(",", ":"))
         except Failure as e:
             how, text, why = 2, e._text(), e
         except Exception as e:
@@ -1579,7 +1612,7 @@ class Client:
         its kind. With `traceparent`, it's part of that OpenTelemetry trace."""
         query = {"kind": kind, **({"key": key} if key else {}), **({"pool": pool} if pool else {}), **({"after": str(-int(-after // 1))} if after > 0 else {}),
                  **({} if keep is None else {"keep": str(-int(-max(keep, 0) // 1))})}
-        return self._call("PUT", ["workflows", id], query, _as_text(input), headers={"traceparent": traceparent} if traceparent else None)[0] == 201
+        return self._call("PUT", ["workflows", id], query, _as_text(input), headers={"traceparent": traceparent} if (traceparent := traceparent or _running_trace()) else None)[0] == 201
 
     def status(self, id, *, key=""):
         """`{"id": ..., "status": "running"}`, or `done` with a `result`, or `failed` or `stuck` with a `reason`.
