@@ -51,7 +51,7 @@ def order(item: Item) -> Receipt:
 | 1 | `workflow`, `step`, `start(order, "order-1", item)` | The first five minutes |
 | 2 | `sleep("3d")`, `approval.wait("1h")` | Something has to wait |
 | 3 | `Failure`, `key()`, `once` | Money is involved |
-| 4 | `lock`, `all`, `race`, child workflows, versions | It grows |
+| 4 | `lock`, `limit`, `all`, `race`, `progress`, child workflows, versions | It grows |
 
 **A signal is called a signal**, because Temporal and Restate call it that too. The docs explain it in one sentence: *a signal is a message for a workflow that's running, and the workflow gets it where it waits for it.* The first example is an approval.
 
@@ -92,6 +92,8 @@ await lock("dune", async () => {
 - The SDKs don't have pools (`client.limit`, `limits`, `pool`). The engine keeps them. A limit for each customer and limits per second wait until someone asks.
 
 **Tracing works by itself.** You only say where traces go (`--traces`), and nothing in a workflow changes. `start` joins the trace that's running in the caller, and inside a step the step is the current trace, so HTTP libraries that use OpenTelemetry show up below it. Without OpenTelemetry in the program nothing happens, and it isn't a dependency. `traceparent` goes from the SDKs. Nobody has tried this yet.
+
+**A workflow says how far it is with `clot.progress("packing")`**, `progress("packing")`, and `c.get(order, "order-1").progress()` reads it. It's anything that's JSON, and only the last one counts. It's kept through crashes, and doesn't go back while the workflow runs again from the top. Clients ask again when they want to know more. Clot doesn't send changes by itself yet, and it isn't for streaming text word by word.
 
 **The SDKs don't have the values that a key keeps today** (`ctx.get`, `set`, `values`, `remove`, `clear`, and the client's). People have a database, and a step can write there, with `key()` to spot a repeat. The engine keeps them, in case someone asks.
 
@@ -166,6 +168,7 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 - **The last error of a step that's tried again**, in the API. It's in the log already, but `history` leaves it out.
 - **Locks that a workflow takes and gives back while it runs.** Today a key lasts from beginning to end. Nobody has tried this yet, also not with several engines.
 - **Limits that count steps.** Today they count workflows that a worker has. Nobody has tried this yet, also not with several engines.
+- **A place for the last `progress`** of each workflow.
 - **`retrying`, `waiting` and `no worker` in the list**, with since when and why. Today all of them are `running`.
 - Not `the code changed at step 1`, because often it didn't.
 
@@ -231,5 +234,4 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **Letting clients see progress.**
 - **How much of this is for Blood too?** Its compiler already refuses hidden side effects.
