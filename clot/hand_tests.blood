@@ -112,6 +112,15 @@ test "if a worker dies in a slow step it's done again, but never one that must n
         Store.handed_ended(the_step(), .Did { answer: "ok" }, 0, 0)
         run_all_due()?
         assert status("a")? == .Some(.Done { result: "ok" })
+        // But it counts: this one has two tries, and dies in the first.
+        let _ = start("d", "safe", "2")?
+        run_all_due()?
+        Store.handed_lost(the_step())
+        Calendar.pass(HOUR)
+        run_all_due()?
+        Store.handed_ended(the_step(), .Again { why: "full" }, 0, 0)
+        run_all_due()?
+        assert status("d")? == .Some(.Failed { reason: "full" })
         for lost in [true, false] {
             let id = if lost { "b" } else { "c" }
             let _ = start(id, "once", "")?
@@ -166,6 +175,18 @@ test "nobody hears about a slow step whose workflow is over" {
     }
 }
 
+test "the history of a killed workflow stays as it was" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options { history: .All }), Ledger(Options { history: .All }), DurableSignals, Slowly } {
+        let _ = start("a", "safe", "")?
+        run_all_due()?
+        let h = the_step()
+        assert kill("a")?
+        let before = inspect("a")
+        Store.handed_ended(h, .Did { answer: "late" }, 0, 0)
+        assert before is .Some(b) && inspect("a") is .Some(a) && b.steps.len() == 1 && a.steps == b.steps
+    }
+}
+
 test "a slow step in a branch that lost the race changes nothing" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
         let _ = start("a", "race", "")?
@@ -175,6 +196,7 @@ test "a slow step in a branch that lost the race changes nothing" {
         run_all_due()?
         let next = the_step()
         Store.handed_ended(loser, .Did { answer: "late" }, 0, 0)
+        assert run_due()? == 0
         Store.handed_ended(next, .Did { answer: "on" }, 0, 0)
         run_all_due()?
         assert status("a")? == .Some(.Done { result: "went on" })

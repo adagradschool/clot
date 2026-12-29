@@ -45,6 +45,19 @@ def slow(ctx, _):
     return ctx.run("a", do, retry="safe")
 
 
+def slow_beside(ctx, _):
+    """The slow step ends while the other branch still keeps the run going."""
+    def do(key):
+        time.sleep(0.03)
+        return "done"
+
+    def busy(own):
+        own.run("b", lambda key: 1, retry="safe")
+        time.sleep(0.1)
+        own.wait("never comes")
+    ctx.all([lambda own: own.run("a", do, retry="safe"), busy])
+
+
 def slow_bad(ctx, _):
     def do(key):
         time.sleep(0.2)
@@ -64,5 +77,6 @@ clot.serve({
     "late nap": late_nap,
     "slow": slow,
     "slow bad": slow_bad,
+    "slow beside": slow_beside,
     "fast": lambda ctx, _: ctx.run("a", lambda key: 1, retry="safe"),
 })

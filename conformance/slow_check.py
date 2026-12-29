@@ -2,8 +2,8 @@
 
     python3 conformance/slow_check.py CLOT_SERVER [python|typescript|bun] [WORKFLOWS] [KILLS] [SEED]
 
-Each workflow has steps of up to 400 ms, one after another and side by side. Each says when it begins and when it ends. Half of the
-workers are started by the server, and half connect.
+Each workflow has steps of up to 400 ms, one after another and side by side. Each says when it begins and when it ends. Some
+fail, and some take longer than they may. Half of the workers are started by the server, and half connect.
 
 With POLITE=1, workers are only told to stop, and the server isn't touched. Then nothing is cut off, and nothing is done twice.
 CLUSTER=3 is for three machines, and ENGINES for several engines.
@@ -25,9 +25,12 @@ if len(sys.argv) > 1 and sys.argv[1] == "work":
             note(f"B {key}")
             time.sleep(p["ms"] / 1000)
             note(f"E {key}")
+            if p["how"] == "fails": raise clot.Failure("no")
             return p["id"]
-        try: return ctx.run(p["id"], do, retry="never" if p["once"] else "safe")
+        late = {"timeout": 0.1, "backoff": clot.Backoff(first=0.01, attempts=2)} if p["how"] == "late" else {}
+        try: return ctx.run(p["id"], do, retry="never" if p["once"] else "safe", **late)
         except clot.Interrupted: return "?"
+        except clot.Failure: return "!"
 
     def mix(ctx, input):
         before, beside, after = json.loads(input)
@@ -78,7 +81,9 @@ def ask(what):
 
 
 servers, workers = [boot(i, True) for i in range(SIZE)], [helper(), helper()]
-def part(i, n): return {"id": f"s{i}.{n}", "ms": dice.choice([0, 0, 10, 100, 400]), "once": dice.random() < 0.5}
+def part(i, n):
+    how = dice.choice(["ok"] * 8 + ["fails", "late"])
+    return {"id": f"s{i}.{n}", "ms": 400 if how == "late" else dice.choice([0, 0, 10, 100, 400]), "once": dice.random() < 0.5, "how": how}
 work = []
 for i in range(COUNT):
     n = [dice.randrange(3), dice.randrange(5), dice.randrange(3)]
@@ -133,7 +138,13 @@ for i, w in enumerate(work):
         steps += 1
         key = f"w{i}#{lane}.{step}" if lane else f"w{i}#{step}"
         b, e = did[f"B {key}"], did[f"E {key}"]
-        if p["once"]:
+        if p["how"] == "late":
+            # Twice, or nobody knows, because the first time was too long.
+            if a != ("?" if p["once"] else "!") or b > 1 and p["once"] or POLITE and b != (1 if p["once"] else 2): wrong.append(f"{key} was too slow, began {b} times, and said {a}")
+        elif p["how"] == "fails":
+            if a != "!" and not (a == "?" and p["once"]) or b > 1 and (p["once"] or POLITE): wrong.append(f"{key} failed, began {b} times, and said {a}")
+            unsure += a == "?"
+        elif p["once"]:
             if b > 1: wrong.append(f"{key} was begun {b} times")
             if a == "?": unsure += 1
             elif a != p["id"] or e != 1: wrong.append(f"{key} said {a}, and ended {e} times")

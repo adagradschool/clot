@@ -237,6 +237,13 @@ with tempfile.TemporaryDirectory() as d:
         check("it ended, so the workflow goes on", j and about(j, "slow") and about(j, "paid"))
         g.say(news(1, 0, "paid twice") + news(77, 0, "never heard of it") + reply(ENDED, 0, "ok"))
         check("only the first time counts", s.how("slow", 2) == ("done", "ok"))
+        # Steps end in any order.
+        s.begin("two-a"); g.job(); g.say(away(31, 60)); s.begin("two-b"); g.job(); g.say(away(32, 60))
+        g.say(news(32, 0, "paid for b")); j = g.job(1)
+        check("the second one ended", j and about(j, "two-b") and about(j, "paid for b"), j)
+        g.say(reply(ENDED, 0, "ok") + news(31, 0, "paid for a")); j = g.job(1)
+        check("and then the first", j and about(j, "two-a") and about(j, "paid for a"), j)
+        g.say(reply(ENDED, 0, "ok"))
         # If a worker doesn't stop a step in time, the engine does, a few seconds later. What comes after that is ignored.
         s.begin("endless"); g.job(); g.say(away(2, 0.1)); began = time.time()
         j = g.job(8)
@@ -246,6 +253,9 @@ with tempfile.TemporaryDirectory() as d:
         g.say(news(3, 0, "paid"))
         j = g.job(1)
         check("the second try counts", j and about(j, "paid") and not about(j, "paid late"))
+        g.say(reply(ENDED, 0, "ok"))
+        s.begin("endless-once"); g.job(); g.say(away(33, 0.1, safe=False)); j = g.job(8)
+        check("too long, and not to be repeated", j and struct.pack("<BQII", 3, 0, 0, 1) + text("pay") + text("") + b"\x02" in j, j)
         g.say(reply(ENDED, 0, "ok"))
         # After a goodbye it still says how its steps end, and only then the connection closes. It gets nothing new.
         s.begin("leaving"); g.job(); g.say(away(4, 60) + b"\xff\xff\xff\xff")
@@ -279,9 +289,10 @@ with tempfile.TemporaryDirectory() as d:
         for id, b in {"unbegun": away(8, 60, records=b""), "other": away(8, 60, what="other"), "no-time": away(8, 0)}.items():
             s.begin(id); g.job(); g.say(b)
             check(f"{id}: set aside", s.how(id, 2)[0] == "stuck", s.how(id))
-        g.say(frame(b"\x04what?"))
-        check("news that make no sense: hung up", g.hung_up(5))
-        g = Guest(s)
+        for bad in (b"\x04what?", news(99, 0, "ok")[4:] + b"\0", news(99, 5, "ok")[4:]):
+            g.say(frame(bad))
+            check("news that make no sense: hung up", g.hung_up(5), bad)
+            g = Guest(s)
         # Nonsense only hurts the one who sends it, and the workflow it was about.
         for what, b in {"too big": b"\xfe\xff\xff\xff", "wasn't asked": reply(ENDED, 0)}.items():
             g.say(b)

@@ -113,6 +113,11 @@ for f, _ in replies[::2]:
 good = (len(replies) == 4 and [f[0] for f, _ in replies] == [SUSPENDED, ENDED, SUSPENDED, ENDED] and max(t for _, t in replies) < 0.15 and [a[1:] for a in asks] == [(60 * 10**9, 1), (2 * 10**9, 0)]
         and ends[asks[0][0]][:2] == (0, '"done"') and ends[asks[1][0]][0] == 3 and all(0.19 < (e[2][1] - e[2][0]) / 1e9 < 0.3 for e in ends.values()))
 if not good: wrong += 1; print(f"WRONG {LANGUAGE}: slow steps: {said}")
+# If it ends before the run does, that's only said after the answer that hands it over.
+p.stdin.write(job("slow beside")); p.stdin.flush()
+said = [p.stdout.read(int.from_bytes(p.stdout.read(4), "little")) for _ in range(2)]
+at = said[0].find(struct.pack("<BQII", 9, 0, 1, 1) + text("a"))
+if not (said[0][0] == SUSPENDED and at > 0 and said[1][:1] == b"\4" and said[1][1:9] == said[0][at + 17 + len(text("a")):][:8] and said[1][9] == 0): wrong += 1; print(f"WRONG {LANGUAGE}: a slow step that ends early: {said}")
 N, batch, t = 20000, job("fast") * 200, time.time()
 for _ in range(N // 200):
     p.stdin.write(batch)

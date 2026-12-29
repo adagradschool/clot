@@ -1,5 +1,5 @@
 /** Workflows with mistakes in them, for `sdk_check.py`. */
-import { serve } from "../sdk/typescript/clot.ts";
+import { serve, type Context } from "../sdk/typescript/clot.ts";
 
 const safe = { retry: "safe" } as const;
 
@@ -40,6 +40,16 @@ serve({
   },
   slow: ctx => ctx.run("a", safe, () => new Promise(done => setTimeout(done, 201, "done"))),
   "slow bad": ctx => ctx.run("a", { retry: "never", timeout: 2000 }, () => new Promise((_, fail) => setTimeout(fail, 201, new Error("who knows")))),
+  // The slow step ends while the other branches still keep the run going.
+  "slow beside": ctx =>
+    ctx.all([
+      own => own.run("a", safe, () => new Promise(done => setTimeout(done, 30, "done"))),
+      ...Array.from({ length: 10 }, () => async (own: Context) => {
+        await own.run("b", safe, () => new Promise(done => setImmediate(done, 1)));
+        for (const until = performance.now() + 10; performance.now() < until; );
+        await own.wait("never comes");
+      }),
+    ]),
   fast: ctx => ctx.run("a", safe, () => 1),
   // Only here:
   "no await": async ctx => {

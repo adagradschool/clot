@@ -236,7 +236,7 @@ A worker runs one workflow at a time and answers before it starts the next. So:
 | A workflow | What happens |
 |---|---|
 | crashes, or overflows the stack | It's tried again in a new process. After 3 in a row it's set aside as `Stuck` |
-| runs for ever | The same, after `limit` (10 s) |
+| runs for ever | The same, after `limit` (10 s). Slow steps in [TypeScript and Python](#workflows-in-typescript-and-python) don't count |
 | uses too much memory | The same, at `megabytes` (512) |
 | gets too big for the engine | It's set aside at once. See below |
 | answers nonsense | It's set aside. The engine checks every record: a worker can only add to the history of the workflow it was given |
@@ -292,7 +292,13 @@ what Blood workflows can: effects, retries, sleeps, signals, children, values, b
 - **A mistake in the code sets the workflow aside** as `Stuck`. Fix it, then `retry(id)`.
 - **Cancelling throws `Cancelled`**, which is a `Failure`. Races are `ctx.race`, `ctx.any` and `ctx.allGood` (`all_good`).
 - **Input and answers are text.** Anything else you return or send becomes JSON.
-- **Slow work belongs in `ctx.fetch`.** A `ctx.run` step keeps its worker busy, also in a branch, and has to fit in the crew's `limit`.
+- **A slow step doesn't hold anything up.** If one takes longer than a moment (5 ms), it goes on by itself, and its process runs other workflows
+  meanwhile. Steps in `ctx.all` and in races really go on side by side.
+- **Each step has a time limit**: a minute, or what you say with `timeout`. That's in milliseconds in TypeScript, and in seconds in Python. After that it counts
+  as failed and is tried again, or a `never` step ends as `Interrupted`. Nothing stops the old attempt, so it may still be going when the next begins.
+- **In TypeScript, a step must not keep the whole process busy**, with a long calculation or `readFileSync`. Nothing else gets a turn then, and it counts as
+  part of the workflow, which may take 10 s (`limit`). Python runs other code meanwhile.
+- **If a process dies, its slow steps count as cut off**, up to 1,000 of them. `safe` steps are done again. That counts as an attempt, but never as the last one.
 - **They're slower than Blood.** One process does about 40,000 one-step workflows a second in Python and 100,000 in Node or Bun, without the engine's part.
 
 ## Clot inside your program
@@ -346,7 +352,7 @@ CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command:
 - **Stopping one is safe.** On SIGTERM it finishes the steps it's on, and the engine gives the rest to others. So you can replace workers while everything runs.
 - **They connect again by themselves**, after the engine or the network was away.
 - **Let something restart them**, like systemd or Kubernetes. If a workflow never pauses for longer than `--limit`, its worker ends itself.
-- **`atOnce` (`at_once`) runs several workflows at once in one process**, for steps that wait a lot. Then a crash takes down as many, and after three in a row the engine may set aside one that did nothing wrong. `ctx.fetch` doesn't need it.
+- **`atOnce` (`at_once`) opens several connections from one process.** You rarely need it: slow steps and `ctx.fetch` don't hold up others anyway. A crash takes down whatever they all were at, and after three in a row the engine may set aside a workflow that did nothing wrong.
 - **Each worker gets every workflow**, unless [it says which ones it has](#workers-that-only-have-some-workflows).
 - **The engine speaks no TLS.** Put a proxy that does in front of it, one that lets `Upgrade` through, or use a private network. The token lets workers and clients in alike.
 
@@ -388,7 +394,7 @@ The function needs `CLOT_URL`, where it reaches the engine, and the same `CLOT_T
 - **One call can do a lot**: every step of a workflow, and several workflows at once (`atOnce`, 8). While they all sleep or wait for signals, nothing runs.
 - **Busy means more calls.** If work waits for 0.25 s, one more is called, then two more, and so on, up to `--function-calls` (10) at once.
 - **It ends after 0.3 s without work** (`idle`). You pay for those, but starting anew takes time too.
-- **It stops taking work before its time is up** (`most`: 50 s, or on Lambda all but the last 10 s). What's left goes on in the next call. A step that takes longer than the platform allows never ends.
+- **It stops taking work before its time is up** (`most`: 50 s, or on Lambda all but the last 10 s). What's left goes on in the next call. A step that takes longer than the platform allows is cut off every time.
 - **If a call goes wrong, the engine waits longer each time**, from 1 s to 1 minute, and says why on stderr. What crashes a function counts like a crash of any worker.
 - **The function has to be able to reach the engine.** An engine in a private network can't be reached from outside.
 - **With several [engines](#using-more-cores), or in a [cluster](#running-a-cluster), nothing changes**, but each engine calls by itself. So it can be one call for each where a single engine would need one.
@@ -658,7 +664,7 @@ A courier that crashes is replaced. A call that ended it 3 times in a row is giv
 
 With a crew too, use `run_until_idle_apart_with(mut crew, mut c)`. Then a worker is only busy while a workflow runs, and never while it waits for an answer.
 
-Only `Web.fetch` works like this. Effects you write yourself still run where the workflow runs.
+In Blood, only `Web.fetch` works like this. Effects you write yourself still run where the workflow runs.
 
 ## Tests
 
@@ -697,6 +703,7 @@ python3 conformance/open_check.py ./clot-server                        # program
 python3 conformance/partial_check.py ./clot-server python,typescript,bun   # workers that each only have one workflow, with `kill -9`. Also with ENGINES=3 and CLUSTER=3
 python3 conformance/engines_check.py ./clot-server 3 typescript        # three engines that need each other, with `kill -9`. Or python, or bun
 python3 conformance/busy_check.py ./clot-server                        # more work and more clients than there's room for, with both SDKs. Also with ENGINES=3
+python3 conformance/slow_check.py ./clot-server python                 # slow steps, with `kill -9`. Or typescript, or bun. Also with CLUSTER=3, ENGINES=3 and POLITE=1
 python3 conformance/crowd_check.py ./clot-server                       # more connections than it may open files. Also with ENGINES=3 and 2000 files
 python3 conformance/limit_check.py ./clot-server                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py ./clot-server                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
@@ -721,7 +728,7 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## Limits
 
-- An engine is one thread, and without `--engines` there's only one, in a [cluster](#running-a-cluster) too: more machines alone make it safer, not faster. There can be several [on one machine](#using-more-cores) and [in a cluster](#several-engines-in-a-cluster). A slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
+- An engine is one thread, and without `--engines` there's only one, in a [cluster](#running-a-cluster) too: more machines alone make it safer, not faster. There can be several [on one machine](#using-more-cores) and [in a cluster](#several-engines-in-a-cluster). In Blood, a slow effect that isn't a `Web.fetch` holds up every workflow, or with workers, that worker and what's queued for it.
 - [Some workflows that wait](#workflows-that-wait) stay in memory, however long that takes: mostly those with children. The results of a workflow's children stay in memory until it ends.
 - Without [versions](#changing-the-code), changing a workflow's code while one is running leaves it stuck until the code matches again.
 - A crash of the engine can leave up to a round's worth of effects (1,000 by default) to be repeated or reported.
