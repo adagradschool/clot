@@ -437,6 +437,7 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `POST /workflows/ID/restart?as=NEWID&steps=N` | Start one that has ended once more, as `NEWID`. It doesn't do the first `N` steps again |
 | `GET /workflows` | List workflows, a page at a time: `?status=`, `kind=`, `key=`, `version=`, `prefix=`, `limit=` |
 | `GET /metrics` | Numbers for Prometheus and the like |
+| `GET /openapi.json` | All this as an [OpenAPI](https://www.openapis.org) 3.0 description, to make clients in other languages, or for tools like Postman |
 | `GET /versions` | Every version with workers or unfinished workflows, how many of each, and which is current |
 | `POST /versions/VERSION/promote` | New workflows get this version |
 | `POST /versions/VERSION/move?to=OTHER` | Workers with `OTHER` run what began on `VERSION` |

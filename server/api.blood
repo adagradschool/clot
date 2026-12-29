@@ -19,6 +19,7 @@
 ///     PUT  /limits?pool=P&most=N          at most N from now on. DELETE takes the limit away
 ///     GET  /metrics                       numbers for Prometheus and the like
 ///     GET  /health
+///     GET  /openapi.json                  all this, for programs
 ///
 /// A workflow with a key belongs to it, and another key can have one with the same id. So everything about `order-1` of the key
 /// `alice` needs `key=alice` too. Or use the id that's in every answer, here `@alice/order-1`.
@@ -163,6 +164,7 @@ pub layer Api: Front needs { clot.Store, clot.Now, Here } {
             "limits" if p.len() == 1 => limits(a)
             "metrics" if p.len() == 1 => if a.method == "GET" { .Text { body: clot.Store.metrics() } } else { refuse(405, "only GET works here") }
             "health" if p.len() == 1 => .Json { status: 200, body: "{\"ok\":true}" }
+            "openapi.json" if p.len() == 1 => if a.method == "GET" { .Json { status: 200, body: OPENAPI.clone() } } else { refuse(405, "only GET works here") }
             _ => refuse(404, "there's nothing here")
         }
     }
