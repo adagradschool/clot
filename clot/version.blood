@@ -234,6 +234,7 @@ fn pin_these(mut l: Log, v: u64, only: Option<Vec<str>>, most: u64) {
 
 /// For the workers in `rooms`: each gets what belongs to its version, and only what it has. Those that began come first.
 fn take_for(mut l: Log, now: i64, rooms: Vec<Room>, most: u64) -> Vec<Job> needs { Paper } {
+    l.state.lend.now = now
     l.takes_all = false
     l.rooms = rooms.clone()
     let here: Vec<Room> = Vec.new()

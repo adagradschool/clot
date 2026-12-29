@@ -1,0 +1,484 @@
+/// Limits that hold across several engines.
+///
+/// One engine keeps the places of each pool that has a limit: its home. The others borrow from it. An engine asks for as many
+/// places as it has workflows in line, and whoever asks first gets the next place, whichever engine that is. With the places
+/// it has, an engine does the rest by itself, as `limit.blood` says.
+///
+/// As long as nobody else wants them, it holds on to its places for a moment, so it doesn't have to ask again for the next step.
+/// If someone does, each goes back as soon as whoever had it makes room.
+///
+/// None of this is in a log. What an engine had is free once it starts anew, because then nobody runs there. If the home starts
+/// anew, or another machine becomes the home, it first hears from every engine what they have. If one of them doesn't
+/// say anything, it goes on without it after a few seconds, and there may be more than the limit until that one has caught up.
+///
+/// Slips can get lost, come twice or in another order. So they say what is, and never what changed: how many places there ever
+/// were for this pool in each direction. Whoever still waits for something says it again.
+namespace clot
+
+/// What this engine has borrowed for one pool: `given - returned`, and what it took without asking when the limit was new
+/// and more were running already.
+struct Lease {
+    name: str
+    /// Goes up, so nobody mistakes it for an earlier one.
+    id: u64
+    home: u64
+    given: u64 = 0
+    claimed: u64 = 0
+    returned: u64 = 0
+    /// Others wait for places, or there are too many.
+    crowded: bool = false
+    /// When it last changed.
+    used_ns: i64 = 0
+    /// What the home was last told, when, and what it has confirmed.
+    told: Balance = Balance {}
+    told_ns: i64 = 0
+    seen_claimed: u64 = 0
+    seen_returned: u64 = 0
+    touched: bool = false
+    leaves: bool = false
+}
+
+/// `wants` counts from the beginning too: all it was given, and those it still waits for.
+@derive(Copy, Eq) struct Balance { given: u64 = 0, claimed: u64 = 0, returned: u64 = 0, wants: u64 = 0 }
+
+/// What the home knows about one of the engines, for one pool.
+@derive(Copy) struct Loan {
+    lease: u64 = 0
+    given: u64 = 0
+    claimed: u64 = 0
+    returned: u64 = 0
+    waiting: u64 = 0
+    /// Its places in the queue. There may be more than it needs by now.
+    queued: u64 = 0
+    crowded: bool = false
+    changed: bool = false
+}
+
+/// The places of one pool, at its home.
+struct Till {
+    name: str
+    most: u64
+    loans: Vec<Loan>
+    queue: std.VecDeque<(u64, u64)> = std.VecDeque.new()
+    told_ns: i64 = 0
+}
+
+/// Places that came for a lease that isn't there any more. They go straight back.
+struct Stray { home: u64, name: str, lease: u64, given: u64, claimed: u64 }
+
+/// Another engine. A session is one life of an engine.
+struct Peer {
+    session: u64 = 0
+    /// The last slip that went there, and the last one that came from there.
+    said: u64 = 0
+    heard: u64 = 0
+    /// It said everything it has from here.
+    introduced: bool = false
+    /// It has to hear everything this one has from there.
+    roll: bool = false
+    /// It has to hear who this is, even if there's nothing else to say.
+    greet: bool = false
+    greeted_ns: i64 = 0
+}
+
+struct Lending {
+    session: u64 = 0
+    since_ns: i64 = 0
+    now: i64 = 0
+    /// Every engine has said what it has, or had enough time to.
+    ready: bool = false
+    leases: Vec<Lease> = Vec.new()
+    by_name: std.Map<str, u64> = std.Map.new()
+    free: Vec<u64> = Vec.new()
+    last: u64 = 0
+    desks: Vec<Till> = Vec.new()
+    desk_by_name: std.Map<str, u64> = std.Map.new()
+    free_desks: Vec<u64> = Vec.new()
+    peers: Vec<Peer> = Vec.new()
+    touched: Vec<u64> = Vec.new()
+    /// Leases and loans that a slip has to say something about.
+    asks: Vec<u64> = Vec.new()
+    gives: Vec<(u64, u64)> = Vec.new()
+    strays: Vec<Stray> = Vec.new()
+    /// When there's something to look after, even if nothing happens.
+    next_ns: i64 = FOREVER
+}
+
+/// How long an engine keeps places that nobody else wants.
+const KEEPS_PLACES: i64 = 1000000000
+/// After this long, say it again.
+const SAY_AGAIN: i64 = 1000000000
+/// How long to wait for the others before the first place is given to anyone.
+const LISTENS: i64 = 3000000000
+const MOST_ON_SLIP: u64 = 2000
+
+fn is_shared(s: State) -> bool { s.of > 1 }
+
+fn open_lending(mut s: State, session: u64, now: i64) {
+    if !is_shared(s) { return }
+    s.lend = Lending { session: std.num.max(session, 1), since_ns: now, now, next_ns: now }
+    for i in 0..s.of { s.lend.peers.push(Peer { introduced: i == s.me, session: if i == s.me { std.num.max(session, 1) } else { 0 }, greet: i != s.me }) }
+}
+
+fn places_of(l: Lease) -> u64 { l.given + l.claimed - l.returned }
+
+// ---- The one who borrows
+
+fn lease_of(mut s: State, name: str) -> u64 {
+    if s.lend.by_name.get_cloned(name) is .Some(i) { return i }
+    s.lend.last += 1
+    let lease = Lease { name: name.clone(), id: s.lend.last, home: home_of_key(name, s.of), used_ns: s.lend.now }
+    let i = s.lend.free.pop() ?? s.lend.leases.len()
+    if i == s.lend.leases.len() { s.lend.leases.push(move lease) } else { s.lend.leases[i] = move lease }
+    let _ = s.lend.by_name.insert(name.clone(), i)
+    i
+}
+
+/// How many can be inside a gate right now.
+fn places_at(mut s: State, g: u64) -> u64 {
+    if !is_shared(s) { return s.gates.all[g].most }
+    let i = lease_of(mut s, s.gates.all[g].name)
+    places_of(s.lend.leases[i])
+}
+
+/// Something happened at this gate, so the home may have to know.
+fn touch(mut s: State, g: u64) { if is_shared(s) { let i = lease_of(mut s, s.gates.all[g].name); s.lend.leases[i].used_ns = s.lend.now; touch_lease(mut s, i) } }
+
+fn touch_lease(mut s: State, i: u64) { if !s.lend.leases[i].touched { s.lend.leases[i].touched = true; s.lend.touched.push(i) } }
+
+/// How many are inside, and how many more could be if there were places.
+fn use_of(s: State, i: u64) -> (u64, u64) {
+    let Some(g) = s.gates.by_name.get_cloned(s.lend.leases[i].name) else { return (0, 0) }
+    let inside = s.gates.all[g].inside
+    let spare = places_of(s.lend.leases[i]) - std.num.min(places_of(s.lend.leases[i]), inside)
+    (inside, s.gates.all[g].outside - std.num.min(s.gates.all[g].outside, spare))
+}
+
+fn ask_for(s: State, i: u64) -> Balance {
+    let l = s.lend.leases[i]
+    Balance { given: l.given, claimed: l.claimed, returned: l.returned, wants: l.given + use_of(s, i).1 }
+}
+
+/// Gives back all places that nobody here uses.
+fn give_back_spare(mut s: State, i: u64) {
+    let has = places_of(s.lend.leases[i])
+    let inside = use_of(s, i).0
+    if has > inside { s.lend.leases[i].returned += has - inside }
+}
+
+/// Someone made room at this gate. If others wait, the place goes back.
+fn leave_place(mut s: State, g: u64) {
+    if !is_shared(s) { return }
+    let i = lease_of(mut s, s.gates.all[g].name)
+    if s.lend.leases[i].crowded && places_of(s.lend.leases[i]) > s.gates.all[g].inside { s.lend.leases[i].returned += 1 }
+}
+
+/// Everyone who runs was just counted again. More may run than there are places.
+fn claim_places(mut s: State) {
+    if !is_shared(s) { return }
+    for g in 0..s.gates.all.len() {
+        if s.gates.all[g].name == "" { continue }
+        let i = lease_of(mut s, s.gates.all[g].name)
+        let has = places_of(s.lend.leases[i])
+        if s.gates.all[g].inside > has { s.lend.leases[i].claimed += s.gates.all[g].inside - has }
+    }
+    for i in 0..s.lend.leases.len() { if s.lend.leases[i].name != "" { touch_lease(mut s, i) } }
+    for d in 0..s.lend.desks.len() {
+        if s.lend.desks[d].name == "" { continue }
+        s.lend.desks[d].most = most_at(s, s.lend.desks[d].name)
+        lend_out(mut s, d)
+    }
+}
+
+/// Does what can be done here without anyone else, and notes what the others have to hear. `true` if someone in line may
+/// be able to go on now.
+fn even_out(mut s: State) -> bool {
+    if !is_shared(s) { return false }
+    // Whoever can use a place goes first, and only what's left goes back.
+    while s.gates.open.len() == 0 {
+        let i = s.lend.touched.pop() ?? break
+        s.lend.leases[i].touched = false
+        if s.lend.leases[i].name == "" { continue }
+        if s.gates.by_name.get_cloned(s.lend.leases[i].name) is .Some(g) { try_gate(mut s, g); if s.gates.open.len() > 0 { touch_lease(mut s, i); break } }
+        if s.lend.leases[i].crowded { give_back_spare(mut s, i) }
+        let ask = ask_for(s, i)
+        look_again_in(mut s, KEEPS_PLACES)
+        if ask.claimed == s.lend.leases[i].told.claimed && ask.returned == s.lend.leases[i].told.returned && ask.wants == s.lend.leases[i].told.wants { continue }
+        if s.lend.leases[i].home != s.me { say_ask(mut s, i); continue }
+        s.lend.leases[i].told = ask
+        let d = desk_of(mut s, s.lend.leases[i].name)
+        hear_ask(mut s, d, s.me, s.lend.leases[i].id, ask)
+    }
+    s.gates.open.len() > 0
+}
+
+fn say_ask(mut s: State, i: u64) { if !s.lend.leases[i].leaves { s.lend.leases[i].leaves = true; s.lend.asks.push(i) } }
+
+fn look_again_in(mut s: State, ns: i64) { s.lend.next_ns = std.num.min(s.lend.next_ns, s.lend.now + ns) }
+
+fn hear_give(mut s: State, i: u64, given: u64, claimed: u64, returned: u64, crowded: bool) {
+    let more = given > s.lend.leases[i].given
+    s.lend.leases[i].given = std.num.max(given, s.lend.leases[i].given)
+    s.lend.leases[i].seen_claimed = std.num.max(claimed, s.lend.leases[i].seen_claimed)
+    s.lend.leases[i].seen_returned = std.num.max(returned, s.lend.leases[i].seen_returned)
+    s.lend.leases[i].crowded = crowded
+    if more { s.lend.leases[i].used_ns = s.lend.now }
+    if s.gates.by_name.get_cloned(s.lend.leases[i].name) is .Some(g) { try_gate(mut s, g) }
+    touch_lease(mut s, i)
+}
+
+// ---- The home
+
+fn most_at(s: State, name: str) -> u64 { if rule_for(s, name) is .Some(rule) { s.gates.limits.get_cloned(rule) ?? NO_LIMIT } else { NO_LIMIT } }
+
+fn desk_of(mut s: State, name: str) -> u64 {
+    if s.lend.desk_by_name.get_cloned(name) is .Some(d) { return d }
+    let desk = Till { name: name.clone(), most: most_at(s, name), loans: Vec.filled<Loan>(s.of, Loan {}), told_ns: s.lend.now }
+    let d = s.lend.free_desks.pop() ?? s.lend.desks.len()
+    if d == s.lend.desks.len() { s.lend.desks.push(move desk) } else { s.lend.desks[d] = move desk }
+    let _ = s.lend.desk_by_name.insert(name.clone(), d)
+    d
+}
+
+fn lent_to(l: Loan) -> u64 { l.given + l.claimed - std.num.min(l.given + l.claimed, l.returned) }
+
+fn hear_ask(mut s: State, d: u64, engine: u64, lease: u64, a: Balance) {
+    let l = s.lend.desks[d].loans[engine]
+    if lease < l.lease { return }
+    if lease > l.lease { l = Loan { lease, queued: l.queued, changed: l.changed } }
+    l.given = std.num.max(l.given, a.given)
+    l.claimed = std.num.max(l.claimed, a.claimed)
+    l.returned = std.num.max(l.returned, a.returned)
+    l.waiting = a.wants - std.num.min(a.wants, l.given)
+    if l.waiting > l.queued { s.lend.desks[d].queue.push_back((engine, l.waiting - l.queued)); l.queued = l.waiting }
+    s.lend.desks[d].loans[engine] = l
+    // It's always told, so it knows that this arrived.
+    say_give(mut s, d, engine)
+    lend_out(mut s, d)
+    look_again_in(mut s, KEEPS_PLACES)
+}
+
+fn say_give(mut s: State, d: u64, engine: u64) {
+    if s.lend.desks[d].loans[engine].changed { return }
+    s.lend.desks[d].loans[engine].changed = true
+    // This one hears it without a slip.
+    if engine != s.me { s.lend.gives.push((d, engine)) }
+}
+
+/// Hands out what's free, and lets everyone know whether others wait.
+fn lend_out(mut s: State, d: u64) {
+    let lent = 0u64
+    let waiting = 0u64
+    for l in s.lend.desks[d].loans { lent += lent_to(l); waiting += l.waiting }
+    while s.lend.ready && waiting > 0 && lent < s.lend.desks[d].most {
+        let (engine, count) = s.lend.desks[d].queue.pop_front() ?? break
+        let l = s.lend.desks[d].loans[engine]
+        if l.waiting == 0 { s.lend.desks[d].loans[engine].queued -= count; continue }
+        let n = std.num.min(std.num.min(count, l.waiting), s.lend.desks[d].most - lent)
+        l.given += n
+        l.waiting -= n
+        l.queued -= n
+        lent += n
+        waiting -= n
+        s.lend.desks[d].loans[engine] = l
+        if count > n { s.lend.desks[d].queue.push_front((engine, count - n)) }
+        say_give(mut s, d, engine)
+    }
+    for e in 0..s.of {
+        let l = s.lend.desks[d].loans[e]
+        let crowded = waiting > l.waiting || lent > s.lend.desks[d].most
+        if crowded == l.crowded { continue }
+        s.lend.desks[d].loans[e].crowded = crowded
+        if lent_to(l) > 0 { say_give(mut s, d, e) }
+    }
+    hear_own(mut s, d)
+    if !s.lend.ready && waiting > 0 { look_again_in(mut s, 0) }
+}
+
+/// What this engine borrows from itself needs no slip.
+fn hear_own(mut s: State, d: u64) {
+    if !s.lend.desks[d].loans[s.me].changed { return }
+    s.lend.desks[d].loans[s.me].changed = false
+    let l = s.lend.desks[d].loans[s.me]
+    let Some(i) = s.lend.by_name.get_cloned(s.lend.desks[d].name) else { return }
+    if s.lend.leases[i].id == l.lease { hear_give(mut s, i, l.given, l.claimed, l.returned, l.crowded) }
+}
+
+/// What it had is free: it starts anew.
+fn forget_loans(mut s: State, engine: u64) {
+    for d in 0..s.lend.desks.len() {
+        if s.lend.desks[d].name == "" { continue }
+        let l = s.lend.desks[d].loans[engine]
+        s.lend.desks[d].loans[engine] = Loan { queued: l.queued, changed: l.changed }
+        lend_out(mut s, d)
+    }
+}
+
+// ---- Slips
+
+fn write_slip(mut s: State, to: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let p = s.lend.peers[to]
+    let asks: Vec<u64> = Vec.new()
+    let gives: Vec<u64> = Vec.new()
+    let strays: Vec<Stray> = Vec.new()
+    // Whoever hasn't said who it is wouldn't believe the rest.
+    if p.session != 0 {
+        let later: Vec<u64> = Vec.new()
+        for i in std.mem.replace<Vec<u64>>(mut s.lend.asks, Vec.new()) { if s.lend.leases[i].home == to && asks.len() < MOST_ON_SLIP { asks.push(i) } else { later.push(i) } }
+        s.lend.asks = move later
+        for x in s.lend.strays { if x.home == to { strays.push(x.clone()) } }
+        s.lend.strays.retain({ x => x.home != to })
+        let others: Vec<(u64, u64)> = Vec.new()
+        for (d, e) in std.mem.replace<Vec<(u64, u64)>>(mut s.lend.gives, Vec.new()) { if e == to && gives.len() < MOST_ON_SLIP { gives.push(d) } else { others.push((d, e)) } }
+        s.lend.gives = move others
+    }
+    let rest = p.session != 0 && s.lend.asks.any({ i => s.lend.leases[i].home == to })
+    let roll = p.roll && !rest
+    if asks.len() == 0 && gives.len() == 0 && strays.len() == 0 && !roll && !p.greet { return move b }
+    s.lend.peers[to].said += 1
+    s.lend.peers[to].greet = false
+    s.lend.peers[to].greeted_ns = s.lend.now
+    if roll { s.lend.peers[to].roll = false }
+    for v in [s.lend.session, p.session, p.said + 1, if roll { 1 } else { 0 }, if p.introduced { 1 } else { 0 }, asks.len() + strays.len(), gives.len()] { b.push_u64_le(v) }
+    for i in asks {
+        let a = ask_for(s, i)
+        s.lend.leases[i].leaves = false
+        s.lend.leases[i].told = a
+        s.lend.leases[i].told_ns = s.lend.now
+        put_text(mut b, s.lend.leases[i].name)
+        for v in [s.lend.leases[i].id, a.given, a.claimed, a.returned, a.wants] { b.push_u64_le(v) }
+    }
+    for x in strays { put_text(mut b, x.name); for v in [x.lease, x.given, x.claimed, x.given + x.claimed, x.given] { b.push_u64_le(v) } }
+    for d in gives {
+        let l = s.lend.desks[d].loans[to]
+        s.lend.desks[d].loans[to].changed = false
+        put_text(mut b, s.lend.desks[d].name)
+        for v in [l.lease, l.given, l.claimed, l.returned, if l.crowded { 1 } else { 0 }] { b.push_u64_le(v) }
+    }
+    if s.lend.asks.len() > 0 || s.lend.gives.len() > 0 { look_again_in(mut s, 0) }
+    move b
+}
+
+/// It should hear everything that this one has from there.
+fn report_to(mut s: State, home: u64) {
+    s.lend.peers[home].roll = true
+    for i in 0..s.lend.leases.len() { if s.lend.leases[i].name != "" && s.lend.leases[i].home == home { say_ask(mut s, i) } }
+}
+
+fn meet_peer(mut s: State, from: u64, session: u64, to: u64) {
+    if session > s.lend.peers[from].session {
+        s.lend.peers[from].session = session
+        s.lend.peers[from].heard = 0
+        forget_loans(mut s, from)
+        for i in 0..s.lend.leases.len() { if s.lend.leases[i].home == from { s.lend.leases[i].seen_claimed = 0; s.lend.leases[i].seen_returned = 0 } }
+        report_to(mut s, from)
+    }
+    // Even if it has never heard of this one: that may be an old slip, and it may have something by now.
+    if to != s.lend.session { s.lend.peers[from].greet = true }
+}
+
+fn hear_slip(mut s: State, from: u64, slip: [u8]) fails { Unreadable } {
+    let r = std.bytes.Reader.new(slip)
+    let (session, to, number) = (get_u64(mut r)?, get_u64(mut r)?, get_u64(mut r)?)
+    let (roll, knows) = (get_u64(mut r)? == 1, get_u64(mut r)? == 1)
+    let (asks, gives) = (get_u64(mut r)?, get_u64(mut r)?)
+    if session < s.lend.peers[from].session { return }
+    meet_peer(mut s, from, session, to)
+    if number <= s.lend.peers[from].heard { return }
+    s.lend.peers[from].heard = number
+    if to != s.lend.session { return }
+    if !knows && !s.lend.peers[from].roll { report_to(mut s, from) }
+    for _ in 0..asks {
+        let name = get_text(mut r)?
+        let (lease, given, claimed) = (get_u64(mut r)?, get_u64(mut r)?, get_u64(mut r)?)
+        let (returned, wants) = (get_u64(mut r)?, get_u64(mut r)?)
+        let d = desk_of(mut s, name)
+        hear_ask(mut s, d, from, lease, Balance { given, claimed, returned, wants })
+    }
+    for _ in 0..gives {
+        let name = get_text(mut r)?
+        let (lease, given, claimed) = (get_u64(mut r)?, get_u64(mut r)?, get_u64(mut r)?)
+        let (returned, crowded) = (get_u64(mut r)?, get_u64(mut r)? == 1)
+        if s.lend.by_name.get_cloned(name) is .Some(i) { if s.lend.leases[i].id == lease { hear_give(mut s, i, given, claimed, returned, crowded); continue } }
+        // It wanted none by the time that this was on its way.
+        if given + claimed > returned { s.lend.strays.push(Stray { home: from, name, lease, given, claimed }) }
+    }
+    if roll { s.lend.peers[from].introduced = true }
+}
+
+/// Looks after what nobody else would notice: places that were kept long enough, slips that may be lost, and engines that say nothing.
+fn look_after(mut s: State) {
+    let now = s.lend.now
+    if now < s.lend.next_ns { return }
+    let next = FOREVER
+    let known = true
+    for i in 0..s.of {
+        if i == s.me { continue }
+        if !s.lend.peers[i].introduced { known = false }
+        if s.lend.peers[i].introduced && s.lend.peers[i].session != 0 { continue }
+        if now >= s.lend.peers[i].greeted_ns + SAY_AGAIN / 2 { s.lend.peers[i].greet = true; s.lend.peers[i].greeted_ns = now }
+        next = std.num.min(next, s.lend.peers[i].greeted_ns + SAY_AGAIN / 2)
+    }
+    if !s.lend.ready {
+        if known || now >= s.lend.since_ns + LISTENS { s.lend.ready = true; for d in 0..s.lend.desks.len() { if s.lend.desks[d].name != "" { lend_out(mut s, d) } } }
+        else { next = std.num.min(next, s.lend.since_ns + LISTENS) }
+    }
+    for i in 0..s.lend.leases.len() {
+        if s.lend.leases[i].name == "" { continue }
+        let (inside, wants) = use_of(s, i)
+        if places_of(s.lend.leases[i]) > inside && s.gates.open.len() == 0 {
+            let until = s.lend.leases[i].used_ns + KEEPS_PLACES
+            if now >= until || s.lend.leases[i].crowded { give_back_spare(mut s, i); touch_lease(mut s, i) } else { next = std.num.min(next, until) }
+        }
+        let l = s.lend.leases[i]
+        let settled = wants == 0 && l.seen_claimed == l.claimed && l.seen_returned == l.returned
+        if settled && places_of(l) == 0 && !l.touched && !l.leaves && !s.gates.by_name.contains(l.name) {
+            let _ = s.lend.by_name.remove(l.name)
+            s.lend.leases[i] = Lease { name: "", id: 0, home: 0 }
+            s.lend.free.push(i)
+            continue
+        }
+        if settled || l.home == s.me { continue }
+        if now >= l.told_ns + SAY_AGAIN { say_ask(mut s, i); s.lend.leases[i].told_ns = now }
+        next = std.num.min(next, s.lend.leases[i].told_ns + SAY_AGAIN)
+    }
+    for d in 0..s.lend.desks.len() { if s.lend.desks[d].name != "" { next = std.num.min(next, look_after_desk(mut s, d)) } }
+    s.lend.next_ns = if next == FOREVER { FOREVER } else { std.num.max(next, now + SAY_AGAIN / 50) }
+}
+
+/// When to look again.
+fn look_after_desk(mut s: State, d: u64) -> i64 {
+    let now = s.lend.now
+    let lent = 0u64
+    let waiting = 0u64
+    let far = 0u64
+    let changed = false
+    for e in 0..s.of { let l = s.lend.desks[d].loans[e]; lent += lent_to(l); waiting += l.waiting; if l.changed { changed = true }; if e != s.me { far += lent_to(l) } }
+    if lent == 0 && waiting == 0 && !changed {
+        let _ = s.lend.desk_by_name.remove(s.lend.desks[d].name)
+        s.lend.desks[d] = Till { name: "", most: 0, loans: Vec.new() }
+        s.lend.free_desks.push(d)
+        return FOREVER
+    }
+    if lent == 0 && waiting == 0 { return now }
+    if far == 0 { return FOREVER }
+    // Someone may still have a place that nobody there knows of, because the slip got lost.
+    let rest = if waiting == 0 && lent <= s.lend.desks[d].most { 10 * SAY_AGAIN } else { SAY_AGAIN }
+    if now >= s.lend.desks[d].told_ns + rest {
+        s.lend.desks[d].told_ns = now
+        for e in 0..s.of { if e != s.me && lent_to(s.lend.desks[d].loans[e]) > 0 { say_give(mut s, d, e) } }
+    }
+    s.lend.desks[d].told_ns + rest
+}
+
+/// What each engine has to hear. There may be more after that.
+fn take_slips(mut s: State) -> Vec<(u64, std.bytes.Bytes)> {
+    let out: Vec<(u64, std.bytes.Bytes)> = Vec.new()
+    if !is_shared(s) { return out }
+    call_in(mut s)
+    look_after(mut s)
+    call_in(mut s)
+    for to in 0..s.of { if to != s.me { let slip = write_slip(mut s, to); if slip.len() > 0 { out.push((to, slip)) } } }
+    move out
+}

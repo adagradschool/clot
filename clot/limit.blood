@@ -77,6 +77,14 @@ fn gates_for(mut s: State, who: u64) -> Vec<u64> {
     out
 }
 
+fn is_limited(s: State, who: u64) -> bool {
+    if s.gates.limits.len() == 0 { return false }
+    let pool = pool_of(s.all[who])
+    let b = std.bytes.of_str(pool)
+    for i in 1..b.len() + 1 { if (i == b.len() || b[i] == 47) && rule_for(s, pool[0..i].clone()) is .Some(_) { return true } }
+    false
+}
+
 fn standing_of(s: State, who: u64) -> Standing {
     let begun = false
     for lane in s.all[who].lanes { if lane.history.len() > 0 { begun = true } }
@@ -101,6 +109,7 @@ fn get_in(mut s: State, who: u64) -> bool {
     if its.len() == 0 { return true }
     if s.all[who].asked == 0 { s.gates.turns += 1; s.all[who].asked = s.gates.turns }
     let me = standing_of(s, who)
+    if is_shared(s) { return get_in_shared(mut s, who, its, me) }
     let called = s.all[who].called
     s.all[who].called = .None
     for g in its {
@@ -111,7 +120,7 @@ fn get_in(mut s: State, who: u64) -> bool {
         s.all[who].held = .Some(g)
         s.gates.all[g].line.push(std.Reverse { value: me })
         s.gates.all[g].outside += 1
-        for x in its { try_gate(mut s, x) }
+        for x in its { try_gate(mut s, x); drop_gate(mut s, x) }
         return false
     }
     for g in its { s.gates.all[g].inside += 1 }
@@ -119,16 +128,50 @@ fn get_in(mut s: State, who: u64) -> bool {
     true
 }
 
-fn try_gate(mut s: State, g: u64) { if s.gates.all[g].outside > 0 && s.gates.all[g].inside < s.gates.all[g].most { s.gates.open.push(g) } }
+/// With several engines, a place may have come from far away. So it keeps each one while it waits for the next, from the smallest pool to
+/// the biggest: whoever else wants a place in the smaller one would have to wait for the bigger one, too.
+fn get_in_shared(mut s: State, who: u64, its: Vec<u64>, me: Standing) -> bool {
+    s.all[who].called = .None
+    for k in 0..its.len() {
+        let g = its[its.len() - 1 - k]
+        if s.all[who].kept.contains(g) { continue }
+        let ahead = if first_at(mut s, g) is .Some(p) { p < me } else { false }
+        if !ahead && s.gates.all[g].inside < places_at(mut s, g) { take_place(mut s, who, g); continue }
+        s.all[who].queued = true
+        s.all[who].held = .Some(g)
+        s.gates.all[g].line.push(std.Reverse { value: me })
+        s.gates.all[g].outside += 1
+        touch(mut s, g)
+        try_gate(mut s, g)
+        // The ones that it hasn't come to may be new, and nobody else may ever come.
+        for x in its { drop_gate(mut s, x) }
+        return false
+    }
+    s.all[who].inside = std.mem.replace<Vec<u64>>(mut s.all[who].kept, Vec.new())
+    true
+}
+
+fn take_place(mut s: State, who: u64, g: u64) {
+    s.gates.all[g].inside += 1
+    s.all[who].kept.push(g)
+    touch(mut s, g)
+}
+
+/// It doesn't go on after all, so others can have the places that it has got so far.
+fn let_go(mut s: State, who: u64) { for g in std.mem.replace<Vec<u64>>(mut s.all[who].kept, Vec.new()) { make_room_at(mut s, g) } }
+
+fn try_gate(mut s: State, g: u64) { if s.gates.all[g].outside > 0 && s.gates.all[g].inside < places_at(mut s, g) { s.gates.open.push(g) } }
+
+fn make_room_at(mut s: State, g: u64) {
+    s.gates.all[g].inside -= 1
+    leave_place(mut s, g)
+    touch(mut s, g)
+    try_gate(mut s, g)
+    drop_gate(mut s, g)
+}
 
 /// It makes room for others.
-fn get_out(mut s: State, who: u64) {
-    for g in std.mem.replace<Vec<u64>>(mut s.all[who].inside, Vec.new()) {
-        s.gates.all[g].inside -= 1
-        try_gate(mut s, g)
-        drop_gate(mut s, g)
-    }
-}
+fn get_out(mut s: State, who: u64) { for g in std.mem.replace<Vec<u64>>(mut s.all[who].inside, Vec.new()) { make_room_at(mut s, g) } }
 
 /// With nobody there, a gate is only a name.
 fn drop_gate(mut s: State, g: u64) {
@@ -149,20 +192,28 @@ fn has_runner(s: State, who: u64) -> bool {
 
 /// Calls as many as there's room for from every line that has moved.
 fn call_in(mut s: State) {
-    while s.gates.open.len() > 0 {
+    while s.gates.open.len() > 0 || even_out(mut s) {
         let g = s.gates.open.pop() ?? break
-        let room = s.gates.all[g].most - std.num.min(s.gates.all[g].most, s.gates.all[g].inside)
+        // It may be gone, and its position with someone else.
+        if s.gates.all[g].name == "" { continue }
+        let most = places_at(mut s, g)
+        let room = most - std.num.min(most, s.gates.all[g].inside)
         while room > 0 {
             let .Some(p) = first_at(mut s, g) else { break }
             let _ = s.gates.all[g].line.pop()
+            // First of all, so that the gate stays.
+            if is_shared(s) { take_place(mut s, p.who, g) }
             step_out(mut s, p.who)
             s.all[p.who].queued = false
-            if !may_go(s, p.who) { continue }
-            s.all[p.who].called = .Some(g)
-            // Ahead of the rest, or one that came later could take its place.
-            get_ready(mut s, p.who, true)
-            // If nobody can run it, it's in nobody's way either.
-            if has_runner(s, p.who) { room -= 1 }
+            if may_go(s, p.who) {
+                s.all[p.who].called = .Some(g)
+                // Ahead of the rest, or one that came later could take its place.
+                get_ready(mut s, p.who, true)
+                // If nobody can run it, it's in nobody's way either.
+                if has_runner(s, p.who) { room -= 1; if is_shared(s) { s.gates.early.push(p.who) }; continue }
+            }
+            // It may have taken this place along.
+            if is_shared(s) { let_go(mut s, p.who); break }
         }
         drop_gate(mut s, g)
     }
@@ -170,7 +221,7 @@ fn call_in(mut s: State) {
 
 /// It doesn't stand in line any more.
 fn step_out(mut s: State, who: u64) {
-    if std.mem.replace<Option<u64>>(mut s.all[who].held, .None) is .Some(g) { s.gates.all[g].outside -= 1; drop_gate(mut s, g) }
+    if std.mem.replace<Option<u64>>(mut s.all[who].held, .None) is .Some(g) { s.gates.all[g].outside -= 1; touch(mut s, g); drop_gate(mut s, g) }
 }
 
 /// Whether a call of its own is under way, or waits for the courier.
@@ -190,7 +241,7 @@ fn settle_pool(mut l: Log, who: u64) {
 
 /// Those that got in but have no worker, maybe because there's none for them. They keep their turn.
 fn give_up_early(mut s: State) {
-    for who in std.mem.replace<Vec<u64>>(mut s.gates.early, Vec.new()) { if s.all[who].queued && !s.all[who].away && s.all[who].held is .None { get_out(mut s, who) } }
+    for who in std.mem.replace<Vec<u64>>(mut s.gates.early, Vec.new()) { if s.all[who].queued && !s.all[who].away && s.all[who].held is .None { get_out(mut s, who); let_go(mut s, who) } }
 }
 
 /// After a limit has changed: everyone who runs counts again, and everyone in line tries again.
@@ -207,11 +258,13 @@ fn regate(mut s: State) {
         s.all[who].called = .None
         let runs = s.all[who].inside.len() > 0 || s.all[who].away || is_calling(s, who)
         s.all[who].inside = Vec.new()
+        s.all[who].kept = Vec.new()
         if !runs || s.all[who].kind == "" { continue }
         let its = gates_for(mut s, who)
         for g in its { s.gates.all[g].inside += 1 }
         s.all[who].inside = move its
     }
+    claim_places(mut s)
     waiting.sort()
     for (p, _) in waiting { s.all[p.who].queued = false; if may_go(s, p.who) { get_ready(mut s, p.who, false) } }
 }

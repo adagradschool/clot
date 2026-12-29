@@ -332,7 +332,9 @@ pub struct Options {
     pub part: Part = Part {}
 }
 
-@derive(Copy, Eq) pub struct Part { pub me: u64 = 0, pub of: u64 = 1 }
+///
+/// Each time an engine begins, its `session` has to be higher than the last time, whichever machine it's on. 0 for the time of day.
+@derive(Copy, Eq) pub struct Part { pub me: u64 = 0, pub of: u64 = 1, pub session: u64 = 0 }
 
 /// How long the results of workflows are kept, unless something says otherwise.
 pub const ONE_DAY: std.time.Duration = std.time.Duration { ns: 86400000000000 }
@@ -452,8 +454,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         std.sync.Shared.with_mutex(log) { mut l => if (l.state.gates.limits.get_cloned(pool) ?? NO_LIMIT) != most { commit(mut l, .Limit { pool: pool.clone(), most }) } }
         .None
     }
-    fn take_mail() -> Vec<(u64, Mail)> { std.sync.Shared.with_mutex(log) { mut l => take_mail(mut l) } }
-    fn bring_mail(from: u64, m: Mail) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; bring_mail(mut l, from, m) } } }
+    fn take_mail() -> Vec<(u64, Mail)> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.state.lend.now = now; take_mail(mut l) } } }
+    fn bring_mail(from: u64, m: Mail) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.state.lend.now = now; bring_mail(mut l, from, m) } } }
     fn unheard() -> Vec<(u64, u64)> { std.sync.Shared.with_mutex(log) { mut l => unheard_of(l) } }
     fn send_again(to: u64) { std.sync.Shared.with_mutex(log) { mut l => send_again(mut l, to) } }
     fn swap(move l: Log) -> Log { std.sync.Shared.with_mutex(log) { mut now => std.mem.replace<Log>(mut now, move l) } }
@@ -497,6 +499,7 @@ fn open_engine(options: Options) -> Log needs { Paper, Now } fails { LogError } 
     if l.state.of == 1 && p.of > 1 && l.state.count == 0 && p.me < p.of && p.of <= MOST_ENGINES { commit_quietly(mut l, .Split { me: p.me, of: p.of }) }
     if l.state.of != p.of || l.state.me != p.me { fail LogError.Engines { of: l.state.of } }
     open_mailroom(mut l)
+    open_lending(mut l.state, if p.session == 0 { l.now.to_u64() } else { p.session }, l.now)
     settle_in(mut l)
     let ids: Vec<u64> = Vec.new()
     for note in l.state.boxes { ids.push(note.id) }
@@ -786,6 +789,7 @@ fn next_alarm(mut l: Log) -> Option<i64> {
     if waiting_here(l) > 0 { return .Some(0) }
     let least = first_alarm(mut l.state) ?? FOREVER
     for g in l.garages { least = std.num.min(least, g.soonest) }
+    if is_shared(l.state) { least = std.num.min(least, l.state.lend.next_ns) }
     if least < FOREVER { .Some(least) } else { .None }
 }
 
@@ -799,6 +803,7 @@ fn first_alarm(mut s: State) -> Option<i64> {
 }
 
 fn take_ready(mut l: Log, now: i64, most: u64) -> Vec<Job> needs { Paper } {
+    l.state.lend.now = now
     l.takes_all = true
     wake_all_due(mut l, now, most)
     l.state.gates.here = .None

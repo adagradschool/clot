@@ -32,12 +32,12 @@ fn did_nothing(s: State, who: u64) -> bool {
 fn can_shelve(mut s: State, who: u64) -> bool {
     let ok = {
         let w = s.all[who]
-        w.queued && w.held is .None && w.called is .None && w.inside.len() == 0 && w.due_ns == 0 && w.wake_ns == 0 && w.watchers.len() == 0 && w.far.len() == 0 && w.awaits.len() == 0
+        w.queued && w.held is .None && w.called is .None && w.inside.len() == 0 && w.kept.len() == 0 && w.due_ns == 0 && w.wake_ns == 0 && w.watchers.len() == 0 && w.far.len() == 0 && w.awaits.len() == 0
             && !w.away && !w.missed && !w.watching && !w.paused && !w.cancelled
     }
     if !ok || !is_running(s, who) || !did_nothing(s, who) { return false }
     if s.all[who].key is .Some(k) { if s.keys[k].users != 1 { return false } }
-    s.gates.limits.len() == 0 || gates_for(mut s, who).len() == 0
+    !is_limited(s, who)
 }
 
 /// About how much memory these take, from the last few of them.

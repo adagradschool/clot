@@ -21,14 +21,16 @@ struct Route { last: u64 = 0, cleared: u64 = 0, out: std.VecDeque<std.bytes.Byte
 
 /// What goes to another engine at once: errands from number `first`, up to where this one has what the other sent, and up to where
 /// the other one said that it has what this one sent.
-/// `far` if it came from another machine.
-pub struct Mail { pub first: u64, pub errands: Vec<std.bytes.Bytes>, pub got: u64, pub had: u64, pub far: bool = false }
+/// `far` if it came from another machine. `slip` is for `lend.blood`, and empty if there's nothing to say.
+pub struct Mail { pub first: u64, pub errands: Vec<std.bytes.Bytes>, pub got: u64, pub had: u64, pub far: bool = false, pub slip: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 /// As bytes, for another machine.
 pub fn write_mail(m: Mail) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     for v in [m.first, m.got, m.had, m.errands.len()] { b.push_u64_le(v) }
     for e in m.errands { b.push_u32_le(e.len().to_u32()); b.push_bytes(e.view_of()) }
+    b.push_u32_le(m.slip.len().to_u32())
+    b.push_bytes(m.slip.view_of())
     move b
 }
 
@@ -41,6 +43,8 @@ pub fn read_mail(b: [u8]) -> Option<Mail> {
         e.push_bytes(r.take(size) ?? return .None)
         m.errands.push(move e)
     }
+    let size = (r.u32_le() ?? return .None).to_u64()
+    m.slip.push_bytes(r.take(size) ?? return .None)
     if r.is_empty() { .Some(m) } else { .None }
 }
 
@@ -254,6 +258,8 @@ fn bring_mail(mut l: Log, from: u64, m: Mail) needs { Paper } {
     }
     // It asks again because it didn't hear, so say it again.
     if m.errands.len() > 0 && m.first <= l.mail.told[from] { l.mail.told[from] = m.first - 1 }
+    // One that nobody can read is as good as lost.
+    if m.slip.len() > 0 { let _ = try hear_slip(mut l.state, from, m.slip.view_of()) }
 }
 
 /// More than this doesn't go out at once, unless it's one errand. Machines have other things to say to each other as well.
@@ -284,6 +290,13 @@ fn take_mail(mut l: Log) -> Vec<(u64, Mail)> {
         l.mail.sent[to] = from + errands.len()
         l.mail.told[to] = l.mail.safe_got[to]
         out.push((to, Mail { first: from + 1, errands, got: l.mail.safe_got[to], had }))
+    }
+    // These needn't be safe first, because nothing in them is in the log.
+    for (to, slip) in take_slips(mut l.state) {
+        let at = out.len()
+        for i in 0..out.len() { if out[i].0 == to { at = i } }
+        if at == out.len() { out.push((to, Mail { first: std.num.max(l.mail.sent[to], l.mail.cleared[to]) + 1, errands: Vec.new(), got: l.mail.safe_got[to], had: l.mail.cleared[to] })) }
+        out[at].1.slip = move slip
     }
     move out
 }

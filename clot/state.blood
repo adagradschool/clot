@@ -196,6 +196,8 @@ struct Workflow {
     /// The gates it got through, and the one it stands at.
     inside: Vec<u64> = Vec.new()
     held: Option<u64> = .None
+    /// With several engines: the gates it got through so far, on its way in.
+    kept: Vec<u64> = Vec.new()
     /// The gate that just called it.
     called: Option<u64> = .None
     paused: bool = false
@@ -264,6 +266,7 @@ struct State {
     /// What time it is, as far as the log says.
     clock: i64 = 0
     gates: Gates = Gates {}
+    lend: Lending = Lending {}
     /// The last turn that anyone got.
     turns: u64 = 0
     /// How many frames the rewritten log that this began with stands for.
@@ -450,7 +453,8 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     s.all[who].away = old.away
     // Its worker may still be busy.
     s.all[who].inside = old.inside.clone()
-    if old.held is .Some(g) { s.gates.all[g].outside -= 1; drop_gate(mut s, g) }
+    if old.held is .Some(g) { s.gates.all[g].outside -= 1; touch(mut s, g); drop_gate(mut s, g) }
+    for g in old.kept { make_room_at(mut s, g) }
     for w in old.watchers { if s.all[w.who].born == w.born { wake(mut s, w.who) } }
     unpin(mut s, old)
     drop_tickets(mut s, old)
@@ -524,7 +528,7 @@ fn apply(mut s: State, r: Record) {
         .Limit { pool, most } => set_limit(mut s, pool, most)
         .Pause { who, on } => {
             s.all[who].paused = on
-            if on && !is_about_to(s, who) { step_out(mut s, who); s.all[who].queued = false }
+            if on && !is_about_to(s, who) { step_out(mut s, who); let_go(mut s, who); s.all[who].queued = false }
             // Whatever would have woken it didn't. If it can't begin yet, that's still to come.
             if !on { wake(mut s, who) }
         }

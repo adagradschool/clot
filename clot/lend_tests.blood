@@ -1,0 +1,252 @@
+/// Several engines that share limits. There are no logs and no workers here: only who's in line, who runs, and slips that get
+/// lost, come twice, or late.
+namespace clot
+
+struct Slip { from: u64, to: u64, bytes: std.bytes.Bytes }
+
+struct Scene {
+    engines: Vec<State>
+    slips: Vec<Slip> = Vec.new()
+    now: i64 = 1000000000000
+    lives: u64 = 0
+    /// Who runs, and who waits for something else, at each engine.
+    busy: Vec<Vec<u64>>
+    asleep: Vec<Vec<u64>>
+    limits: Vec<(str, u64)> = Vec.new()
+    /// Pools that may have more than their limit for now.
+    loose: std.Set<str> = std.Set.new()
+    /// How many each home had lent when the limit got lower.
+    room: std.Map<str, u64> = std.Map.new()
+    made: u64 = 0
+    ended: u64 = 0
+    told: std.Set<str> = std.Set.new()
+}
+
+const SPOTS: [str; 7] = ["a", "a/x", "a/y", "a/x/1", "b", "b/z", "c"]
+const CAPS: [str; 6] = ["a", "a/*", "a/x", "a/x/*", "b", "c"]
+
+fn new_engine(mut c: Scene, me: u64) -> State {
+    let s = State {}
+    split_state(mut s, me, c.engines.len())
+    for (pool, most) in c.limits { set_limit(mut s, pool, most) }
+    c.lives += 1
+    open_lending(mut s, c.lives, c.now)
+    move s
+}
+
+fn new_scene(of: u64) -> Scene {
+    let c = Scene { engines: Vec.new(), busy: Vec.filled<Vec<u64>>(of, Vec.new()), asleep: Vec.filled<Vec<u64>>(of, Vec.new()) }
+    for _ in 0..of { c.engines.push(State {}) }
+    for i in 0..of { c.engines[i] = new_engine(mut c, i) }
+    move c
+}
+
+fn arrive(mut c: Scene, e: u64, pool: str, kind: str) {
+    let who = c.engines[e].all.len()
+    apply(mut c.engines[e], .Start { who, id: "w${c.made}", key: "", kind: kind.clone(), input: "", at_ns: 0 })
+    apply(mut c.engines[e], .Pool { who, pool: pool.clone() })
+    c.made += 1
+}
+
+/// Its workers take up to `most` that can run.
+fn begin_some(mut c: Scene, e: u64, most: u64, kinds: Option<Vec<str>>) {
+    let room = Room { version: "", places: most, workers: 1, kinds: kinds.clone() }
+    c.engines[e].lend.now = c.now
+    c.engines[e].gates.here = .Some([room.clone()])
+    let jobs: Vec<Job> = Vec.new()
+    let _ = take_jobs(mut c.engines[e], .None, room, 0, most, mut jobs)
+    for j in jobs { c.engines[e].all[j.who].away = true; c.busy[e].push(j.who) }
+    give_up_early(mut c.engines[e])
+}
+
+/// One that ran waits for something now, or has ended.
+fn finish_one(mut c: Scene, e: u64, who: u64, ends: bool) {
+    c.engines[e].lend.now = c.now
+    c.busy[e].retain({ w => w != who })
+    if ends && is_running(c.engines[e], who) { apply(mut c.engines[e], .Close { who, status: .Done { result: "" }, until_ns: 0 }); c.ended += 1 }
+    c.engines[e].all[who].away = false
+    get_out(mut c.engines[e], who)
+    c.engines[e].all[who].asked = 0
+    if !ends && is_running(c.engines[e], who) { c.asleep[e].push(who) }
+}
+
+fn send_slips(mut c: Scene, e: u64) {
+    c.engines[e].lend.now = c.now
+    while true {
+        let some = take_slips(mut c.engines[e])
+        // It gave up on someone who may still have places.
+        if c.engines[e].lend.ready && is_unsure(c.engines[e]) { for p in SPOTS { if home_of_key(p, c.engines.len()) == e { let _ = c.loose.insert(p.clone()) } } }
+        if some.len() == 0 { return }
+        for (to, bytes) in some { c.slips.push(Slip { from: e, to, bytes: bytes.clone() }) }
+    }
+}
+
+fn receive_slip(mut c: Scene, s: Slip) {
+    c.engines[s.to].lend.now = c.now
+    if (try hear_slip(mut c.engines[s.to], s.from, s.bytes.view_of())) is .Err(_) { assert false }
+}
+
+/// How many are inside a pool, everywhere.
+fn count_in(c: Scene, pool: str) -> u64 {
+    let n = 0u64
+    for e in c.engines { if e.gates.by_name.get_cloned(pool) is .Some(g) { n += e.gates.all[g].inside } }
+    n
+}
+
+fn home_view(c: Scene, pool: str) -> u64 {
+    let h = home_of_key(pool, c.engines.len())
+    let n = 0u64
+    if c.engines[h].lend.desk_by_name.get_cloned(pool) is .Some(d) { for l in c.engines[h].lend.desks[d].loans { n += lent_to(l) } }
+    n
+}
+
+fn has_unheard(c: Scene, pool: str) -> bool {
+    let h = home_of_key(pool, c.engines.len())
+    for e in c.engines {
+        let Some(i) = e.lend.by_name.get_cloned(pool) else { continue }
+        if e.lend.leases[i].claimed == 0 { continue }
+        let Some(d) = c.engines[h].lend.desk_by_name.get_cloned(pool) else { return true }
+        let l = c.engines[h].lend.desks[d].loans[e.me]
+        if l.lease != e.lend.leases[i].id || l.claimed < e.lend.leases[i].claimed { return true }
+    }
+    false
+}
+
+fn check_all(mut c: Scene) {
+    for pool in SPOTS {
+        let most = most_at(c.engines[0], pool)
+        let n = count_in(c, pool)
+        // A home that has just begun may not have heard of all of them.
+        let has = 0u64
+        for e in c.engines { if e.lend.by_name.get_cloned(pool) is .Some(i) { has += places_of(e.lend.leases[i]) } }
+        let lent = std.num.max(home_view(c, pool), has)
+        if n <= most && lent <= most { let _ = c.loose.remove(pool) }
+        // These ran already when the limit was new, and the home hasn't heard of them yet.
+        if has_unheard(c, pool) { let _ = c.loose.insert(pool.clone()) }
+        let room = std.num.max(most, std.num.min(c.room.get_cloned(pool) ?? most, lent))
+        let _ = c.room.insert(pool.clone(), room)
+        if c.loose.contains(pool) { continue }
+        if n > room { let _ = dbg("$n in $pool, and there's room for $room") ; for e in c.engines {
+            if e.gates.by_name.get_cloned(pool) is .Some(g) { let _ = dbg("engine ${e.me}: ${e.gates.all[g].inside} in, ${e.gates.all[g].outside} out") }
+            if e.lend.by_name.get_cloned(pool) is .Some(i) { let l = e.lend.leases[i]; let _ = dbg("  lease ${l.id}: ${l.given}+${l.claimed}-${l.returned} crowded ${l.crowded}") }
+            if e.lend.desk_by_name.get_cloned(pool) is .Some(d) { let _ = dbg("  till of ${e.lend.desks[d].most}, ready ${e.lend.ready}"); for l in e.lend.desks[d].loans { let _ = dbg("    ${l.lease}: ${l.given}+${l.claimed}-${l.returned}, ${l.waiting}") } }
+        } }
+        assert n <= room
+    }
+}
+
+fn set_bounds(mut c: Scene, pool: str, most: u64) {
+    let before: Vec<u64> = Vec.new()
+    for p in SPOTS { before.push(most_at(c.engines[0], p)) }
+    c.limits.retain({ l => l.0 != pool })
+    if most != NO_LIMIT { c.limits.push((pool.clone(), most)) }
+    for i in 0..SPOTS.len() { let _ = c.room.insert(SPOTS[i].clone(), std.num.max(home_view(c, SPOTS[i]), count_in(c, SPOTS[i]))) }
+    for e in 0..c.engines.len() { c.engines[e].lend.now = c.now; set_limit(mut c.engines[e], pool, most) }
+    // Those that ran without a limit were never counted, and it takes a slip until the home knows of them.
+    for i in 0..SPOTS.len() { if before[i] == NO_LIMIT && most_at(c.engines[0], SPOTS[i]) != NO_LIMIT { let _ = c.loose.insert(SPOTS[i].clone()) } }
+}
+
+/// It starts anew, and only knows what the log would say.
+fn restart_engine(mut c: Scene, e: u64) {
+    let old = c.engines[e].all.clone()
+    c.engines[e] = new_engine(mut c, e)
+    c.busy[e] = Vec.new()
+    c.asleep[e] = Vec.new()
+    for w in old {
+        if w.id == "" || !(w.status is .Running) { continue }
+        c.made -= 1
+        arrive(mut c, e, w.pool, w.kind)
+        let who = c.engines[e].all.len() - 1
+        c.engines[e].all[who].id = w.id
+        if w.paused { apply(mut c.engines[e], .Pause { who, on: true }) }
+    }
+}
+
+fn is_unsure(s: State) -> bool { for p in s.lend.peers { if !p.introduced { return true } }; false }
+
+/// Takes whatever is on its way, and lets everyone begin as many as they can, until nothing changes any more.
+fn calm_down(mut c: Scene) {
+    for _ in 0..400u64 {
+        for e in 0..c.engines.len() { begin_some(mut c, e, 1000, .None); send_slips(mut c, e) }
+        if c.slips.len() == 0 { return }
+        for s in std.mem.replace<Vec<Slip>>(mut c.slips, Vec.new()) { receive_slip(mut c, s) }
+    }
+    let _ = dbg("they never stop talking")
+    assert false
+}
+
+/// Everyone who's in line stands before a gate that's full.
+fn check_lines_of(c: Scene) {
+    for e in c.engines { for w in e.all { if w.held is .Some(g) {
+        let pool = e.gates.all[g].name.clone()
+        let (n, most) = (count_in(c, pool), most_at(e, pool))
+        if n < most { let _ = dbg("${w.id} waits for $pool, where $n of $most are") }
+        assert n >= most
+    } } }
+}
+
+test "engines share limits, whatever gets lost between them" (seed: u64) {
+    provide { Seeded(seed) } {
+        let of = 2 + Dice.roll(3)
+        let c = new_scene(of)
+        for _ in 0..(1 + Dice.roll(4)) { set_bounds(mut c, CAPS[Dice.roll(CAPS.len())], Dice.roll(4)) }
+        let rough = if Dice.roll(4) == 0 { 0u64 } else { 1u64 }
+        for _ in 0..(20 + Dice.roll(200)) {
+            let e = Dice.roll(of)
+            match Dice.roll(16) {
+                0 | 1 | 2 => arrive(mut c, e, SPOTS[Dice.roll(SPOTS.len())], ["k", "l"][Dice.roll(2)])
+                3 | 4 | 5 => begin_some(mut c, e, Dice.roll(4), if Dice.roll(4) == 0 { .Some(["k"]) } else { .None })
+                6 | 7 | 8 => if c.busy[e].len() > 0 { let who = c.busy[e][Dice.roll(c.busy[e].len())]; finish_one(mut c, e, who, Dice.roll(3) == 0) }
+                9 => if c.asleep[e].len() > 0 { let who = try { c.asleep[e].swap_remove(Dice.roll(c.asleep[e].len()))? } catch { _ => 0 }; wake(mut c.engines[e], who) }
+                10 => c.now += [1000000i64, 60000000, 700000000, 1500000000][Dice.roll(4)]
+                11 => if Dice.roll(4) == 0 { set_bounds(mut c, CAPS[Dice.roll(CAPS.len())], if Dice.roll(5) == 0 { NO_LIMIT } else { Dice.roll(4) }) }
+                12 => if Dice.roll(8) == 0 && rough > 0 { restart_engine(mut c, e) }
+                13 => if c.engines[e].all.len() > 0 {
+                    let who = Dice.roll(c.engines[e].all.len())
+                    if is_running(c.engines[e], who) {
+                        c.engines[e].lend.now = c.now
+                        if Dice.roll(3) == 0 { c.asleep[e].retain({ w => w != who }); apply(mut c.engines[e], .Close { who, status: .Done { result: "" }, until_ns: 0 }); c.ended += 1 }
+                        else { apply(mut c.engines[e], .Pause { who, on: !c.engines[e].all[who].paused }) }
+                    }
+                }
+                _ => send_slips(mut c, e)
+            }
+            check_all(mut c)
+            for _ in 0..Dice.roll(4) {
+                if c.slips.len() == 0 { break }
+                let s = try { if rough == 0 { c.slips.remove(0)? } else { c.slips.swap_remove(Dice.roll(c.slips.len()))? } } catch { _ => break }
+                if rough > 0 { match Dice.roll(10) { 0 => continue, 1 => c.slips.push(Slip { from: s.from, to: s.to, bytes: s.bytes.clone() }), _ => () } }
+                receive_slip(mut c, s)
+            }
+            check_all(mut c)
+        }
+        // From now on nothing gets lost, and there's a little room everywhere.
+        for (pool, most) in c.limits.clone() { if most == 0 { set_bounds(mut c, pool, 1) } }
+        for _ in 0..5u64 { c.now += 2000000000; calm_down(mut c) }
+        check_all(mut c)
+        for e in 0..of { for who in 0..c.engines[e].all.len() { if c.engines[e].all[who].paused { apply(mut c.engines[e], .Pause { who, on: false }) } } }
+        for _ in 0..2000u64 {
+            calm_down(mut c)
+            check_all(mut c)
+            check_lines_of(c)
+            if c.ended == c.made { break }
+            let any = false
+            for e in 0..of {
+                for who in std.mem.replace<Vec<u64>>(mut c.asleep[e], Vec.new()) { wake(mut c.engines[e], who); any = true }
+                if c.busy[e].len() > 0 { let who = c.busy[e][Dice.roll(c.busy[e].len())]; finish_one(mut c, e, who, Dice.roll(2) == 0); any = true }
+            }
+            assert any
+        }
+        if c.ended != c.made { let _ = dbg("${c.ended} of ${c.made} ended") }
+        assert c.ended == c.made
+        // Once nobody needs anything, nothing is left.
+        for _ in 0..12u64 { c.now += 2000000000; calm_down(mut c) }
+        for e in c.engines {
+            for l in e.lend.leases { if l.name != "" { let _ = dbg("lease ${l.name}: ${l.given} + ${l.claimed} - ${l.returned}, seen ${l.seen_returned}") } }
+            for t in e.lend.desks { if t.name != "" { let _ = dbg("till ${t.name}") } }
+            for g in e.gates.all { if g.name != "" { let _ = dbg("gate ${g.name}: ${g.inside} and ${g.outside}") } }
+            assert e.lend.by_name.len() == 0 && e.lend.desk_by_name.len() == 0 && e.gates.by_name.len() == 0
+            assert e.lend.next_ns == FOREVER
+        }
+    }
+}
