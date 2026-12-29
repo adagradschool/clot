@@ -16,6 +16,7 @@ pub const TOOLS: str = "And there are commands for a clot that's running. It's a
     clot retry ID...     let workflows go on that are stuck, after a fix
     clot dev FILE        runs the workflows in a .ts, .js or .py file, prints what they do, and starts the file again whenever
                          something changes. After -- can be any other command
+        --pipe           for a program in Blood: clot dev --pipe -- ./shop. Starts again when it's built again
         --fresh          forget what happened before
         --log FILE       where to keep it (clot-dev.log)
         --listen HOST:PORT (127.0.0.1:7878)

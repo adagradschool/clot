@@ -351,4 +351,4 @@ clot --log shop.log --listen 0.0.0.0:7878 --members $M --member 3 --replace
 - Only do this one at a time, and never for a machine that will be back soon with its disk. Until the new one has everything, one more failure stops the cluster.
 - There's no way yet to make a cluster bigger or smaller.
 
-[DISTRIBUTED.md](../DISTRIBUTED.md) has what it promises and why it's built like this.
+[design/cluster.md](design/cluster.md) has what it promises and why it's built like this.

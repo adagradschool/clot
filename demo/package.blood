@@ -1,6 +1,0 @@
-Package {
-    name: "demo"
-    entry: "demo.main"
-    caps: [.Fs, .Clock, .Process, .Env, .Stdio]
-    deps: [Dep { name: "clot", caps: [.Fs, .Clock, .Process, .Stdio] }]
-}

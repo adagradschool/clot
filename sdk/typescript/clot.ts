@@ -1265,6 +1265,20 @@ const nameOf = (error: unknown) => (error instanceof Error ? error.name : "threw
 /** Which steps `clot dev` has shown an error of. */
 const shown = new Set<string>();
 
+/** This file, as it's called in the stack of an error. */
+const THIS_FILE = /([^\s(]+):\d+:\d+\)?$/.exec(new Error().stack?.split("\n")[1] ?? "")?.[1];
+
+/** With where in the program it was, and without what clot itself was doing. */
+function showError(e: unknown): void {
+  const was = e instanceof Error ? e.stack : undefined;
+  if (!was || !THIS_FILE || Object.isFrozen(e)) return console.error(e);
+  const lines = was.split("\n");
+  const its = lines.filter(l => !/^\s+at /.test(l) || (!l.includes(THIS_FILE) && !l.includes("node:internal")));
+  (e as Error).stack = its.some(l => /^\s+at /.test(l)) ? its.join("\n") : was;
+  console.error(e);
+  (e as Error).stack = was;
+}
+
 /** Says that a step failed. `clot dev` says so itself, so there it's only where, and only the first time. A test hears of it once, too. */
 function complain(stage: Stage | undefined, who: string, what: string, error: unknown, how: string) {
   const which = `${who} ${what}`;
@@ -1274,7 +1288,7 @@ function complain(stage: Stage | undefined, who: string, what: string, error: un
   if (error === undefined || shown.has(which)) return;
   if (shown.size === 1000) shown.clear();
   shown.add(which);
-  console.error(error);
+  showError(error);
 }
 
 /** How long to wait before a step is tried again. */
@@ -1642,7 +1656,7 @@ async function runJob(r: Reader, line: Line, workflows: Table): Promise<Uint8Arr
     else if (ended) [status, text] = [1, ended.error instanceof Failure ? fromFailure(ended.error, ended.error.message.toWellFormed()) : reasonOf(ended.error)];
   } catch (e) {
     // A mistake in the code. Set aside, so that it can be fixed and tried again.
-    console.error(e);
+    showError(e);
     [status, text, d.stop] = [2, (e instanceof Misuse ? e.message : String(e)).toWellFormed(), undefined];
   }
   // Whatever is still going on belongs to a run that's over.

@@ -1,7 +1,7 @@
 # Clot on several machines
 
-It works: [how to run one](docs/run.md#running-a-cluster). This is what it has to promise, why it's built the way
-it is, and what's missing. The protocol is in [replica/](replica/README.md), and `server/cluster.blood` connects it
+It works: [how to run one](../run.md#running-a-cluster). This is what it has to promise, why it's built the way
+it is, and what's missing. The protocol is in [replica/](../../replica/README.md), and `server/cluster.blood` connects it
 to the engine.
 
 ## What "reliable" has to mean
@@ -10,7 +10,7 @@ With 3 machines in 3 zones:
 
 | | Promise | Checked by |
 |---|---|---|
-| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation, and [real servers](bench/README.md#on-real-servers-27-december-2026) that are deleted and replaced |
+| 1 | Anything acknowledged survives the loss of any one machine and its disk | simulation, and [real servers](../../bench/README.md#on-real-servers-27-december-2026) that are deleted and replaced |
 | 2 | Anything acknowledged survives all machines losing power at once | simulation, and real servers |
 | 3 | A recorded step never runs again, and its answer never changes | real processes, and real servers |
 | 4 | Two machines never both get to decide what happened | simulation, and a model of the protocol |
@@ -87,7 +87,7 @@ numbered and in order, as Raft needs. On top of the basic protocol:
 to send and frames to write. The simulator then owns all of the network, the clocks and the disks.
 Half of the simulations keep the machines' disks as real bytes, in the format of the real file.
 
-**Each partition gets its own log.** Sharing one was tried, and stops at about twice what one engine does ([numbers](bench/README.md#several-engines-on-one-machine)).
+**Each partition gets its own log.** Sharing one was tried, and stops at about twice what one engine does ([numbers](../../bench/README.md#several-engines-on-one-machine)).
 
 **Partitions come after replication.** Each workflow belongs to one, by a hash of its key or id. A
 message between partitions is kept in the sender's log until the receiver's log has it, and the
@@ -220,7 +220,7 @@ starts before the promise is on disk.
 
 ## Partitions
 
-[Several engines](docs/run.md#using-more-cores) on one machine are partitions: each has a log, a thread and some of the workflows. `clot/split.blood` says
+[Several engines](../run.md#using-more-cores) on one machine are partitions: each has a log, a thread and some of the workflows. `clot/split.blood` says
 who has what, and `clot/mail.blood` is how they reach each other.
 
 - **Where something is:** `hash(id) % N`, up to the first `/` in the id. One with a key is called `@KEY/ID`, so it's always where its key is.

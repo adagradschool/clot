@@ -1,0 +1,20 @@
+/// The shop as a worker of clot. It only pretends to have a bank and a van.
+///
+///     blood build shop.main --release -o bin/shop
+///     clot dev -- bin/shop
+///     node examples/buy.ts          # in another terminal
+namespace shop
+
+layer PretendShop: Shop {
+    fn charge(item: Item, key: clot.Key) -> Receipt { Receipt { txn: "txn-${item.id}-${key.text}" } }
+    fn ship(_item: Item) fails { clot.Failure } {}
+    fn refund(_receipt: Receipt) {}
+    fn text(_item: Item) {}
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    provide {
+        std.tasks.PoolTasks, PretendShop, clot.NoWork, Shop.Work, clot.OwnWatch, clot.WorkerDesk, clot.OwnHands, clot.WorkerSteps,
+        clot.DurableSignals, Orders,
+    } { clot.serve("", ["order"], ["approval"])? }
+}

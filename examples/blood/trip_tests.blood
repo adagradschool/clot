@@ -1,0 +1,22 @@
+namespace shop
+
+layer FakeHotel: Hotel {
+    fn ask(_guest: str) {}
+    fn book(guest: str) -> str { "room 12 for $guest" }
+    fn extra(which: u64) -> str fails { clot.Failure } { if which == 1 { fail clot.Failure { reason: "no breakfast" } }; "a towel" }
+    fn confirm(_guest: str) -> str { "yes" }
+}
+
+test "a trip, whatever crashes" {
+    let crashes = clot.Crashes.everywhere()
+    defer crashes.done()
+    while crashes.next() {
+        provide {
+            clot.Simulated, clot.FileLog("/test.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.CrashesAt(crashes),
+            FakeHotel, clot.NoWork, Hotel.Work, clot.SimulatedSteps, Trips,
+        } {
+            let _ = trips.start("t1", "Ada")?
+            assert trips.result("t1")?.starts_with("room 12 for Ada, yes, see /trips/t1, asked at ")
+        }
+    }
+}

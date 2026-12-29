@@ -186,7 +186,7 @@ if tsc:
 def anchors(page):
     text = re.sub(r"```.*?```", "", open(page).read(), flags=re.S)
     return {re.sub(r"[^\w\- ]", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", h).lower()).replace(" ", "-") for h in re.findall(r"^#+ (.*)$", text, re.M)}
-pages = [p for p in glob.glob(root + "/*.md") + glob.glob(root + "/*/*.md") if "node_modules" not in p]
+pages = [p for p in glob.glob(root + "/*.md") + glob.glob(root + "/[!.]*/**/*.md", recursive=True) if "node_modules" not in p and "/.work/" not in p]
 links = 0
 for page in pages:
     for to in re.findall(r"\]\(([^)\s]+)\)", re.sub(r"```.*?```", "", open(page).read(), flags=re.S)):

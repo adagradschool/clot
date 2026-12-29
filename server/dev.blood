@@ -8,7 +8,7 @@ const LOOK_EVERY: u64 = 200000000
 const GRACE: u64 = 3000000000
 const MOST_FILES: u64 = 20000
 
-struct Try { command: Vec<str>, folder: str, name: str, log: str, listen: str, fresh: bool }
+struct Try { command: Vec<str>, folder: str, name: str, log: str, listen: str, fresh: bool, pipe: bool }
 
 fn ends_like(name: str, all: str) -> bool { for part in all.split(" ") { if name.ends_with(part) { return true } }; false }
 
@@ -36,13 +36,14 @@ fn runner(file: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Cannot } {
 }
 
 fn what_to_try(args: Vec<str>) -> Try needs { std.sys.Fs, std.sys.Env } fails { Cannot } {
-    let t = Try { command: Vec.new(), folder: ".", name: "", log: "clot-dev.log", listen: "127.0.0.1:7878", fresh: false }
+    let t = Try { command: Vec.new(), folder: ".", name: "", log: "clot-dev.log", listen: "127.0.0.1:7878", fresh: false, pipe: false }
     let i = 1u64
     while i < args.len() {
         let a = args[i].clone()
         i += 1
         if a == "--" { for k in i..args.len() { t.command.push(args[k].clone()) }; break }
         if a == "--fresh" { t.fresh = true; continue }
+        if a == "--pipe" { t.pipe = true; continue }
         if a == "--log" || a == "--listen" {
             if i == args.len() { fail Cannot { why: "$a needs something after it" } }
             if a == "--log" { t.log = args[i].clone() } else { t.listen = args[i].clone() }
@@ -54,6 +55,7 @@ fn what_to_try(args: Vec<str>) -> Try needs { std.sys.Fs, std.sys.Env } fails { 
     }
     if t.name == "" && t.command.len() == 0 { fail Cannot { why: "say which file has your workflows: clot dev orders.ts" } }
     if t.name != "" && t.command.len() > 0 { fail Cannot { why: "either a file or a command after --, not both" } }
+    if t.pipe && t.name != "" { fail Cannot { why: "--pipe is for a program that you say how to start: clot dev --pipe -- ./shop" } }
     if t.name == "" { t.name = t.command[0].clone(); return t }
     if !there(t.name) { fail Cannot { why: "there's no file ${t.name}" } }
     t.command = [runner(t.name)?, t.name.clone()]
@@ -79,6 +81,16 @@ fn look_at_files(folder: str) -> std.Map<str, (i64, u64)> needs { std.sys.Fs } {
             if found.len() == MOST_FILES { return found }
         }
     }
+    found
+}
+
+/// The files that matter: those with code, or the program itself if it was compiled.
+fn look_at(t: Try) -> std.Map<str, (i64, u64)> needs { std.sys.Fs } {
+    if !t.pipe || !t.name.contains("/") { return look_at_files(t.folder) }
+    // While it's being compiled, there may be none.
+    let its = try { std.sys.Fs.stat(t.name)? } catch { _ => return std.Map.new() }
+    let found: std.Map<str, (i64, u64)> = std.Map.new()
+    found.insert(t.name.clone(), (its.modified.ns, its.len))
     found
 }
 
@@ -119,12 +131,63 @@ fn wait_for_engine(mut c: std.sys.IoChild) -> Option<str> {
     .None
 }
 
+/// An engine that ends with this program. With `pipe`, it starts the workflows' program itself.
+fn begin_engine(t: Try, self_path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(self_path)
+    for a in ["--dev", "--log", t.log.clone(), "--listen", t.listen.clone()] { std.sys.arg(mut cmd, a) }
+    if t.pipe { for a in ["--workers", "1", "--"] { std.sys.arg(mut cmd, a) }; for a in t.command { std.sys.arg(mut cmd, a) } }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+/// A file that changed since `files`, once nothing has changed for a moment: whoever changes one may be about to change another.
+fn next_change(t: Try, mut files: std.Map<str, (i64, u64)>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let now = look_at(t)
+    let Some(path) = changed_file(files, now) else { return .None }
+    while true {
+        files = now
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() / 2 })
+        now = look_at(t)
+        if changed_file(files, now) is .None { break }
+    }
+    .Some(path)
+}
+
+/// Most likely that's what a change was for.
+fn try_stuck_again(url: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let stuck = try { read<SeenPage>(get_at([url.clone()], "/workflows?status=stuck&limit=1000")?)?.workflows } catch { Cannot { .. } => Vec.new() }
+    for w in stuck { let _ = try { say_to([url.clone()], .Post, "/workflows/${in_query(w.id)}/retry")? } catch { Cannot { why } => { say(why)?; break } } }
+}
+
+/// For a program that can't connect by itself. The engine starts it, so both start again when it changes.
+fn develop_over_pipe(t: Try, self_path: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Cannot, std.sys.IoError } {
+    let files = look_at(t)
+    let first = true
+    while true {
+        let engine = begin_engine(t, self_path)?
+        defer end_program(move engine)
+        let at = wait_for_engine(mut engine)
+        match at {
+            .Some(where) => {
+                if first { say("clot is at http://$where, with ${t.name}. Open that in a browser to see the workflows. What happened so far is in ${t.log}")? } else { try_stuck_again("http://$where")? }
+            }
+            .None => if first { fail Cannot { why: "the engine didn't start" } }
+        }
+        first = false
+        let ended = false
+        while true {
+            std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() })
+            if !ended && (try { engine.try_wait()? } catch { _ => .None }) is .Some(_) { ended = true; say("the engine ended. It starts again once ${t.name} changes")? }
+            // While it's being compiled, there's none, and the old one goes on.
+            if next_change(t, mut files) is .Some(path) && files.len() > 0 { say("$path changed, so ${t.name} starts again")?; break }
+        }
+    }
+}
+
 pub fn develop(args: Vec<str>, self_path: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Cannot, std.sys.IoError } {
     let t = what_to_try(args)?
     if t.fresh { try { clot.forget_log(t.log)? } catch { clot.LogError.InUse => fail Cannot { why: "another clot uses ${t.log}" }, _ => fail Cannot { why: "${t.log} can't be removed" } } }
-    let cmd = std.sys.command(self_path)
-    for a in ["--dev", "--log", t.log.clone(), "--listen", t.listen.clone()] { std.sys.arg(mut cmd, a) }
-    let engine = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    if t.pipe { return develop_over_pipe(t, self_path)? }
+    let engine = begin_engine(t, self_path)?
     defer end_program(move engine)
     let Some(at) = wait_for_engine(mut engine) else { fail Cannot { why: "the engine didn't start" } }
     let url = "http://$at"
@@ -132,28 +195,18 @@ pub fn develop(args: Vec<str>, self_path: str) needs { http.Tls, std.sys.Net, st
     let programs = Vec.new_linear<std.sys.IoChild>()
     defer { for c in move programs { end_program(move c) } }
     programs.push(begin_program(t, url)?)
-    let files = look_at_files(t.folder)
+    let files = look_at(t)
     let ended = false
     while true {
         std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() })
         if try { engine.try_wait()? } catch { _ => .None } is .Some(_) { fail Cannot { why: "the engine ended" } }
-        if !ended && (try { programs[0].try_wait()? } catch { _ => .None }) is .Some(_) { ended = true; say("${t.name} ended. It starts again once a file changes")? }
-        let now = look_at_files(t.folder)
-        let Some(path) = changed_file(files, now) else { continue }
-        // Whoever changes one file may be about to change another.
-        while true {
-            files = now
-            std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() / 2 })
-            now = look_at_files(t.folder)
-            if changed_file(files, now) is .None { break }
-        }
+        if !ended && (try { programs[0].try_wait()? } catch { _ => .None }) is .Some(_) { ended = true; say("${t.name} ended. It starts again once a file changes${if t.command[0] == t.name { ". If it's written in Blood: clot dev --pipe -- ${t.name}" } else { "" }}")? }
+        let Some(path) = next_change(t, mut files) else { continue }
         say("$path changed, so ${t.name} starts again")?
         for old in move std.mem.replace<Vec<std.sys.IoChild>>(mut programs, Vec.new_linear<std.sys.IoChild>()) { end_program(move old) }
         programs.push(begin_program(t, url)?)
         ended = false
-        // Most likely that's what the change was for.
-        let stuck = try { read<SeenPage>(get_at([url.clone()], "/workflows?status=stuck&limit=1000")?)?.workflows } catch { Cannot { .. } => Vec.new() }
-        for w in stuck { let _ = try { say_to([url.clone()], .Post, "/workflows/${in_query(w.id)}/retry")? } catch { Cannot { why } => { say(why)?; break } } }
+        try_stuck_again(url)?
     }
 }
 
@@ -170,5 +223,5 @@ fn line_about(h: clot.Happening) -> str {
     let how = shortened(h.how, 200)
     if !h.is_step() { return "$id  $what${if how == "" { "" } else { ": $how" }}" }
     let with = if h.input is .Some(x) { " ${shortened(x, 200)}" } else { "" }
-    if h.bad { "$id  $what$with failed: $how" } else { "$id  $what$with → $how" }
+    if h.bad { "$id  $what$with failed: $how" } else if how == "" { "$id  $what$with" } else { "$id  $what$with → $how" }
 }

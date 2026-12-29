@@ -19,6 +19,7 @@ const approval: clot.Signal<bool> = clot.Signal<bool> { name: "approval" }
 const orders: clot.Flow<Item, str> = clot.Flow<Item, str> { name: "order" }
 
 fn order(item: Item) -> str needs { clot.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    clot.log("new order: ${item.book}")
     if !(approval.wait_for(std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
     let receipt = Shop.Steps.charge(item)?
     try { Shop.Steps.ship(item)? } catch {
@@ -35,7 +36,7 @@ layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
 }
 ```
 
-[dx/shop](../dx/shop) is all of it, with tests. From outside it's `orders.start("order-1", item)?` and `approval.send("order-1", true)?`.
+[examples/blood](../examples/blood) is all of it, with tests, and a program to run. From outside it's `orders.start("order-1", item)?` and `approval.send("order-1", true)?`.
 
 - **The compiler catches more.** A workflow that reads the clock or the network directly doesn't compile, because its signature doesn't allow it. Nor does a `once` step without handling `Interrupted`, or a signal with the wrong type. `std.perf.now_ns()` is a known hole.
 - **A workflow needs `clot.Steps`, whatever services its steps are from.** `Shop.Work` does the steps of `Shop`, and goes where the program says what it's made of. If it's forgotten, that only shows when a workflow gets there: it's stuck, says what to add, and goes on after a `retry`.
@@ -82,11 +83,11 @@ test "no answer in 3 days is a no" {
 - **Time only moves in `result` and `clot.pass(std.time.seconds(3600))`**, once no workflow has anything to do. `std.sys.Clock` is the same clock, so `FakeShop` can have it too.
 - **`result` fails with `NeverEnds`** if nothing can happen any more, or if a step has failed 100 times in a row. It says who waits for what.
 
-[dx/shop](../dx/shop/shop_tests.blood) has more.
+[examples/blood](../examples/blood/shop_tests.blood) has more.
 
 ## Running it
 
-A program with workflows in Blood can be a worker of the [server](run.md), like one in TypeScript or Python: `clot --log shop.log -- ./shop`, or while you write it `clot dev -- ./shop`.
+A program with workflows in Blood can be a worker of the [server](run.md), like one in TypeScript or Python: `clot --log shop.log -- ./shop`, or while you write it `clot dev --pipe -- ./shop`, which starts it again whenever you've built it.
 
 ```blood
 provide {

@@ -1,6 +1,6 @@
 # replica
 
-Keeps one log on several machines, for clot's [clusters](../docs/run.md#running-a-cluster). It knows nothing about workflows. [DISTRIBUTED.md](../DISTRIBUTED.md) says why it's built this way.
+Keeps one log on several machines, for clot's [clusters](../docs/run.md#running-a-cluster). It knows nothing about workflows. [docs/design/cluster.md](../docs/design/cluster.md) says why it's built this way.
 
 - `node.blood`: one machine's part. It does no I/O. You hand it messages, ticks and finished flushes,
   and it leaves messages to send and writes to make.
@@ -103,7 +103,7 @@ Once it cut the power in the middle of flushes more often, the simulator found o
   power cut, next to half of the new ones, and they say how far the disk was good too. So the cut now has a flush of its own, before
   the first new entry is written. Both only happen when a new leader has something replaced that was already on disk.
 
-Then came [dropping the start of the log](../DISTRIBUTED.md#dropping-the-start-of-the-log). TLC also checks that whoever leads has
+Then came [dropping the start of the log](../docs/design/cluster.md#dropping-the-start-of-the-log). TLC also checks that whoever leads has
 the whole copy, and finds it broken when machines drop too early (`COPIES=TRUE`). 33 more mistakes were planted. Eight got past the tests at first. Now
 32 are caught, and the last one changes nothing. What was found before anyone used it:
 
@@ -113,7 +113,7 @@ the whole copy, and finds it broken when machines drop too early (`COPIES=TRUE`)
 - With a full disk, making the new file and putting it in place could be one step. That can't be taken back, so the machine stopped
   instead of going on with the old file.
 
-Then came [replacing machines](../DISTRIBUTED.md#replacing-a-machine). TLC finds what goes wrong if that's done in one step, or if a change doesn't wait for the last one.
+Then came [replacing machines](../docs/design/cluster.md#replacing-a-machine). TLC finds what goes wrong if that's done in one step, or if a change doesn't wait for the last one.
 The simulator found one mistake before there was any code around it: a machine that had been replaced took a vote for the new one as its own.
 28 more were planted. 26 are caught. The other two change nothing: one leaves out a rule that follows from another one, and one only makes the new machine wait longer.
 

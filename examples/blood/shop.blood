@@ -17,6 +17,7 @@ const approval: clot.Signal<bool> = clot.Signal<bool> { name: "approval" }
 const orders: clot.Flow<Item, str> = clot.Flow<Item, str> { name: "order" }
 
 fn order(item: Item) -> str needs { clot.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    clot.log("new order: ${item.book}")
     if !(approval.wait_for(std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
     let receipt = Shop.Steps.charge(item)?
     try { Shop.Steps.ship(item)? } catch {

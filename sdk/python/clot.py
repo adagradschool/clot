@@ -1696,7 +1696,16 @@ def _complain(stage, who, what, error, how):
         if len(_shown) >= 1000:
             _shown.clear()
         _shown[who, what] = True
-        _traceback.print_exception(error)
+        _show_error(error)
+
+
+def _show_error(error):
+    """With where in the program it was, and without what clot itself was doing."""
+    shown = _traceback.TracebackException.from_exception(error)
+    its = [f for f in shown.stack if f.filename != __file__]
+    if its:
+        shown.stack = _traceback.StackSummary.from_list(its)
+    print("".join(shown.format()), end="", file=_sys.stderr)
 
 
 def _wait_after(n, key):
@@ -1935,7 +1944,7 @@ class _Hands:
                 status, text = 1, _from_failure(ended[1]) if isinstance(ended[1], Failure) else str(ended[1])
         except (Exception, _Misuse) as e:
             # A mistake in the code. Set aside, so that it can be fixed and tried again.
-            _traceback.print_exc()
+            _show_error(e)
             status, text, d.stop = 2, str(e) if isinstance(e, (_Misuse, _NotJson)) else f"{type(e).__name__}: {e}", None
         # Whatever is still going on belongs to a run that's over.
         d.run += 1

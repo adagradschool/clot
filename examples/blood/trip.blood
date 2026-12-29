@@ -1,0 +1,29 @@
+/// The things that a workflow can do besides steps and signals.
+namespace shop
+
+@derive(clot.Step)
+shareable service Hotel {
+    fn ask(guest: str)
+    fn book(guest: str) -> str
+    fn extra(which: u64) -> str fails { clot.Failure }
+    fn confirm(guest: str) -> str
+}
+
+const trips: clot.Flow<str, str> = clot.Flow<str, str> { name: "trip" }
+
+fn trip(guest: str) -> str needs { clot.Steps, clot.Timers } fails { clot.Stop, clot.Failure } {
+    clot.log("booking for $guest")                      // printed the first time only, on stderr
+    let today = clot.now()?                             // the same on every run
+    clot.progress("rooms")?                             // for whoever asks how far it is
+    if clot.patched("ask first")? { Hotel.Steps.ask(guest)? }
+    let room = clot.lock("room 12") { Hotel.Steps.book(guest)? }?
+    let both = clot.all<str>(2) { i => try { Hotel.Steps.extra(i)? } }?         // [.Some("..."), .None]: .None is one that failed
+    let first = clot.race<str>(2) { i => try { if i == 0 { Hotel.Steps.confirm(guest)? } else { clot.Timers.sleep(std.time.seconds(60))?; "nobody" } } }?
+    "$room, ${first.answer ?? "failed"}, see /trips/${clot.id()}, asked at ${today.ns}"
+}
+
+layer Trips: clot.Workflows needs { clot.Steps, clot.Timers } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+        match kind { "trip" => trips.write(trip(trips.read(input)?)?), _ => clot.unknown(kind)? }
+    }
+}

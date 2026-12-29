@@ -1,5 +1,5 @@
 /// Tests ported from Restate's own suites, github.com/restatedev/e2e (MIT, Copyright (c) 2023
-/// Restate Software, Inc., Restate GmbH). Each names the original. `RESTATE_TESTS.md` lists all
+/// Restate Software, Inc., Restate GmbH). Each names the original. `docs/design/restate-tests.md` lists all
 /// of them, with what the missing ones wait for.
 namespace clot
 

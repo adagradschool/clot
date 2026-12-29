@@ -39,7 +39,7 @@ blood test 'clot.anything can go wrong' --release --seeds 0:1000
 
 The second is a deterministic simulation. Each seed makes up random workflow programs, then runs them through disk errors, power cuts, restarts and dying workers and couriers, and checks every charge, email, message and sleep. A failing seed fails the same way every time.
 
-`clot/restate_tests.blood` has tests ported from Restate's own suites. [RESTATE_TESTS.md](../RESTATE_TESTS.md) lists all of them and what the missing ones wait for.
+`clot/restate_tests.blood` has tests ported from Restate's own suites. [design/restate-tests.md](design/restate-tests.md) lists all of them and what the missing ones wait for.
 
 The SDKs run random programs side by side with Blood, and have to send the same bytes:
 
@@ -110,7 +110,7 @@ blood build bench.main --release -o clot-bench && ./clot-bench check
 
 ## What's missing
 
-- Making clusters bigger or smaller, and a number that lets others refuse a replaced leader. See [DISTRIBUTED.md](../DISTRIBUTED.md).
+- Making clusters bigger or smaller, and a number that lets others refuse a replaced leader. See [design/cluster.md](design/cluster.md).
 - [Some workflows that wait](run.md#workflows-that-wait) stay in memory, however long that takes. The results of a workflow's children stay there until it ends.
 - A crash of the engine can leave up to a round's worth of steps to be repeated or reported.
-- [RESTATE_TESTS.md](../RESTATE_TESTS.md) has what Restate's own tests ask for that clot can't do.
+- [design/restate-tests.md](design/restate-tests.md) has what Restate's own tests ask for that clot can't do.

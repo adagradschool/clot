@@ -1,6 +1,6 @@
 # How clot should feel to use
 
-The design of the SDKs, the command line and what clot says when something is wrong. This is what we decided. The SDKs and the engine are like this now, and the [README](README.md) says how to use them. Breaking changes are fine, because nobody uses clot yet.
+The design of the SDKs, the command line and what clot says when something is wrong. This is what we decided. The SDKs and the engine are like this now, and the [README](../../README.md) says how to use them. Breaking changes are fine, because nobody uses clot yet.
 
 ## The rules
 
@@ -259,7 +259,7 @@ layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
 }
 ```
 
-[dx/shop](dx/shop) is all of it, with tests. From outside it's `orders.start("order-1", item)?` and `approval.send("order-1", true)?`.
+[examples/blood](../../examples/blood) is all of it, with tests. From outside it's `orders.start("order-1", item)?` and `approval.send("order-1", true)?`.
 
 - **A workflow needs `clot.Steps`, whatever services its steps are from.** A derive in Blood can't make a service, so there can't be a `Shop.Steps` of its own.
 - **`Shop.Work` does the steps of `Shop`**, and goes where the program says what it's made of: `provide { MyShop, clot.NoWork, Shop.Work, ... }`. If it's forgotten, that only shows when a workflow gets there: it's stuck, says what to add, and goes on after a `retry`.
@@ -311,9 +311,9 @@ A `catch` that takes everything compiles, and only `blood lint` warns. It also c
 
 ## What was tried
 
-- [dx/sketch.ts](dx/sketch.ts) and [dx/sketch.py](dx/sketch.py) do steps as functions on today's SDKs and engine. A value that changed on every run, and that no guard knew about, went into two steps. It was stopped before the second one in 40 of 40 runs, in both languages. Today it's never caught.
+- Two sketches, in TypeScript and Python, did steps as functions on today's SDKs and engine. A value that changed on every run, and that no guard knew about, went into two steps. It was stopped before the second one in 40 of 40 runs, in both languages. Today it's never caught.
 - `patched`, on today's engine: two in one workflow, taking them out while workflows run, and adding a forgotten one.
-- [dx/shop](dx/shop), for Blood. It began as a sketch with what the derive would write done by hand, and uses the real one now.
+- [examples/blood](../../examples/blood), for Blood. It began as a sketch with what the derive would write done by hand, and uses the real one now.
 - Locks around a part, limits on steps, tracing by itself, and a test engine whose clock can be moved. All four work, and are built.
 
 ## Later

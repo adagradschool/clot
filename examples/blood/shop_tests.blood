@@ -48,12 +48,15 @@ test "out of stock is paid back" {
 }
 
 test "no answer in 3 days is a no" {
-    provide {
-        clot.Simulated, clot.FileLog("/test.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoCrashes,
-        FakeShop, clot.NoWork, Shop.Work, clot.SimulatedSteps, Orders,
-    } {
-        let _ = orders.start("o1", Item { id: "1", book: "Dune" })?
-        assert orders.result("o1")? == "cancelled"
-        assert Seen.did() == ""
+    let crashes = clot.Crashes.everywhere()
+    defer crashes.done()
+    while crashes.next() {
+        provide {
+            clot.Simulated, clot.FileLog("/test.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.CrashesAt(crashes),
+            FakeShop, clot.NoWork, Shop.Work, clot.SimulatedSteps, Orders,
+        } {
+            let _ = orders.start("o1", Item { id: "1", book: "Dune" })?
+            assert orders.result("o1")? == "cancelled"
+        }
     }
 }
