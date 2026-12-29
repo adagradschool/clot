@@ -48,6 +48,8 @@ pub enum Attempt {
     Again { reason: str }
     /// Trying again won't help.
     GiveUp { reason: str, data: str = "" }
+    /// Nobody knows whether it happened, so it's only for a step that mustn't be done twice. The workflow gets `Interrupted`.
+    Unsure
 }
 
 /// Does an effect that can fail. Nothing runs between attempts, so they can go on for days.
@@ -56,10 +58,16 @@ pub enum Attempt {
 ///     let id = run("book", .Safe, Backoff {}) { book(Journal.key()) }?
 pub fn run(what: str, retry: Retry, backoff: Backoff, attempt: || -> Attempt) -> str needs { Journal } fails { Stop, Interrupted, Failure } {
     if Journal.begin(what, retry)? is .Some(a) { return a.clone() }
-    match attempt() {
+    wrap_up(what, attempt(), backoff)?
+}
+
+/// Writes down how the attempt that just began went.
+fn wrap_up(what: str, how: Attempt, backoff: Backoff) -> str needs { Journal } fails { Stop, Interrupted, Failure } {
+    match how {
         .Did { answer } => { Journal.finish(what, answer)?; answer.clone() }
         .Again { reason } => { Journal.failed(what, write_failure(Failure { reason: reason.clone() }), backoff)?; "" }
         .GiveUp { reason, data } => { Journal.failed(what, write_failure(Failure { reason: reason.clone(), data: data.clone() }), Backoff { attempts: 1 })?; "" }
+        .Unsure => { Journal.unsure(what)?; "" }
     }
 }
 

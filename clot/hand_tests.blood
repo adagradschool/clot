@@ -28,6 +28,7 @@ layer Slowly: Workflows needs { Journal, Signals } {
             "safe" => slow_step("s", .Safe, std.num.parse_u64(input) ?? 1000)?
             "once" => slow_step("s", .Never, 1000)?
             "then" => { let a = slow_step("s", .Safe, 1000)?; let b = slow_step("t", .Safe, 1000)?; "$a $b" }
+            "with input" => { Journal.given("7")?; slow_step("s", .Safe, 1)? }
             "waits" => { let a = slow_step("s", .Safe, 1000)?; let _ = Signals.wait("go")?; a }
             "both" => both_slow()?
             "race" => race_slow()?
@@ -152,6 +153,33 @@ test "after a restart, a slow step is as if it had been interrupted" {
     }
 }
 
+test "a step whose worker died in its only try is still in jobs and in a rewritten log" {
+    provide { std.sys.MemFs, TestTime, FakeWorld } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+            let _ = start("a", "with input", "")?
+            run_all_due()?
+            Store.handed_lost(the_step())
+            Store.save()?
+        }
+        for _ in 0..2u64 { provide { FileLog("/clot.log", REWRITES), Ledger(REWRITES) } {
+            assert inspect("a") is .Some(t) && t.steps.len() == 1 && t.steps[0].state == .Waiting && t.steps[0].tries == 0 && t.steps[0].input == .Some("7")
+            settle_down()?
+        } }
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+            Calendar.pass(HOUR)
+            let jobs = Store.take_ready(1)
+            assert jobs.len() == 1
+            let job = Store.hand_out(jobs[0].who, NOWHERE, false)
+            assert (provide { SameTime, WorkerDesk } { Seat.sit(job.view_of()) }) is .Some(_)
+            Store.give_back(jobs[0].who)
+            run_all_due()?
+            Store.handed_ended(the_step(), .Did { answer: "ok" }, 0, 0)
+            run_all_due()?
+            assert status("a")? == .Some(.Done { result: "ok" })
+        }
+    }
+}
+
 test "nobody hears about a slow step whose workflow is over" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options { keep: std.time.seconds(1800) }), DurableSignals, Slowly } {
         let _ = start("a", "safe", "")?
@@ -232,7 +260,7 @@ test "a step whose code is wrong sets the workflow aside, and it can be tried ag
     }
 }
 
-fn said_so(state: Step) -> Record { Record.Set { who: 0, lane: 0, step: 1, what: "s", answer: "", state } }
+fn said_so(state: StepState) -> Record { Record.Set { who: 0, lane: 0, step: 1, what: "s", answer: "", state } }
 
 test "a worker can't touch a step while it goes on somewhere else" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {

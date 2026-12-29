@@ -454,7 +454,7 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
-            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, 7 => .Patched, 8 => .Posted, 9 => .Away, 10 => .Held, 11 => .Freed, _ => fail Unreadable {} }
+            let state: StepState = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, 7 => .Patched, 8 => .Posted, 9 => .Away, 10 => .Held, 11 => .Freed, _ => fail Unreadable {} }
             .Set { who, lane, step, what, answer, state }
         }
         4 => {

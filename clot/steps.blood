@@ -1,0 +1,134 @@
+/// Steps from an ordinary service. The service says what a workflow does to the outside, and `@derive(clot.Step)` makes a step of each
+/// of its functions:
+///
+///     @derive(clot.Step)
+///     shareable service Shop {
+///         fn charge(item: Item, key: clot.Key) -> Receipt
+///         fn ship(item: Item) fails { clot.Failure }
+///         @clot.step(once: true)
+///         fn text(item: Item)
+///     }
+///
+///     fn order(item: Item) -> Receipt needs { clot.Steps } fails { clot.Stop, clot.Failure } {
+///         let receipt = Shop.Steps.charge(item)?
+///         ...
+///     }
+///
+/// A workflow has `clot.Steps` and nothing else, so it can't get at `Shop` or the clock by mistake. Whatever runs the workflows has
+/// `Shop.Work`, which does the steps: `provide { MyShop, clot.NoWork, Shop.Work, clot.DurableSteps, ... }`.
+///
+/// What goes into a step and what comes out is kept as JSON. If something else goes in when the workflow runs again, it gets stuck there.
+namespace clot
+
+/// Says how a step is done: `@clot.step(once: true, timeout: "5m", tries: 5, limit: 10)`.
+///
+/// Without it, a step that was cut off by a crash is done again, it may take a minute, it's tried as often as it takes, and any number of
+/// them can run at once. With `once` it isn't done again, and then the workflow gets `Interrupted`, because nobody knows whether it
+/// happened.
+pub trait step {}
+
+/// The same every time that this step is done, so the other side can spot a repeat. A step that has a parameter of this type gets it
+/// from clot, and the workflow doesn't pass it.
+@derive(Eq, Show) pub struct Key { pub text: str }
+
+/// It certainly didn't happen, so it can be tried again, even with `once`.
+@derive(Eq, Show) pub struct NotDone { pub reason: str }
+
+/// How a step is done.
+@derive(Copy) pub struct StepRule { once: bool, limit_ns: i64, tries: u64, most: u64 }
+
+/// What a workflow asks for its steps. The functions that `@derive(clot.Step)` writes do that.
+pub service Steps {
+    fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure }
+    /// The workflow can't go on until someone has fixed its code.
+    fn stuck(why: str) fails { Stop }
+}
+
+/// Who does the steps. A workflow doesn't have this.
+pub shareable service StepWork {
+    fn has(owner: str) -> bool
+    fn perform(owner: str, what: str, input: Option<str>, key: str) -> Attempt
+}
+
+/// Where the layers that `@derive(clot.Step)` writes begin.
+pub layer NoWork: StepWork {
+    fn has(_owner: str) -> bool { false }
+    fn perform(owner: str, _what: str, _input: Option<str>, _key: str) -> Attempt { .Again { reason: nobody_does(owner) } }
+}
+
+fn nobody_does(owner: str) -> str { "nobody does the steps of $owner: add $owner.Work to what's provided" }
+
+pub layer DurableSteps: Steps needs { Journal, StepWork } {
+    fn stuck(why: str) fails { Stop } { Journal.stuck(why)? }
+    fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure } {
+        if before_step(owner, what, input, rule)? is .Some(known) { return known.clone() }
+        wrap_up(what, StepWork.perform(owner, what, input, Journal.key()), rule.backoff())?
+    }
+}
+
+fn StepRule.retry(rule: StepRule) -> Retry { if rule.once { .Never } else { .Safe } }
+fn StepRule.backoff(rule: StepRule) -> Backoff { if rule.tries == 0 { Backoff {} } else { Backoff { attempts: rule.tries } } }
+
+/// The answer if there is one, and otherwise it's this run that has to do it.
+fn before_step(owner: str, what: str, input: Option<str>, rule: StepRule) -> Option<str> needs { Journal, StepWork } fails { Stop, Interrupted, Failure } {
+    if !StepWork.has(owner) { Journal.stuck(nobody_does(owner))? }
+    if input is .Some(text) { Journal.given(text)? }
+    if rule.most > 0 { Journal.room(what, rule.most, rule.retry())? }
+    Journal.begin(what, rule.retry())?
+}
+
+// What the generated code is made of. None of it is for people, but it has to be public.
+
+pub struct StepInput { parts: Vec<str> }
+pub fn StepInput.empty() -> StepInput { StepInput { parts: Vec.new() } }
+pub fn StepInput.and<T: std.Json>(move its: StepInput, x: T) -> StepInput { its.parts.push(std.json.encode(x)); move its }
+/// One is itself, and several are a list, like in the other languages.
+fn StepInput.text(its: StepInput) -> Option<str> {
+    if its.parts.len() == 0 { return .None }
+    if its.parts.len() == 1 { return .Some(its.parts[0].clone()) }
+    let out = "[${its.parts[0]}"
+    for i in 1..its.parts.len() { out = "$out,${its.parts[i]}" }
+    .Some("$out]")
+}
+
+pub fn StepRule.of(once: bool, limit_ns: i64, tries: u64, most: u64) -> StepRule { StepRule { once, limit_ns, tries, most } }
+
+/// For a step that can be done again. It never gets `Interrupted`, so nobody has to handle that.
+pub fn StepRule.done(rule: StepRule, owner: str, what: str, input: StepInput) needs { Steps } fails { Stop, Failure } { let _ = take_again(rule, owner, what, input)? }
+pub fn StepRule.answer<T: std.Json>(rule: StepRule, owner: str, what: str, input: StepInput) -> T needs { Steps } fails { Stop, Failure } {
+    read_answer<T>(what, take_again(rule, owner, what, input)?)?
+}
+pub fn StepRule.done_once(rule: StepRule, owner: str, what: str, input: StepInput) needs { Steps } fails { Stop, Interrupted, Failure } { let _ = Steps.take(owner, what, input.text(), rule)? }
+pub fn StepRule.answer_once<T: std.Json>(rule: StepRule, owner: str, what: str, input: StepInput) -> T needs { Steps } fails { Stop, Interrupted, Failure } {
+    read_answer<T>(what, Steps.take(owner, what, input.text(), rule)?)?
+}
+
+fn take_again(rule: StepRule, owner: str, what: str, input: StepInput) -> str needs { Steps } fails { Stop, Failure } {
+    // The code may have said `once` when the workflow got here.
+    try { Steps.take(owner, what, input.text(), rule)? } catch { Interrupted { .. } => fail Failure { reason: "nobody knows whether $what happened" }, _ => ? }
+}
+
+fn read_answer<T: std.Json>(what: str, text: str) -> T needs { Steps } fails { Stop, Failure } {
+    match try std.json.decode<T>(text) {
+        .Ok(x) => x
+        .Err(e) => { Steps.stuck("what \"$what\" returned doesn't fit any more: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
+    }
+}
+
+/// What was written down can't be read.
+@derive(Copy) pub struct BadInput {}
+
+pub fn StepInput.read<T: std.Json>(input: Option<str>, i: u64, of: u64) -> T fails { BadInput } {
+    let text = if input is .Some(t) { t } else { fail BadInput {} }
+    if of == 1 { return std.json.decode<T>(text) ?? fail BadInput {} }
+    let all = std.json.decode<std.json.Value>(text) ?? fail BadInput {}
+    std.json.decode<T>(std.json.encode(std.json.Value.at(all, i) ?? fail BadInput {})) ?? fail BadInput {}
+}
+pub fn Key.of(text: str) -> Key { Key { text: text.clone() } }
+
+pub fn Attempt.nothing() -> Attempt { .Did { answer: "" } }
+pub fn Attempt.answer<T: std.Json>(x: T) -> Attempt { .Did { answer: std.json.encode(x) } }
+pub fn Attempt.unreadable(what: str) -> Attempt { .Again { reason: "what goes into $what can't be read back" } }
+pub fn Attempt.gave_up(f: Failure) -> Attempt { .GiveUp { reason: f.reason.clone(), data: f.data.clone() } }
+pub fn Attempt.not_done(e: NotDone) -> Attempt { .Again { reason: e.reason.clone() } }
+pub fn Attempt.wrong<E: std.Show>(e: E, once: bool) -> Attempt { if once { .Unsure } else { .Again { reason: "$e" } } }

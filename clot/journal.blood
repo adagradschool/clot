@@ -45,6 +45,10 @@ pub service Journal {
     /// Call this in place of `finish` if the effect didn't work. It's tried again later, or if it's
     /// had all its attempts, this fails with `why`. `run` does this for you.
     fn failed(what: str, why: str, backoff: Backoff) fails { Stop, Failure }
+    /// Call this in place of `finish` if nobody knows whether the effect happened, and it mustn't happen twice.
+    fn unsure(what: str) fails { Stop, Interrupted }
+    /// The workflow can't go on until its code is fixed. It's set aside, and says why.
+    fn stuck(why: str) fails { Stop }
     /// Call this in place of `finish` if the effect goes on outside of this run, for at most `limit_ns`. The run ends here. Whoever
     /// does the effect says under this `ticket` how it ended, and then the workflow runs again.
     fn hand_over(what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff) fails { Stop, Failure }
@@ -252,9 +256,9 @@ fn is_patched(mut l: Log, name: str) -> bool fails { Stop, Failure } {
 
 /// What's recorded for the current step.
 fn answer(l: Log) -> str { l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].answer.clone() }
-fn state(l: Log) -> Step { l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].state }
+fn state(l: Log) -> StepState { l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].state }
 
-fn set(mut l: Log, what: str, answer: str, state: Step) {
+fn set(mut l: Log, what: str, answer: str, state: StepState) {
     commit(mut l, .Set { who: l.run.who, lane: l.run.lane, step: l.run.step, what: what.clone(), answer: answer.clone(), state })
     note_input(mut l)
 }
@@ -316,6 +320,17 @@ fn finish(mut l: Log, what: str, answer: str) fails { Stop, Failure } {
     set(mut l, what, answer, .Done)
 }
 
+fn unsure(mut l: Log, what: str) fails { Stop, Interrupted } {
+    if stopped(l) is .Some(s) { fail s }
+    set(mut l, what, "", .Lost)
+    fail Interrupted { step: l.run.step }
+}
+
+fn stuck(mut l: Log, why: str) fails { Stop } {
+    if stopped(l) is .Some(s) { fail s }
+    halt<()>(mut l, .Broken { why: why.clone() })?
+}
+
 fn record(mut l: Log, what: str, first: str) -> str fails { Stop, Failure } {
     if !advance(mut l, what)? { set(mut l, what, first, .Done) }
     answer(l)
@@ -361,7 +376,7 @@ fn send(mut l: Log, to: str, name: str, payload: str) -> bool needs { Paper } fa
 }
 
 /// The state of the current step, if it's written down.
-fn state_of_step(l: Log) -> Option<Step> { if l.run.step <= l.state.all[l.run.who].lanes[l.run.lane].history.len() { .Some(state(l)) } else { .None } }
+fn state_of_step(l: Log) -> Option<StepState> { if l.run.step <= l.state.all[l.run.who].lanes[l.run.lane].history.len() { .Some(state(l)) } else { .None } }
 
 /// Waits for what another engine says, if this step asked one. On this engine it would have been told at once. So if it's
 /// cancelled, it isn't told here: it might take that for a no.

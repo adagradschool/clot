@@ -39,6 +39,8 @@ pub service Workers {
     fn start_after(wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
     /// The same, in another pool than the one of its kind. See `limit`.
     fn start_in(pool: str, wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
+    /// Starts one under exactly this id, which has nothing to do with the id of the one that starts it.
+    fn start_as(id: str, kind: str, input: str) fails { Stop, Failure }
     /// Cancels one. `false` if it isn't running. See `cancel`.
     fn cancel(id: str) -> bool fails { Stop, Failure }
     /// Waits for one to end.
@@ -62,6 +64,7 @@ pub layer DurableWorkers: Workers needs { Journal, Now } {
         Journal.call(id, key, kind, input, if wait.ns > 0 { later(Now.ns(), wait) } else { 0 }, pool)?
         id
     }
+    fn start_as(id: str, kind: str, input: str) fails { Stop, Failure } { Journal.call(id, "", kind, input, 0, "")? }
     fn cancel(id: str) -> bool fails { Stop, Failure } { Journal.cancel(id)? }
     fn result(id: str) -> Status fails { Stop, Failure } { Journal.result(id)? }
     fn answer(id: str) -> str fails { Stop, Failure } {
@@ -386,6 +389,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         std.sync.Shared.with_mutex(log) { mut l => hand_over_here(mut l, what, ticket, limit_ns, retry, backoff)? }
     }
     fn finish(what: str, answer: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => finish(mut l, what, answer)? } }
+    fn unsure(what: str) fails { Stop, Interrupted } { std.sync.Shared.with_mutex(log) { mut l => unsure(mut l, what)? } }
+    fn stuck(why: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => stuck(mut l, why)? } }
     fn record(what: str, answer: str) -> str fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => record(mut l, what, answer)? } }
     fn outside(what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } {
         let now = Now.ns()

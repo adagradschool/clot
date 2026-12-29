@@ -1,0 +1,233 @@
+/// What `@derive(clot.Step)` writes for a service `Shop`: a function `Shop.Steps.NAME` for each of its functions, which a workflow
+/// calls, and the layer `Shop.Work`, which does them. See `steps.blood`.
+namespace clot
+
+/// Makes a step of each function of a service.
+@deriver(
+    derive_step,
+    outputs: ["fn {T}.Steps.{op}", "layer {T}.Work"],
+    uses: [
+        step, Key, Failure, NotDone, BadInput, Steps, StepWork, StepRule, StepInput, Attempt, std.Option,
+        StepRule.of, StepRule.done, StepRule.answer, StepRule.done_once, StepRule.answer_once,
+        StepInput.empty, StepInput.and, StepInput.read, Key.of, is_owner,
+        Attempt.nothing, Attempt.answer, Attempt.unreadable, Attempt.gave_up, Attempt.not_done, Attempt.wrong,
+    ],
+)
+pub trait Step {}
+
+/// Whether these steps are meant.
+pub fn is_owner(asked: str, its: str) -> bool { asked == its }
+
+/// A function of the service, as a step.
+struct StepPlan { name: str, params: Vec<std.meta.ParamSig>, gives: std.meta.Ty, fails: Vec<std.meta.Def>, once: bool = false, limit_ns: i64 = 60000000000, tries: u64 = 0, most: u64 = 0 }
+
+fn no_step(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// `"90s"`, `"5m"`: a number and a unit, like in the other languages. 0 if it isn't one.
+fn read_span(text: str) -> i64 {
+    for (unit, ns) in [("ms", 1000000i64), ("s", 1000000000), ("m", 60000000000), ("h", 3600000000000), ("d", 86400000000000)] {
+        if !text.ends_with(unit) { continue }
+        let n = std.num.parse_i64(text[0..text.len() - unit.len()]) ?? continue
+        if n > 0 && n <= FOREVER / ns { return n * ns }
+    }
+    0
+}
+
+fn plan_step(s: std.meta.Schema, o: std.meta.OpSig) -> StepPlan fails { std.meta.Refused } {
+    let name = o.sig.name.clone()
+    let p = StepPlan { name: name.clone(), params: o.sig.params.clone(), gives: o.sig.return_type, fails: o.sig.fails.clone() }
+    for a in o.attrs {
+        if std.meta.def_info(s, a.by).path != "clot.step" { continue }
+        for x in a.args {
+            match (x.key.clone(), x.value.clone()) {
+                ("once", .Bool { value }) => { p.once = value }
+                ("tries", .Int { value }) => { if value < 1 { fail no_step(name, "`tries` is at least 1") }; p.tries = value.to_u64() }
+                ("limit", .Int { value }) => { if value < 1 { fail no_step(name, "`limit` is at least 1") }; p.most = value.to_u64() }
+                ("timeout", .Str { value }) => { p.limit_ns = read_span(value); if p.limit_ns == 0 { fail no_step(name, "`timeout: \"$value\"` isn't a time: write it like \"90s\", \"5m\" or \"2h\"") } }
+                (key, _) => fail no_step(name, "`@clot.step($key: ..)` isn't right. There are `once: true`, `timeout: \"5m\"`, `tries: 5` and `limit: 10`")
+            }
+        }
+    }
+    for q in o.sig.params {
+        if !std.meta.is_read(q.convention) { fail no_step(name, "`${q.name}` can't be `mut` or `move`: what goes into a step is kept as JSON") }
+        let kept = match std.meta.ty_node(s, q.ty) { .Slice { .. } | .View { .. } | .Mut { .. } | .Closure { .. } | .ClosureFrom { .. } | .Fn { .. } | .Any { .. } => false, _ => true }
+        if !kept { fail no_step(name, "`${q.name}` can't be kept as JSON: for a list, use `Vec`") }
+    }
+    match std.meta.ty_node(s, o.sig.return_type) { .Slice { .. } | .View { .. } | .Mut { .. } => fail no_step(name, "what it returns can't be kept as JSON: for a list, use `Vec`"), _ => () }
+    p
+}
+
+/// What the generated code may name.
+struct StepUses { all: std.meta.Schema }
+fn StepUses.def(u: StepUses, name: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(u.all, if name == "Option" { "std.Option" } else { "clot.$name" })? }
+fn StepUses.is_key(u: StepUses, t: std.meta.Ty) -> bool { if std.meta.ty_node(u.all, t) is .Named { def, .. } { std.meta.def_info(u.all, def).path == "clot.Key" } else { false } }
+
+fn gen_named(mut b: std.meta.Builder, def: std.meta.Def, args: Vec<std.meta.Ty>) -> std.meta.Ty { std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: args.clone() }) }
+fn gen_call(mut b: std.meta.Builder, callee: std.meta.Def, types: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: types.clone(), has_member: false, member: "", args: args.clone() })
+}
+fn gen_member(mut b: std.meta.Builder, callee: std.meta.Def, member: str, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: [], has_member: true, member: member.clone(), args: args.clone() })
+}
+fn gen_try(mut b: std.meta.Builder, value: std.meta.Expr) -> std.meta.Expr { std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value }) }
+fn gen_i64(mut b: std.meta.Builder, value: i64) -> std.meta.Expr { std.meta.push_expr(mut b, std.meta.ExprNode.LitI64 { value }) }
+fn gen_bool(mut b: std.meta.Builder, value: bool) -> std.meta.Expr { std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: .Bool { value } }) }
+fn gen_read(e: std.meta.Expr) -> std.meta.CallArg { std.meta.read_arg(e) }
+fn gen_move(e: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value: e } }
+
+/// `fn Shop.Steps.NAME(..)`, for workflows. Its `fails` follows from what it calls.
+fn gen_asking(mut b: std.meta.Builder, u: StepUses, owner: str, short: str, p: StepPlan) -> std.meta.Item fails { std.meta.Refused } {
+    let params: Vec<std.meta.ParamSig> = []
+    let input = gen_call(mut b, u.def("StepInput.empty")?, [], [])
+    for q in p.params {
+        if u.is_key(q.ty) { continue }
+        let x = std.meta.param(mut b, params.len().to_u32())
+        params.push(std.meta.ParamSig { name: q.name.clone(), ty: q.ty, convention: .Read, attrs: [], refined: .None })
+        input = gen_call(mut b, u.def("StepInput.and")?, [q.ty], [gen_move(input), gen_read(x)])
+    }
+    let rule = gen_call(mut b, u.def("StepRule.of")?, [], [
+        gen_read(gen_bool(mut b, p.once)), gen_read(gen_i64(mut b, p.limit_ns)), gen_read(std.meta.u64_lit(mut b, p.tries)), gen_read(std.meta.u64_lit(mut b, p.most)),
+    ])
+    let unit = std.meta.ty_node(u.all, p.gives) is .Unit
+    let which = "StepRule.${if unit { "done" } else { "answer" }}${if p.once { "_once" } else { "" }}"
+    let types: Vec<std.meta.Ty> = if unit { [] } else { [p.gives] }
+    let owner_text = std.meta.str_lit(mut b, owner)
+    let name_text = std.meta.str_lit(mut b, p.name)
+    let body = gen_try(mut b, gen_call(mut b, u.def(which)?, types, [gen_read(rule), gen_read(owner_text), gen_read(name_text), gen_read(input)]))
+    let asks = gen_named(mut b, u.def("Steps")?, [])
+    std.meta.Item.Fn { name: "$short.Steps.${p.name}", params, return_type: p.gives, needs: [asks], overflow: .Default, body }
+}
+
+/// An error that was taken apart by a pattern, and put together again.
+fn gen_error(mut b: std.meta.Builder, def: std.meta.Def, variant: Option<str>, fields: Vec<std.meta.Field>) -> (std.meta.Pat, std.meta.Expr) {
+    let parts: Vec<std.meta.PatField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let at = std.meta.numbered("clot_e_", i)
+        parts.push(std.meta.PatField { name: fields[i].name.clone(), pat: std.meta.bind_pat(mut b, at) })
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: std.meta.local(mut b, at) })
+    }
+    match variant {
+        .Some(v) => (std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: v.clone(), fields: parts }), std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: def, type_args: [], variant: v.clone(), fields: inits }))
+        .None => (std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: def, fields: parts }), std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: def, type_args: [], fields: inits }))
+    }
+}
+
+/// What this error means for the step.
+fn gen_verdict(mut b: std.meta.Builder, u: StepUses, def: std.meta.Def, error: std.meta.Expr, once: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    match std.meta.def_info(u.all, def).path.clone() {
+        "clot.Failure" => gen_call(mut b, u.def("Attempt.gave_up")?, [], [gen_read(error)])
+        "clot.NotDone" => gen_call(mut b, u.def("Attempt.not_done")?, [], [gen_read(error)])
+        _ => gen_call(mut b, u.def("Attempt.wrong")?, [gen_named(mut b, def, [])], [gen_read(error), gen_read(gen_bool(mut b, once))])
+    }
+}
+
+/// Reads what goes into the step, does it, and says how that went.
+fn gen_doing(mut b: std.meta.Builder, u: StepUses, p: StepPlan) -> std.meta.Expr fails { std.meta.Refused } {
+    let steps: Vec<std.meta.Step> = []
+    let args: Vec<std.meta.CallArg> = []
+    let of = 0u64
+    for q in p.params { if !u.is_key(q.ty) { of += 1 } }
+    let i = 0u64
+    for q in p.params {
+        if u.is_key(q.ty) { args.push(gen_read(gen_call(mut b, u.def("Key.of")?, [], [gen_read(std.meta.local(mut b, "key"))]))); continue }
+        let at = std.meta.numbered("clot_p_", i)
+        let read = gen_call(mut b, u.def("StepInput.read")?, [q.ty], [gen_read(std.meta.local(mut b, "input")), gen_read(std.meta.u64_lit(mut b, i)), gen_read(std.meta.u64_lit(mut b, of))])
+        steps.push(.Let { name: at.clone(), ty: q.ty, value: gen_try(mut b, read) })
+        args.push(gen_read(std.meta.local(mut b, at)))
+        i += 1
+    }
+    let call = gen_member(mut b, u.all.target, p.name, args)
+    if p.fails.len() > 0 { call = gen_try(mut b, call) }
+    let did = if std.meta.ty_node(u.all, p.gives) is .Unit {
+        steps.push(.Do { expr: call })
+        gen_call(mut b, u.def("Attempt.nothing")?, [], [])
+    } else {
+        steps.push(.Let { name: "clot_out", ty: p.gives, value: call })
+        gen_call(mut b, u.def("Attempt.answer")?, [p.gives], [gen_read(std.meta.local(mut b, "clot_out"))])
+    }
+    let body = std.meta.seq(mut b, steps, did)
+    let arms: Vec<std.meta.MatchArm> = []
+    if of > 0 {
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: u.def("BadInput")?, fields: [] })
+        let say = gen_call(mut b, u.def("Attempt.unreadable")?, [], [gen_read(std.meta.str_lit(mut b, p.name))])
+        arms.push(std.meta.arm(mut b, pat, say))
+    }
+    for k in 0..p.fails.len() {
+        let e = p.fails[k]
+        // The last one is all that's left, so it needn't be taken apart.
+        if k + 1 == p.fails.len() {
+            let pat = std.meta.bind_pat(mut b, "clot_e")
+            let say = gen_verdict(mut b, u, e, std.meta.local(mut b, "clot_e"), p.once)?
+            arms.push(std.meta.arm(mut b, pat, say))
+            continue
+        }
+        match std.meta.def_info(u.all, e).shape {
+            .Struct { fields, .. } => {
+                let (pat, error) = gen_error(mut b, e, .None, fields)
+                arms.push(std.meta.arm(mut b, pat, gen_verdict(mut b, u, e, error, p.once)?))
+            }
+            .Enum { variants, .. } => for v in variants {
+                let (pat, error) = gen_error(mut b, e, .Some(v.name.clone()), v.fields)
+                arms.push(std.meta.arm(mut b, pat, gen_verdict(mut b, u, e, error, p.once)?))
+            }
+            _ => fail no_step(p.name, "it can fail with something that's neither a struct nor an enum")
+        }
+    }
+    if arms.len() == 0 { body } else { std.meta.push_expr(mut b, std.meta.ExprNode.Try { body, arms, pass_on: false }) }
+}
+
+/// Whether the step is one of `owner`.
+fn gen_mine(mut b: std.meta.Builder, u: StepUses, owner: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let asked = std.meta.local(mut b, "owner")
+    let its = std.meta.str_lit(mut b, owner)
+    gen_call(mut b, u.def("is_owner")?, [], [gen_read(asked), gen_read(its)])
+}
+
+/// Hands the step on to the next layer.
+fn gen_onward(mut b: std.meta.Builder, work: std.meta.Def) -> std.meta.Expr {
+    let args: Vec<std.meta.CallArg> = []
+    for name in ["owner", "what", "input", "key"] { args.push(gen_read(std.meta.local(mut b, name))) }
+    gen_member(mut b, work, "perform", args)
+}
+
+/// `layer Shop.Work: clot.StepWork needs { Shop, clot.StepWork }`. What isn't for `Shop` goes on to the next one.
+fn gen_work(mut b: std.meta.Builder, u: StepUses, owner: str, short: str, plans: Vec<StepPlan>) -> std.meta.Item fails { std.meta.Refused } {
+    let work = u.def("StepWork")?
+    let next = gen_member(mut b, work, "has", [gen_read(std.meta.local(mut b, "owner"))])
+    let yes = gen_bool(mut b, true)
+    let has = std.meta.push_expr(mut b, std.meta.ExprNode.If { cond: gen_mine(mut b, u, owner)?, then_branch: yes, else_branch: next })
+    let arms: Vec<std.meta.MatchArm> = []
+    for p in plans { let pat = std.meta.str_pat(mut b, p.name); arms.push(std.meta.arm(mut b, pat, gen_doing(mut b, u, p)?)) }
+    let rest = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, rest, gen_onward(mut b, work)))
+    let which = std.meta.push_expr(mut b, std.meta.ExprNode.Match { scrutinee: std.meta.local(mut b, "what"), arms })
+    let perform = std.meta.push_expr(mut b, std.meta.ExprNode.If { cond: gen_mine(mut b, u, owner)?, then_branch: which, else_branch: gen_onward(mut b, work) })
+    std.meta.Item.Layer {
+        name: "$short.Work", params: [], needs: [gen_named(mut b, u.all.target, []), gen_named(mut b, work, [])], target: .Some(work),
+        ops: [std.meta.ImplFn { name: "has", overflow: .Default, body: has }, std.meta.ImplFn { name: "perform", overflow: .Default, body: perform }],
+    }
+}
+
+fn plan_service(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let t = std.meta.def_info(s, s.target)
+    let u = StepUses { all: s.clone() }
+    match t.shape {
+        .Service { ops, mounts, .. } => {
+            if mounts.len() > 0 { fail no_step(mounts[0].name, "a service inside a service can't be a step") }
+            let b = std.meta.builder(s)
+            let plans: Vec<StepPlan> = []
+            for o in ops { plans.push(plan_step(s, o)?) }
+            let items: Vec<std.meta.Item> = []
+            for p in plans { items.push(gen_asking(mut b, u, t.path, t.name, p)?) }
+            items.push(gen_work(mut b, u, t.path, t.name, plans)?)
+            std.meta.items(b, items)
+        }
+        _ => fail no_step("", "`@derive(clot.Step)` goes on a service, whose functions become steps")
+    }
+}
+
+@budget(max_steps: 12000000)
+pub fn derive_step(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan_service(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

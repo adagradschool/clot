@@ -82,7 +82,7 @@ fn is_handed(s: State, h: Handed) -> bool {
 fn handed_ended(mut l: Log, h: Handed, how: HandedEnd, now: i64) {
     if !is_handed(l.state, h) { return }
     let what = l.state.all[h.who].lanes[h.lane].history[h.step - 1].what.clone()
-    let (answer, state): (str, Step) = match how {
+    let (answer, state): (str, StepState) = match how {
         .Did { answer } => (answer.clone(), .Done)
         .GiveUp { why } => (why.clone(), .Failed)
         .Unsure => ("", .Lost)

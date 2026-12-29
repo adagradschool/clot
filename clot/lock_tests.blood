@@ -219,7 +219,7 @@ test "a worker can't take a lock, or give back what it doesn't have" {
         assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "unlock y", answer: "", state: .Freed }) is .None
         assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "lock x", answer: "", state: .Freed }) is .None
         assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "unlock x", answer: "", state: .Freed }) is .Some(_)
-        for state in [Step.Held, .Posted, .Freed] { assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "lock y", answer: "7", state }) is .None }
+        for state in [StepState.Held, .Posted, .Freed] { assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "lock y", answer: "7", state }) is .None }
         // Nobody has cancelled it.
         assert admit(l.state, b, .Set { who: 0, lane: 0, step: 1, what: "lock x", answer: CANCELLED, state: .Cancelled }) is .None
     }

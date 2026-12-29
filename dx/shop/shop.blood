@@ -1,26 +1,33 @@
-/// What a developer writes.
+/// A shop on clot. Whatever it does to the outside is in `Shop`, and `order` says in which order.
 namespace shop
 
 @derive(std.Json, Eq, Show) struct Item { id: str, book: str }
 @derive(std.Json, Eq, Show) struct Receipt { txn: str }
 
-/// Everything the workflow does to the outside. `@derive(clot.Steps)` would write generated.blood.
-service Shop {
-    fn charge(item: Item) -> Receipt
+@derive(clot.Step)
+shareable service Shop {
+    fn charge(item: Item, key: clot.Key) -> Receipt
     fn ship(item: Item) fails { clot.Failure }
     fn refund(receipt: Receipt)
-    /// @clot.step(once: true)
+    @clot.step(once: true)
     fn text(item: Item)
 }
 
-const approval: Signal<bool> = Signal<bool> { name: "approval" }
+const approval: clot.Signal<bool> = clot.Signal<bool> { name: "approval" }
+const orders: clot.Flow<Item, str> = clot.Flow<Item, str> { name: "order" }
 
-fn order(item: Item) -> str needs { Shop.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
-    if !(wait_for(approval, std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
+fn order(item: Item) -> str needs { clot.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    if !(approval.wait_for(std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
     let receipt = Shop.Steps.charge(item)?
     try { Shop.Steps.ship(item)? } catch {
         clot.Failure { reason, data } => { Shop.Steps.refund(receipt)?; fail clot.Failure { reason, data } }
         _ => ?
     }
     try { Shop.Steps.text(item)?; "shipped" } catch { clot.Interrupted { .. } => "shipped, text unknown", _ => ? }
+}
+
+layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+        match kind { "order" => orders.write(order(orders.read(input)?)?), _ => clot.unknown(kind)? }
+    }
 }

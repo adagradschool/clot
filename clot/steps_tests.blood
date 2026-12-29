@@ -1,0 +1,254 @@
+/// Tests for `@derive(clot.Step)`.
+namespace clot
+
+@derive(std.Json, Eq, Show) struct Ware { name: str, pence: i64 }
+@derive(std.Json, Eq, Show) struct Receipt { number: str }
+@derive(Show) struct Busy { line: u64 }
+@derive(Show) enum PostOffice { Closed, Lost { where_: str } }
+
+@derive(clot.Step)
+shareable service Kiosk {
+    fn charge(item: Ware, key: Key) -> Receipt
+    fn ship(item: Ware) fails { Failure }
+    fn two(name: str, many: Vec<u64>) -> str
+    fn plain() -> u64
+    fn quiet()
+    @clot.step(tries: 3)
+    fn busy(item: Ware) -> str fails { Busy, PostOffice, Failure }
+    @clot.step(once: true)
+    fn text(item: Ware)
+    @clot.step(once: true)
+    fn risky(how: str) -> str fails { NotDone, PostOffice }
+    @clot.step(limit: 2, timeout: "5m")
+    fn narrow(n: u64) -> u64
+}
+
+@derive(clot.Step)
+shareable service Other { fn charge(item: Ware) -> str }
+
+/// What the tills did, and what they should do next.
+struct KioskLog { did: Vec<str>, plan: Vec<str> }
+shareable service Peek { fn note(what: str) -> str; fn seen() -> str }
+layer OtherKiosk: Other { fn charge(item: Ware) -> str { "other ${item.name}" } }
+layer Kiosks(plan: str): Kiosk, Peek {
+    let d: std.sync.Shared<std.sync.Mutex<KioskLog>> = new_kiosk_log(plan)
+    fn note(what: str) -> str { note_in(d, what) }
+    fn seen() -> str { std.sync.Shared.with_mutex(d) { mut d => lined_up(d.did) } }
+    fn charge(item: Ware, key: Key) -> Receipt { let _ = note_in(d, "charge ${item.name} ${key.text}"); Receipt { number: "r-${item.name}" } }
+    fn ship(item: Ware) fails { Failure } { if note_in(d, "ship ${item.name}") == "gone" { fail Failure { reason: "out of stock", data: "7" } } }
+    fn two(name: str, many: Vec<u64>) -> str { let _ = note_in(d, "two $name ${many.len()}"); "$name${many.len()}" }
+    fn plain() -> u64 { let _ = note_in(d, "plain"); 41 }
+    fn quiet() { let _ = note_in(d, "quiet") }
+    fn busy(item: Ware) -> str fails { Busy, PostOffice, Failure } {
+        match note_in(d, "busy") { "busy" => fail Busy { line: 3 }, "closed" => fail PostOffice.Closed, "lost" => fail PostOffice.Lost { where_: "Rome" }, "no" => fail Failure { reason: "never" }, _ => item.name.clone() }
+    }
+    fn text(item: Ware) { let _ = note_in(d, "text ${item.name}") }
+    fn risky(_how: str) -> str fails { NotDone, PostOffice } { match note_in(d, "risky") { "not done" => fail NotDone { reason: "line was dead" }, "lost" => fail PostOffice.Lost { where_: "Rome" }, _ => "ok" } }
+    fn narrow(n: u64) -> u64 { let _ = note_in(d, "narrow $n"); n + 1 }
+}
+
+fn lined_up(all: Vec<str>) -> str { let out = ""; for i in 0..all.len() { out = if i == 0 { all[i].clone() } else { "$out | ${all[i]}" } }; out }
+fn new_kiosk_log(plan: str) -> std.sync.Shared<std.sync.Mutex<KioskLog>> { std.sync.Shared.new_mutex<KioskLog>(KioskLog { did: Vec.new(), plan: plan.split(",") }) }
+
+/// Notes what was asked, and gives what's planned next.
+fn note_in(d: std.sync.Shared<std.sync.Mutex<KioskLog>>, what: str) -> str {
+    std.sync.Shared.with_mutex(d) { mut d => { d.did.push(what.clone()); d.plan.remove(0) ?? "" } }
+}
+
+/// `Kiosks` has another one, which nobody else may do.
+fn other_too(item: Ware) -> str needs { Steps } fails { Stop, Failure } { Other.Steps.charge(item)? }
+
+fn dune() -> Ware { Ware { name: "Dune", pence: 900 } }
+
+/// Only has steps and what a workflow may have.
+layer Shifts: Workflows needs { Steps, Timers } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "all" => {
+                let r = Kiosk.Steps.charge(dune())?
+                Kiosk.Steps.ship(dune())?
+                let two = Kiosk.Steps.two("x", [1, 2, 3])?
+                let n = Kiosk.Steps.plain()?
+                Kiosk.Steps.quiet()?
+                Kiosk.Steps.text(dune())?
+                Timers.sleep(hours(1))?
+                let m = Kiosk.Steps.narrow(n)?
+                "${r.number} $two $n $m ${other_too(dune())?}"
+            }
+            "ship" => { Kiosk.Steps.ship(dune())?; "shipped" }
+            "busy" => Kiosk.Steps.busy(dune())?
+            "risky" => try { Kiosk.Steps.risky("x")? } catch { Interrupted { .. } => "who knows", _ => ? }
+            "risky and on" => { let how = try { Kiosk.Steps.risky("x")? } catch { Interrupted { .. } => "who knows", _ => ? }; Timers.sleep(hours(1))?; how }
+            "narrow" => "${Kiosk.Steps.narrow(1)?}"
+            "plain" => "${Kiosk.Steps.plain()?}"
+            "two" => Kiosk.Steps.two(input, [7])?
+            "text" => try { Kiosk.Steps.text(dune())?; "sent" } catch { Interrupted { .. } => "who knows", _ => ? }
+            _ => "?"
+        }
+    }
+}
+
+/// Gets as far as beginning a step for once, or as the end of another one, and then its machine loses power.
+layer CutOff: Workflows needs { Journal } {
+    fn run(kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        Journal.given("{\"name\":\"Dune\",\"pence\":900}")?
+        if Journal.begin(kind, if kind == "text" { .Never } else { .Safe })? is .None && kind == "ship" { Journal.finish(kind, "")? }
+        Journal.suspend(FOREVER)?
+        "?"
+    }
+}
+
+/// The item costs something else now.
+layer Restocked: Workflows needs { Steps } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { Kiosk.Steps.ship(Ware { name: "Dune", pence: 1000 })?; "shipped" }
+}
+
+/// `plain` gave a text once.
+layer OldPlain: Workflows needs { Journal } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        if Journal.begin("plain", .Safe)? is .None { Journal.finish("plain", "\"many\"")? }
+        Journal.suspend(FOREVER)?
+        "?"
+    }
+}
+
+/// Has room at `narrow` and keeps it until the end of the hour.
+layer Squatters: Workflows needs { Journal, Now } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        Journal.given("1")?
+        Journal.room("narrow", 2, .Safe)?
+        if Journal.begin("narrow", .Safe)? is .None { Journal.hand_over("narrow", 9, hours(1).ns, .Safe, Backoff { attempts: 1 })? }
+        "?"
+    }
+}
+
+fn how_was(id: str) -> str needs { Store, Peek } fails { LogError } {
+    let end = match status(id)? { .Some(.Done { result, .. }) => result.clone(), .Some(.Failed { reason, data, .. }) => "failed: $reason $data", .Some(.Stuck { reason, .. }) => "stuck: $reason", .Some(.Running { .. }) => "running", _ => "?" }
+    "$end <- ${Peek.seen()}"
+}
+fn steps_of(id: str) -> str needs { Store } {
+    let out = ""
+    if inspect(id) is .Some(s) { for t in s.steps { out = "$out${t.what}(${t.input ?? ""})=${t.answer} " } }
+    out
+}
+
+/// Runs one from start to end, however often it has to try.
+fn whole_shift(kind: str) -> str needs { Store, Workflows, Peek, Calendar } fails { LogError } {
+    assert start("a", kind, "")?
+    for _ in 0..5 { run_until_idle()?; Calendar.pass(hours(2).ns) }
+    how_was("a")?
+}
+
+test "steps are done once and kept" {
+    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+        assert start("b", "all", "")?
+        run_until_idle()?
+        assert steps_of("b") == "charge({\"name\":\"Dune\",\"pence\":900})={\"number\":\"r-Dune\"} ship({\"name\":\"Dune\",\"pence\":900})= two([\"x\",[1,2,3]])=\"x3\" plain()=41 quiet()= text({\"name\":\"Dune\",\"pence\":900})= sleep()=3600000000000 "
+        assert Peek.seen() == "charge Dune b#1 | ship Dune | two x 3 | plain | quiet | text Dune"
+        Calendar.pass(hours(2).ns)
+        run_until_idle()?
+        assert how_was("b")? == "r-Dune x3 41 42 other Dune <- charge Dune b#1 | ship Dune | two x 3 | plain | quiet | text Dune | narrow 41"
+
+    }
+}
+
+test "a step can give up, and says why" {
+    provide { std.sys.MemFs, TestTime, Kiosks("gone"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+        assert whole_shift("ship")? == "failed: out of stock 7 <- ship Dune"
+    }
+}
+
+test "a step is tried again until it works" {
+    provide { std.sys.MemFs, TestTime, Kiosks("busy,closed"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+        assert whole_shift("busy")? == "Dune <- busy | busy | busy"
+    }
+}
+
+test "a step has only so many tries" {
+    provide { std.sys.MemFs, TestTime, Kiosks("busy,closed,lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+        assert whole_shift("busy")? == "failed: PostOffice.Lost { where_: Rome }  <- busy | busy | busy"
+    }
+}
+
+test "that nobody knows is written down" {
+    provide { std.sys.MemFs, TestTime, Kiosks("lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+        assert start("a", "risky and on", "")?
+        run_until_idle()?
+        assert inspect("a") is .Some(s) && s.steps[0].state == .Lost
+        Calendar.pass(hours(2).ns)
+        run_until_idle()?
+        assert how_was("a")? == "who knows <- risky"
+    }
+}
+
+test "a step that gives up is not tried again" {
+    provide { std.sys.MemFs, TestTime, Kiosks("busy,no"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+        assert whole_shift("busy")? == "failed: never  <- busy | busy"
+    }
+}
+
+test "a step for once is tried again if it certainly did not happen" {
+    provide { std.sys.MemFs, TestTime, Kiosks("not done"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+        assert whole_shift("risky")? == "ok <- risky | risky"
+    }
+}
+
+test "a step for once is not tried again if nobody knows" {
+    provide { std.sys.MemFs, TestTime, Kiosks("lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+        assert whole_shift("risky")? == "who knows <- risky"
+    }
+}
+
+test "a step for once that was cut off is not done again, and one that ended is not either" {
+    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk } {
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), CutOff } {
+            assert start("a", "ship", "")?
+            assert start("b", "text", "")?
+            run_until_idle()?
+            assert Peek.seen() == ""
+        }
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, DurableSteps, DurableTimers, Shifts } {
+            run_until_idle()?
+            assert how_was("a")? == "shipped <- "
+            assert how_was("b")? == "who knows <- "
+        }
+    }
+}
+
+test "without its layer a step waits for someone to add it" {
+    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), DurableTimers } {
+        assert start("a", "ship", "")?
+        provide { NoWork, Other.Work, DurableSteps, Shifts } { run_until_idle()? }
+        assert how_was("a")? == "stuck: nobody does the steps of clot.Kiosk: add clot.Kiosk.Work to what's provided <- "
+        provide { NoWork, Kiosk.Work, DurableSteps, Shifts } { assert retry("a")?; run_until_idle()? }
+        assert how_was("a")? == "shipped <- ship Dune"
+    }
+}
+
+test "something else goes in than before" {
+    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk } {
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), CutOff } { assert start("a", "ship", "")?; run_until_idle()? }
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, DurableSteps, Restocked } { run_until_idle()?; assert how_was("a")?.starts_with("stuck: ") }
+    }
+}
+
+test "only so many are at a step at once" {
+    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, DurableSteps, DurableTimers } {
+        assert start("x", "", "")?
+        assert start("y", "", "")?
+        provide { Squatters } { run_until_idle()? }
+        assert start("a", "narrow", "")?
+        provide { Shifts } { run_until_idle()? }
+        assert how_was("a")? == "running <- "
+        assert kill("x")?
+        provide { Shifts } { run_until_idle()? }
+        assert how_was("a")? == "2 <- narrow 1"
+    }
+}
+
+test "what a step kept does not fit any more" {
+    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk } {
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), OldPlain } { assert start("a", "plain", "")?; run_until_idle()? }
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, DurableSteps, DurableTimers, Shifts } { run_until_idle()?; assert how_was("a")? == "stuck: what \"plain\" returned doesn't fit any more: there should be u64 <- " }
+    }
+}

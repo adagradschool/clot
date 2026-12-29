@@ -1,0 +1,164 @@
+/// How a worker does steps that take a while. `hand.blood` has the engine's side of it.
+///
+/// Each step is done in a thread of its own. If it's done within a moment, the workflow just goes on. If not, the worker hands the
+/// step over and gets on with other workflows, and says later how it ended. So a workflow's own code still has only
+/// `CrewOptions.limit`, and a step has as long as its `timeout` says.
+///
+/// A thread can't be stopped. When a step's time is up, clot goes on without it, but it may still be at it, and it keeps its thread.
+namespace clot
+
+/// How long a workflow waits for a step before the worker does something else.
+const MOMENT: u64 = 5000000
+/// Every step that isn't done by then halves that for the rest of the run, down to this. Otherwise a workflow with thousands of slow
+/// steps side by side would spend all its time waiting for them one by one.
+const LEAST_MOMENT: u64 = 50000
+/// A worker has at most this many threads for steps. More slow steps than that wait for one, and that counts for their time.
+const MOST_HELPERS: u64 = 32
+
+/// A step to do. `from_ns` is when that was, on the engine's clock, and `since` on the worker's.
+struct Chore { ticket: u64, owner: str, what: str, input: Option<str>, key: str, once: bool, from_ns: i64, since: u64 }
+struct ChoreDone { ticket: u64, how: Attempt }
+
+/// One that the engine knows about, or soon will. `told` once it does.
+@derive(Copy) struct Aside { ticket: u64, once: bool, from_ns: i64, since: u64, limit_ns: i64, told: bool }
+
+/// `waits_for` is the step that the workflow waits for right now, and `moment` how long it does.
+struct Helpers { moment: u64 = MOMENT, tickets: u64 = 0, waits_for: u64 = 0, open: u64 = 0, there: u64 = 1, aside: Vec<Aside> = Vec.new(), news: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+enum HowFar { Ended { how: Attempt }, Later { ticket: u64 } }
+
+/// Does steps next to the workflows.
+pub shareable service StepHands {
+    /// Does it, or puts it aside if it takes longer than a moment.
+    fn start(owner: str, what: str, input: Option<str>, key: str, rule: StepRule, now_ns: i64) -> HowFar
+    /// What a thread for steps does until the end.
+    fn help()
+    /// Ends those whose time is up, until the end.
+    fn look()
+    /// Sends an answer to the engine, and then whatever ended in the meantime. Gives how many more threads there should be.
+    fn reply(bytes: [u8]) -> u64 fails { std.sys.IoError }
+}
+
+fn new_chores() -> std.sync.Channel<Chore> { std.sync.Channel.unbounded<Chore>() }
+fn new_done() -> std.sync.Channel<ChoreDone> { std.sync.Channel.unbounded<ChoreDone>() }
+fn end_chores(move c: std.sync.Channel<Chore>) { let _ = std.sync.Channel.into_vec<Chore>(move c) }
+fn end_done(move c: std.sync.Channel<ChoreDone>) { let _ = std.sync.Channel.into_vec<ChoreDone>(move c) }
+fn new_helpers() -> std.sync.Shared<std.sync.Mutex<Helpers>> { std.sync.Shared.new_mutex<Helpers>(Helpers {}) }
+
+/// What went wrong with it if its time was up.
+fn timed_out(a: Aside) -> HandedEnd { if a.once { .Unsure } else { .Again { why: "it took longer than ${a.limit_ns.to_f64() / 1000000000.0} s" } } }
+
+fn as_end(how: Attempt) -> HandedEnd {
+    match how {
+        .Did { answer } => .Did { answer: answer.clone() }
+        .Again { reason } => .Again { why: write_failure(Failure { reason: reason.clone() }) }
+        .GiveUp { reason, data } => .GiveUp { why: write_failure(Failure { reason: reason.clone(), data: data.clone() }) }
+        .Unsure => .Unsure
+    }
+}
+
+/// How a step ended, as the engine reads it. See `read_news`.
+fn put_news(mut b: std.bytes.Bytes, n: HandedNews) {
+    let (how, text): (u8, str) = match n.end { .Did { answer } => (0, answer.clone()), .Again { why } => (1, why.clone()), .GiveUp { why } => (2, why.clone()), .Unsure => (3, ""), .Broken { why } => (4, why.clone()) }
+    let one = std.bytes.Bytes.new()
+    one.push_byte(STEP_ENDED)
+    one.push_u64_le(n.ticket)
+    one.push_byte(how)
+    put_text(mut one, text)
+    one.push_u64_le(n.from_ns.to_u64())
+    one.push_u64_le(n.to_ns.to_u64())
+    b.push_u32_le(one.len().to_u32())
+    b.push_bytes(one.view_of())
+}
+
+/// Takes it off the list, and says it. The engine can't hear about a step before it knows that it was handed over, so until then
+/// the news waits.
+fn tell_end(mut h: Helpers, i: u64, move end: HandedEnd, now: u64) needs { std.sys.Stdio } {
+    let a = h.aside[i]
+    h.aside[i] = h.aside[h.aside.len() - 1]
+    h.aside.truncate(h.aside.len() - 1)
+    let n = HandedNews { ticket: a.ticket, end, from_ns: a.from_ns, to_ns: a.from_ns + (now - a.since).to_i64() }
+    if !a.told { put_news(mut h.news, n); return }
+    let b = std.bytes.Bytes.new()
+    put_news(mut b, n)
+    // If nobody listens, the engine is gone, and so is this worker soon.
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { _ => () }
+}
+
+fn find_aside(h: Helpers, ticket: u64) -> Option<u64> { for i in 0..h.aside.len() { if h.aside[i].ticket == ticket { return .Some(i) } }; .None }
+
+pub layer OwnHands: StepHands needs { StepWork, std.sys.Stdio, std.sys.Clock } {
+    let orders: std.sync.Channel<Chore> = new_chores()
+    defer end_chores(move orders)
+    let done: std.sync.Channel<ChoreDone> = new_done()
+    defer end_done(move done)
+    let all: std.sync.Shared<std.sync.Mutex<Helpers>> = new_helpers()
+
+    fn start(owner: str, what: str, input: Option<str>, key: str, rule: StepRule, now_ns: i64) -> HowFar {
+        let since = std.sys.Clock.now()
+        let (ticket, moment) = std.sync.Shared.with_mutex(all) { mut h => { h.tickets += 1; h.open += 1; h.waits_for = h.tickets; (h.tickets, h.moment) } }
+        let _ = orders.send(Chore { ticket, owner: owner.clone(), what: what.clone(), input: input.clone(), key: key.clone(), once: rule.once, from_ns: now_ns, since })
+        if done.recv_timeout(std.num.min(moment, rule.limit_ns.to_u64())) is .Ok(d) { return .Ended { how: d.how } }
+        std.sync.Shared.with_mutex(all) { mut h =>
+            // It may have ended just now.
+            if done.try_recv() is .Ok(d) { HowFar.Ended { how: d.how } } else {
+                h.waits_for = 0
+                h.moment = std.num.max(h.moment / 2, LEAST_MOMENT)
+                h.aside.push(Aside { ticket, once: rule.once, from_ns: now_ns, since, limit_ns: rule.limit_ns, told: false })
+                HowFar.Later { ticket }
+            }
+        }
+    }
+    fn help() {
+        while true {
+            let e = try { orders.recv()? } catch { _ => return }
+            // Its time may have been up before a thread was free. Then nobody waits for it any more, and it isn't begun.
+            let wanted = std.sync.Shared.with_mutex(all) { mut h => {
+                let is_it = h.waits_for == e.ticket || find_aside(h, e.ticket) is .Some(_)
+                if !is_it { h.open -= 1 }
+                is_it
+            } }
+            if !wanted { continue }
+            let how = StepWork.perform(e.owner, e.what, e.input, e.key)
+            let now = std.sys.Clock.now()
+            std.sync.Shared.with_mutex(all) { mut h => {
+                h.open -= 1
+                match find_aside(h, e.ticket) { .Some(i) => tell_end(mut h, i, move as_end(how), now), .None => if h.waits_for == e.ticket { let _ = done.send(ChoreDone { ticket: e.ticket, how }) } }
+            } }
+        }
+    }
+    fn look() {
+        while true {
+            std.sys.Clock.sleep(std.time.millis(20))
+            let now = std.sys.Clock.now()
+            std.sync.Shared.with_mutex(all) { mut h => {
+                let i = 0u64
+                while i < h.aside.len() { if now - h.aside[i].since >= h.aside[i].limit_ns.to_u64() { tell_end(mut h, i, move timed_out(h.aside[i]), now) } else { i += 1 } }
+            } }
+        }
+    }
+    fn reply(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(all) { mut h => {
+            std.sys.Stdio.write_out(bytes)?
+            if h.news.len() > 0 { std.sys.Stdio.write_out(h.news.view_of())?; h.news = std.bytes.Bytes.new() }
+            for i in 0..h.aside.len() { h.aside[i].told = true }
+            h.moment = MOMENT
+            let more = std.num.min(h.open + 1, MOST_HELPERS)
+            let missing = more - std.num.min(more, h.there)
+            h.there += missing
+            missing
+        } }
+    }
+}
+
+/// Steps in a worker that has threads for them.
+pub layer WorkerSteps: Steps needs { Journal, Now, StepWork, StepHands } {
+    fn stuck(why: str) fails { Stop } { Journal.stuck(why)? }
+    fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure } {
+        if before_step(owner, what, input, rule)? is .Some(known) { return known.clone() }
+        match StepHands.start(owner, what, input, Journal.key(), rule, Now.ns()) {
+            .Ended { how } => wrap_up(what, how, rule.backoff())?
+            .Later { ticket } => { Journal.hand_over(what, ticket, rule.limit_ns, rule.retry(), rule.backoff())?; "" }
+        }
+    }
+}

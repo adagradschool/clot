@@ -1,0 +1,64 @@
+/// The workflow of `slow_check.py`, in Blood: `clot-conformance slow FOLDER`.
+namespace conformance
+
+@derive(std.Json) struct Part { id: str, ms: u64, once: bool, how: str }
+
+@derive(clot.Step)
+shareable service Acts {
+    fn safe(p: Part, key: clot.Key) -> str fails { clot.Failure }
+    @clot.step(once: true)
+    fn once(p: Part, key: clot.Key) -> str fails { clot.Failure }
+    @clot.step(timeout: "100ms", tries: 2)
+    fn safe_late(p: Part, key: clot.Key) -> str fails { clot.Failure }
+    @clot.step(once: true, timeout: "100ms", tries: 2)
+    fn once_late(p: Part, key: clot.Key) -> str fails { clot.Failure }
+}
+
+layer RealActs(folder: str): Acts needs { std.sys.Fs, std.sys.Clock } {
+    fn safe(p: Part, key: clot.Key) -> str fails { clot.Failure } { act(folder, p, key)? }
+    fn once(p: Part, key: clot.Key) -> str fails { clot.Failure } { act(folder, p, key)? }
+    fn safe_late(p: Part, key: clot.Key) -> str fails { clot.Failure } { act(folder, p, key)? }
+    fn once_late(p: Part, key: clot.Key) -> str fails { clot.Failure } { act(folder, p, key)? }
+}
+
+fn act(folder: str, p: Part, key: clot.Key) -> str needs { std.sys.Fs, std.sys.Clock } fails { clot.Failure } {
+    note_down(folder, "B ${key.text}\n")
+    if p.ms > 0 { std.sys.Clock.sleep(std.time.millis(p.ms.to_i64())) }
+    note_down(folder, "E ${key.text}\n")
+    if p.how == "fails" { fail clot.Failure { reason: "no" } }
+    p.id.clone()
+}
+
+/// One write to the end of the file, so lines of different programs don't mix.
+fn note_down(folder: str, line: str) needs { std.sys.Fs } {
+    try {
+        let f = std.sys.Fs.open("$folder/did", .Append)?
+        defer { std.sys.Fs.close(move f) ?? () }
+        std.sys.Fs.write_all(f, std.bytes.of_str(line).view_of())?
+    } catch { _ => () }
+}
+
+const mix_flow: clot.Flow<Vec<Vec<Part>>, Vec<str>> = clot.Flow<Vec<Vec<Part>>, Vec<str>> { name: "mix" }
+
+fn one_part(p: Part) -> str needs { clot.Steps } fails { clot.Stop } {
+    try {
+        if p.how == "late" { if p.once { Acts.Steps.once_late(p)? } else { Acts.Steps.safe_late(p)? } }
+        else if p.once { Acts.Steps.once(p)? } else { Acts.Steps.safe(p)? }
+    } catch { clot.Interrupted { .. } => "?", clot.Failure { .. } => "!", _ => ? }
+}
+
+fn mix(its: Vec<Vec<Part>>) -> Vec<str> needs { clot.Steps, clot.Journal } fails { clot.Stop, clot.Failure } {
+    let said: Vec<str> = []
+    for p in its[0] { said.push(one_part(p)?) }
+    let beside = its[1].clone()
+    let all = clot.all<str>(beside.len()) { i => try { one_part(beside[i])? } }?
+    for a in all { said.push(if a is .Some(x) { x.clone() } else { "nothing" }) }
+    for p in its[2] { said.push(one_part(p)?) }
+    said
+}
+
+layer Mixes: clot.Workflows needs { clot.Steps, clot.Journal } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+        match kind { "mix" => mix_flow.write(mix(mix_flow.read(input)?)?), _ => clot.unknown(kind)? }
+    }
+}

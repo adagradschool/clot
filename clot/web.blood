@@ -233,7 +233,7 @@ fn call_done(mut l: Log, c: Call, answer: str, now: i64) {
     settle_call(mut l, c, answer, .Done)
 }
 
-fn settle_call(mut l: Log, c: Call, answer: str, state: Step) {
+fn settle_call(mut l: Log, c: Call, answer: str, state: StepState) {
     if !awaited(l.state, c) { return }
     let what = l.state.all[c.who].lanes[c.lane].history[c.step - 1].what.clone()
     commit(mut l, .Set { who: c.who, lane: c.lane, step: c.step, what, answer: answer.clone(), state })

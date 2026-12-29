@@ -224,19 +224,23 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 
 ## Blood
 
-**Blood is built along with TypeScript and Python**, with the same words and tools, and the compiler catches what the other two only notice later. A service says what a workflow does to the outside, and `@derive(clot.Steps)` makes the steps from it, as `@derive(http.Api)` does for HTTP:
+**Blood has the same words and tools as TypeScript and Python**, and the compiler catches what the other two only notice later. A service says what a workflow does to the outside, and `@derive(clot.Step)` makes a step of each of its functions, as `@derive(http.Api)` makes calls from a service:
 
 ```blood
-@derive(clot.Steps)
-service Shop {
-    fn charge(item: Item) -> Receipt
+@derive(clot.Step)
+shareable service Shop {
+    fn charge(item: Item, key: clot.Key) -> Receipt
     fn ship(item: Item) fails { clot.Failure }
+    fn refund(receipt: Receipt)
     @clot.step(once: true)
     fn text(item: Item)
 }
 
-fn order(item: Item) -> str needs { Shop.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
-    if !(wait_for(approval, std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
+const approval: clot.Signal<bool> = clot.Signal<bool> { name: "approval" }
+const orders: clot.Flow<Item, str> = clot.Flow<Item, str> { name: "order" }
+
+fn order(item: Item) -> str needs { clot.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    if !(approval.wait_for(std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
     let receipt = Shop.Steps.charge(item)?
     try { Shop.Steps.ship(item)? } catch {
         clot.Failure { reason, data } => { Shop.Steps.refund(receipt)?; fail clot.Failure { reason, data } }
@@ -244,20 +248,36 @@ fn order(item: Item) -> str needs { Shop.Steps, clot.Signals } fails { clot.Stop
     }
     ...
 }
+
+layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+        match kind { "order" => orders.write(order(orders.read(input)?)?), _ => clot.unknown(kind)? }
+    }
+}
 ```
 
-`dx/shop` is a sketch of it on today's clot. `generated.blood` is what the derive would write, by hand. Its three tests pass (add `dx/shop` to the workspace to run them). Each of these mistakes was tried, and doesn't compile:
+[dx/shop](dx/shop) is all of it, with tests. From outside it's `orders.start("order-1", item)?` and `approval.send("order-1", true)?`.
+
+- **A workflow needs `clot.Steps`, whatever services its steps are from.** A derive in Blood can't make a service, so there can't be a `Shop.Steps` of its own.
+- **`Shop.Work` does the steps of `Shop`**, and goes where the program says what it's made of: `provide { MyShop, clot.NoWork, Shop.Work, ... }`. If it's forgotten, that only shows when a workflow gets there: it's stuck, says what to add, and goes on after a `retry`.
+- **`@clot.step(once: true, timeout: "5m", tries: 5, limit: 10)`** is as in the other languages. A parameter of type `clot.Key` gets the key, and the workflow doesn't pass it. Any other error than `Failure` is tried again. `clot.NotDone` says that it certainly didn't happen, so that even a `once` step can be tried again.
+- **In a worker, `clot.OwnHands` and `clot.WorkerSteps` do each step in a thread**, so a slow one holds up nothing. That costs about 35 µs of CPU for each step. `clot.DurableSteps` does steps in place, for about 5 µs. Then `timeout` does nothing, and a workflow has its 10 s for everything. It's also the one for tests and for clot inside of a program.
+- A thread can't be stopped. A step whose time is up may still be at it, and it keeps its thread. A worker has 32.
+- **Python can have about 1,000 slow steps side by side in one workflow**, because it goes through the workflow again after each of them. With more, the run takes longer than its 10 s and the workflow gets stuck. TypeScript did 2,000 in half a second. Blood did them too, 32 at a time.
+
+Each of these mistakes was tried, and doesn't compile:
 
 | Mistake | |
 |---|---|
-| The clock, random numbers, a file, or `Shop` itself instead of `Shop.Steps`, in a workflow | No authority for it. Writing `std.sys.Clock` into its `needs` doesn't help, because what runs workflows doesn't have it |
+| The clock, or `Shop` itself instead of `Shop.Steps`, in a workflow | No authority for it. Writing `std.sys.Clock` into its `needs` doesn't help, because the layer that runs workflows doesn't have it |
 | A `once` step without handling `Interrupted` | Only these steps have it in their `fails`, so the others don't ask for it |
-| A step that can fail, and nobody handles it | `unhandled_failure` |
 | The wrong input, a signal's wrong type, a misspelled step | Said at the call |
+| A step with a list as `[Item]`, or with `mut` or `move` | The derive says why: what goes into a step is kept as JSON |
+| `timeout: "5"`, `tries: 0`, `once: "yes"`, `retry: 5` | The derive says what's allowed |
 
 A `catch` that takes everything compiles, and only `blood lint` warns. It also catches `Stop`, which is clot's own way to pause a workflow. `std.perf.now_ns()` is still a hole.
 
-The derive has to be written. `lock`, `limit`, `progress` and the rest have the same names as in the other two.
+`clot.lock`, `clot.all`, `clot.race`, `clot.progress` and `clot.patched` are for workflows that also have `clot.Journal`.
 
 ## What goes
 
@@ -290,8 +310,8 @@ The derive has to be written. `lock`, `limit`, `progress` and the rest have the 
 
 - [dx/sketch.ts](dx/sketch.ts) and [dx/sketch.py](dx/sketch.py) do steps as functions on today's SDKs and engine. A value that changed on every run, and that no guard knew about, went into two steps. It was stopped before the second one in 40 of 40 runs, in both languages. Today it's never caught.
 - `patched`, on today's engine: two in one workflow, taking them out while workflows run, and adding a forgotten one.
-- [dx/shop](dx/shop), for Blood.
-- **Not tried:** locks around a part, limits on steps, tracing by itself, and the test helper.
+- [dx/shop](dx/shop), for Blood. It began as a sketch with what the derive would write done by hand, and uses the real one now.
+- Locks around a part, limits on steps, tracing by itself, and a test engine whose clock can be moved. All four work, and are built.
 
 ## Later
 

@@ -458,6 +458,7 @@ layer SlowShop: DurableShop needs { Shop, Journal, Dice, Van } {
             .Did { answer } => { Journal.finish("book $label", answer)?; answer }
             .Again { reason } => { Journal.failed("book $label", reason, backoff)?; "" }
             .GiveUp { reason } => fail Failure { reason }
+            .Unsure => { Journal.unsure("book $label")?; "" }
         }
     }
     fn visit(once: bool) fails { Stop, Interrupted, Failure } {
@@ -487,7 +488,7 @@ fn do_deed(d: Deed) -> HandedEnd needs { Shop } {
         .Charge { key, note } => .Did { answer: Shop.charge(key, note) }
         .Email { text } => { Shop.email(text); .Did { answer: "" } }
         .Visit => .Did { answer: "" }
-        .Book { key, label } => match Shop.book(key, label) { .Did { answer } => .Did { answer }, .Again { reason } => .Again { why: reason }, .GiveUp { reason } => .GiveUp { why: reason } }
+        .Book { key, label } => match Shop.book(key, label) { .Did { answer } => .Did { answer }, .Again { reason } => .Again { why: reason }, .GiveUp { reason } => .GiveUp { why: reason }, .Unsure => .Unsure }
     }
 }
 
@@ -769,7 +770,7 @@ fn do_anything(count: u64) needs { Store, Runs, Van, Where, Outside, Dice, Now, 
 }
 
 /// Runs until there's nothing to do, then says how far everything has got.
-fn progress(count: u64, letters: u64) -> str needs { std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
+fn live_through(count: u64, letters: u64) -> str needs { std.sys.Fs, Van, Outside, Dice, Now, Calendar } fails { LogError } {
     orphan_all()
     provide { FileLog("/db/clot.log", Options { keep: ALWAYS }), Everywhere } { watched_progress(count, letters)? }
 }
@@ -815,8 +816,8 @@ fn simulate(count: u64) needs { std.sim.Disk, std.sys.Fs, Van, Outside, Dice, No
     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
     // A restart looks at every workflow again. If that gets anything done, someone was left waiting.
     let stalled: Option<str> = try {
-        let before = progress(count, 3)?
-        let after = progress(count, 0)?
+        let before = live_through(count, 3)?
+        let after = live_through(count, 0)?
         if before == after { Option<str>.None } else { Option<str>.Some("restarting changed $before to $after") }
     } catch { e => Option<str>.Some("can't recover: $e") }
     if stalled is .Some(s) { Outside.complain(s) }

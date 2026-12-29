@@ -50,7 +50,7 @@ pub struct Page { pub all: Vec<Listed>, pub next: Option<u64> }
 
 /// One step of a workflow. `lane` is 0, or the number of a branch.
 @derive(Eq, Show)
-pub struct Told { pub lane: u64, pub step: u64, pub what: str, pub state: Step, pub answer: str, pub data: str = "", pub input: Option<str> = .None, pub error: str = "", pub tries: u64, pub at_ns: i64, pub until_ns: i64 }
+pub struct Told { pub lane: u64, pub step: u64, pub what: str, pub state: StepState, pub answer: str, pub data: str = "", pub input: Option<str> = .None, pub error: str = "", pub tries: u64, pub at_ns: i64, pub until_ns: i64 }
 
 pub struct Story {
     pub about: Listed

@@ -1,11 +1,16 @@
 """Steps that take a while, while engines and workers get killed: is each of them done, and those that mustn't be repeated only once?
 
-    python3 conformance/slow_check.py CLOT_SERVER [python|typescript|bun] [WORKFLOWS] [KILLS] [SEED]
+    python3 conformance/slow_check.py CLOT_SERVER [python|typescript|bun|CLOT_CONFORMANCE] [WORKFLOWS] [KILLS] [SEED]
 
 Each workflow has steps of up to 400 ms, one after another and side by side. Each says when it begins and when it ends. Some
-fail, and some take longer than they may. Half of the workers are started by the server, and half connect.
+fail, and some take longer than they may. Half of the workers are started by the server, and half connect. Those in Blood, for which
+this takes the path of the comparison program, are all started by the server.
 
 With POLITE=1, workers are only told to stop, and the server isn't touched. Then nothing is cut off, and nothing is done twice.
+Before all that, one workflow has 24 steps side by side, which have to be done at the same time, and others have many steps that take about
+as long as a worker waits for one before it does something else. Some end long after their time was up, when their worker has nothing
+else to do. What they say then mustn't end up as the answer of the next step.
+
 CLUSTER=3 is for three machines, and ENGINES for several engines.
 """
 import atexit, collections, os, random, signal, socket, subprocess, sys, tempfile, threading, time
@@ -68,7 +73,8 @@ MEMBERS = ",".join(f"127.0.0.1:{port()}={u}" for u in URL)
 env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()} | {"CLOT_TOKEN": "a token for this check", "CLOT_SECRET": "a secret for this check"}
 said, wrong = open(f"{folder}/said", "w"), []
 open(f"{folder}/did", "w").close()
-program = {"python": [sys.executable, os.path.abspath(__file__), "work", folder], "typescript": ["node", "--no-warnings", f"{HERE}/slow.ts", folder], "bun": ["bun", f"{HERE}/slow.ts", folder]}[LANGUAGE]
+program = {"python": [sys.executable, os.path.abspath(__file__), "work", folder], "typescript": ["node", "--no-warnings", f"{HERE}/slow.ts", folder], "bun": ["bun", f"{HERE}/slow.ts", folder]}.get(LANGUAGE) or [os.path.abspath(LANGUAGE), "slow", folder]
+BLOOD = LANGUAGE not in ("python", "typescript", "bun")
 
 
 def boot(i, first=False):
@@ -81,6 +87,17 @@ def boot(i, first=False):
 def helper(): return subprocess.Popen([*program, ",".join(URL)], env=env, stdout=said, stderr=said)
 
 
+def kill_one():
+    """One of those that a server started. They're all it starts, apart from its courier."""
+    mine = {str(s.pid) for s in servers}
+    its = []
+    for p in os.listdir("/proc"):
+        try:
+            if p.isdigit() and open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1] in mine and b"\0slow\0" in open(f"/proc/{p}/cmdline", "rb").read(): its.append(int(p))
+        except (OSError, IndexError): pass
+    if its: os.kill(dice.choice(its), signal.SIGKILL)
+
+
 def ask(what):
     until = time.time() + 60
     while True:
@@ -91,7 +108,7 @@ def ask(what):
             time.sleep(0.02)
 
 
-servers, workers = [boot(i, True) for i in range(SIZE)], [helper(), helper()]
+servers, workers = [boot(i, True) for i in range(SIZE)], [] if BLOOD else [helper(), helper()]
 def part(i, n):
     how = dice.choice(["ok"] * 8 + ["fails", "late"])
     return {"id": f"s{i}.{n}", "ms": 400 if how == "late" else dice.choice([0, 0, 10, 100, 400]), "once": dice.random() < 0.5, "how": how}
@@ -101,6 +118,36 @@ for i in range(COUNT):
     parts = [part(i, k) for k in range(sum(n))]
     work.append([parts[:n[0]], parts[n[0]:n[0] + n[1]], parts[n[0] + n[1]:]])
 answers = {}
+
+
+def warm_up():
+    """Nobody is killed yet."""
+    c = clot.Client(URL, token=env["CLOT_TOKEN"])
+    def its(i, n, ms): return [{"id": f"{i}.{k}", "ms": ms, "once": k % 2 == 0, "how": "ok"} for k in range(n)]
+    ask(lambda: c.start(mix, "first", [its("first", 1, 0), [], []]))
+    ask(lambda: c.get(mix, "first").result(timeout="60s"))
+    t = time.time()
+    ask(lambda: c.start(mix, "wide", [[], its("wide", 24, 400), []]))
+    if ask(lambda: c.get(mix, "wide").result(timeout="60s")) != [f"wide.{k}" for k in range(24)]: wrong.append("the wide one has wrong answers")
+    if time.time() - t > 4: wrong.append(f"24 steps of 0.4 s side by side took {time.time() - t:.1f} s")
+    for i in range(12): ask(lambda: c.start(mix, f"edge{i}", [its(f"edge{i}", 60, 5), [], []]))
+    for i in range(12):
+        if ask(lambda: c.get(mix, f"edge{i}").result(timeout="60s")) != [f"edge{i}.{k}" for k in range(60)]: wrong.append(f"edge{i} has wrong answers")
+    # Waiting a little for each of these would take longer than the 2 s that a run may take. Python goes through the workflow again after
+    # each slow step, so it can't have as many.
+    wide = 200 if LANGUAGE == "python" else 2000
+    ask(lambda: c.start(mix, "wider", [[], its("wider", wide, 10), []]))
+    if ask(lambda: c.get(mix, "wider").result(timeout="60s")) != [f"wider.{k}" for k in range(wide)]: wrong.append("the wider one has wrong answers")
+    # More than a Blood worker has threads for. Those that never got one in time mustn't be begun afterwards.
+    many = [{"id": f"many.{k}", "ms": 400, "once": True, "how": "late"} for k in range(80)]
+    ask(lambda: c.start(mix, "many", [[], many, []]))
+    if ask(lambda: c.get(mix, "many").result(timeout="60s")) != ["?"] * 80: wrong.append("the many have wrong answers")
+    time.sleep(1.5)
+    begun = open(f"{folder}/did").read().count("B many#")
+    if BLOOD and begun > 32 or not begun: wrong.append(f"{begun} of 80 were begun")
+    for i in range(16): ask(lambda: c.start(mix, f"next{i}", [its(f"next{i}", 2, 0), [], []]))
+    for i in range(16):
+        if ask(lambda: c.get(mix, f"next{i}").result(timeout="60s")) != [f"next{i}.{k}" for k in range(2)]: wrong.append(f"next{i} has wrong answers")
 
 
 def visit(t):
@@ -117,6 +164,7 @@ def stop_all():
 
 
 atexit.register(stop_all)
+warm_up()
 began, stopped = time.time(), collections.Counter()
 threads = [threading.Thread(target=visit, args=(t,)) for t in range(32)]
 for t in threads: t.start()
@@ -131,6 +179,9 @@ while any(t.is_alive() for t in threads):
             if SIZE > 1: time.sleep(dice.uniform(0, 1))
             servers[i] = boot(i)
             stopped["servers"] += 1
+        elif BLOOD:
+            kill_one()
+            stopped["workers"] += 1
         else:
             i = dice.randrange(2)
             workers[i].send_signal(signal.SIGTERM if POLITE else signal.SIGKILL)
@@ -166,6 +217,6 @@ if POLITE and (unsure or again): wrong.append(f"{unsure} cut off and {again} rep
 for s in servers: s.send_signal(signal.SIGTERM)
 for s in servers: s.wait()
 for w in workers: w.kill(); w.wait()
-print(f"{LANGUAGE}, {SIZE} machines, {ENGINES} engines: {COUNT} workflows with {steps} steps, {time.time() - began:.0f} s, stopped {dict(stopped)}, {unsure} unsure, {again} repeated, seed {SEED}: {'; '.join(wrong[:5]) or 'nothing wrong'}")
+print(f"{'blood' if BLOOD else LANGUAGE}, {SIZE} machines, {ENGINES} engines: {COUNT} workflows with {steps} steps, {time.time() - began:.0f} s, stopped {dict(stopped)}, {unsure} unsure, {again} repeated, seed {SEED}: {'; '.join(wrong[:5]) or 'nothing wrong'}")
 if wrong: print("see", folder)
 sys.exit(bool(wrong))

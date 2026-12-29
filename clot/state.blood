@@ -3,7 +3,7 @@
 namespace clot
 
 @derive(Copy, Eq, Show)
-pub enum Step {
+pub enum StepState {
     /// A call that waits for its turn. It certainly hasn't been sent.
     Asked
     /// Started, and no answer yet.
@@ -39,7 +39,7 @@ enum Record {
     Due { who: u64 }
     /// `bad` means that whatever was waited for won't come, and `payload` says why.
     Signal { to: u64, name: str, payload: str, bad: bool }
-    Set { who: u64, lane: u64, step: u64, what: str, answer: str, state: Step }
+    Set { who: u64, lane: u64, step: u64, what: str, answer: str, state: StepState }
     /// A step failed for the `tries`th time, and will be tried again.
     Again { who: u64, lane: u64, step: u64, what: str, answer: str, tries: u64 }
     /// Reads the next signal called `name`.
@@ -146,7 +146,7 @@ struct Entry {
     /// What went into it, if anyone said so.
     input: Option<str> = .None
     answer: str
-    state: Step
+    state: StepState
     /// Begun by this process and not attempted yet, so it can't have been interrupted.
     fresh: bool = false
     /// A call that this process has sent, or is about to.
@@ -267,7 +267,7 @@ struct About { kind: str = "", key: str = "", version: str = "", began_ns: i64 =
 /// See the record of the same name.
 struct Edit { name: Option<str>, value: Option<str> }
 
-struct Key {
+struct KeyRow {
     name: str
     /// How many unfinished workflows have it, in line or not.
     users: u64 = 0
@@ -297,7 +297,7 @@ struct State {
     boxes: Vec<BoxNote> = Vec.new()
     /// Workflows and keys that are only on disk.
     parks: Vec<Park> = Vec.new()
-    keys: Vec<Key> = Vec.new()
+    keys: Vec<KeyRow> = Vec.new()
     by_key: std.Map<str, u64> = std.Map.new()
     free_keys: Vec<u64> = Vec.new()
     ready: Line = Line {}
@@ -434,7 +434,7 @@ fn deliver(mut s: State, to: u64, name: str, payload: str, bad: bool) {
     wake(mut s, to)
 }
 
-fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: str, state: Step) {
+fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: str, state: StepState) {
     let entry = Entry { what: what.clone(), answer: answer.clone(), state, at_ns: s.clock, from_ns: s.clock }
     if step <= s.all[who].lanes[lane].history.len() {
         entry.tries = s.all[who].lanes[lane].history[step - 1].tries
@@ -460,7 +460,7 @@ fn key_of(mut s: State, name: str) -> u64 {
     if s.by_key.get_cloned(name) is .Some(k) { return k }
     let k = s.free_keys.pop() ?? s.keys.len()
     let _ = s.by_key.insert(name.clone(), k)
-    if k == s.keys.len() { s.keys.push(Key { name: name.clone() }) } else { s.keys[k] = Key { name: name.clone() } }
+    if k == s.keys.len() { s.keys.push(KeyRow { name: name.clone() }) } else { s.keys[k] = KeyRow { name: name.clone() } }
     s.keys[k].stamp = s.count
     resize_key(mut s, k, KEY_BYTES + 2 * name.len(), 0)
     k
@@ -853,7 +853,8 @@ fn write_lanes(s: State, who: u64, to: u64, clock: Option<i64>, mut out: Vec<Rec
                     known += count
                 } else {
                     let tries = s.all[who].lanes[lane].history[i].tries
-                    if tries > 0 { out.push(.Again { who: to, lane, step: i + 1, what: what.clone(), answer: answer.clone(), tries }) }
+                    // One whose worker died can wait without having had a try.
+                    if tries > 0 || s.all[who].lanes[lane].history[i].state == .Waiting { out.push(.Again { who: to, lane, step: i + 1, what: what.clone(), answer: answer.clone(), tries }) }
                     if s.all[who].lanes[lane].history[i].state != .Waiting { out.push(.Set { who: to, lane, step: i + 1, what, answer, state: s.all[who].lanes[lane].history[i].state }) }
                     if s.all[who].lanes[lane].history[i].input is .Some(input) { out.push(.Given { who: to, lane, step: i + 1, input: input.clone() }) }
                 }

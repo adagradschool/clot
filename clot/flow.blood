@@ -1,0 +1,96 @@
+/// Workflows and signals with their types, so nobody writes JSON by hand:
+///
+///     const approval: clot.Signal<bool> = clot.Signal<bool> { name: "approval" }
+///     const orders: clot.Flow<Item, str> = clot.Flow<Item, str> { name: "order" }
+///
+///     fn order(item: Item) -> str needs { clot.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+///         if !(approval.wait_for(std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
+///         ...
+///     }
+///
+///     layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
+///         fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+///             match kind { "order" => orders.write(order(orders.read(input)?)?), _ => clot.unknown(kind)? }
+///         }
+///     }
+///
+/// and from outside, `orders.start("order-1", item)?` and `approval.send("order-1", true)?`.
+namespace clot
+
+/// A message for a workflow that's running. The workflow gets it where it waits for it.
+pub struct Signal<T> { pub name: str }
+
+/// Waits for the next one. One that came early was kept.
+pub fn Signal.wait<T: std.Json>(s: Signal<T>) -> T needs { Signals, Steps } fails { Stop, Failure } { read_signal<T>(s.name, Signals.wait(s.name)?)? }
+
+/// `.None` if none came in time.
+pub fn Signal.wait_for<T: std.Json>(s: Signal<T>, limit: std.time.Duration) -> Option<T> needs { Signals, Steps } fails { Stop, Failure } {
+    match Signals.wait_for(s.name, limit)? { .Some(text) => .Some(read_signal<T>(s.name, text)?), .None => .None }
+}
+
+/// From outside of workflows. `false` if there's no such workflow, or it ended.
+pub fn Signal.send<T: std.Json>(s: Signal<T>, id: str, value: T) -> bool needs { Store } fails { LogError } { signal(id, s.name, std.json.encode(value))? }
+
+/// The same from within a workflow, exactly once.
+pub fn Signal.pass_on<T: std.Json>(s: Signal<T>, id: str, value: T) -> bool needs { Signals } fails { Stop, Failure } { Signals.send(id, s.name, std.json.encode(value))? }
+
+fn read_signal<T: std.Json>(name: str, text: str) -> T needs { Steps } fails { Stop, Failure } {
+    match try std.json.decode<T>(text) {
+        .Ok(x) => x
+        .Err(e) => { Steps.stuck("what was sent as \"$name\" doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
+    }
+}
+
+/// A workflow by its name, with what goes in and what comes out.
+pub struct Flow<I, O> { pub name: str }
+
+/// Starts it, from outside of workflows. `false` if there's one with this id already.
+pub fn Flow.start<I: std.Json, O: std.Json>(f: Flow<I, O>, id: str, input: I) -> bool needs { Store } fails { LogError } { start(id, f.name, std.json.encode(input))? }
+
+/// How it stands. What it gave is in `Ended.Gave`.
+pub fn Flow.look<I: std.Json, O: std.Json>(_f: Flow<I, O>, id: str) -> Ended<O> needs { Store } fails { LogError, std.json.Bad } {
+    match status(id)? {
+        .None => .Nowhere
+        .Some(.Running) => .NotYet
+        .Some(.Done { result }) => .Gave { it: std.json.decode<O>(result)? }
+        .Some(.Failed { reason, data }) => .Failed { reason: reason.clone(), data: data.clone() }
+        .Some(.Stuck { reason }) => .Stuck { reason: reason.clone() }
+    }
+}
+
+/// How a workflow stands, with its type.
+pub enum Ended<O> {
+    Nowhere
+    NotYet
+    Gave { it: O }
+    Failed { reason: str, data: str }
+    Stuck { reason: str }
+}
+
+/// Starts it from another workflow, exactly once. It has a life of its own.
+pub fn Flow.child<I: std.Json, O: std.Json>(f: Flow<I, O>, id: str, input: I) needs { Workers } fails { Stop, Failure } { Workers.start_as(id, f.name, std.json.encode(input))? }
+
+/// Waits for what the child gives. `Failure` if it failed.
+pub fn Flow.answer<I: std.Json, O: std.Json>(f: Flow<I, O>, id: str) -> O needs { Workers, Steps } fails { Stop, Failure } {
+    match try std.json.decode<O>(Workers.answer(id)?) {
+        .Ok(x) => x
+        .Err(e) => { Steps.stuck("what ${f.name} gave doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
+    }
+}
+
+/// For a workflow that this program doesn't have.
+pub fn unknown(kind: str) -> str needs { Steps } fails { Stop } { Steps.stuck("this program has no workflow called \"$kind\"")?; "" }
+
+/// What goes into a workflow, for the layer that runs it.
+pub fn Flow.read<I: std.Json, O: std.Json>(f: Flow<I, O>, input: str) -> I needs { Steps } fails { Stop, Failure } {
+    match try std.json.decode<I>(input) {
+        .Ok(x) => x
+        .Err(e) => { Steps.stuck("the input of ${f.name} doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
+    }
+}
+
+/// What comes out of it.
+pub fn Flow.write<I: std.Json, O: std.Json>(_f: Flow<I, O>, out: O) -> str { std.json.encode(out) }
+
+/// Says how far the workflow is. Anyone who asks gets the last one.
+pub fn progress<T: std.Json>(how_far: T) needs { Journal } fails { Stop } { Journal.progress(std.json.encode(how_far))? }

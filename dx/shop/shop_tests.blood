@@ -4,7 +4,7 @@ shareable service Seen { fn did() -> str }
 layer FakeShop: Shop, Seen {
     let log: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
     fn did() -> str { std.sync.Shared.with_mutex(log) { mut s => s.clone() } }
-    fn charge(item: Item) -> Receipt { std.sync.Shared.with_mutex(log) { mut s => s = "$s charge" }; Receipt { txn: "t-${item.id}" } }
+    fn charge(item: Item, key: clot.Key) -> Receipt { std.sync.Shared.with_mutex(log) { mut s => s = "$s charge(${key.text})" }; Receipt { txn: "t-${item.id}" } }
     fn ship(item: Item) fails { clot.Failure } {
         if item.book == "gone" { fail clot.Failure { reason: "out of stock" } }
         std.sync.Shared.with_mutex(log) { mut s => s = "$s ship" }
@@ -13,27 +13,27 @@ layer FakeShop: Shop, Seen {
     fn text(_item: Item) { std.sync.Shared.with_mutex(log) { mut s => s = "$s text" } }
 }
 
-fn play(book: str, answer: bool) -> str needs { clot.Store, clot.Workflows, Seen } fails { clot.LogError } {
-    start("o1", Item { id: "1", book: book.clone() })?
+fn play(book: str, answer: bool) -> str needs { clot.Store, clot.Workflows, Seen } fails { clot.LogError, std.json.Bad } {
+    let _ = orders.start("o1", Item { id: "1", book: book.clone() })?
     clot.run_until_idle()?
-    send("o1", approval, answer)?
+    let _ = approval.send("o1", answer)?
     clot.run_until_idle()?
-    let end = match clot.status("o1")? { .Some(.Done { result, .. }) => result.clone(), .Some(.Failed { reason, .. }) => "failed: $reason", _ => "?" }
+    let end = match orders.look("o1")? { .Gave { it } => it.clone(), .Failed { reason, .. } => "failed: $reason", _ => "?" }
     "$end |${Seen.did()}"
 }
 
 test "it ships" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Shop.Durable, clot.DurableSignals, Orders } {
-        assert play("Dune", true)? == "shipped | charge ship text"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoWork, Shop.Work, clot.DurableSteps, clot.DurableSignals, Orders } {
+        assert play("Dune", true)? == "shipped | charge(o1#2) ship text"
     }
 }
 test "out of stock is paid back" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Shop.Durable, clot.DurableSignals, Orders } {
-        assert play("gone", true)? == "failed: out of stock | charge refund:t-1"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoWork, Shop.Work, clot.DurableSteps, clot.DurableSignals, Orders } {
+        assert play("gone", true)? == "failed: out of stock | charge(o1#2) refund:t-1"
     }
 }
 test "no is no" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Shop.Durable, clot.DurableSignals, Orders } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoWork, Shop.Work, clot.DurableSteps, clot.DurableSignals, Orders } {
         assert play("Dune", false)? == "cancelled |"
     }
 }

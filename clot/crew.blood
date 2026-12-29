@@ -590,3 +590,41 @@ fn run_job(job: [u8]) -> std.bytes.Bytes needs { Seat, Workflows } {
     let .Some(j) = Seat.sit(job) else { return std.bytes.Bytes.new() }
     Seat.rise(run_one(j.kind, j.input))
 }
+
+/// Works for the engine that started this program, until that ends it: runs `kinds`, which wait for `signals`, and does their steps. A step
+/// that takes a while doesn't hold up anything else. `version` can be empty, and otherwise it's another one for every version of the code.
+///
+///     provide {
+///         std.tasks.PoolTasks, MyShop, clot.NoWork, Shop.Work, clot.OwnWatch, clot.WorkerDesk, clot.OwnHands, clot.WorkerSteps,
+///         clot.DurableSignals, Orders,
+///     } { clot.serve("", ["order"], ["approval"])? }
+pub fn serve(version: str, kinds: [str], signals: [str]) needs { std.sys.Stdio, std.sys.Process, std.tasks.Tasks, Seat, StepHands, Workflows } fails { std.sys.IoError } {
+    let hello = write_hello(version, Said { kinds: .Some(std.slice.to_vec(kinds)), signals: .Some(std.slice.to_vec(signals)) })
+    std.sys.Stdio.write_out(hello.view_of())?
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        threads.push(fork { StepHands.look() })
+        threads.push(fork { StepHands.help() })
+        let have = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut have) ?? 0) > 0 {
+            let at = 0u64
+            while have.len() - at >= 4 {
+                let size = size_at(have.view_of(), at)
+                if have.len() - at - 4 < size { break }
+                let reply = run_job(have.view_of()[at + 4..at + 4 + size])
+                let out = std.bytes.Bytes.new()
+                out.push_u32_le(reply.len().to_u32())
+                out.push_bytes(reply.view_of())
+                // Before the next one starts, because that one might be the last thing this process does.
+                for _ in 0..StepHands.reply(out.view_of()) ?? 0 { threads.push(fork { StepHands.help() }) }
+                at += 4 + size
+            }
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(have.view_of()[at..have.len()])
+            have = move rest
+        }
+        // The engine is gone. Steps may still be at it, and nobody would hear how they end.
+        std.sys.Process.exit(0)
+        for t in move threads { t.join_ok() }
+    }
+}
