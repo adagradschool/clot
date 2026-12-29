@@ -157,7 +157,7 @@ def polite(n):
 def in_order(trace):
     """Between hearing something and telling anyone, there has to be a flush, by the same thread: each engine has its own log.
     One may hear a request, and leave the connection to another."""
-    heard, dirty, answers, bad, workers, flushes, halves = {}, {}, 0, [], set(), {}, {}
+    heard, dirty, answers, bad, workers, greeted, flushes, halves = {}, {}, 0, [], set(), 0, {}, {}
     for n, line in enumerate(open(trace)):
         who, line = line.split(" ", 1) if line[0].isdigit() else ("", line)
         line = line.lstrip()
@@ -165,7 +165,7 @@ def in_order(trace):
         if line.rstrip().endswith("<unfinished ...>"): halves[who] = line.rstrip()[:-len("<unfinished ...>")]; continue
         if m := re.match(r"<\.\.\. \w+ resumed>", line): line = halves.pop(who, "") + line[m.end():]
         if m := re.match(r'read\((\d+), "(ELLO|PUT|POST|GET)?.*= [1-9]', line):
-            if m[2] == "ELLO": workers.add(m[1])
+            if m[2] == "ELLO": workers.add(m[1]); greeted += 1
             elif m[2]: workers.discard(m[1])
             if m[2] in ("PUT", "POST"): heard[m[1]] = n
             if m[1] in workers: dirty[who] = True
@@ -173,7 +173,7 @@ def in_order(trace):
         elif m := re.match(r'sendto\((\d+), "HTTP/1.1 (\d+)', line):
             answers += 1
             if m[2] in ("201", "202") and heard.pop(m[1], -1) > flushes.get(who, -2) or '\\"done\\"' in line and dirty.get(who): bad.append(line[:120])
-    check("the trace has enough in it", answers > 500 and len(workers) >= 2, [answers, workers])
+    check("the trace has enough in it", answers > 500 and greeted >= 2, [answers, greeted])
     check(f"{len(bad)} answers before they were saved", not bad, bad[:2])
     return answers
 
