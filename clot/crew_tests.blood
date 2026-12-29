@@ -174,6 +174,23 @@ test "branches that follow branches wait for what those did" {
     for lane in 0..5u64 { assert !held(office, lane) }
 }
 
+/// The engine sends the time with each job, and it goes on while jobs wait here.
+test "a job that waited here knows how late it is" {
+    let l = Log {}
+    commit(mut l, .Start { who: 0, id: "a", key: "", kind: "order", input: "tea", at_ns: 0 })
+    let office = Office {}
+    let sent = 5000000000i64
+    let jobs = [pack_job(mut l, 0, sent, 0, false), pack_job(mut l, 0, sent, 1, false)]
+    let first = seat(mut office, jobs[0].view_of(), 100)?
+    assert office.desks[first].now == sent
+    // The first one took a second.
+    let second = seat(mut office, jobs[1].view_of(), 1000000100)?
+    assert office.desks[second].now > sent + 999000000 && office.desks[second].now <= sent + 1000000000
+    office.now_at = second
+    tick(mut office, 2000000100)
+    assert office.desks[second].now > sent + 1999000000 && office.desks[second].now <= sent + 2000000000
+}
+
 test "a step that nobody started on isn't interrupted, if the engine can say goodbye" (seed: u64) {
     let spared = 0u64
     for n in 0..20u64 {

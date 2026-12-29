@@ -59,7 +59,7 @@ class Web(http.server.BaseHTTPRequestHandler):
                 if {"key": "service.name", "value": {"stringValue": "shop"}} not in r["resource"]["attributes"]: wrong.append("the service has another name")
                 for scope in r["scopeSpans"]:
                     for s in scope["spans"]:
-                        if s["spanId"] in spans and spans[s["spanId"]] != s: wrong.append(f"two spans have one id: {s} {spans[s['spanId']]}")
+                        if s["spanId"] in spans: wrong.append(f"it came twice: {s} {spans[s['spanId']]}")
                         spans[s["spanId"]] = json.loads(json.dumps(s))
                         # The format has these in hex, but the library's JSON has them in base64.
                         s["traceId"], s["spanId"], s["parentSpanId"] = "AAAA", "AAAA", "AAAA"
@@ -162,6 +162,15 @@ for p in ("p1", "p2", "p3"):
 arrived(2); time.sleep(1.5)
 check(collections.Counter(about(s, "clot.workflow.id") for s in spans.values()) == {"p2": 2} and all(s["traceId"] == "ab" * 16 for s in spans.values()), f"with none, there are {spans}")
 child.kill(); child.wait()
+
+# A program with clot inside. What happened last gets out before it ends, and that doesn't take long, whichever engine has it.
+os.environ.update(env); spans.clear()
+inside = clot.open(os.path.join(folder, "inside"), {"nothing": lambda ctx, x: x}, engine=os.path.abspath(server), engines=int(engines), args=["--traces", f"{url}/v1/traces", "--allow-http", "--allow-private"])
+for i in range(8): inside.start(f"i{i}", "nothing")
+for i in range(8): inside.result(f"i{i}")
+at = time.time(); inside.close(); at = time.time() - at
+check(len(spans) == 8, f"{len(spans)} of 8 spans were there at the end")
+check(at < 1, f"it took {at:.1f} s to close")
 said = open(os.path.join(folder, "said")).read()
 check("503" in said, "nobody was told that the collector was down")
 print(f"{language}, {engines} engine(s): {total} workflows,", "all right" if not wrong else f"{len(wrong)} WRONG, see {folder}", "" if json_format else "(without opentelemetry-proto)")

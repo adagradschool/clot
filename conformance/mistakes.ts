@@ -33,6 +33,11 @@ serve({
       }),
     ),
   nothing: () => {},
+  nap: ctx => ctx.sleep(1000),
+  "late nap": async ctx => {
+    await ctx.run("a", safe, () => new Promise(done => setTimeout(done, 101)));
+    await ctx.sleep(1000);
+  },
   fast: ctx => ctx.run("a", safe, () => 1),
   // Only here:
   "no await": async ctx => {

@@ -13,10 +13,10 @@ SUSPENDED, SAVING, ENDED, DONE, FAILED, STUCK, RUNNING = 0, 1, 3, 0, 1, 2, 3
 def text(s): return struct.pack("<I", len(s.encode())) + s.encode()
 
 
-def job(kind, begun=False, place=0xFFFFFFFF, unsaved=False):
+def job(kind, begun=False, place=0xFFFFFFFF, unsaved=False, sent=10**18):
     """A new workflow, or one whose first step `a` was noted as begun and may be done now."""
     fresh = struct.pack("<III", 1, 0, 1) if begun else struct.pack("<I", 0)
-    b = struct.pack("<QIQB", 7, place, 10**18, 0) + fresh + (struct.pack("<III", 1, 0, 0) if unsaved else struct.pack("<I", 0)) + b"\x01" + text("w") + text("") + text(kind) + text("")
+    b = struct.pack("<QIQB", 7, place, sent, 0) + fresh + (struct.pack("<III", 1, 0, 0) if unsaved else struct.pack("<I", 0)) + b"\x01" + text("w") + text("") + text(kind) + text("")
     if begun: b += struct.pack("<BQII", 3, 0, 0, 1) + text("a") + text("") + b"\x00"
     return struct.pack("<I", len(b)) + b
 
@@ -74,6 +74,26 @@ went_on = hear()
 if waited[:2] != (SAVING, RUNNING) or went_on[:2] != (ENDED, FAILED):
     wrong += 1
     print(f"WRONG {LANGUAGE}: an unsaved lane: {waited}, then {went_on}")
+# Sleeps go by the engine's clock, and that goes on while a job waits here and while its steps run. It can also be set back.
+def naps(sent, *kinds):
+    """When each sleep of a second ends, in seconds after the jobs were sent."""
+    p.stdin.write(b"".join(job(k, sent=sent) for k in kinds))
+    p.stdin.flush()
+    out = []
+    for _ in kinds:
+        rest = hear()[3]
+        at = rest.index(text("sleep 1000000000")) + len(text("sleep 1000000000"))
+        n = int.from_bytes(rest[at:at + 4], "little")
+        out.append((int(rest[at + 4:at + 4 + n]) - sent) / 1e9)
+    return out
+start, began = 2 * 10**18, time.monotonic_ns()
+def now(): return start + time.monotonic_ns() - began
+def close(a, b): return b - 0.002 <= a < b + 0.08
+one, late, behind = naps(now(), "nap")[0], *naps(now(), "late nap", "nap")
+back = naps(now() - 3600 * 10**9, "nap")[0]
+if not (close(one, 1) and close(late, 1.1) and close(behind, 1.1) and close(back, 1)):
+    wrong += 1
+    print(f"WRONG {LANGUAGE}: sleeps of a second end after {one}, {late} (behind a step), {behind} (behind another job) and {back} (with the clock set back)")
 N, batch, t = 20000, job("fast") * 200, time.time()
 for _ in range(N // 200):
     p.stdin.write(batch)
