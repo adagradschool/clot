@@ -91,6 +91,8 @@ await lock("dune", async () => {
 - After a crash there can be more for a moment, as with today's limits.
 - The SDKs don't have pools (`client.limit`, `limits`, `pool`). The engine keeps them. A limit for each customer and limits per second wait until someone asks.
 
+**Tracing works by itself.** You only say where traces go (`--traces`), and nothing in a workflow changes. `start` joins the trace that's running in the caller, and inside a step the step is the current trace, so HTTP libraries that use OpenTelemetry show up below it. Without OpenTelemetry in the program nothing happens, and it isn't a dependency. `traceparent` goes from the SDKs. Nobody has tried this yet.
+
 **The SDKs don't have the values that a key keeps today** (`ctx.get`, `set`, `values`, `remove`, `clear`, and the client's). People have a database, and a step can write there, with `key()` to spot a repeat. The engine keeps them, in case someone asks.
 
 **Python uses lambdas for what runs side by side**, like TypeScript its arrow functions. `all` takes them one after the other, like `asyncio.gather`, because with a list around them type checkers can't tell their types apart:
@@ -229,5 +231,5 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **Limits, tracing, and letting clients see progress.**
+- **Letting clients see progress.**
 - **How much of this is for Blood too?** Its compiler already refuses hidden side effects.
