@@ -28,11 +28,14 @@ enum Bid {
     Observe
     Letters
     Value { key: str }
+    Limits
+    /// These are the limits. A command to set one goes to every engine, but it may not have reached all of them.
+    Agree { limits: Vec<LimitInfo> }
 }
 
-enum Report { Did { count: u64 }, Wakes { at_ns: i64 }, Has { letters: Vec<(str, str)> }, Broke { why: str } }
+enum Report { Did { count: u64 }, Wakes { at_ns: i64 }, Has { letters: Vec<(str, str)> }, AreLimits { all: Vec<LimitInfo> }, Broke { why: str } }
 
-struct Seats { of: u64, count: u64 }
+struct Seats { of: u64, count: u64, life: u64 = 0 }
 
 fn trade(me: u64, calm: bool) -> u64 needs { Store, Wire, Dice } fails { LogError } {
     let n = 0u64
@@ -69,6 +72,12 @@ fn obey(me: u64, o: Bid, s: Seats) -> Report needs { Store, Runs, Van, Wire, Whe
         .Resume => { start_programs(s.count)?; for i in 0..s.count { if Where.has(program_id(i)) { let _ = resume(program_id(i))? } }; .Did { count: 0 } }
         .Observe => { observe(s.count)?; .Did { count: 0 } }
         .Letters => .Has { letters: Store.unread() }
+        .Limits => .AreLimits { all: Store.limits() }
+        .Agree { limits } => {
+            for x in Store.limits() { if !limits.any({ y => y.pool == x.pool }) { let _ = limit(x.pool, .None)? } }
+            for x in limits { let _ = limit(x.pool, .Some(x.most))? }
+            .Did { count: 0 }
+        }
         .Value { key } => .Did { count: std.num.parse_u64(Store.value(key, "n") ?? "0") ?? 0 }
     }
 }
@@ -152,7 +161,7 @@ layer Memories: Kept needs { Where } {
 }
 
 /// Everyone who isn't on stage, as they left it.
-struct Cast { of: u64, count: u64, now: u64, up: Vec<bool>, logs: Vec<Log>, options: Options }
+struct Cast { of: u64, count: u64, now: u64, up: Vec<bool>, logs: Vec<Log>, options: Options, lives: u64 }
 
 fn enter(mut c: Cast, me: u64) needs { Store, Turn } {
     if c.now == me { return }
@@ -178,7 +187,9 @@ fn begin_engine(mut c: Cast, me: u64) -> Option<str> needs { Store, Turn, Desks,
     Kept.clear()
     orphan_all()
     let options = c.options.clone()
-    options.part = Part { me, of: c.of }
+    // Like the terms of a cluster. The time won't do, because it stands still here.
+    c.lives += 1
+    options.part = Part { me, of: c.of, session: c.lives }
     try {
         Desks.open(me)?
         let l = provide { OwnTime } { open_engine(options)? }
@@ -244,7 +255,7 @@ fn simulate_several(s: Seats) needs { std.sim.Disk, std.sys.Fs, Wire, Outside, D
             drop_dirty_on_sync_eio: Dice.roll(2) == 0, subsector_tear: Dice.roll(2) == 0
         })
         let _ = std.sim.Disk.run(.Cut { at: odds(2, 40 * s.of), before: Dice.roll(2) == 0 })?
-        at_table(5 + Dice.roll(20 * s.of), s)
+        at_table(5 + Dice.roll(20 * s.of), Seats { of: s.of, count: s.count, life })
         let cut = if std.sim.Disk.run(.CutState)? is .Cut { hit, .. } { hit } else { false }
         if cut || Dice.roll(3) == 0 {
             Outside.count(true)
@@ -254,8 +265,7 @@ fn simulate_several(s: Seats) needs { std.sim.Disk, std.sys.Fs, Wire, Outside, D
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
     let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
     // Everyone comes back, and then again. A restart looks at everything anew. If that gets anything done, someone was left waiting.
-    at_table(0, s)
-    at_table(0, s)
+    for life in 10..12u64 { at_table(0, Seats { of: s.of, count: s.count, life }) }
 }
 
 /// Everyone starts anew. Without `steps`, nothing goes wrong.
@@ -276,7 +286,7 @@ fn with_store(steps: u64, s: Seats, options: Options) needs { std.sys.Fs, Turn, 
 }
 
 fn perform(steps: u64, s: Seats, options: Options) needs { Store, Turn, Desks, Paper, Kept, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
-    let c = Cast { of: s.of, count: s.count, now: s.of, up: Vec.filled<bool>(s.of, false), logs: Vec.new(), options: options.clone() }
+    let c = Cast { of: s.of, count: s.count, now: s.of, up: Vec.filled<bool>(s.of, false), logs: Vec.new(), options: options.clone(), lives: s.life * 1000 }
     for _ in 0..(s.of + 1) { c.logs.push(empty_log()) }
     if steps > 0 { be_rough(mut c, steps) } else {
         for i in 0..s.of { if begin_engine(mut c, i) is .Some(why) { Outside.complain("can't recover: $why") } }
@@ -290,6 +300,7 @@ fn perform(steps: u64, s: Seats, options: Options) needs { Store, Turn, Desks, P
 fn be_calm(mut c: Cast) needs { Store, Turn, Desks, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } {
     let _ = tell_all(mut c, .Resume)
     let _ = tell_all(mut c, .SendAgain)
+    if tell(mut c, 0, .Limits) is .AreLimits { all } { let _ = tell_all(mut c, .Agree { limits: all }) }
     settle_all(mut c)
     let _ = tell_all(mut c, .Observe)
     let now = sum_up(mut c)

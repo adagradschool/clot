@@ -63,10 +63,17 @@ fn in_other_words(a: Ask) -> Option<Plan> needs { Accent, Here, clot.Store } {
 
 pub layer Fluent: Front needs { Front, Accent, Here, clot.Store } { fn plan(a: Ask) -> Plan { in_other_words(a) ?? Front.plan(a) } }
 
+/// For whoever started this as a part of itself.
+pub fn say_where(options: Options, door: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${options.address.ip()}:${std.sys.Net.local_port(door)?}\n")?
+}
+
 /// Serves with `options.engines` of them until one of them can't go on. Then this program ends, because the others can't either.
-pub fn serve_parts(options: Options, path: str, log: clot.Options, door: std.os.Fd) needs { Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { clot.LogError } {
+pub fn serve_parts(options: Options, path: str, log: clot.Options, door: std.os.Fd) needs { Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { clot.LogError, std.sys.IoError } {
     let engines = options.engines
+    if options.embedded { for i in 0..engines { clot.wait_for_log(log_of(path, i), std.time.seconds(5)) } }
     make_logs(path, engines, log)?
+    if options.embedded { say_where(options, door)? }
     let mine = options.clone()
     // Each has its own workers, at least one.
     mine.crew.workers = (options.crew.workers + engines - 1) / engines
@@ -75,7 +82,7 @@ pub fn serve_parts(options: Options, path: str, log: clot.Options, door: std.os.
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for me in 0..engines {
                 crew.push(fork {
-                    let why = try { take_share(mine, Share { me, of: engines }, door, log_of(path, me), part_of(log, me, engines))?; "it ended" } catch {
+                    let why = try { take_share(mine, Share { me, of: engines }, door, log_of(path, me), part_of(log, me, engines))?; if options.embedded { "" } else { "it ended" } } catch {
                         clot.LogError.InUse => why_log(.InUse)
                         clot.LogError.Damaged { at } => why_log(.Damaged { at })
                         clot.LogError.Broken => why_log(.Broken)
@@ -88,8 +95,8 @@ pub fn serve_parts(options: Options, path: str, log: clot.Options, door: std.os.
                         clot.CourierWontStart {} => NO_COURIER
                         std.sys.IoError { kind, path: at } => why_io(kind, at)
                     }
-                    note("engine $me: $why")
-                    std.sys.Process.exit(1)
+                    // The others are ending as well.
+                    if why != "" { note("engine $me: $why"); std.sys.Process.exit(1) }
                 })
             }
             for t in move crew { t.join_ok() }

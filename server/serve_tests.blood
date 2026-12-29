@@ -33,6 +33,12 @@ test "functions are called when there's work, more of them if that's not enough,
     assert how_many(f, 50, 0, 10, second + PATIENCE + 2) == 1
 }
 
+test "engines share the calls that a function may have, and each has one" {
+    for (most, all) in [(10u64, [10u64].to_vec()), (10, [3u64, 3, 2, 2].to_vec()), (2, [1u64, 1, 1, 1].to_vec())] {
+        for me in 0..all.len() { assert calls_for(most, Share { me, of: all.len() }) == all[me] }
+    }
+}
+
 test "a function that goes wrong gets more and more rest" {
     let f = Calling { version: "v1", url: "https://example.com" }
     let now = 1000000000u64

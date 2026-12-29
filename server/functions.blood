@@ -60,7 +60,10 @@ fn ended(mut f: Calling, number: u64, r: clot.Response, now: u64) -> Option<str>
     .Some(why)
 }
 
-fn call_functions(mut s: Server, mut courier: clot.Courier, crew: clot.Crew, needed: Vec<clot.Need>) needs { std.sys.Clock, std.sys.Stdio } {
+/// Of the calls that a function may have at once, how many are for this engine. It has to have one, or its workflows would never run.
+fn calls_for(most: u64, share: Share) -> u64 { std.num.max(most / share.of + if share.me < most % share.of { 1 } else { 0 }, 1) }
+
+fn call_functions(mut s: Server, mut courier: clot.Courier, crew: clot.Crew, needed: Vec<clot.Need>) needs { Here, std.sys.Clock, std.sys.Stdio } {
     if s.functions.len() == 0 { return }
     for a in clot.take_answers(mut courier) {
         for i in 0..s.functions.len() {
@@ -72,6 +75,7 @@ fn call_functions(mut s: Server, mut courier: clot.Courier, crew: clot.Crew, nee
         }
     }
     let here = clot.workers_here(crew)
+    let share = Here.share()
     for i in 0..s.functions.len() {
         let workers = 0u64
         // A function has all the workflows. Those that only have some don't make up for it.
@@ -82,9 +86,9 @@ fn call_functions(mut s: Server, mut courier: clot.Courier, crew: clot.Crew, nee
         if ready == 0 { s.functions[i].short = 0; continue }
         s.hurry = true
         if s.functions[i].short == 0 { s.functions[i].short = s.now }
-        for _ in 0..how_many(s.functions[i], ready, workers, s.options.most_calls, s.now) {
+        for _ in 0..how_many(s.functions[i], ready, workers, calls_for(s.options.most_calls, share), s.now) {
             let number = clot.call_for_us(mut courier, "", clot.Request {
-                method: "POST", url: s.functions[i].url.clone(), headers: [("Authorization", "Bearer ${s.options.token}")]
+                method: "POST", url: s.functions[i].url.clone(), headers: [("Authorization", "Bearer ${s.options.token}"), ("Clot-Engine", "${share.me}/${share.of}")]
                 timeout: std.time.seconds(LONGEST_CALL), most_bytes: 65536
             })
             s.functions[i].calls.push(Out { number, since: s.now })

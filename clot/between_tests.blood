@@ -121,6 +121,10 @@ test "one that starts later waits only where it runs" {
     provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
         let c = all_there(2, Options {})?
         let (id, key) = (id_at("a", 0, 2), key_at(1, 2))
+        // First they get to know each other.
+        go_on(mut c, ["v1"])?
+        Calendar.pass(HOUR)
+        go_on(mut c, ["v1"])?
         enter(mut c, 0)
         let _ = start(id, "keyed later", key)?
         go_on(mut c, ["v1"])?

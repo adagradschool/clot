@@ -710,10 +710,10 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
     let couriers = Vec.new_linear<clot.Courier>()
     defer { for c in move couriers { clot.dismiss_courier(move c) } }
     if options.courier.command.len() > 0 { couriers.push(clot.call_courier(options.courier)?) }
+    let share = Here.share()
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    if options.embedded { std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: PARENT }, std.sys.Interest.of(.Readable))? }
-    let share = Here.share()
+    if options.embedded && share.me == 0 { std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: PARENT }, std.sys.Interest.of(.Readable))? }
     let (bell, rope): (i32, i32) = if Hall.has_bells() { hang_bell()? } else { (-1, -1) }
     defer { for raw in [bell, rope] { if raw >= 0 { try { std.sys.Net.close(std.os.from_raw(raw))? } catch { _ => () } } } }
     if bell >= 0 {
@@ -739,11 +739,12 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
             let slot = e.token.raw
             if slot == LISTENER { welcome(mut s, mut poll, listener); continue }
             if slot == BELL { let fd = std.os.from_raw(bell); let _ = try std.sys.Net.recv_upto(fd, mut std.bytes.Bytes.new(), 4096); let _ = std.os.into_raw(move fd); continue }
-            if slot == PARENT { if std.sys.Stdio.read_in(mut std.bytes.Bytes.new())? == 0 { part(mut s, mut crew)?; return }; continue }
+            if slot == PARENT { if std.sys.Stdio.read_in(mut std.bytes.Bytes.new())? == 0 { Hall.close_up() }; continue }
             if !s.conns[slot].open { continue }
             if e.readable || e.hangup || e.error { receive(mut s, mut crew, slot) }
             if e.writable && s.conns[slot].open { transmit(mut s, mut poll, slot); handle(mut s, slot) }
         }
+        if Hall.closes() { part(mut s, mut crew)?; return }
         take_over(mut s, mut poll, share.me)
         if share.of > 1 { for (from, m) in Hall.letters(share.me) { clot.Store.bring_mail(from, m) } }
         seat_guests(mut s, mut crew)

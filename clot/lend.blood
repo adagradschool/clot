@@ -404,7 +404,11 @@ fn hear_slip(mut s: State, from: u64, slip: [u8]) fails { Unreadable } {
         // It wanted none by the time that this was on its way.
         if given + claimed > returned { s.lend.strays.push(Stray { home: from, name, lease, given, claimed }) }
     }
-    if roll { s.lend.peers[from].introduced = true }
+    if roll && !s.lend.peers[from].introduced {
+        s.lend.peers[from].introduced = true
+        // That may have been the last one that this waited for.
+        look_again_in(mut s, 0)
+    }
 }
 
 /// Looks after what nobody else would notice: places that were kept long enough, slips that may be lost, and engines that say nothing.

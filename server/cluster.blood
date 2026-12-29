@@ -301,6 +301,8 @@ layer Forwarding(me: u64): Hall needs { Hall, replica.Office, replica.Porch } {
     fn leave(count: u64) { Hall.leave(count) }
     fn crowd(now: u64) { Hall.crowd(now) }
     fn crowded() -> u64 { Hall.crowded() }
+    fn close_up() { Hall.close_up() }
+    fn closes() -> bool { Hall.closes() }
     fn has_bells() -> bool { Hall.has_bells() }
     fn doze(who: u64) -> bool { Hall.doze(who) }
 }
@@ -423,11 +425,14 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
     let door = open_door(member.members[member.me - 1].address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     let mine = options.clone()
+    // The keepers have to end as well, so that isn't up to the engines.
+    mine.embedded = false
+    if options.embedded { say_where(options, front)? }
     // Each has its own workers, at least one.
     mine.crew.workers = (options.crew.workers + engines - 1) / engines
     provide { SharedHall(engines) } { provide { SharedPorch(engines) } {
-        if engines == 1 { run_group(shelves[0].0, shelves[0].1, mine, log, front, door)?; return }
         scope {
+            let parent = fork { if options.embedded { end_with_parent() } }
             let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for i in 0..shelves.len() {
                 crew.push(fork {
@@ -437,8 +442,16 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
                 })
             }
             for t in move crew { t.join_ok() }
+            parent.join_ok()
         }
     } }
+}
+
+/// Whoever started this is gone. The other machines go on without it, as if it had crashed.
+fn end_with_parent() needs { std.sys.Stdio, std.sys.Process } {
+    let some = std.bytes.Bytes.new()
+    while (try { std.sys.Stdio.read_in(mut some)? } catch { _ => 0 }) > 0 { some.clear() }
+    std.sys.Process.exit(0)
 }
 
 /// One engine's share of a machine: the engine, the keeper and the one who writes for it.

@@ -31,10 +31,10 @@ one, it waits for workers to connect. They can also do that next to those it sta
                          lost its log. It has the same --member as that one
     --engines N          how many threads share the workflows, each with its own log (1). It can't change later.
                          In a cluster, each has a leader of its own, on another machine if possible.
-                         With more than one, there's no --function, no --embedded and no limits yet
     --function URL       calls it when there's work, and then it connects as a worker until there's none. With
                          versions, one for each: --function v1=URL. Needs CLOT_TOKEN
-    --function-calls N   how many calls each function may have at once (10)
+    --function-calls N   how many calls each function may have at once (10). With --engines, that's split
+                         between them, but each may have one
     --embedded           for a program that has clot as a part of itself, like the SDKs' `open`. It says
                          where it listens on stdout, and ends once stdin has. Needs CLOT_TOKEN
     --allow-http         let `fetch` use http://, which isn't secret
@@ -105,10 +105,9 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
     if g.members.len() == 0 && (g.member != 0 || g.first_time || g.replace) { fail Usage { why: "a cluster needs --members" } }
     if g.first_time && g.replace { fail Usage { why: "a machine is either one of the first or replaces one, not both" } }
     if g.command.len() == 0 { g.workers = 0 }
-    if g.engines > 1 && (g.functions.len() > 0 || g.embedded) { fail Usage { why: "--engines doesn't work with --function or --embedded yet" } }
     if g.functions.len() > 0 && (g.command.len() > 0 || g.embedded) { fail Usage { why: "with --function, there can't be a command or --embedded" } }
     for f in g.functions { if !g.allow_http && !f.url.starts_with("https://") { fail Usage { why: "${f.url} isn't https://, so anyone on the way could read the token. If that's fine, add --allow-http" } } }
-    if g.embedded && (g.members.len() > 0 || g.command.len() > 0) { fail Usage { why: "--embedded is for one machine, whose workers connect" } }
+    if g.embedded && g.command.len() > 0 { fail Usage { why: "with --embedded, there can't be a command, because the workers connect" } }
     g
 }
 
@@ -183,7 +182,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     if g.engines > 1 { provide { NoAccent } { serve_parts(options, g.log, g.keep, door)? }; return }
     if g.embedded { clot.wait_for_log(g.log, std.time.seconds(5)) }
     provide { At(Share {}), Alone, clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } {
-        if g.embedded { std.sys.Stdio.write_out("${g.address.ip()}:${std.sys.Net.local_port(door)?}\n")? }
+        if g.embedded { server.say_where(options, door)? }
         serve(options, door)?
     }
 }
