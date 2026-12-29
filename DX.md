@@ -63,6 +63,8 @@ const approved = await approval.wait("3d");                 // in the workflow. 
 await clot.get(order, "order-1").send(approval, true);      // from outside
 ```
 
+**After a crash, a step runs again, unless it says `once`:** `step("text", sendSms, { once: true })`, `@clot.step(once=True)`. With `once`, the workflow hears that nobody knows whether it happened. `key()` is the same every time a step runs, so the other side can spot a repeat. The docs never show a payment without it, not in level 1 either. `retry: "safe" | "never"` goes.
+
 The docs follow this order. Something new has to fit into a level, or needs a very good reason.
 
 ### What gets caught, and when
@@ -155,7 +157,7 @@ const order = workflow("order", async (item: Item) => {
 });
 ```
 
-**A step has options where it's declared:** `step("email", send, { once: true, tries: 5 })`, `@clot.step(once=True, tries=5)`. Without `once`, a crash can make it run again, and `key()` is how the other side can tell. `retry: "safe" | "never"` goes.
+**How often a step is tried is said where it's declared:** `step("email", send, { tries: 5 })`, `@clot.step(tries=5)`. Without it, there's no limit.
 
 **Times have a unit**, `"90s"`, `"1h"`, `"3d"`, in both languages and on the command line. Today `sleep(5)` is 5 ms in TypeScript and 5 s in Python.
 
@@ -181,7 +183,6 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **Does a step run again after a crash unless it says `once`?** Or does it have to say, as today? Flawless assumes the opposite.
 - **`key()` in a step and a workflow's `key` are two things with one name.** One needs another.
 - **What reads the time in a workflow?** `now()`, or a step.
 - **How do private inputs stay out of the log and the dashboard?**
