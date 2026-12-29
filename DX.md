@@ -55,6 +55,14 @@ def order(item: Item) -> Receipt:
 
 **A signal is called a signal**, because Temporal and Restate call it that too. The docs explain it in one sentence: *a signal is a message for a workflow that's running, and the workflow gets it where it waits for it.* The first example is an approval.
 
+**A signal is declared once, with its type. The verbs are `send` and `wait`.** One that comes early is kept, and each is read once, in order. `reject` goes: send one that says no.
+
+```ts
+const approval = signal<boolean>("approval");
+const approved = await approval.wait("3d");                 // in the workflow. undefined if none came
+await clot.get(order, "order-1").send(approval, true);      // from outside
+```
+
 The docs follow this order. Something new has to fit into a level, or needs a very good reason.
 
 ### What gets caught, and when
@@ -129,16 +137,7 @@ await h.send(approval, "yes");
 const receipt = await h.result();
 ```
 
-**Signals are declared once, with their type, and listed on the workflow.** The verbs are `send` and `wait`. One that comes early is kept, and each is read once, in order. `reject` goes: send one that says no.
-
-```ts
-const approval = signal<"yes" | "no">("approval");
-const order = workflow("order", { signals: [approval] }, async (item: Item) => {
-  const answer = await approval.wait("3d");      // undefined if none came
-  …
-});
-await clot.get(order, "order-1").send(approval, "yes");
-```
+**Signals are listed on the workflow**, so that the engine knows them: `workflow("order", { signals: [approval] }, …)`, `@clot.workflow(signals=[approval])`.
 
 **Failing.** Any error in a step is tried again, and the workflow doesn't see it. `Failure` is final and reaches the `catch`. The docs say when to throw it: only if the workflow can't go on without this step. A receipt that bounces doesn't undo a paid order, so that step returns `"not sent"`:
 
