@@ -140,7 +140,7 @@ fn whole_shift(kind: str) -> str needs { Store, Workflows, Peek, Calendar } fail
 }
 
 test "steps are done once and kept" {
-    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
         assert start("b", "all", "")?
         run_until_idle()?
         assert steps_of("b") == "charge({\"name\":\"Dune\",\"pence\":900})={\"number\":\"r-Dune\"} ship({\"name\":\"Dune\",\"pence\":900})= two([\"x\",[1,2,3]])=\"x3\" plain()=41 quiet()= text({\"name\":\"Dune\",\"pence\":900})= sleep()=3600000000000 "
@@ -153,25 +153,25 @@ test "steps are done once and kept" {
 }
 
 test "a step can give up, and says why" {
-    provide { std.sys.MemFs, TestTime, Kiosks("gone"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+    provide { std.sys.MemFs, TestTime, Kiosks("gone"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
         assert whole_shift("ship")? == "failed: out of stock 7 <- ship Dune"
     }
 }
 
 test "a step is tried again until it works" {
-    provide { std.sys.MemFs, TestTime, Kiosks("busy,closed"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+    provide { std.sys.MemFs, TestTime, Kiosks("busy,closed"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
         assert whole_shift("busy")? == "Dune <- busy | busy | busy"
     }
 }
 
 test "a step has only so many tries" {
-    provide { std.sys.MemFs, TestTime, Kiosks("busy,closed,lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+    provide { std.sys.MemFs, TestTime, Kiosks("busy,closed,lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
         assert whole_shift("busy")? == "failed: PostOffice.Lost { where_: Rome }  <- busy | busy | busy"
     }
 }
 
 test "that nobody knows is written down" {
-    provide { std.sys.MemFs, TestTime, Kiosks("lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+    provide { std.sys.MemFs, TestTime, Kiosks("lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
         assert start("a", "risky and on", "")?
         run_until_idle()?
         assert inspect("a") is .Some(s) && s.steps[0].state == .Lost
@@ -182,19 +182,19 @@ test "that nobody knows is written down" {
 }
 
 test "a step that gives up is not tried again" {
-    provide { std.sys.MemFs, TestTime, Kiosks("busy,no"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+    provide { std.sys.MemFs, TestTime, Kiosks("busy,no"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
         assert whole_shift("busy")? == "failed: never  <- busy | busy"
     }
 }
 
 test "a step for once is tried again if it certainly did not happen" {
-    provide { std.sys.MemFs, TestTime, Kiosks("not done"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+    provide { std.sys.MemFs, TestTime, Kiosks("not done"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
         assert whole_shift("risky")? == "ok <- risky | risky"
     }
 }
 
 test "a step for once is not tried again if nobody knows" {
-    provide { std.sys.MemFs, TestTime, Kiosks("lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, DurableSteps, DurableTimers, Shifts } {
+    provide { std.sys.MemFs, TestTime, Kiosks("lost"), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, Other.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
         assert whole_shift("risky")? == "who knows <- risky"
     }
 }
@@ -207,7 +207,7 @@ test "a step for once that was cut off is not done again, and one that ended is 
             run_until_idle()?
             assert Peek.seen() == ""
         }
-        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, DurableSteps, DurableTimers, Shifts } {
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } {
             run_until_idle()?
             assert how_was("a")? == "shipped <- "
             assert how_was("b")? == "who knows <- "
@@ -218,9 +218,9 @@ test "a step for once that was cut off is not done again, and one that ended is 
 test "without its layer a step waits for someone to add it" {
     provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), DurableTimers } {
         assert start("a", "ship", "")?
-        provide { NoWork, Other.Work, DurableSteps, Shifts } { run_until_idle()? }
+        provide { NoWork, Other.Work, std.sys.Stdio.Null, DurableSteps, Shifts } { run_until_idle()? }
         assert how_was("a")? == "stuck: nobody does the steps of clot.Kiosk: add clot.Kiosk.Work to what's provided <- "
-        provide { NoWork, Kiosk.Work, DurableSteps, Shifts } { assert retry("a")?; run_until_idle()? }
+        provide { NoWork, Kiosk.Work, std.sys.Stdio.Null, DurableSteps, Shifts } { assert retry("a")?; run_until_idle()? }
         assert how_was("a")? == "shipped <- ship Dune"
     }
 }
@@ -228,12 +228,12 @@ test "without its layer a step waits for someone to add it" {
 test "something else goes in than before" {
     provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk } {
         provide { FileLog("/s.log", Options {}), Ledger(Options {}), CutOff } { assert start("a", "ship", "")?; run_until_idle()? }
-        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, DurableSteps, Restocked } { run_until_idle()?; assert how_was("a")?.starts_with("stuck: ") }
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, std.sys.Stdio.Null, DurableSteps, Restocked } { run_until_idle()?; assert how_was("a")?.starts_with("stuck: ") }
     }
 }
 
 test "only so many are at a step at once" {
-    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, DurableSteps, DurableTimers } {
+    provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk, FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers } {
         assert start("x", "", "")?
         assert start("y", "", "")?
         provide { Squatters } { run_until_idle()? }
@@ -249,6 +249,6 @@ test "only so many are at a step at once" {
 test "what a step kept does not fit any more" {
     provide { std.sys.MemFs, TestTime, Kiosks(""), OtherKiosk } {
         provide { FileLog("/s.log", Options {}), Ledger(Options {}), OldPlain } { assert start("a", "plain", "")?; run_until_idle()? }
-        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, DurableSteps, DurableTimers, Shifts } { run_until_idle()?; assert how_was("a")? == "stuck: what \"plain\" returned doesn't fit any more: there should be u64 <- " }
+        provide { FileLog("/s.log", Options {}), Ledger(Options {}), NoWork, Kiosk.Work, std.sys.Stdio.Null, DurableSteps, DurableTimers, Shifts } { run_until_idle()?; assert how_was("a")? == "stuck: what \"plain\" returned doesn't fit any more: there should be u64 <- " }
     }
 }

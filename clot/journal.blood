@@ -102,6 +102,10 @@ pub service Journal {
     fn progress(value: str) fails { Stop }
     /// Say this right before `begin`, for a step that at most `most` workflows do at once. Goes on once there's room.
     fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure }
+    /// The time, in nanoseconds since 1970, and the same on every run.
+    fn now() -> i64 fails { Stop, Failure }
+    /// The line to print for this, or `.None` if an earlier run got past here. `log` does this for you.
+    fn news(line: str) -> Option<str>
     /// The id of the workflow that's running.
     fn id() -> str
     /// What the workflow that the next step starts is called.
@@ -121,6 +125,8 @@ struct Run {
     knows: bool = false
     /// It has a lock.
     locked: bool = false
+    /// How many lines this branch wanted to print in this run.
+    lines: u64 = 0
     /// It was killed in the middle of this run.
     killed: bool = false
     /// What goes into the next step, and what went into this one.
@@ -131,7 +137,7 @@ struct Run {
 /// Where a workflow split, and what its branches have come to so far.
 struct Split { lane: u64, step: u64, first: u64, count: u64, stop: Option<Stop> = .None
     /// Who noticed that it's cancelled: it did before the split, the branch that was left last, or any.
-    locked: bool = false, knew: bool, last_knows: bool, any_knows: bool }
+    locked: bool = false, lines: u64 = 0, knew: bool, last_knows: bool, any_knows: bool }
 
 /// Ends this run, and every later effect in it, so a workflow can't carry on past a `Stop`.
 fn changed_at(step: u64) -> Stop { .Broken { why: "the code changed at step $step" } }
@@ -227,13 +233,34 @@ fn say_given(mut l: Log, input: str) fails { Stop } {
 /// Only if the workflow hasn't been past here yet.
 fn say_progress(mut l: Log, value: str) fails { Stop } {
     if stopped(l) is .Some(s) { fail s }
+    let who = l.run.who
+    if !was_here(l) && l.state.all[who].progress != value { commit(mut l, .Progress { who, value: value.clone() }) }
+}
+
+/// Whether an earlier run already got to what comes next.
+fn was_here(l: Log) -> bool {
     let (who, lane) = (l.run.who, l.run.lane)
     let at = l.run.step
     let there = l.state.all[who].lanes[lane].history.len()
     while at < there && l.state.all[who].lanes[lane].history[at].state == .Patched { at += 1 }
-    if at < there || find_room(l.state, who, lane, at + 1) is .Some(_) { return }
-    for s in l.run.splits { if l.state.all[who].lanes[s.lane].history.len() > s.step { return } }
-    if l.state.all[who].progress != value { commit(mut l, .Progress { who, value: value.clone() }) }
+    if at < there || find_room(l.state, who, lane, at + 1) is .Some(_) { return true }
+    for s in l.run.splits { if l.state.all[who].lanes[s.lane].history.len() > s.step { return true } }
+    false
+}
+
+/// What to print, if it's new. A run can end between two steps and begin again, so what it printed there is counted as well.
+fn new_line(mut l: Log, line: str) -> Option<str> {
+    if stopped(l) is .Some(_) { return .None }
+    let (who, lane) = (l.run.who, l.run.lane)
+    l.run.lines += 1
+    if l.run.lines <= l.state.all[who].lanes[lane].lines { return .None }
+    l.state.all[who].lanes[lane].lines = l.run.lines
+    if was_here(l) { .None } else { .Some("[${l.state.all[who].id}] $line") }
+}
+
+fn now_in(mut l: Log, now: i64) -> i64 fails { Stop, Failure } {
+    let ms = std.num.parse_i64(record(mut l, "now", "${now / 1000000}")?) ?? now / 1000000
+    ms * 1000000
 }
 
 fn is_patched(mut l: Log, name: str) -> bool fails { Stop, Failure } {
@@ -566,13 +593,14 @@ fn split(mut l: Log, count: u64) fails { Stop, Failure } {
     let what = "$SPLIT$count"
     if !advance(mut l, what)? { commit(mut l, .Fork { who: l.run.who, lane: l.run.lane, step: l.run.step, what, count }) }
     let first = std.num.parse_u64(answer(l)) ?? 0
-    l.run.splits.push(Split { lane: l.run.lane, step: l.run.step, first, count, locked: l.run.locked, knew: l.run.knows, last_knows: false, any_knows: l.run.knows })
+    l.run.splits.push(Split { lane: l.run.lane, step: l.run.step, first, count, locked: l.run.locked, lines: l.run.lines, knew: l.run.knows, last_knows: false, any_knows: l.run.knows })
 }
 
 fn enter_branch(mut l: Log, i: u64) {
     let top = l.run.splits.len() - 1
     l.run.lane = l.run.splits[top].first + i
     l.run.step = 0
+    l.run.lines = 0
     l.run.knows = l.run.splits[top].knew
     l.run.locked = l.run.splits[top].locked
 }
@@ -585,6 +613,7 @@ fn leave_branch(mut l: Log) -> bool {
     if l.run.knows { l.run.splits[top].any_knows = true }
     l.run.knows = l.run.splits[top].knew
     l.run.locked = l.run.splits[top].locked
+    l.run.lines = l.run.splits[top].lines
     l.run.stop = .None
     l.run.lane = l.run.splits[top].lane
     l.run.step = l.run.splits[top].step

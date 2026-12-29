@@ -426,6 +426,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn won(what: str, i: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => { won(mut l, what, i)?; let who = l.run.who; free_lost(mut l, who) } } }
     fn patched(name: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => is_patched(mut l, name)? } }
     fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
+    fn now() -> i64 fails { Stop, Failure } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => now_in(mut l, now)? } }
+    fn news(line: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => new_line(mut l, line) } }
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
     fn child(name: str, key: str, kind: str) -> str { std.sync.Shared.with_mutex(log) { mut l => child_id(l, name, key, kind) } }
     fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }

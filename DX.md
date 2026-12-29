@@ -280,7 +280,7 @@ Each of these mistakes was tried, and doesn't compile:
 
 A `catch` that takes everything compiles, and only `blood lint` warns. It also catches `Stop`, which is clot's own way to pause a workflow. `std.perf.now_ns()` is still a hole.
 
-`clot.lock`, `clot.all`, `clot.race`, `clot.progress` and `clot.patched` are for workflows that also have `clot.Journal`.
+`clot.lock`, `all`, `race`, `progress`, `patched`, `log`, `now` and `id` need nothing else than `clot.Steps`, which stands for two services: the one that does steps, and the journal.
 
 ## What goes
 

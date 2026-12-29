@@ -152,7 +152,8 @@ pub layer OwnHands: StepHands needs { StepWork, std.sys.Stdio, std.sys.Clock } {
 }
 
 /// Steps in a worker that has threads for them.
-pub layer WorkerSteps: Steps needs { Journal, Now, StepWork, StepHands } {
+pub layer WorkerSteps: StepTaker needs { Journal, Now, StepWork, StepHands, std.sys.Stdio } {
+    fn print(line: str) { std.sys.Stdio.eprintln(line) }
     fn stuck(why: str) fails { Stop } { Journal.stuck(why)? }
     fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure } {
         if before_step(owner, what, input, rule)? is .Some(known) { return known.clone() }

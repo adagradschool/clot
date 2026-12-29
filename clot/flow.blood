@@ -37,7 +37,7 @@ pub fn Signal.pass_on<T: std.Json>(s: Signal<T>, id: str, value: T) -> bool need
 fn read_signal<T: std.Json>(name: str, text: str) -> T needs { Steps } fails { Stop, Failure } {
     match try std.json.decode<T>(text) {
         .Ok(x) => x
-        .Err(e) => { Steps.stuck("what was sent as \"$name\" doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
+        .Err(e) => { StepTaker.stuck("what was sent as \"$name\" doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
     }
 }
 
@@ -74,18 +74,18 @@ pub fn Flow.child<I: std.Json, O: std.Json>(f: Flow<I, O>, id: str, input: I) ne
 pub fn Flow.answer<I: std.Json, O: std.Json>(f: Flow<I, O>, id: str) -> O needs { Workers, Steps } fails { Stop, Failure } {
     match try std.json.decode<O>(Workers.answer(id)?) {
         .Ok(x) => x
-        .Err(e) => { Steps.stuck("what ${f.name} gave doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
+        .Err(e) => { StepTaker.stuck("what ${f.name} gave doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
     }
 }
 
 /// For a workflow that this program doesn't have.
-pub fn unknown(kind: str) -> str needs { Steps } fails { Stop } { Steps.stuck("this program has no workflow called \"$kind\"")?; "" }
+pub fn unknown(kind: str) -> str needs { Steps } fails { Stop } { StepTaker.stuck("this program has no workflow called \"$kind\"")?; "" }
 
 /// What goes into a workflow, for the layer that runs it.
 pub fn Flow.read<I: std.Json, O: std.Json>(f: Flow<I, O>, input: str) -> I needs { Steps } fails { Stop, Failure } {
     match try std.json.decode<I>(input) {
         .Ok(x) => x
-        .Err(e) => { Steps.stuck("the input of ${f.name} doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
+        .Err(e) => { StepTaker.stuck("the input of ${f.name} doesn't fit: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
     }
 }
 
@@ -94,3 +94,12 @@ pub fn Flow.write<I: std.Json, O: std.Json>(_f: Flow<I, O>, out: O) -> str { std
 
 /// Says how far the workflow is. Anyone who asks gets the last one.
 pub fn progress<T: std.Json>(how_far: T) needs { Journal } fails { Stop } { Journal.progress(std.json.encode(how_far))? }
+
+/// The time, and the same on every run. So use it instead of the clock, which a workflow can't have.
+pub fn now() -> std.time.Timestamp needs { Journal } fails { Stop, Failure } { std.time.Timestamp { ns: Journal.now()? } }
+
+/// Prints it, but only the first time that the workflow gets here.
+pub fn log(line: str) needs { Steps } { if Journal.news(line) is .Some(new) { StepTaker.print(new) } }
+
+/// The workflow's own id.
+pub fn id() -> str needs { Journal } { Journal.id() }

@@ -91,8 +91,8 @@ fn step(op: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals
         "giveup" => try { gives_up()? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
         "sorry" => try { sorry(w[1])? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
         "sleep" => try { clot.Timers.sleep(ms(w[1]))?; "slept" } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
-        "now" => { let _ = clot.Journal.record("now", "${clot.Now.ns() / 1000000}")?; "now" }
-        "progress" => { clot.Journal.progress(quoted(w[1]))?; "said" }
+        "now" => { let _ = clot.now()?; "now" }
+        "progress" => { clot.progress(w[1])?; "said" }
         "wait" => try { if clot.Signals.wait_for(w[1], ms(w[2]))? is .Some(got) { "got ${bare(got)}" } else { "nothing" } } catch { clot.Failure { reason, data } => caught("rejected", reason, data), _ => ? }
         "send" => if clot.Signals.send(w[1], w[2], quoted(after(op, 3)))? { "sent" } else { "gone" }
         "child" => { let id = kid(w); clot.Journal.call(id, "", "program", quoted(after(op, 2).replace("_", " ").replace("~", ";")), 0, "")?; id }

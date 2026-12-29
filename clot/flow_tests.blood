@@ -5,7 +5,7 @@ const nod: Signal<bool> = Signal<bool> { name: "nod" }
 const asking: Flow<Ware, Vec<str>> = Flow<Ware, Vec<str>> { name: "asking" }
 const boss: Flow<u64, str> = Flow<u64, str> { name: "boss" }
 
-fn ask_boss(w: Ware) -> Vec<str> needs { Steps, Signals, Journal } fails { Stop, Failure } {
+fn ask_boss(w: Ware) -> Vec<str> needs { Steps, Signals } fails { Stop, Failure } {
     let first = nod.wait()?
     progress(w.name)?
     let second = nod.wait_for(hours(1))?
@@ -21,7 +21,7 @@ fn be_boss(pence: u64) -> str needs { Steps, Signals, Workers } fails { Stop, Fa
     "${its[0]} ${its[1]} $nodded"
 }
 
-layer TypedOffice: Workflows needs { Steps, Signals, Workers, Journal } {
+layer TypedOffice: Workflows needs { Steps, Signals, Workers } {
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
         match kind {
             "asking" => asking.write(ask_boss(asking.read(input)?)?)
@@ -34,7 +34,7 @@ layer TypedOffice: Workflows needs { Steps, Signals, Workers, Journal } {
 fn stuck_at(id: str) -> str needs { Store } fails { LogError } { if status(id)? is .Some(.Stuck { reason }) { reason.clone() } else { "not stuck" } }
 
 test "types on both sides of a workflow, its child and its signals" {
-    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, DurableSteps, DurableSignals, DurableWorkers, TypedOffice } {
+    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, std.sys.Stdio.Null, DurableSteps, DurableSignals, DurableWorkers, TypedOffice } {
         assert boss.start("boss", 900)?
         assert !boss.start("boss", 900)?
         run_until_idle()?
@@ -51,7 +51,7 @@ test "types on both sides of a workflow, its child and its signals" {
 }
 
 test "a child that fails" {
-    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, DurableSteps, DurableSignals, DurableWorkers, TypedOffice } {
+    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, std.sys.Stdio.Null, DurableSteps, DurableSignals, DurableWorkers, TypedOffice } {
         assert boss.start("boss", 900)?
         run_until_idle()?
         assert nod.send("kid", false)?
@@ -63,7 +63,7 @@ test "a child that fails" {
 }
 
 test "what does not fit gets stuck and says where" {
-    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, DurableSteps, DurableSignals, DurableWorkers, TypedOffice } {
+    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, std.sys.Stdio.Null, DurableSteps, DurableSignals, DurableWorkers, TypedOffice } {
         assert start("a", "boss", "\"many\"")?
         assert start("b", "nobody", "1")?
         assert asking.start("c", dune())?
@@ -72,5 +72,70 @@ test "what does not fit gets stuck and says where" {
         assert stuck_at("a")? == "the input of boss doesn't fit: there should be u64"
         assert stuck_at("b")? == "this program has no workflow called \"nobody\""
         assert stuck_at("c")? == "what was sent as \"nod\" doesn't fit: there should be bool"
+    }
+}
+
+const audit: Flow<u64, str> = Flow<u64, str> { name: "audit" }
+
+shareable service Printed { fn add(line: str); fn lines() -> str }
+layer Paperroll: Printed {
+    let said: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn add(line: str) { std.sync.Shared.with_mutex(said) { mut s => s = "$s$line; " } }
+    fn lines() -> str { std.sync.Shared.with_mutex(said) { mut s => s.clone() } }
+}
+/// Keeps what would be on stderr.
+layer NotedSteps: StepTaker needs { Journal, StepWork, Printed } {
+    fn print(line: str) { Printed.add(line) }
+    fn stuck(why: str) fails { Stop } { Journal.stuck(why)? }
+    fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure } {
+        if before_step(owner, what, input, rule)? is .Some(known) { return known.clone() }
+        wrap_up(what, StepWork.perform(owner, what, input, Journal.key()), rule.backoff())?
+    }
+}
+
+/// All that there is without anything but `Steps`, apart from the signals that make it run again and again.
+fn go_through(n: u64) -> str needs { Steps, Signals } fails { Stop, Failure } {
+    log("begins with $n")
+    let began = now()?
+    let new_way = patched("new way")?
+    progress(1u64)?
+    let first = lock("desk") { log("has the desk"); nod.wait()? }?
+    let both = all<bool>(2) { i => try { log("branch $i"); nod.wait_for(hours(i.to_i64() + 1))? ?? false } }?
+    let quick = race<str>(2) { i => try { let _ = nod.wait_for(hours(5 - i.to_i64()))?; "branch $i" } }?
+    progress(2u64)?
+    log("ends")
+    let took = (now()?.ns - began.ns) / hours(1).ns
+    "${id()} $new_way $first ${both[0] ?? true} ${both[1] ?? true} ${quick.answer ?? "none"} $took"
+}
+layer Auditors: Workflows needs { Steps, Signals } {
+    fn run(_kind: str, input: str) -> str fails { Stop, Interrupted, Failure } { audit.write(go_through(audit.read(input)?)?) }
+}
+
+test "a workflow needs nothing but Steps for all of it" {
+    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, Paperroll, NotedSteps, DurableSignals, Auditors } {
+        assert audit.start("a", 7)?
+        run_until_idle()?
+        assert Printed.lines() == "[a] begins with 7; [a] has the desk; "
+        assert nod.send("a", true)?
+        for _ in 0..8 { run_until_idle()?; Calendar.pass(hours(1).ns) }
+        assert if audit.look("a")? is .Gave { it: result } { result == "a true true false false branch 1 6" } else { false }
+        assert Printed.lines() == "[a] begins with 7; [a] has the desk; [a] branch 0; [a] branch 1; [a] ends; "
+    }
+}
+
+test "after a restart, it only prints what is new, and the time stays the same" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, Paperroll, NotedSteps, DurableSignals, Auditors } {
+            assert audit.start("a", 7)?
+            assert nod.send("a", true)?
+            run_until_idle()?
+            assert Printed.lines() == "[a] begins with 7; [a] has the desk; [a] branch 0; [a] branch 1; "
+        }
+        Calendar.pass(hours(6).ns)
+        provide { FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, Paperroll, NotedSteps, DurableSignals, Auditors } {
+            for _ in 0..8 { run_until_idle()?; Calendar.pass(hours(1).ns) }
+            assert if audit.look("a")? is .Gave { it: result } { result == "a true true false false branch 1 10" } else { false }
+            assert Printed.lines() == "[a] ends; "
+        }
     }
 }

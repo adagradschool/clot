@@ -37,11 +37,16 @@ pub trait step {}
 /// How a step is done.
 @derive(Copy) pub struct StepRule { once: bool, limit_ns: i64, tries: u64, most: u64 }
 
-/// What a workflow asks for its steps. The functions that `@derive(clot.Step)` writes do that.
-pub service Steps {
+/// What a workflow needs for its steps, and for `lock`, `all`, `race`, `patched`, `progress`, `log`, `now` and `id`.
+pub bundle Steps = { StepTaker, Journal }
+
+/// Does the steps, or has them done. The functions that `@derive(clot.Step)` writes ask for them here.
+pub service StepTaker {
     fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure }
     /// The workflow can't go on until someone has fixed its code.
     fn stuck(why: str) fails { Stop }
+    /// Prints it to stderr.
+    fn print(line: str)
 }
 
 /// Who does the steps. A workflow doesn't have this.
@@ -58,7 +63,8 @@ pub layer NoWork: StepWork {
 
 fn nobody_does(owner: str) -> str { "nobody does the steps of $owner: add $owner.Work to what's provided" }
 
-pub layer DurableSteps: Steps needs { Journal, StepWork } {
+pub layer DurableSteps: StepTaker needs { Journal, StepWork, std.sys.Stdio } {
+    fn print(line: str) { std.sys.Stdio.eprintln(line) }
     fn stuck(why: str) fails { Stop } { Journal.stuck(why)? }
     fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure } {
         if before_step(owner, what, input, rule)? is .Some(known) { return known.clone() }
@@ -98,20 +104,20 @@ pub fn StepRule.done(rule: StepRule, owner: str, what: str, input: StepInput) ne
 pub fn StepRule.answer<T: std.Json>(rule: StepRule, owner: str, what: str, input: StepInput) -> T needs { Steps } fails { Stop, Failure } {
     read_answer<T>(what, take_again(rule, owner, what, input)?)?
 }
-pub fn StepRule.done_once(rule: StepRule, owner: str, what: str, input: StepInput) needs { Steps } fails { Stop, Interrupted, Failure } { let _ = Steps.take(owner, what, input.text(), rule)? }
+pub fn StepRule.done_once(rule: StepRule, owner: str, what: str, input: StepInput) needs { Steps } fails { Stop, Interrupted, Failure } { let _ = StepTaker.take(owner, what, input.text(), rule)? }
 pub fn StepRule.answer_once<T: std.Json>(rule: StepRule, owner: str, what: str, input: StepInput) -> T needs { Steps } fails { Stop, Interrupted, Failure } {
-    read_answer<T>(what, Steps.take(owner, what, input.text(), rule)?)?
+    read_answer<T>(what, StepTaker.take(owner, what, input.text(), rule)?)?
 }
 
 fn take_again(rule: StepRule, owner: str, what: str, input: StepInput) -> str needs { Steps } fails { Stop, Failure } {
     // The code may have said `once` when the workflow got here.
-    try { Steps.take(owner, what, input.text(), rule)? } catch { Interrupted { .. } => fail Failure { reason: "nobody knows whether $what happened" }, _ => ? }
+    try { StepTaker.take(owner, what, input.text(), rule)? } catch { Interrupted { .. } => fail Failure { reason: "nobody knows whether $what happened" }, _ => ? }
 }
 
 fn read_answer<T: std.Json>(what: str, text: str) -> T needs { Steps } fails { Stop, Failure } {
     match try std.json.decode<T>(text) {
         .Ok(x) => x
-        .Err(e) => { Steps.stuck("what \"$what\" returned doesn't fit any more: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
+        .Err(e) => { StepTaker.stuck("what \"$what\" returned doesn't fit any more: there should be ${e.expected}")?; fail Failure { reason: "stuck" } }
     }
 }
 

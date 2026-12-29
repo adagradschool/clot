@@ -41,7 +41,22 @@ layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
 - **A workflow needs `clot.Steps`, whatever services its steps are from.** `Shop.Work` does the steps of `Shop`, and goes where the program says what it's made of. If it's forgotten, that only shows when a workflow gets there: it's stuck, says what to add, and goes on after a `retry`.
 - **`@clot.step(once: true, timeout: "5m", tries: 5, limit: 10)`** says the same as in the SDKs. A parameter of type `clot.Key` gets the key, and the workflow doesn't pass it.
 - **Don't catch everything.** `Stop` is how clot pauses a workflow, so pass on what you don't know with `_ => ?`. `blood lint` warns about it.
-- **`clot.lock`, `all`, `race`, `progress` and `patched`** need `clot.Journal` in the workflow's `needs` too.
+- **If the compiler asks for `clot.Journal` or `clot.StepTaker`, add `clot.Steps`.** It stands for both. `clot.Signals`, `clot.Timers` and `clot.Workers` are separate.
+
+The rest needs nothing else either:
+
+```blood
+fn trip(guest: str) -> str needs { clot.Steps, clot.Timers } fails { clot.Stop, clot.Failure } {
+    clot.log("booking for $guest")                      // printed the first time only, on stderr
+    let today = clot.now()?                             // the same on every run
+    clot.progress("rooms")?                             // for whoever asks how far it is
+    if clot.patched("ask first")? { Hotel.Steps.ask(guest)? }
+    let room = clot.lock("room 12") { Hotel.Steps.book(guest)? }?
+    let both = clot.all<str>(2) { i => try { Hotel.Steps.extra(i)? } }?         // [.Some("..."), .None]: .None is one that failed
+    let first = clot.race<str>(2) { i => try { if i == 0 { Hotel.Steps.confirm(guest)? } else { clot.Timers.sleep(std.time.seconds(60))?; "nobody" } } }?
+    "$room, ${first.answer ?? "failed"}, see /trips/${clot.id()}, asked at ${today.ns}"
+}
+```
 
 ## Testing it
 
@@ -100,7 +115,7 @@ while true { run_until_idle()?; if !rest() { break } }
 
 ## Below that
 
-`clot.Steps` is made of these, and they're there if you need them, with `clot.Journal`.
+`clot.Steps` is made of these, and they're there if you need them.
 
 An effect can be tried until it works. Nothing runs in between, so that can take days:
 

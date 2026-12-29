@@ -60,7 +60,8 @@ pub bundle Simulated = { std.sys.MemFs, std.sys.Clock.Test, WallClock }
 /// What workflows need. It goes after whatever does the steps.
 pub bundle SimulatedSteps = { CrashingSteps, DurableSignals, DurableTimers, DurableWorkers }
 
-pub layer CrashingSteps: Steps needs { Journal, StepWork, CrashTest } {
+pub layer CrashingSteps: StepTaker needs { Journal, StepWork, CrashTest } {
+    fn print(line: str) { let _ = dbg(line.clone()) }
     fn stuck(why: str) fails { Stop } { Journal.stuck(why)? }
     fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure } {
         if before_step(owner, what, input, rule)? is .Some(known) { return known.clone() }

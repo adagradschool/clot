@@ -177,6 +177,8 @@ struct Lane {
     history: Vec<Entry> = Vec.new()
     /// The last record this lane depends on.
     last: u64 = 0
+    /// How many lines it has printed. Only as long as it stays in memory.
+    lines: u64 = 0
 }
 
 /// Someone to wake. Its position may have been used again since.

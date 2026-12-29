@@ -7,7 +7,7 @@ namespace clot
     derive_step,
     outputs: ["fn {T}.Steps.{op}", "layer {T}.Work"],
     uses: [
-        step, Key, Failure, NotDone, BadInput, Steps, StepWork, StepRule, StepInput, Attempt, std.Option,
+        step, Key, Failure, NotDone, BadInput, StepTaker, StepWork, StepRule, StepInput, Attempt, std.Option,
         StepRule.of, StepRule.done, StepRule.answer, StepRule.done_once, StepRule.answer_once,
         StepInput.empty, StepInput.and, StepInput.read, Key.of, is_owner,
         Attempt.nothing, Attempt.answer, Attempt.unreadable, Attempt.gave_up, Attempt.not_done, Attempt.wrong,
@@ -94,7 +94,7 @@ fn gen_asking(mut b: std.meta.Builder, u: StepUses, owner: str, short: str, p: S
     let owner_text = std.meta.str_lit(mut b, owner)
     let name_text = std.meta.str_lit(mut b, p.name)
     let body = gen_try(mut b, gen_call(mut b, u.def(which)?, types, [gen_read(rule), gen_read(owner_text), gen_read(name_text), gen_read(input)]))
-    let asks = gen_named(mut b, u.def("Steps")?, [])
+    let asks = gen_named(mut b, u.def("StepTaker")?, [])
     std.meta.Item.Fn { name: "$short.Steps.${p.name}", params, return_type: p.gives, needs: [asks], overflow: .Default, body }
 }
 
