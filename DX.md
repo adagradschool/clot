@@ -69,6 +69,15 @@ await clot.get(order, "order-1").send(approval, true);      // from outside
 
 **The SDKs don't have the values that a key keeps today** (`ctx.get`, `set`, `values`, `remove`, `clear`, and the client's). People have a database, and a step can write there, with `key()` to spot a repeat. The engine keeps them, in case someone asks.
 
+**Python uses lambdas for what runs side by side**, like TypeScript its arrow functions. `all` takes them one after the other, like `asyncio.gather`, because with a list around them type checkers can't tell their types apart:
+
+```python
+user, stock = clot.all(lambda: get_user(id), lambda: get_stock(id))
+clot.all(*[lambda item=item: charge(item) for item in items])
+```
+
+Without `item=item`, each of them would charge the last item. Clot refuses that before anything runs, and says what to write. They're different objects with the same `__code__`, the same cells in `__closure__` and the same defaults, tried in Python 3.11 to 3.13. `*[ask] * 3` is fine, because that's one object, so it's on purpose.
+
 The docs follow this order. Something new has to fit into a level, or needs a very good reason.
 
 ### What gets caught, and when
@@ -81,6 +90,7 @@ The docs follow this order. Something new has to fit into a level, or needs a ve
 | A workflow or a signal that doesn't exist | When it's started or sent, with the names that do exist |
 | The wrong input | In the editor, and when it arrives |
 | A step inside a step, or `Promise.all` | At the call |
+| Python lambdas from a loop that all use the last item | At the call of `all` or `race` |
 
 **A `catch` can't turn a mistake into something else.** Once clot has refused something, the workflow is stuck, and no step runs any more in this run, also not in a `catch` or `finally`. Otherwise `Math.random()` in a `try` would give a customer their money back. After the fix it goes on from there. In TypeScript the code in the `catch` still runs, because `Math.random()` has to throw something, but its steps do nothing. In Python the error isn't an `Exception`, so only a bare `except:` sees it, and the same goes for its steps.
 
@@ -189,6 +199,7 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
+- **Is a lock given at the start, or does it go around a part of the workflow?** `with clot.lock("alice"):` wouldn't be held while waiting for an approval, and wouldn't be part of the workflow's address. The engine can't do that yet. Don't build `lock` before this is settled.
 - **What reads the time in a workflow?** `now()`, or a step.
 - **How do private inputs stay out of the log and the dashboard?**
 - **The name of the package.**
