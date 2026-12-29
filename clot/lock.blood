@@ -135,16 +135,16 @@ fn has_lock(mut l: Log, what: str) fails { Stop, Failure } {
         .Held | .Freed => ()
         .Posted => rest_until<()>(mut l, what, FOREVER)?
         // It's one of the workflow's own steps, and happens to have this name.
-        _ => halt<()>(mut l, .Diverged { step: l.run.step })?
+        _ => halt<()>(mut l, changed_at(l.run.step))?
     }
 }
 
 /// Two workflows could wait for each other for ever.
-fn no_lock_yet(mut l: Log) fails { Stop } { if l.run.locked && stopped(l) is .None { halt<()>(mut l, .Nested { step: l.run.step + 1 })? } }
+fn no_lock_yet(mut l: Log, name: str) fails { Stop } { if l.run.locked && stopped(l) is .None { halt<()>(mut l, .Broken { why: "lock \"$name\" is inside another lock, and then two workflows could wait for each other" })? } }
 
 fn lock_step(mut l: Log, name: str) fails { Stop, Failure } {
     let what = "$LOCK$name"
-    no_lock_yet(mut l)?
+    no_lock_yet(mut l, name)?
     if !advance(mut l, what)? {
         let home = home_of_key(name, l.state.of)
         let id = l.state.all[l.run.who].id.clone()
@@ -166,7 +166,7 @@ fn lock_step(mut l: Log, name: str) fails { Stop, Failure } {
 fn unlock_step(mut l: Log, name: str) -> bool fails { Stop, Failure } {
     let what = "$UNLOCK$name"
     let known = advance(mut l, what)?
-    if known && state(l) != .Freed { halt<()>(mut l, .Diverged { step: l.run.step })? }
+    if known && state(l) != .Freed { halt<()>(mut l, changed_at(l.run.step))? }
     if !known { set(mut l, what, "", .Freed) }
     l.run.locked = false
     !known

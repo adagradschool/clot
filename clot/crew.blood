@@ -10,6 +10,8 @@ pub struct CrewOptions {
     /// Runs this program as a worker. It should call `clot.work`.
     pub command: Vec<str>
     pub workers: u64 = 4
+    /// Where they find the engine, if a step starts another workflow. More than one, with commas in between, for a cluster.
+    pub url: str = ""
     /// The longest a workflow may run without waiting, effects included.
     pub limit: std.time.Duration = std.time.seconds(10)
     /// The most memory a worker may use.
@@ -161,13 +163,14 @@ const LONGEST_HELLO: u64 = 1048576
 /// Bigger answers than this are refused, so that one can't fill the engine's memory.
 const BIGGEST: u64 = 67108864
 
-fn hire(o: CrewOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } { launch(o.command, o.megabytes)? }
+fn hire(o: CrewOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } { launch(o.command, o.megabytes, o.url)? }
 
-fn launch(command: Vec<str>, megabytes: u64) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+fn launch(command: Vec<str>, megabytes: u64, url: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     // The shell sets the limits and then becomes the worker.
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "ulimit -c 0; ulimit -d ${megabytes * 1024}; exec \"$0\" \"$@\"")
+    std.sys.arg(mut cmd, "ulimit -c 0; ulimit -d ${megabytes * 1024}; ${if url == "" { "" } else { "export CLOT_URL=\"$0\"; " }}export CLOT_STDIO=1; exec \"$@\"")
+    std.sys.arg(mut cmd, url)
     for a in command { std.sys.arg(mut cmd, a) }
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
 }

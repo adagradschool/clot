@@ -141,10 +141,10 @@ test "what's kept for a long time doesn't hold on to what isn't" {
 
 /// The child ends, and its result goes to disk. Then its parent runs again and asks for it, for longer than
 /// that would have been kept.
-layer Family: Workflows needs { Timers, Workers } {
+layer Family: Workflows needs { Timers, Workers, Now } {
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
-        if kind != "parent" { return "did $input" }
-        let kid = Workers.start("kid", "", "x", input)?
+        if kind != "parent" { return "at ${Now.ns()}" }
+        let kid = Workers.start("kid", "", "x", "")?
         if input == "slow" { Timers.sleep(hours(60))? }
         Workers.answer(kid)?
     }
@@ -156,9 +156,12 @@ test "a workflow can ask how one of its own ended, even if that was on disk and 
     provide { std.sys.MemFs, TestTime, FileLog("/clot.log", options), Ledger(options), DurableTimers, DurableWorkers, Family } {
         assert start("p", "parent", "quick")?
         run_until_idle()?
+        let first = status("p")?
+        assert first is .Some(.Done { .. })
         finish_many("w", 100)?
         Calendar.pass(2 * HOUR)
         settle_down()?
+        // The same child, so it doesn't run again.
         assert start("p", "parent", "slow")?
         run_until_idle()?
         settle_down()?
@@ -170,7 +173,7 @@ test "a workflow can ask how one of its own ended, even if that was on disk and 
         assert status("w1")? is .None
         Calendar.pass(30 * HOUR)
         run_until_idle()?
-        assert status("p")? == .Some(.Done { result: "did quick" })
+        assert status("p")? == first
     }
 }
 

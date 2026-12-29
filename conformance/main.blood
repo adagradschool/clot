@@ -5,15 +5,19 @@
 ///     clot-conformance worker
 namespace conformance
 
-/// Runs one program: steps between `;`. In a branch or a child they're between `,`.
-/// `program.py` and `program.ts` do the same, step by step.
-layer Programs(url: str): clot.Workflows needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } {
-    fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { steps(url, input, ";")? }
+/// Runs one program: steps between `;`. In a branch or a child they're between `,`. `program.py` and `program.ts` do the same, step by step.
+/// They have JSON where this has text, so that's written and read here.
+layer Programs: clot.Workflows needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } {
+    fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { quoted(steps(bare(input), ";")?) }
 }
 
-fn steps(url: str, program: str, by: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+/// Nothing in these programs needs escaping.
+fn quoted(s: str) -> str { "\"$s\"" }
+fn bare(s: str) -> str { if s.starts_with("\"") { s[1..s.len() - 1].clone() } else { s.clone() } }
+
+fn steps(program: str, by: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let out: Vec<str> = Vec.new()
-    for op in program.split(by) { out.push(step(url, op)?) }
+    for op in program.split(by) { out.push(step(op)?) }
     list(out, by)
 }
 
@@ -34,85 +38,74 @@ service Edition { fn number() -> str }
 layer EditionOf(n: str): Edition { fn number() -> str { n.clone() } }
 
 fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
-/// What the child `w[1]` with the key `w[2]` is called.
-fn kid(w: Vec<str>) -> str needs { clot.Journal } { let its = "${clot.Journal.id()}/${w[1]}"; if w.len() > 2 && w[2] != "" { "@${w[2]}//$its" } else { its } }
-
+fn kid(w: Vec<str>) -> str needs { clot.Journal } { "${clot.Journal.id()}/${w[1]}" }
 fn ms(s: str) -> std.time.Duration { std.time.millis(number(s).to_i64()) }
-fn quick(attempts: str) -> clot.Backoff { clot.Backoff { first: std.time.millis(1), factor: 3, longest: std.time.millis(20), attempts: number(attempts) } }
 
 fn did(what: str, retry: clot.Retry, n: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.Journal.given(n)?
     clot.run(what, retry, clot.Backoff {}) { clot.Attempt.Did { answer: n.clone() } }?
 }
-fn fails(what: str, retry: clot.Retry, attempts: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
-    clot.run(what, retry, quick(attempts)) { clot.Attempt.Again { reason: "no ☃" } }?
+fn fails(what: str, retry: clot.Retry, tries: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.run("$what$tries", retry, clot.Backoff { attempts: number(tries) }) { clot.Attempt.Again { reason: "no ☃" } }?
 }
-fn gives_up(what: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
-    clot.run(what, .Safe, clot.Backoff {}) { clot.Attempt.GiveUp { reason: "never" } }?
+fn gives_up() -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.run("giveup", .Safe, clot.Backoff {}) { clot.Attempt.GiveUp { reason: "never" } }?
+}
+fn sorry(data: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.Journal.given(quoted(data))?
+    clot.run("sorry", .Safe, clot.Backoff {}) { clot.Attempt.GiveUp { reason: "é:x", data: quoted(data) } }?
 }
 
-fn sorry(what: str, data: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interrupted, clot.Failure } {
-    clot.run(what, .Safe, clot.Backoff {}) { clot.Attempt.GiveUp { reason: "é:x", data: data.clone() } }?
+/// A `Failure` as text.
+fn caught(how: str, reason: str, data: str) -> str { if data == "" { "$how $reason" } else { "$how $reason (${bare(data)})" } }
+
+fn locked(name: str, program: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.Journal.lock(name)?
+    let out = try { steps(program, ",")? } catch { clot.Failure { reason, data } => { clot.Journal.unlock(name)?; fail clot.Failure { reason, data } }, _ => ? }
+    clot.Journal.unlock(name)?
+    out
 }
 
-fn side_by_side(url: str, branches: Vec<str>) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+fn side_by_side(branches: Vec<str>) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let out: Vec<str> = Vec.new()
-    let ended = clot.all<str>(branches.len()) { i => try { steps(url, branches[i], ",")? } }?
-    for o in ended { out.push(if o is .Some(text) { text.clone() } else { "broke" }) }
+    let ended = clot.all<str>(branches.len()) { i => try { may_fail(branches[i])? } }?
+    for o in ended { if o is .Some(text) { out.push(text.clone()) } else { return "broke" } }
     "[${list(out, "|")}]"
 }
 
 /// Its last step may be `fail`, or it was cancelled.
-fn may_fail(url: str, program: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
-    let out = steps(url, program, ",")?
+fn may_fail(program: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    let out = steps(program, ",")?
     if out.contains("cancelled") { fail clot.Failure { reason: out } }
     out
 }
 
-fn step(url: str, op: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Values, clot.Web } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+fn step(op: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let w = op.split(" ")
     match w[0] {
-        "run" => did(op, .Safe, w[1])?
-        "never" => did(op, .Never, w[1])?
+        "run" => did("run", .Safe, w[1])?
+        "never" => did("never", .Never, w[1])?
+        // At most two at once, in all workflows.
+        "few" => { clot.Journal.given(w[1])?; clot.Journal.room("few", 2, .Safe)?; clot.run("few", .Safe, clot.Backoff {}) { clot.Attempt.Did { answer: w[1].clone() } }? }
         // The code before the change, with it, and after the old way is gone.
         "patch" => if Edition.number() == "0" || (Edition.number() == "1" && !clot.patched(w[1])?) { "old" } else { "new" }
-        "fails" => try { fails(op, .Safe, w[1])? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
-        "again" => try { fails(op, .Never, w[1])? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
-        "giveup" => try { gives_up(op)? } catch { clot.Failure { reason } => "failed $reason", _ => ? }
-        "sleep" => try { clot.Timers.sleep(ms(w[1]))?; "slept" } catch { clot.Failure { reason } => "failed $reason", _ => ? }
-        "wait" => try { if clot.Signals.wait_for(w[1], ms(w[2]))? is .Some(got) { "got $got" } else { "nothing" } } catch { clot.Failure { reason } => "rejected $reason", _ => ? }
-        "send" => if clot.Signals.send(w[1], w[2], after(op, 3))? { "sent" } else { "gone" }
-        "put" => { clot.Values.set(w[1], after(op, 2))?; "put" }
-        "get" => clot.Values.get(w[1])? ?? "none"
-        "remove" => { clot.Values.remove(w[1])?; "removed" }
-        "clear" => { clot.Values.clear()?; "cleared" }
-        "values" => {
-            let all: Vec<str> = Vec.new()
-            for (name, value) in clot.Values.list()? { all.push("$name=$value") }
-            list(all, "&")
-        }
-        "sorry" => try { sorry(op, w[1])? } catch { clot.Failure { reason, data } => "failed $reason ($data)", _ => ? }
-        "child" => clot.Workers.start(w[1], w[2], "program", after(op, 3).replace("_", " ").replace("~", ";"))?
-        "later" => clot.Workers.start_after(ms(w[1]), w[2], w[3], "program", after(op, 4).replace("_", " ").replace("~", ";"))?
-        "cancel" => if clot.Workers.cancel(kid(w))? { "cancelled" } else { "gone" }
-        "answer" => try { clot.Workers.answer(kid(w))? } catch { clot.Failure { reason, data } => if data == "" { "failed $reason" } else { "failed $reason ($data)" }, _ => ? }
-        "fetch" => match clot.Web.fetch(clot.Request { method: "POST", url: "$url/${w[1]}/x", body: "hé", backoff: quick(w[3]) }, if w[2] == "safe" { .Safe } else { .Never })? {
-            .Got { status, body } => "$status $body"
-            .GotOther { status } => "other $status"
-            .NotSent { .. } => "not sent"
-            .Unsure { .. } => "unsure"
-        }
-        "all" => side_by_side(url, after(op, 1).split("|"))?
+        "fails" => try { fails("fails", .Safe, w[1])? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
+        "again" => try { fails("again", .Never, w[1])? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
+        "giveup" => try { gives_up()? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
+        "sorry" => try { sorry(w[1])? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
+        "sleep" => try { clot.Timers.sleep(ms(w[1]))?; "slept" } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
+        "now" => { let _ = clot.Journal.record("now", "${clot.Now.ns() / 1000000}")?; "now" }
+        "progress" => { clot.Journal.progress(quoted(w[1]))?; "said" }
+        "wait" => try { if clot.Signals.wait_for(w[1], ms(w[2]))? is .Some(got) { "got ${bare(got)}" } else { "nothing" } } catch { clot.Failure { reason, data } => caught("rejected", reason, data), _ => ? }
+        "send" => if clot.Signals.send(w[1], w[2], quoted(after(op, 3)))? { "sent" } else { "gone" }
+        "child" => { let id = kid(w); clot.Journal.call(id, "", "program", quoted(after(op, 2).replace("_", " ").replace("~", ";")), 0, "")?; id }
+        "cancel" => { let _ = clot.Workers.cancel(kid(w))?; "cancelled" }
+        "answer" => try { bare(clot.Workers.answer(if w[1] == "nobody" { "nobody" } else { kid(w) })?) } catch { clot.Failure { reason, data } => caught("failed", if reason == "no such workflow" { "there's no workflow ${w[1]}" } else { reason }, data), _ => ? }
+        "lock" => try { locked(w[1], after(op, 2).replace("_", " ").replace("~", ","))? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
+        "all" => side_by_side(after(op, 1).split("|"))?
         "race" => {
             let branches = after(op, 1).split("|")
-            clot.race<str>(branches.len()) { i => try { may_fail(url, branches[i])? } }?.answer ?? "broke"
-        }
-        "any" => {
-            let branches = after(op, 1).split("|")
-            if clot.any<str>(branches.len(), { i => try { may_fail(url, branches[i])? } })? is .Some(first) { first.answer ?? "broke" } else { "none" }
-        }
-        "good" => {
-            let branches = after(op, 1).split("|")
-            if clot.all_good<str>(branches.len(), { i => try { may_fail(url, branches[i])? } })? is .Some(all) { list(all, "|") } else { "bad" }
+            clot.race<str>(branches.len()) { i => try { may_fail(branches[i])? } }?.answer ?? "broke"
         }
         "failwith" => fail clot.Failure { reason: after(op, 2), data: w[1].clone() }
         "fail" => fail clot.Failure { reason: after(op, 1) }
@@ -161,7 +154,7 @@ fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.s
 
 pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     match std.sys.Env.arg(0) ?? "" {
-        "worker" => provide { EditionOf(std.sys.Env.var("EDITION") ?? "1"), Hands(std.sys.Env.var("FROZEN") is .Some(_)), clot.WorkerDesk, clot.DurableTimers, clot.DurableSignals, clot.DurableWorkers, clot.DurableValues, clot.DurableWeb, Programs(std.sys.Env.var("SLOW_SERVER") ?? "") } { clot.work_as(std.sys.Env.var("CLOT_VERSION") ?? "")? }
+        "worker" => provide { EditionOf(std.sys.Env.var("EDITION") ?? "1"), Hands(std.sys.Env.var("FROZEN") is .Some(_)), clot.WorkerDesk, clot.DurableTimers, clot.DurableSignals, clot.DurableWorkers, Programs } { clot.work_some(std.sys.Env.var("CLOT_VERSION") ?? "", ["program"], ["m", "n"])? }
         "courier" => provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(courier.Rules { allow_http: true, allow_private: true })? }
         "run" => {
             let command: Vec<str> = Vec.new()

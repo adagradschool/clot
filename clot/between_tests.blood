@@ -620,3 +620,25 @@ test "room for a step that another engine keeps" {
         for i in 0..3u64 { enter(mut c, i); assert Store.rooms().len() == 0 && Store.counts() == (0, 0) }
     } } }
 }
+
+test "a child elsewhere with the id of something else isn't mistaken for it" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        let key = key_at(1, 2)
+        let (a, b) = (id_at("a", 0, 2), id_at("b", 0, 2))
+        enter(mut c, 1)
+        assert start_with_key("/$a/kid", key, "waits", "something else")? && start_with_key("/$b/kid", key, "waits", "something else")?
+        // One is still running, and the other has ended.
+        assert signal("@$key//$a/kid", "go", "")?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        for id in [a.clone(), b.clone()] { let _ = start(id, "keyed", key)? }
+        go_on(mut c, ["v1"])?
+        for (id, kid) in [(a.clone(), "@$key//$a/kid"), (b.clone(), "@$key//$b/kid")] {
+            enter(mut c, 0)
+            assert has_said(id)? == "stuck: $kid is there already, but as a different workflow, or something else went into it"
+        }
+        enter(mut c, 1)
+        assert Store.counts() == (1, 0)
+    } } }
+}

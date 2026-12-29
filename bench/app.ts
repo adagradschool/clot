@@ -1,57 +1,47 @@
 /** The workloads again, in TypeScript, so that clot and Restate run the same language on the same Node.js. The
  * steps are the benchmark's own function. See restate/src/app.ts in .work/upstream for the other side. */
-import { step } from "./.work/upstream/restate/dist/bench.js";
-import { connect, type Context, serve, type Workflow } from "../sdk/typescript/clot.ts";
+import { step as work } from "./.work/upstream/restate/dist/bench.js";
+import { all, id, serve, start, step, workflow } from "../sdk/typescript/clot.ts";
 
-const safe = { retry: "safe" } as const;
 const eight = [0, 1, 2, 3, 4, 5, 6, 7];
-const json = JSON.stringify;
+const s = step("s", work);
 
-async function threeSteps(ctx: Context, i: number): Promise<string> {
-  await ctx.run("1", safe, () => step(i));
-  await ctx.run("2", safe, () => step(i));
-  return ctx.run("3", safe, () => step(i));
+async function threeSteps(i: number): Promise<string> {
+  await s(i);
+  await s(i);
+  return s(i);
 }
 
-const workflows: Record<string, Workflow> = {
+const one = workflow("one", (i: number) => work(i));
+const branch = workflow("branch", threeSteps);
+
+const workflows = [
   // W1a, W1b
-  async seq(ctx, n) {
+  workflow("seq", async (n: number) => {
     let r = "";
-    for (let i = 0; i < Number(n); i++) r = await ctx.run(`s${i}`, safe, () => step(i));
-    return json(r);
-  },
+    for (let i = 0; i < n; i++) r = await s(i);
+    return r;
+  }),
   // W3a
-  fanout: async ctx => json(await ctx.all(eight.map(i => own => own.run("s", safe, () => step(i))))),
+  workflow("fanout", () => all(eight.map(i => () => s(i)))),
   // W3b
-  fanoutLocal: async ctx => json(await ctx.all(eight.map(i => own => threeSteps(own, i)))),
+  workflow("fanoutLocal", () => all(eight.map(i => () => threeSteps(i)))),
   // W4
-  async fanoutRemote(ctx) {
-    const ids: string[] = [];
-    for (const i of eight) ids.push(await ctx.start(`${i}`, "branch", `${i}`));
+  workflow("fanoutRemote", async () => {
+    const kids = [];
+    for (const i of eight) kids.push(await start(branch, `${id()}/${i}`, i));
     const out: string[] = [];
-    for (const id of ids) out.push(await ctx.answer(id));
-    return json(out);
-  },
-  branch: (ctx, i) => threeSteps(ctx, Number(i)),
+    for (const kid of kids) out.push(await kid.result());
+    return out;
+  }),
+  branch,
   // W2a, W2b: each step is a workflow of its own, so that a worker somewhere else could have it
-  async seqRemote(ctx, n) {
+  workflow("seqRemote", async (n: number) => {
     let r = "";
-    for (let i = 0; i < Number(n); i++) r = await ctx.answer(await ctx.start(`s${i}`, "one", `${i}`));
-    return json(r);
-  },
-  one: (_, i) => Promise.resolve(step(Number(i))),
-  // A1
-  async init(ctx, vals) {
-    for (const [i, v] of vals.split(",").entries()) await ctx.set(`c${i}`, v);
-    return "null";
-  },
-  async add(ctx, input) {
-    const [idx, delta] = input.split(" ").map(Number);
-    const value = Number((await ctx.get(`c${idx}`)) ?? 0) + delta;
-    await ctx.set(`c${idx}`, `${value}`);
-    return `${value}`;
-  },
-};
+    for (let i = 0; i < n; i++) r = await (await start(one, `${id()}/s${i}`, i)).result();
+    return r;
+  }),
+  one,
+];
 // Started by clot, or on its own like Restate's.
-if (process.env.ENGINE) void connect(workflows, process.env.ENGINE.split(","));
-else void serve(workflows);
+await serve(workflows, process.env.ENGINE ? { url: process.env.ENGINE.split(",") } : {});

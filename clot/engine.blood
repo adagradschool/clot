@@ -906,8 +906,7 @@ fn leave(mut l: Log, ended: Status) {
             if until_ns < FOREVER { l.state.alarms.push(std.Reverse { value: Alarm { at_ns: until_ns, who } }) }
         }
         .Some(.Saving) => wake_after_save(mut l.state, who)
-        .Some(.Diverged { step }) => close(mut l, who, .Stuck { reason: if l.run.why != "" { l.run.why.clone() } else { "the code changed at step $step" } })
-        .Some(.Nested { step }) => close(mut l, who, .Stuck { reason: nested_at(step) })
+        .Some(.Broken { why }) => close(mut l, who, .Stuck { reason: why.clone() })
         .None => close(mut l, who, ended)
     }
 }
@@ -922,8 +921,6 @@ fn close(mut l: Log, who: u64, status: Status) {
     settle_pool(mut l, who)
     if l.report { l.finished.push((l.state.all[who].id.clone(), status.clone())) }
 }
-
-fn nested_at(step: u64) -> str { "there's a lock inside a lock at step $step" }
 
 fn keep_of(l: Log, who: u64) -> std.time.Duration {
     if l.state.all[who].keep_ns >= 0 { return std.time.Duration { ns: l.state.all[who].keep_ns } }
@@ -1133,7 +1130,7 @@ fn run_one(kind: str, input: str) -> Status needs { Workflows } {
     } catch {
         Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
         Failure { reason, data } => Status.Failed { reason, data }
-        Stop.Suspended { .. } | Stop.Saving | Stop.Diverged { .. } | Stop.Nested { .. } => Status.Running
+        Stop.Suspended { .. } | Stop.Saving | Stop.Broken { .. } => Status.Running
     }
 }
 

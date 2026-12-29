@@ -119,7 +119,7 @@ fn look_after_rooms(mut l: Log, now: i64) {
 /// Whether the next step, `what`, has to ask for room. If so, `Run.step` is that step. It has none if it won't do anything, because it's
 /// done, say, and if something is wrong with it, it finds out when it begins.
 fn needs_room(mut l: Log, what: str, retry: Retry, now: i64) -> bool fails { Stop, Failure } {
-    if stopped(l) is .Some(s) { fail s }
+    not_in_step(mut l, what)?
     let (who, lane) = (l.run.who, l.run.lane)
     let at = l.run.step + 1
     let there = l.state.all[who].lanes[lane].history.len()
@@ -138,13 +138,19 @@ fn needs_room(mut l: Log, what: str, retry: Retry, now: i64) -> bool fails { Sto
     let mine = find_room(l.state, who, lane, at)
     if mine is .Some(i) { if l.state.all[who].rooms[i].name == "$ROOM_LINE$what" {
         if l.state.all[who].rooms[i].inside { return false }
-        l.run.step = at
+        reach(mut l, at)
         if began { halt<()>(mut l, .Suspended { until_ns: FOREVER })? }
         rest_until<()>(mut l, what, FOREVER)?
     } }
-    l.run.step = at
+    reach(mut l, at)
     if is_cancelled(l) && !began { give_in<()>(mut l, what)? }
     true
+}
+
+/// It's at that step, and if it's cancelled, what would have gone into it is kept.
+fn reach(mut l: Log, step: u64) {
+    l.run.step = step
+    l.run.gave = std.mem.replace<Option<str>>(mut l.run.gives, .None)
 }
 
 fn room_step(mut l: Log, what: str, most: u64, retry: Retry, now: i64) fails { Stop, Failure } {

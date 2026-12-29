@@ -41,7 +41,7 @@ pub linear struct Courier {
 }
 
 pub fn call_courier(options: CourierOptions) -> Courier needs { std.sys.Process } fails { std.sys.IoError } {
-    let child = launch(options.command, options.megabytes)?
+    let child = launch(options.command, options.megabytes, "")?
     Courier {
         child: move child, options: options.clone(), has: std.Map.new(), next: 0, out: std.bytes.Bytes.new(), sent: 0
         got: std.bytes.Bytes.new(), here: false, no_shows: 0, looked_ns: 0, replaced: 0, ours: 0, answers: Vec.new()
@@ -130,7 +130,7 @@ pub fn exchange(mut c: Courier, patience_ns: u64) -> u64 needs { Store, std.sys.
 }
 
 fn replace_courier(mut c: Courier) needs { Store, std.sys.Process } fails { CourierWontStart, std.sys.IoError } {
-    let next = launch(c.options.command, c.options.megabytes)?
+    let next = launch(c.options.command, c.options.megabytes, "")?
     let old = std.mem.replace<std.sys.IoChild>(mut c.child, move next)
     std.sys.IoChild.abort(move old)
     if !c.here {

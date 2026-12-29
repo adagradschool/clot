@@ -4,17 +4,15 @@ namespace clot
 
 /// Why a run ended early. Let these through with `?` or `_ => ?`: the engine handles them, and
 /// it notices if a workflow swallows one.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Stop {
     /// Nothing to do until then, or until a signal arrives.
     Suspended { until_ns: i64 }
     /// What it did so far has to be on disk before it touches the outside world again. It
     /// carries on after the next flush, which it shares with every other workflow.
     Saving
-    /// The code asked for something else at this step than it did last time.
-    Diverged { step: u64 }
-    /// It asked for a lock while it had one.
-    Nested { step: u64 }
+    /// It can't go on until someone fixes the code: it did something else than last time, or it asked for a lock while it had one.
+    Broken { why: str }
 }
 
 /// This effect was started before a crash, and nobody knows whether it happened.
@@ -122,8 +120,6 @@ struct Run {
     /// What goes into the next step, and what went into this one.
     gives: Option<str> = .None
     gave: Option<str> = .None
-    /// Why it stopped, if `stop` is that the code changed.
-    why: str = ""
 }
 
 /// Where a workflow split, and what its branches have come to so far.
@@ -132,9 +128,11 @@ struct Split { lane: u64, step: u64, first: u64, count: u64, stop: Option<Stop> 
     locked: bool = false, knew: bool, last_knows: bool, any_knows: bool }
 
 /// Ends this run, and every later effect in it, so a workflow can't carry on past a `Stop`.
+fn changed_at(step: u64) -> Stop { .Broken { why: "the code changed at step $step" } }
+
 fn halt<T>(mut l: Log, s: Stop) -> T fails { Stop } {
-    l.run.stop = .Some(s)
-    fail s
+    l.run.stop = .Some(s.clone())
+    fail s.clone()
 }
 
 /// Why nothing more may happen in this run, if so.
@@ -170,7 +168,7 @@ fn step_key(l: Log) -> str {
 
 /// Moves to the next step. `true` if it has been here before.
 fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
-    if stopped(l) is .Some(s) { fail s }
+    not_in_step(mut l, what)?
     l.run.step += 1
     l.run.gave = std.mem.replace<Option<str>>(mut l.run.gives, .None)
     let who = l.run.who
@@ -180,18 +178,24 @@ fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
     if l.run.step > l.state.all[who].lanes[lane].history.len() { return false }
     let was = l.state.all[who].lanes[lane].history[l.run.step - 1].what.clone()
     if was != what {
-        l.run.why = other_step(step_before(l), was, what)
-        halt<()>(mut l, .Diverged { step: l.run.step })?
+        halt<()>(mut l, .Broken { why: other_step(step_before(l), was, what) })?
     }
     if l.state.all[who].lanes[lane].history[l.run.step - 1].input is .Some(before) { if l.run.gave is .Some(now) { if before != now {
-        l.run.why = other_input(what, before, now)
-        halt<()>(mut l, .Diverged { step: l.run.step })?
+        halt<()>(mut l, .Broken { why: other_input(what, before, now) })?
     } } }
     if state(l) == .Cancelled {
         l.run.knows = true
         fail Failure { reason: CANCELLED }
     }
     true
+}
+
+/// The step before has to have ended.
+fn not_in_step(mut l: Log, what: str) fails { Stop } {
+    if stopped(l) is .Some(s) { fail s }
+    if l.run.step == 0 { return }
+    let its = l.state.all[l.run.who].lanes[l.run.lane].history
+    if l.run.step > its.len() || its[l.run.step - 1].state == .Begun { halt<()>(mut l, .Broken { why: "${beginning(plainly(what), 100)} is inside a step, and there can't be a step in a step" })? }
 }
 
 /// The one before this in the same lane, or before the split if this is the first in a branch.
@@ -287,7 +291,7 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
             .None
         }
         .Away => halt<Option<str>>(mut l, .Suspended { until_ns: FOREVER })?
-        .Asked | .Posted | .Held | .Freed => halt<Option<str>>(mut l, .Diverged { step: l.run.step })?
+        .Asked | .Posted | .Held | .Freed => halt<Option<str>>(mut l, changed_at(l.run.step))?
         .Begun => {
             settle(mut l)?
             if retry == .Safe || l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh {
@@ -382,11 +386,12 @@ fn child_id(l: Log, name: str, key: str, kind: str) -> str {
 
 fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) needs { Paper } fails { Stop, Failure } {
     let what = "call $id $kind"
-    if advance(mut l, what)? { return }
+    if advance(mut l, what)? { not_taken(mut l, id)?; return }
     if elsewhere(l.state, id) is .Some(e) {
         let version = if at_ns == 0 && l.state.all[l.run.who].version is .Some(v) { l.state.versions[v].name.clone() } else { "" }
         let asker = asker_for(l.state, e)
         ask_there(mut l, what, e, asker, .Begin { asker, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, version, pool: pool.clone(), trace: pass_on(l.state, l.run.who, l.run.lane, l.run.step) })
+    } else if is_known(mut l, id) && !is_same(mut l, id, key, kind, input) { halt<()>(mut l, is_taken(id))?
     } else if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
         // This workflow may ask how it ended for as long as it runs. A box doesn't wait for that.
         if !l.state.past.contains(id) { commit(mut l, .Recall { id: id.clone(), past: p }) }
@@ -401,6 +406,14 @@ fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: 
         if pool != "" { commit(mut l, .Pool { who: to, pool: pool.clone() }) }
     }
 }
+
+/// What another engine says instead of how a workflow ended, if that isn't the one that was meant.
+const TAKEN: str = "!"
+
+fn is_taken(id: str) -> Stop { .Broken { why: "$id is there already, but as a different workflow, or something else went into it" } }
+
+/// The step that starts another one is there. That one is with another engine, and may have been there before.
+fn not_taken(mut l: Log, id: str) fails { Stop, Failure } { if state(l) == .Done && answer(l) == TAKEN { halt<()>(mut l, is_taken(id))? } }
 
 fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failure } {
     let what = "cancel $id"
@@ -554,7 +567,7 @@ fn winner(mut l: Log, what: str) -> Option<u64> fails { Stop, Failure } {
     if e.what == what && which is .Some(i) && i < count { return .Some(i) }
     // They all ended and none of them won, which isn't written down. Running them again shows it.
     if !e.what.starts_with(RACE) { return .None }
-    halt<Option<u64>>(mut l, .Diverged { step: l.run.step + 1 })?
+    halt<Option<u64>>(mut l, changed_at(l.run.step + 1))?
 }
 
 fn won(mut l: Log, what: str, i: u64) fails { Stop, Failure } {
@@ -566,13 +579,13 @@ fn won(mut l: Log, what: str, i: u64) fails { Stop, Failure } {
 /// Which of two stops the whole workflow should end its run with. If one branch can carry on
 /// after a flush, the workflow runs again then, whatever the others are waiting for.
 fn worse(a: Option<Stop>, b: Option<Stop>) -> Option<Stop> {
-    let .Some(x) = a else { return b }
-    let .Some(y) = b else { return a }
-    if x is .Diverged { .. } || x is .Nested { .. } { return a }
-    if y is .Diverged { .. } || y is .Nested { .. } { return b }
+    let .Some(x) = a else { return b.clone() }
+    let .Some(y) = b else { return a.clone() }
+    if x is .Broken { .. } { return a.clone() }
+    if y is .Broken { .. } { return b.clone() }
     if x is .Saving || y is .Saving { return .Some(.Saving) }
-    if x is .Suspended { until_ns: p } && y is .Suspended { until_ns: q } && q < p { return b }
-    a
+    if x is .Suspended { until_ns: p } && y is .Suspended { until_ns: q } && q < p { return b.clone() }
+    a.clone()
 }
 
 fn join(mut l: Log) fails { Stop, Failure } {

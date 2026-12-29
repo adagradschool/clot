@@ -260,7 +260,7 @@ The engine sends nothing back. It ignores numbers that it doesn't know, so a ste
 
 A lock is for one workflow at a time. `lock NAME` and `unlock NAME` are steps.
 
-1. If this lane already has a lock, or had one where it split, stop as *ended*, and it's broken: "there's a lock inside a lock at step N".
+1. If this lane already has a lock, or had one where it split, it's broken: `lock "NAME" is inside another lock, and then two workflows could wait for each other`.
 2. `lock NAME`. If it's not there, add an ask 10. With the state 8, stop as *suspended* until `FOREVER`, or if the workflow is cancelled, set the step
    cancelled like a wait. With 10 or 11, go on. With any other state, the code has changed.
 3. `unlock NAME`. If it's not there, set it with an empty answer and the state 11. Say this whichever way the part between them ends, unless the run stops

@@ -184,6 +184,17 @@ layer NoWorkflows: clot.Workflows { fn run(kind: str, _input: str) -> str fails 
 
 fn is_here(a: std.sys.SocketAddr) -> bool { let s = "${a.ip()}"; s.starts_with("127.") || s == "::1" }
 
+/// Where this engine is, for its own workers.
+fn own_urls(g: Given) -> str {
+    if g.members.len() > 0 {
+        let all = g.members[0].url.clone()
+        for i in 1..g.members.len() { all = "$all,${g.members[i].url}" }
+        return all
+    }
+    let at = "${g.address}"
+    if at.starts_with("0.0.0.0:") { "http://127.0.0.1:${at[8..at.len()]}" } else if at.starts_with("[::]:") { "http://[::1]:${at[5..at.len()]}" } else { "http://$at" }
+}
+
 fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Usage, replica.KeeperError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let token = std.sys.Env.var("CLOT_TOKEN") ?? ""
     if token == "" && !is_here(g.address) { fail Usage { why: "set CLOT_TOKEN to listen on ${g.address.ip()}, or anyone who reaches it could start workflows" } }
@@ -196,7 +207,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     let options = Options {
         traces
         address: g.address, token, guests: true, private: g.private.clone(), embedded: g.embedded, functions: g.functions.clone(), most_calls: g.most_calls, engines: g.engines
-        crew: clot.CrewOptions { command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
+        crew: clot.CrewOptions { url: own_urls(g), command: g.command.clone(), workers: g.workers, limit: std.time.seconds(g.limit.to_i64()), megabytes: g.memory }
         courier: clot.CourierOptions { command: courier }
         // Every engine has a log, results and lines to other machines of its own, which is about as much as four workers.
         connections: most_connections(20000, g.workers + 4 * (g.engines - 1))

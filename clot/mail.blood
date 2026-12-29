@@ -221,7 +221,7 @@ fn watch_for(mut l: Log, id: str, asker: Asker) needs { Paper } {
 fn run_errand(mut l: Log, move e: Errand) needs { Paper } {
     match move e {
         .Begin { asker, id, key, kind, input, at_ns, version, pool, trace } => {
-            if !is_known(mut l, id) {
+            if is_known(mut l, id) { if !is_same(mut l, id, key, kind, input) { reply_to(mut l, asker, TAKEN); return } } else {
                 fetch_key(mut l, key)
                 let who = free_place(mut l)
                 commit(mut l, .Start { who, id: id.clone(), key, kind, input, at_ns })

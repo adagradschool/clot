@@ -11,7 +11,7 @@ layer Idlers: Workflows needs { Timers, Signals, Values, Workers } {
             "tidy up" => try { Signals.wait("msg")? } catch { Failure { reason } => "stopped: $reason", _ => ? }
             // Somebody else's. This one can't be told when it ends if it's only on disk.
             "ask" => if Workers.result(input)? is .Done { result } { result } else { "failed" }
-            "starts" => { let kid = Workers.start("kid", "", "x", input)?; if Workers.result(kid)? is .Done { result } { "kid: $result" } else { "failed" } }
+            "starts" => { let kid = Workers.start("kid", "", input, "")?; if Workers.result(kid)? is .Done { result } { "kid: $result" } else { "failed" } }
             "parent" => Workers.answer(Workers.start("kid", "", "nap", "")?)?
             _ => "did $input"
         }
@@ -136,7 +136,7 @@ test "a workflow that starts one that's already there, on disk, gets that one" {
         run_until_idle()?
         settle_down()?
         assert Store.counts() == (0, 1)
-        assert start("p", "starts", "x")?
+        assert start("p", "starts", "letter")?
         // It asked for that one, so it's back in memory, and nobody new is there.
         assert run_due()? == 1 && Store.counts() == (2, 0)
         run_until_idle()?

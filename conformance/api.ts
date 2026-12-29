@@ -1,70 +1,77 @@
 /** The same as `api.py`. */
 import { appendFileSync } from "node:fs";
-import { Client, connect, Failure, Interrupted, serve, Unsure, type Workflow } from "../sdk/typescript/clot.ts";
+import { Client, Failure, Interrupted, serve, signal, start, step, Unsure, workflow } from "../sdk/typescript/clot.ts";
 
-const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
+const rest = (ms: number) => new Promise(done => setTimeout(done, ms));
 const effect = async (name: string) => {
   appendFileSync(process.env.EFFECTS!, name + "\n");
-  await sleep(2);
+  await rest(2);
 };
+
+const m = signal<string>("m");
+const once = step("once", effect, { once: true });
+const noted = step("noted", effect);
+
+const echo = workflow("echo", (name: string) => name);
+const collect = workflow("collect", async (n: number) => {
+  try {
+    await once(`${n}`);
+  } catch (e) {
+    if (!(e instanceof Interrupted)) throw e;
+    await noted(`${n} unsure`);
+  }
+  const got: string[] = [];
+  for (let next; (next = await m.wait()) !== "end"; ) got.push(next);
+  // With several engines, this one is often at another, so what they tell each other has to arrive.
+  const other = await start(echo, `echo/${n}`, `${n}`);
+  if ((await other.result()) !== `${n}`) throw new Failure("the echo is wrong");
+  if (n % 10 === 7) throw new Failure("seven", got);
+  return got;
+});
 
 async function one(c: Client, n: number) {
   const id = `w/${n} é`;
-  const key = `k${n}`;
   const sent: [string, boolean | null][] = [];
-  const start = () => c.start(id, "collect", `${n}`, { key });
-  await start();
+  const h = await c.start(collect, id, n);
   for (let i = Math.floor(Math.random() * 4); i > 0; i--) {
-    await sleep(Math.random() * 50);
+    await rest(Math.random() * 50);
     try {
-      sent.push([`${i} ☃`, await c.signal(id, "m", `${i} ☃`, { key })]);
+      sent.push([`${i} ☃`, await h.send(m, `${i} ☃`)]);
     } catch (e) {
       if (!(e instanceof Unsure)) throw e;
       sent.push([`${i} ☃`, null]);
     }
   }
-  while ((await c.status(id, { key }))!.status === "running") {
+  while ((await c.status(id))!.status === "running") {
     try {
-      await c.signal(id, "m", "end", { key });
+      await h.send(m, "end");
       break;
     } catch (e) {
       if (!(e instanceof Unsure)) throw e;
     }
   }
-  let out: unknown;
+  let out: unknown, kept: unknown;
   try {
-    out = JSON.parse(await c.result(id, { key }));
+    out = kept = await h.result();
   } catch (e) {
     if (!(e instanceof Failure)) throw e;
-    out = e.message;
+    [out, kept] = [e.message, e.data];
   }
-  console.log(JSON.stringify([n, sent, out, JSON.parse((await c.value(key, "got"))!), await start()]));
+  // It has ended, so another one with the same id and input is this one.
+  await c.start(collect, id, n);
+  console.log(JSON.stringify([n, sent, out, kept, (await c.status(id))!.status === "running"]));
 }
 
-const workflows: Record<string, Workflow> = {
-    async collect(ctx, name) {
-      try {
-        await ctx.run("once", { retry: "never" }, () => effect(name));
-      } catch (e) {
-        if (!(e instanceof Interrupted)) throw e;
-        await ctx.run("noted", { retry: "safe" }, () => effect(`${name} unsure`));
-      }
-      const got: string[] = [];
-      for (let m; (m = await ctx.wait("m")) !== "end"; ) got.push(m!);
-      await ctx.set("got", JSON.stringify(got));
-      // With several engines, this one is often at another, so what they tell each other has to arrive.
-      if ((await ctx.answer(await ctx.start("echo", "echo", name, { key: `e${name}` }))) !== name) throw new Failure("the echo is wrong");
-      if (name.endsWith("7")) throw new Failure("seven");
-      return got;
-    },
-    echo: (_, name) => name,
-    spin: () => { for (;;); },
-    nap: ctx => ctx.run("nap", { retry: "safe" }, () => (effect(`nap ${ctx.id}`), sleep(500).then(() => "ok"))),
-    once: ctx => ctx.run("once", { retry: "never" }, () => sleep(300).then(() => "ok")),
-    big: (_, two) => two.repeat(150000),
-};
-if (process.argv[2] === "worker") void serve(workflows);
-else if (process.argv[2] === "far") void connect(workflows, process.argv[3].split(","), { atOnce: Number(process.argv[4]) });
+/** For other checks. */
+const others = [
+  workflow("spin", () => { for (;;); }),
+  workflow("nap", step("nap", async () => (await rest(500), "ok"))),
+  workflow("once", step("once", async () => (await rest(300), "ok"), { once: true })),
+  workflow("big", (two: string) => two.repeat(150000)),
+];
+
+if (process.argv[2] === "worker") await serve([collect, echo, ...others]);
+else if (process.argv[2] === "far") await serve([collect, echo, ...others], { url: process.argv[3].split(","), atOnce: Number(process.argv[4]) });
 else {
   const c = new Client(process.argv[3].split(","));
   let next = 0;

@@ -172,6 +172,7 @@ fn desk_send(mut d: Desk, to: str, name: str, payload: str) -> bool fails { Stop
 }
 fn desk_call(mut d: Desk, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } {
     if !advance(mut d.log, "call $id $kind")? { ask(mut d, .Call { lane: d.log.run.lane, step: d.log.run.step, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, pool: pool.clone() })? }
+    not_taken(mut d.log, id)?
 }
 fn desk_cancel(mut d: Desk, id: str) -> bool fails { Stop, Failure } {
     let what = "cancel $id"
@@ -181,7 +182,7 @@ fn desk_cancel(mut d: Desk, id: str) -> bool fails { Stop, Failure } {
 }
 fn desk_lock(mut d: Desk, name: str) fails { Stop, Failure } {
     let what = "$LOCK$name"
-    no_lock_yet(mut d.log)?
+    no_lock_yet(mut d.log, name)?
     if !advance(mut d.log, what)? { ask(mut d, .Lock { lane: d.log.run.lane, step: d.log.run.step, name: name.clone() })? }
     has_lock(mut d.log, what)?
     d.log.run.locked = true
@@ -210,7 +211,7 @@ fn desk_outside(mut d: Desk, what: str, request: str, limit_ns: i64, retry: Retr
             }
             // The engine knows whether it's on its way.
             .Asked | .Begun => ()
-            .Posted | .Away | .Held | .Freed => halt<()>(mut d.log, .Diverged { step: d.log.run.step })?
+            .Posted | .Away | .Held | .Freed => halt<()>(mut d.log, changed_at(d.log.run.step))?
         }
     }
     ask(mut d, .Outside { lane: d.log.run.lane, step: d.log.run.step, what: what.clone(), request: request.clone(), limit_ns, retry, backoff })?
@@ -282,13 +283,10 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
     match d.log.run.stop {
         .Some(.Suspended { until_ns }) => { b.push_byte(0); b.push_u64_le(until_ns.to_u64()) }
         .Some(.Saving) => { b.push_byte(1); b.push_u64_le(0) }
-        .Some(.Diverged { .. }) if d.log.run.why != "" => { b.push_byte(3); b.push_u64_le(0) }
-        .Some(.Diverged { step }) => { b.push_byte(2); b.push_u64_le(step) }
         // It's over, like for any other mistake in the code.
-        .Some(.Nested { .. })
-        | .None => { b.push_byte(3); b.push_u64_le(0) }
+        .Some(.Broken { .. }) | .None => { b.push_byte(3); b.push_u64_le(0) }
     }
-    let status = if d.log.run.stop is .Some(.Nested { step }) { Status.Stuck { reason: nested_at(step) } } else if d.log.run.why != "" { Status.Stuck { reason: d.log.run.why.clone() } } else { ended.clone() }
+    let status = if d.log.run.stop is .Some(.Broken { why }) { Status.Stuck { reason: why.clone() } } else { ended.clone() }
     encode(mut b, .Close { who: 0, status, until_ns: 0 })
     put_places(mut b, untried(d.log.state, 0))
     b.push_u32_le(d.asks.len().to_u32())
@@ -456,11 +454,12 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
     let stop: Option<Stop> = match how {
         0 => .Some(.Suspended { until_ns: detail.to_i64() })
         1 => .Some(.Saving)
-        2 => .Some(.Diverged { step: detail })
+        2 => .Some(changed_at(detail))
         3 => .None
         _ => fail Unreadable {}
     }
     if asks.len() > 0 { l.state.all[who].changed = true }
+    let broken = ended is .Stuck { .. }
     for a in asks {
         let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Cancel { lane, step, .. } | .Lock { lane, step, .. } | .Room { lane, step, .. } | .Outside { lane, step, .. } | .HandOver { lane, step, .. } => (lane, step) }
         // Always the next step of a lane: an answer that's there already isn't asked for. Only a call
@@ -471,7 +470,8 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
             if a is .Result { id, cancelled: true, .. } && l.state.all[who].cancelled { if l.state.by_id.get_cloned(id) is .Some(other) { cancel_child(mut l, who, other) } }
             continue
         }
-        if stop is .None { fail Unreadable {} }
+        // If one branch is broken, the others have still asked.
+        if stop is .None && !broken { fail Unreadable {} }
         let next = l.state.all[who].lanes[lane].history.len() + 1
         if step != next && !((a is .Outside { .. } || a is .HandOver { .. } || a is .Room { .. }) && step + 1 == next) { fail Unreadable {} }
         if a is .HandOver { what, ticket, limit_ns, retry, backoff, .. } {
@@ -497,8 +497,9 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
                 .Outside { what, request, limit_ns, retry, backoff, .. } => { let _ = outside(mut l, what, request, limit_ns, retry, backoff, FOREVER)? }
             }
         } catch { _ => () }
+        if l.run.stop is .Some(.Broken { .. }) { stop = worse(stop, l.run.stop) }
         // With an answer, it can carry on.
-        if l.run.stop is .None { stop = worse(stop, .Some(.Saving)) }
+        if l.run.stop is .None && !broken { stop = worse(stop, .Some(.Saving)) }
     }
     l.run = Run { who, stop }
     leave(mut l, ended)

@@ -97,11 +97,11 @@ test "someone who's cancelled, killed or stuck" {
         begin_all(["o"], "keeps", "x")?
         guards_run()?
         // Someone has to look at it. Until then nobody else may.
-        assert has_said("n")? == "stuck: there's a lock inside a lock at step 2" && who_has("x") == "n+1" && who_has("other") == "nobody"
+        assert has_said("n")? == "stuck: lock \"other\" is inside another lock, and then two workflows could wait for each other" && who_has("x") == "n+1" && who_has("other") == "nobody"
         assert kill("n")? && who_has("x") == "o+0"
         begin_all(["m"], "nested deep", "z")?
         guards_run()?
-        assert has_said("m")? == "stuck: there's a lock inside a lock at step 1" && who_has("other") == "nobody"
+        assert has_said("m")? == "stuck: lock \"other\" is inside another lock, and then two workflows could wait for each other" && who_has("other") == "nobody"
     }
 }
 
@@ -232,7 +232,7 @@ test "the same in a worker" {
         begin_all(["r"], "races", "v")?
         begin_all(["s"], "keeps", "v")?
         idle_apart()?
-        assert has_said("n")? == "stuck: there's a lock inside a lock at step 2" && has_said("m")? == "stuck: there's a lock inside a lock at step 1"
+        assert has_said("n")? == "stuck: lock \"other\" is inside another lock, and then two workflows could wait for each other" && has_said("m")? == "stuck: lock \"other\" is inside another lock, and then two workflows could wait for each other"
         assert who_has("x") == "n+0" && who_has("z") == "m+0" && who_has("other") == "nobody" && has_said("t")? == "twice"
         assert who_has("y") == "a+1" && who_has("v") == "r+1" && cancel("a")? && signal("r", "go", "")?
         idle_apart()?

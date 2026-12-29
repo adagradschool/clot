@@ -1,137 +1,407 @@
-/** Write clot workflows in TypeScript. No packages and no build step: Node 22.18 or later,
- * and Bun, run it as it is.
+/** Workflows that go on where they were after a crash, written as ordinary functions. No packages and no build step: Node 22.18 or
+ * later, and Bun, run this as it is.
  *
- *     import { serve, Failure } from "./clot.ts";
+ *     import { key, serve, step, workflow } from "useclot";
  *
- *     serve({
- *       async order(ctx, item) {
- *         const charge = await ctx.run("charge", { retry: "safe" }, key => pay(item, key));
- *         if (await ctx.wait("approval", 3_600_000) !== "yes") {
- *           await ctx.run("refund", { retry: "safe" }, key => refund(charge, key));
- *           throw new Failure("not approved");
- *         }
- *         return "shipped";
- *       },
+ *     const charge = step("charge", (item: Item) => pay(item, key()));
+ *     const ship = step("ship", (item: Item) => post(item));
+ *
+ *     const order = workflow("order", async (item: Item) => {
+ *       const receipt = await charge(item);
+ *       await ship(item);
+ *       return receipt;
  *     });
  *
- * A workflow runs again from the top whenever there's something to do, and every step it already did is
- * answered from its history. So all it does to the outside, and all it learns from there, has to go
- * through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says. With `connect` instead
- * of `serve`, you start it yourself, on any machine that can reach the engine.
+ *     serve([order]);
  *
- * When a run has to wait, the step it's at never settles, and the run is dropped there. So nothing can
- * catch that by mistake, and `finally` doesn't run either.
+ * And from any program:
+ *
+ *     const h = await start(order, "order-1", item);
+ *     console.log(await h.result());
+ *
+ * A workflow runs again from the top whenever there's something to do, and every step it already did is answered from its history. So all
+ * it does to the outside, and all it learns from there, has to go through steps.
+ *
+ * When a run has to wait, the step it's at never settles, and the run is dropped there. So nothing can catch that by mistake, and
+ * `finally` doesn't run either. The engine and this talk to each other as PROTOCOL.md says.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn, type ChildProcess } from "node:child_process";
+import nodeCrypto, { createHash, timingSafeEqual } from "node:crypto";
 import { writeSync } from "node:fs";
 import inspector from "node:inspector";
-import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import tls from "node:tls";
 import { Worker as Thread } from "node:worker_threads";
 
-/** It can't be done, and trying again won't help. A workflow that throws this ends as failed.
- *
- * `data` is for whoever looks into it with code. It's kept as text: what isn't text already, as JSON. */
+// ---- What a workflow is made of
+
+/** `"90s"`, `"1h"`, `"3d"`. */
+export type Time = `${number}${"ms" | "s" | "m" | "h" | "d"}`;
+
+/** What's left of a value once it's been JSON. A `Date` is a text then. */
+export type Stored<T> = 0 extends 1 & T
+  ? T
+  : unknown extends T
+    ? T
+    : T extends string | number | boolean | null | undefined | void
+      ? T
+      : T extends { toJSON(...a: never[]): infer J }
+        ? Stored<J>
+        : T extends bigint | symbol | ((...a: never[]) => unknown) | Map<unknown, unknown> | Set<unknown>
+          ? never
+          : { [K in keyof T]: Stored<T[K]> };
+
+/** It can't be done, and trying again won't help. In a step, that ends the step, and reaches the workflow. A workflow that throws it ends as
+ * failed. `data` is for whoever looks into it with code. */
 export class Failure extends Error {
   name = "Failure";
-  data: string;
-  constructor(reason = "", data: unknown = "") {
+  data: unknown;
+  constructor(reason = "", data?: unknown) {
     super(reason);
-    this.data = asText(data).toWellFormed();
+    this.data = data;
   }
 }
 
 /** The workflow was asked to stop. It's a `Failure`, so whatever undoes things after one works for this too. */
 export class Cancelled extends Failure {}
 
-/** A `never` step was cut off, and nobody knows whether it happened. */
+/** A step that says `once` was cut off, and nobody knows whether it happened. */
 export class Interrupted extends Error {
   name = "Interrupted";
 }
 
-/** Throw this in a `never` step if it surely didn't happen. Then it can be tried again. */
+/** Throw this in a step that says `once` if it surely didn't happen. Then it can be tried again. */
 export class NotDone extends Error {
   name = "NotDone";
 }
 
-/** Waits between attempts, in milliseconds: `first`, then `factor` times as long each time, up to
- * `longest`. `attempts` counts the first one too. */
-export interface Backoff {
-  first?: number;
-  factor?: number;
-  longest?: number;
-  attempts?: number;
+export interface StepOptions {
+  /** It's never done twice. If something cuts it off, the workflow gets `Interrupted`. Without this, it runs again after a crash. */
+  once?: boolean;
+  /** How long it may take. Without this, a minute. Then it's tried again like after any error, or it's `Interrupted` with `once`. A
+   * program can't always stop what it has begun, so the old try may still end. */
+  timeout?: Time;
+  /** How often it's tried before that's a `Failure`. Without this, as often as it takes. */
+  tries?: number;
+  /** At most so many of this step run at once, in all workflows. The rest wait their turn. */
+  limit?: number;
 }
 
-/** What to do if a crash gets in between. `safe` does it again: use that if repeating is harmless, or if
- * whoever does it can spot the repeat by its key. With `never` you get `Interrupted`. */
-export type Retry = "safe" | "never";
+type Kind = { name: string; once: boolean; timeout: Time; limit: bigint; backoff: Nanos; most?: bigint };
 
-export interface RunOptions {
-  retry: Retry;
-  /** Without one, it's tried for ever. */
-  backoff?: Backoff;
-  /** How long it may take, in milliseconds. Without it that's a minute. After that it's tried again like after any error, or with `never`
-   * it's `Interrupted`. This program can't stop what the step has begun, so the old try may still end. */
-  timeout?: number;
+/** Something that a workflow does to the outside, or learns from there. It's done once and remembered. If it throws, it's tried again after a
+ * while, unless that's a `Failure`.
+ *
+ * What goes in and what comes out is kept as JSON. Outside a workflow it just runs. */
+export function step<A extends unknown[], R>(name: string, act: (...input: A) => R | Promise<R>, options: StepOptions = {}): (...input: A) => Promise<Stored<R>> {
+  const kind = kindOf(name, options);
+  return async (...input) => {
+    const at = place.getStore();
+    if (at instanceof Branch) return (await at.step(kind, input, act)) as Stored<R>;
+    if (at) throw at.misuse(`"${name}" is a step inside the step "${at.name}"`);
+    // So that it can be tested like any function.
+    const alone = new Doing(name, nodeCrypto.randomUUID());
+    const out = await place.run(alone, () => act(...input));
+    if (alone.wrong) throw alone.wrong;
+    return fromJson(toJson(out, `what "${name}" returned`)) as Stored<R>;
+  };
 }
 
-export interface FetchOptions {
-  retry: Retry;
-  method?: string;
-  headers?: Record<string, string>;
-  body?: string;
-  /** For all of it, in milliseconds. */
-  timeout?: number;
-  /** A longer answer counts as `unsure`. */
-  mostBytes?: number;
-  /** Without one, there's one attempt. */
-  backoff?: Backoff;
+function kindOf(name: string, { once = false, timeout = "1m", tries, limit }: StepOptions): Kind {
+  // The engine has steps of its own, and their names have spaces.
+  if (!/^[^\s\p{C}]+$/u.test(name) || name === "now") throw new Error(`${JSON.stringify(name)} can't be a step's name: no spaces, and not "now"`);
+  const count = (n: number, what: string) => {
+    if (!Number.isSafeInteger(n) || n < 1) throw new Error(`the ${what} of "${name}" has to be a whole number from 1`);
+    return BigInt(n);
+  };
+  const nanos = toNanos(millis(timeout));
+  if (nanos <= 0n) throw new Error(`the timeout of "${name}" has to be more than 0`);
+  return { name, once, timeout, limit: nanos, backoff: tries === undefined ? USUAL : { ...USUAL, attempts: count(tries, "tries") }, most: limit === undefined ? undefined : count(limit, "limit") };
 }
 
-/** `other`: it answered, but not with text. `not sent`: it certainly didn't happen. `unsure`: it may have. */
-export type Response =
-  | { kind: "got"; status: number; body: string }
-  | { kind: "other"; status: number }
-  | { kind: "not sent" | "unsure"; reason: string };
-
-/** How another workflow ended: its answer, or if `failed`, the reason. */
-export interface Result {
-  failed: boolean;
-  text: string;
-  /** What the failure came with. */
-  data?: string;
+/** What `workflow` gives. It's for `start`, `get` and `serve`. */
+export class Workflow<I, O> {
+  readonly name: string;
+  /** @internal */
+  readonly act: (input: I) => O | Promise<O>;
+  constructor(name: string, act: (input: I) => O | Promise<O>) {
+    if (typeof name !== "string" || name === "") throw new Error("a workflow needs a name");
+    [this.name, this.act] = [name, act];
+  }
 }
 
-export type Settled<T> = { ok: true; value: T } | { ok: false; error: Failure | Interrupted };
-export type Workflow = (ctx: Context, input: string) => unknown;
+/** A function whose steps are remembered. It gets one input, which has to be JSON. */
+export function workflow<I = void, O = void>(name: string, act: (input: I) => O | Promise<O>): Workflow<I, O> {
+  guard();
+  return new Workflow(name, act);
+}
+
+/** All that this program has, because whoever sends one that nobody has should hear that. */
+const signals = new Set<string>();
+
+/** A message for a workflow that's running, and the workflow gets it where it waits for it. One that comes early is kept, and each is read once,
+ * in order. */
+export class Signal<T> {
+  readonly name: string;
+  /** Only for the types. */
+  declare readonly carries: T;
+  constructor(name: string) {
+    if (typeof name !== "string" || name === "") throw new Error("a signal needs a name");
+    this.name = name;
+    signals.add(name);
+  }
+  /** The next one. */
+  wait(): Promise<T>;
+  /** The same, or `undefined` if none came in that time. */
+  wait(timeout: Time): Promise<T | undefined>;
+  async wait(timeout?: Time): Promise<T | undefined> {
+    return (await inWorkflow("wait()").wait(this.name, timeout)) as T | undefined;
+  }
+}
+
+/** Declares a signal: `const approval = signal<boolean>("approval")`. */
+export function signal<T = void>(name: string): Signal<T> {
+  return new Signal<T>(name);
+}
+
+type One<T> = [void] extends [T] ? [value?: T] : [undefined] extends [T] ? [value?: T] : [value: T];
+
+/** Everything to do with one workflow, from a program or from another workflow. */
+export class Handle<O> {
+  readonly id: string;
+  #engine?: Engine;
+  /** @internal */
+  constructor(id: string, engine?: Engine) {
+    if (typeof id !== "string" || id === "") throw new Error("a workflow needs an id");
+    [this.id, this.#engine] = [id.toWellFormed(), engine];
+  }
+
+  /** `false` if it isn't running. From outside, it's never sent twice, so if the connection breaks, this throws `Unsure`. */
+  async send<T>(signal: Signal<T>, ...value: One<T>): Promise<boolean> {
+    const text = given(value[0], `what's sent as "${signal.name}"`);
+    const at = this.#within();
+    return at ? at.send(this.id, signal.name, text) : this.#outside().signal(this.id, signal.name, text);
+  }
+
+  /** Waits until it ends, and gives what it returned. Throws `Failure` if it failed. From outside, it also throws `Stuck`, or
+   * `TimedOut` after `timeout`. In a workflow, use `race` for that. */
+  async result(timeout?: Time): Promise<Stored<O>> {
+    const at = this.#within();
+    if (at && timeout !== undefined) throw at.refuse("result() has no timeout in a workflow. Use race([() => h.result(), () => sleep(…)])");
+    return fromJson(await (at ? at.result(this.id) : this.#outside().result(this.id, timeout))) as Stored<O>;
+  }
+
+  /** What it said last with `progress`, or `undefined`. */
+  async progress(): Promise<unknown> {
+    const at = this.#within();
+    if (at) throw at.refuse("how far another workflow is changes all the time: ask in a step");
+    return this.#outside().progress(this.id);
+  }
+
+  /** Asks it to stop. The next time it would have to wait, that throws `Cancelled` instead, so it can undo what it did. It's told once, so it can
+   * still wait while it cleans up. One that hasn't begun never does. */
+  async cancel(): Promise<void> {
+    const at = this.#within();
+    if (at) await at.cancel(this.id);
+    else await this.#outside().cancel(this.id);
+  }
+
+  #within(): Branch | undefined {
+    const at = place.getStore();
+    if (!(at instanceof Branch)) return undefined;
+    if (this.#engine) throw at.refuse("in a workflow, get handles with get() or start(), without a client");
+    return at;
+  }
+
+  #outside(): Engine {
+    return this.#engine ?? here();
+  }
+}
+
+/** Starts a workflow. The id says what the work is, so whoever starts it twice gets the same one. In a workflow, that starts another one, with a
+ * life of its own.
+ *
+ * It goes to the engine at `CLOT_URL`, or on this machine. Use a `Client` for any other. */
+export async function start<I, O>(flow: Workflow<I, O>, id: string, ...input: One<I>): Promise<Handle<O>> {
+  const at = place.getStore();
+  if (!(at instanceof Branch)) return here().begin(flow, id, input[0]);
+  const h = new Handle<O>(id);
+  await at.start(h.id, flow.name, given(input[0], `the input of ${id}`));
+  return h;
+}
+
+/** A workflow that was started before. */
+export function get<O>(_flow: Workflow<never, O>, id: string): Handle<O> {
+  return new Handle<O>(id);
+}
+
+export async function sleep(time: Time): Promise<void> {
+  await inWorkflow("sleep()").sleep(time);
+}
+
+/** The time, and the same on every run. */
+export function now(): Date {
+  const at = place.getStore();
+  return new Date(at ? at.now() : Date.now());
+}
+
+/** The workflow's own id. */
+export function id(): string {
+  const at = place.getStore();
+  if (at?.id === undefined) throw new Error("id() only works in a workflow");
+  return at.id;
+}
+
+/** Give this to the other side, so that it can spot a repeat. It's the same every time that this step runs. */
+export function key(): string {
+  const at = place.getStore();
+  if (at instanceof Branch) throw at.refuse("key() only works in a step");
+  if (!at) throw new Error("key() only works in a step");
+  return at.key;
+}
+
+/** Prints it, but only the first time that the workflow gets here. */
+export function log(...what: unknown[]): void {
+  const at = place.getStore();
+  if (!(at instanceof Branch) || at.isNew()) console.log(...(at?.id === undefined ? [] : [`[${at.id}]`]), ...what);
+}
+
+/** Says how far the workflow is, with anything that's JSON. Whoever asks gets the last one. */
+export function progress(value: unknown): void {
+  inWorkflow("progress()").progress(value);
+}
+
+/** Changes the code of workflows while they run. `true` for those that hadn't come past here, and it stays that way:
+ *
+ *     if (patched("check first")) await check(item);
+ *     await charge(item);
+ *
+ * Once nobody with a `false` is left, take it out. Don't use the same name twice. */
+export function patched(name: string): boolean {
+  return inWorkflow("patched()").patched(name);
+}
+
+/** Only one workflow at a time gets past this with the same `name`, also through crashes and while it waits inside. First come, first served. There's no
+ * lock inside a lock. */
+export async function lock<T>(name: string, act: () => T | Promise<T>): Promise<T> {
+  return inWorkflow("lock()").lock(name, act);
+}
+
+type Results<T extends readonly (() => unknown)[]> = { -readonly [K in keyof T]: Awaited<ReturnType<T[K]>> };
+
+/** Does things side by side: `all([() => a(), () => b()])`. Waits until all of them ended, and then gives what they returned, or throws what the
+ * first of them threw. */
+export async function all<const T extends readonly (() => unknown)[]>(branches: T): Promise<Results<T>> {
+  return (await inWorkflow("all()").all(branches)) as Results<T>;
+}
+
+/** Does things side by side until the first one ends, and gives what it returned or throws what it threw. The others stop where they are, and
+ * nothing cleans up after them. A workflow that one of them started goes on. */
+export async function race<const T extends readonly (() => unknown)[]>(branches: T): Promise<Results<T>[number]> {
+  return (await inWorkflow("race()").race(branches)) as Results<T>[number];
+}
+
+// ---- Where the code is right now
+
+/** In a step. */
+class Doing {
+  name: string;
+  key: string;
+  id?: string;
+  client?: Engine;
+  /** What time it is, in milliseconds. */
+  now: () => number;
+  /** It did something that a step can't, and maybe caught the error. */
+  wrong?: Misuse;
+  constructor(name: string, key: string, id?: string, client?: Engine, now = Date.now) {
+    [this.name, this.key, this.id, this.client, this.now] = [name, key, id, client, now];
+  }
+  misuse(why: string): Misuse {
+    return (this.wrong ??= new Misuse(why));
+  }
+}
+
+const place = new AsyncLocalStorage<Branch | Doing>();
+
+function inWorkflow(what: string): Branch {
+  const at = place.getStore();
+  if (at instanceof Branch) return at;
+  if (at) throw at.misuse(`${what} only works in a workflow, and "${at.name}" is a step`);
+  throw new Error(`${what} only works in a workflow`);
+}
+
+/** The engines that `open` started here. */
+const opened = new Set<Engine>();
+let usual: Engine | undefined;
+
+/** The engine that this program is about, when it doesn't say. */
+function here(): Engine {
+  const at = place.getStore();
+  if (at instanceof Doing && at.client) return at.client;
+  if (opened.size > 1) throw new Error("there's more than one engine open here, so use the client that open() gave");
+  const [own] = opened;
+  return own ?? (usual ??= new Engine(urlsOf(undefined), { token: process.env.CLOT_TOKEN }));
+}
+
+let guarded = false;
+
+/** These are different on every run, so they're for steps. The clock isn't among them, because loggers read it all the time. */
+function guard() {
+  if (guarded) return;
+  guarded = true;
+  const refuse = (on: object, name: string, called: string) => {
+    const real = Reflect.get(on, name) as ((...a: unknown[]) => unknown) | undefined;
+    if (typeof real !== "function") return;
+    const now = function (this: unknown, ...a: unknown[]) {
+      const at = place.getStore();
+      if (at instanceof Branch && at.alive) throw at.refuse(`${called} in a workflow: call it in a step`);
+      return Reflect.apply(real, this, a);
+    };
+    Object.defineProperties(now, Object.getOwnPropertyDescriptors(real));
+    try {
+      Object.defineProperty(on, name, { value: now, configurable: true, writable: true, enumerable: true });
+    } catch {}
+  };
+  refuse(Math, "random", "Math.random()");
+  refuse(globalThis, "fetch", "fetch()");
+  refuse(globalThis.crypto, "randomUUID", "crypto.randomUUID()");
+  refuse(globalThis.crypto, "getRandomValues", "crypto.getRandomValues()");
+  for (const name of ["randomUUID", "randomBytes", "randomInt", "randomFillSync"]) refuse(nodeCrypto, name, `crypto.${name}()`);
+  // So that it's also noticed if someone imported them by name.
+  syncBuiltinESMExports?.();
+}
+
+// ---- A run
 
 const CANCELLED = "cancelled";
 const FOREVER = 2n ** 63n - 1n;
 const NOWHERE = 0xffffffff;
 const HAS_DATA = "\u0001";
-const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7, Posted: 8, Away: 9 } as const;
-const How = { Suspended: 0, Saving: 1, Diverged: 2, Ended: 3 } as const;
+const State = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7, Posted: 8, Away: 9, Held: 10, Freed: 11 } as const;
+const How = { Suspended: 0, Saving: 1, Ended: 3 } as const;
 
-type Stop = { how: number; detail: bigint };
-type Entry = { what: string; answer: string; state: number; fresh: boolean; tries: bigint };
+/** With a `why`, the code has to be fixed. */
+type Stop = { how: number; detail: bigint; why?: string };
+type Entry = { what: string; answer: string; state: number; fresh: boolean; tries: bigint; input?: string };
 type Lane = { history: Entry[]; last: number };
 type Letter = { name: string; payload: string; bad: boolean };
 type Change =
   | { tag: 3; what: string; answer: string; state: number }
   | { tag: 4; what: string; name: string }
   | { tag: 8; what: string; count: number }
-  | { tag: 10; what: string; name: string; value: string }
-  | { tag: 13; what: string; answer: string; tries: bigint }
-  | { tag: 45; what: string; name: string }
-  | { tag: 46; what: string };
+  | { tag: 13; what: string; answer: string; tries: bigint };
+type Settled = { ok: true; value: unknown } | { ok: false; error: unknown };
 
 /** Never settles. A new one each time: whatever waits for a promise lives as long as that promise. */
 const never = () => new Promise<never>(() => {});
 
-/** Thrown inside a step, and never let out of it. */
-class Halted {}
+/** The run is over here. Steps never let it out, but what can't wait has to throw something. */
+class Halted extends Error {
+  name = "Halted";
+  message = "this run is over, and the workflow goes on in another one. Let this through";
+}
 
 /** A mistake that trying again won't fix. */
 class Misuse extends Error {}
@@ -139,20 +409,25 @@ class Misuse extends Error {}
 /** One workflow: what the engine said about it, and what happened since. */
 class Desk {
   id = "";
-  key = "";
   kind = "";
   input = "";
   lanes: Lane[] = [{ history: [], last: 0 }];
   inbox: Letter[] = [];
-  values = new Map<string, string>();
+  /** Steps that have room, or wait for it: see *Limits* in PROTOCOL.md. */
+  rooms = new Map<string, { name: string; inside: boolean }>();
+  progress = "";
+  /** How many times each lane printed something. */
+  logs: number[] = [];
   cancelled = false;
   count = 0;
   saved = 0;
   asked = 0;
   stop: Stop | undefined;
-  /** What it's part of, if it's traced: see `Context.traceparent`. */
+  /** What it's part of, if it's traced: see `Branch.traceparent`. */
   trace = "";
   line: Line;
+  /** Ends the run, whatever the workflow does with the error. */
+  broke: (why: Misuse) => void = () => {};
   constructor(line: Line) {
     this.line = line;
   }
@@ -165,9 +440,7 @@ class Desk {
     if (c.tag === 3) w.text(c.answer).u8(c.state);
     else if (c.tag === 4) w.text(c.name);
     else if (c.tag === 8) w.u32(c.count);
-    else if (c.tag === 10) w.text(c.name).text(c.value);
-    else if (c.tag === 45) w.text(c.name);
-    else if (c.tag === 13) w.text(c.answer).u64(c.tries);
+    else w.text(c.answer).u64(c.tries);
     this.apply(lane, step, c);
   }
 
@@ -191,40 +464,35 @@ class Desk {
     if (c.tag === 3) this.write(lane, step, c.what, c.answer, c.state);
     else if (c.tag === 4) {
       const [m] = this.inbox.splice(this.inbox.findIndex(m => m.name === c.name), 1);
-      this.write(lane, step, c.what, (m.bad ? "!" : "+") + m.payload, Step.Done);
+      this.write(lane, step, c.what, (m.bad ? "!" : "+") + m.payload, State.Done);
     } else if (c.tag === 8) {
       const last = this.lanes[lane].last;
-      this.write(lane, step, c.what, String(this.lanes.length), Step.Done);
+      this.write(lane, step, c.what, String(this.lanes.length), State.Done);
       for (let i = 0; i < c.count; i++) this.lanes.push({ history: [], last });
-    } else if (c.tag === 10) {
-      this.write(lane, step, c.what, "", Step.Done);
-      if (this.key) this.values.set(c.name, c.value);
-    } else if (c.tag === 45 || c.tag === 46) {
-      this.write(lane, step, c.what, "", Step.Done);
-      if (c.tag === 45) this.values.delete(c.name);
-      else this.values.clear();
     } else {
-      this.write(lane, step, c.what, c.answer, Step.Waiting);
+      this.write(lane, step, c.what, c.answer, State.Waiting);
       this.lanes[lane].history[step - 1].tries = c.tries;
     }
   }
 
   write(lane: number, step: number, what: string, answer: string, state: number) {
     const l = this.lanes[lane];
-    l.history[step - 1] = { what, answer, state, fresh: false, tries: l.history[step - 1]?.tries ?? 0n };
+    const was = l.history[step - 1];
+    l.history[step - 1] = { what, answer, state, fresh: false, tries: was?.tries ?? 0n, input: was?.what === what ? was.input : undefined };
     l.last = this.count;
   }
 
   /** With its length in front. */
   reply(status: number, text: string): Uint8Array {
     const stop = this.stop ?? { how: How.Ended, detail: 0n };
+    if (stop.why !== undefined) [status, text] = [2, stop.why];
     const { pending, asks, reply } = this.line;
     const w = reply.clear().u32(0).u8(stop.how).u64(stop.detail).u8(6).u64(0n).u8(status).text(text);
     const count = w.u32(0).at;
     let fresh = 0;
     for (const [lane, l] of this.lanes.entries()) {
       for (let i = 0; i < l.history.length; i++) {
-        if (!l.history[i].fresh || l.history[i].state !== Step.Begun) continue;
+        if (!l.history[i].fresh || l.history[i].state !== State.Begun) continue;
         w.u32(lane).u32(i + 1);
         fresh++;
       }
@@ -235,6 +503,7 @@ class Desk {
     return w.done();
   }
 }
+
 
 // ---- OpenTelemetry, if this program has it. Its API keeps these two symbols the same in all of its versions, so nothing has to be imported.
 
@@ -262,171 +531,279 @@ function within<T>(traceparent: string | undefined, act: () => T): T {
   return h.with(h.active().setValue(SPAN, span), act);
 }
 
-/** What a workflow uses to do things that last. */
-export class Context {
-  /** The workflow's id. */
+/** The workflow itself, or one of the branches of `all` and `race`. */
+class Branch {
   readonly id: string;
   /** It has been told that it's cancelled. That follows from its history. */
   #knows = false;
   /** Whoever started this branch has gone on after it ended. */
   #past = false;
+  /** It has a lock, or had one where it split. */
+  #locked = false;
+  /** A lock whose part threw something that's no `Failure`. If that ends the run, someone fixes the code, and then the part goes on. */
+  #owed = "";
   #desk: Desk;
   #lane: number;
   #step = 0;
+  /** What goes into the step it's at. */
+  #gave: string | undefined;
+  #parent: Branch | undefined;
   #busy = false;
+  #logs = 0;
   /** It ended or had to stop, so whatever still uses it gets nowhere. */
   #over = false;
   #run: number;
   #stopped: () => void = () => {};
-  /** It's inside a step right now. */
-  #inside = false;
 
-  /** @internal */
-  constructor(desk: Desk, lane = 0, knows = false, past = false) {
-    this.#knows = knows;
-    this.#past = past;
+  constructor(desk: Desk, lane = 0, parent?: Branch) {
     this.id = desk.id;
     this.#desk = desk;
     this.#lane = lane;
     this.#run = desk.run;
+    this.#parent = parent;
+    if (!parent) return;
+    this.#knows = parent.#knows;
+    this.#locked = parent.#locked;
+    this.#past = parent.#past || desk.lanes[parent.#lane].history.length > parent.#step;
   }
 
-  /** For OpenTelemetry: what everything done here is part of, as a W3C `traceparent`. Inside a step it's that step, and
-   * otherwise the workflow. `undefined` if it isn't traced. `ctx.fetch` and workflows started from here pass it on by themselves. */
-  get traceparent(): string | undefined {
-    const t = this.#desk.trace;
-    if (t === "") return undefined;
-    const trace = t.slice(3, 35);
-    const name = this.#inside ? `${trace} ${this.id} ${this.#lane} ${this.#step}` : `${trace} ${this.id}`;
-    return `00-${trace}-${(hash(Buffer.from(name), 0n) || 1n).toString(16).padStart(16, "0")}-${t.slice(53)}`;
+  get alive(): boolean {
+    return !this.#over && this.#run === this.#desk.run;
+  }
+
+  /** The code did something that can't work. That ends the run here, even if the workflow catches the error. */
+  refuse(why: string): Misuse {
+    const e = new Misuse(why);
+    if (this.alive) {
+      this.#desk.run++;
+      this.#desk.broke(e);
+    }
+    return e;
   }
 
   // ---- Steps
 
-  /** Does `what` once and remembers what it returned, which has to fit in JSON.
-   *
-   * If it throws, it's tried again after a while. `Failure` ends that at once. A `never` step is only tried
-   * again after `NotDone`; anything else could mean that it happened, so that's `Interrupted` too. */
-  run<T>(what: string, options: RunOptions, act: (key: string) => T | Promise<T>): Promise<T> {
-    const once = isNever(options.retry);
-    const backoff = options.backoff ? nanos(options.backoff) : USUAL;
-    const limit = options.timeout ?? 60_000;
-    if (!(limit > 0)) throw new Misuse("a step's timeout has to be more than 0");
-    what = what.toWellFormed();
+  step(kind: Kind, input: unknown[], act: (...input: never[]) => unknown): Promise<unknown> {
     return this.#enter(() => {
-      const known = this.#begin(what, once);
-      return known === undefined ? this.#act(what, once, backoff, limit, act) : JSON.parse(known);
+      const given = input.length > 1 ? toJson(input, `what goes into "${kind.name}"`) : toJson(input[0], `what goes into "${kind.name}"`);
+      const gave = input.length === 0 || given === "" ? undefined : given;
+      if (kind.most !== undefined) this.#room(kind, kind.most, gave);
+      const known = this.#begin(kind, gave);
+      return known === undefined ? this.#act(kind, () => (act as (...input: unknown[]) => unknown)(...input)) : fromJson(known);
     });
   }
 
-  async #act<T>(what: string, once: boolean, backoff: Nanos, limit: number, act: (key: string) => T | Promise<T>): Promise<T> {
-    let answer: string;
+  async #act(kind: Kind, act: () => unknown): Promise<unknown> {
+    const d = this.#desk;
+    const { name, once } = kind;
     const from = performance.now();
-    this.#inside = true;
+    const doing = new Doing(name, this.#key(), this.id, d.line.client, () => Number(d.now / 1000000n));
+    const finish = (value: unknown) => {
+      if (doing.wrong) throw doing.wrong;
+      return toJson(value, `what "${name}" returned`);
+    };
+    let answer: string;
     try {
-      const value = within(this.traceparent, () => act(this.#key()));
-      if (value instanceof Promise && !(await isSoon(value, this.#lane === 0))) this.#handOver(what, once, backoff, limit, value, from);
-      answer = asJson(await value);
-    } catch (why) {
-      if (why instanceof Halted) throw why;
-      this.#inside = false;
+      const value = place.run(doing, () => within(this.#traceparent, act));
+      if (isThenable(value)) {
+        const work = Promise.resolve(value).then(finish);
+        if (!(await isSoon(work, this.#lane === 0))) this.#handOver(kind, doing, work, from);
+        answer = await work;
+      } else answer = finish(value);
+    } catch (e) {
+      if (e instanceof Halted) throw e;
       this.#alive();
+      const why = doing.wrong ?? e;
       if (why instanceof Misuse) throw why;
-      const reason = (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
+      const reason = reasonOf(why);
       if (why instanceof Failure) {
-        if (this.#desk.sampled) this.#desk.took(this.#lane, this.#step, from);
-        return this.#giveUp(what, fromFailure(why, reason));
+        const text = fromFailure(why, reason);
+        if (d.sampled) d.took(this.#lane, this.#step, from);
+        return this.#giveUp(name, text);
       }
       if (once && !(why instanceof NotDone)) {
-        if (this.#desk.sampled) this.#desk.took(this.#lane, this.#step, from);
-        this.#set(what, "", Step.Lost);
+        if (d.sampled) d.took(this.#lane, this.#step, from);
+        this.#set(name, "", State.Lost);
         throw new Interrupted(`interrupted at step ${this.#step}`, { cause: why });
       }
-      return this.#again(what, reason, backoff, why instanceof Error ? why.name : "threw");
+      return this.#again(name, reason, kind.backoff, why instanceof Error ? why.name : "threw");
     }
-    this.#inside = false;
     this.#alive();
-    if (this.#desk.sampled) this.#desk.took(this.#lane, this.#step, from);
-    this.#set(what, answer, Step.Done);
+    if (d.sampled) d.took(this.#lane, this.#step, from);
+    this.#set(name, answer, State.Done);
     // What a later run gets too.
-    return JSON.parse(answer);
+    return fromJson(answer);
   }
 
   /** It takes longer than a moment. So the run ends here, and the step goes on without it. The engine hears when it ends, and then the
    * workflow runs again. So this process can do other things meanwhile, and branches go on side by side. */
-  #handOver(what: string, once: boolean, b: Nanos, limit: number, work: Promise<unknown>, from: number): never {
+  #handOver({ name, once, limit, backoff: b }: Kind, doing: Doing, work: Promise<string>, from: number): never {
     this.#alive();
     const { line } = this.#desk;
-    if (this.#entry()?.state !== Step.Begun) this.#set(what, "", Step.Begun);
-    const key = this.#key();
+    if (this.#entry()?.state !== State.Begun) this.#set(name, "", State.Begun);
+    const { key } = doing;
     const ticket = line.leave();
     const end = (how: number, text: string) => {
       clearTimeout(timer);
       line.ended(ticket, how, text, from);
     };
     const again = (why: string, kind: string) => {
-      console.error(`clot: ${key} ${what}: ${kind}: ${why}`);
+      console.error(`clot: ${key} ${name}: ${kind}: ${why}`);
       end(1, why);
     };
-    const timer = setTimeout(() => (once ? end(3, "") : again(`it took longer than ${limit / 1000} s`, "timeout")), Math.min(Math.max(limit - (performance.now() - from), 0), 2 ** 31 - 1));
-    work.then(asJson).then(
+    const ms = Number(limit / 1000000n);
+    const timer = setTimeout(() => (once ? end(3, "") : again(`it took longer than ${ms / 1000} s`, "timeout")), Math.min(Math.max(ms - (performance.now() - from), 0), 2 ** 31 - 1));
+    work.then(
       answer => end(0, answer),
-      why => {
-        const reason = (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
-        if (why instanceof Misuse) end(4, reason);
-        else if (why instanceof Failure) end(2, fromFailure(why, reason));
-        else if (once && !(why instanceof NotDone)) end(3, "");
+      e => {
+        const why = doing.wrong ?? e;
+        const reason = reasonOf(why);
+        if (why instanceof Misuse) return end(4, reason);
+        if (why instanceof Failure) {
+          try {
+            return end(2, fromFailure(why, reason));
+          } catch (bad) {
+            return end(4, reasonOf(bad));
+          }
+        }
+        if (once && !(why instanceof NotDone)) end(3, "");
         else again(reason, why instanceof Error ? why.name : "threw");
       },
     );
     this.#desk.asked++;
-    line.asks.entry(9, this.#lane, this.#step, what).u64(BigInt(ticket)).u64(toNanos(limit)).u8(once ? 0 : 1).u64(b.first).u64(b.factor).u64(b.longest).u64(b.attempts);
+    line.asks.entry(9, this.#lane, this.#step, name).u64(BigInt(ticket)).u64(limit).u8(once ? 0 : 1).u64(b.first).u64(b.factor).u64(b.longest).u64(b.attempts);
     this.#halt(How.Suspended, FOREVER);
   }
 
-  sleep(ms: number): Promise<void> {
+  /** Goes on once fewer than `most` workflows are at this step. */
+  #room({ name, once }: Kind, most: bigint, gave: string | undefined) {
+    const d = this.#desk;
+    const step = this.#next() + 1;
+    const e = d.lanes[this.#lane].history[step - 1];
+    // Then it can't be cancelled any more, because it may have happened.
+    let began = false;
+    if (e) {
+      if (e.what !== name) return;
+      if (e.state === State.Waiting) {
+        if (d.now < dueOf(e)) return;
+      } else if (e.state === State.Begun) {
+        if (once && !e.fresh) return;
+        began = true;
+      } else return;
+    }
+    const mine = d.rooms.get(`${this.#lane}.${step}`);
+    const known = mine?.name === `room ${name}`;
+    if (known && mine.inside) return;
+    this.#step = step;
+    this.#gave = gave;
+    if (this.#cancelled() && !began) this.#giveIn(name);
+    if (!known) this.#ask(11, name, w => w.u64(most));
+    this.#halt(How.Suspended, FOREVER);
+  }
+
+  sleep(time: Time): Promise<void> {
     return this.#enter(() => {
-      const ns = toNanos(ms);
+      const ns = toNanos(millis(time));
       const due = BigInt(this.#record(`sleep ${ns}`, () => String(this.#desk.now + ns)));
       if (this.#desk.now < due) this.#rest(due);
     });
   }
 
-  /** The next signal called `name`. `Failure` if it was rejected. */
-  wait(name: string): Promise<string>;
-  /** The same, or `undefined` after `timeout` milliseconds. */
-  wait(name: string, timeout: number): Promise<string | undefined>;
-  wait(name: string, timeout?: number): Promise<string | undefined> {
+  wait(name: string, timeout?: Time): Promise<unknown> {
     name = name.toWellFormed();
     return this.#enter(() => {
       const d = this.#desk;
-      const ns = timeout === undefined ? FOREVER : toNanos(timeout);
+      const ns = timeout === undefined ? FOREVER : toNanos(millis(timeout));
       const what = `wait ${name} ${ns}`;
-      if (!this.#advance(what)) this.#set(what, String(ns >= FOREVER - d.now ? FOREVER : d.now + ns), Step.Begun);
-      if (this.#entry().state !== Step.Done) {
+      if (!this.#advance(what)) this.#set(what, String(ns >= FOREVER - d.now ? FOREVER : d.now + ns), State.Begun);
+      if (this.#entry().state !== State.Done) {
         const due = BigInt(this.#entry().answer);
         if (d.inbox.some(m => m.name === name)) d.change(this.#lane, this.#step, { tag: 4, what, name });
         else if (d.now < due) this.#rest(due);
-        else this.#set(what, "-", Step.Done);
+        else this.#set(what, "-", State.Done);
       }
       const got = this.#entry().answer;
       if (got[0] === "!") throw new Failure(got.slice(1));
-      return got[0] === "+" ? got.slice(1) : undefined;
+      return got[0] === "+" ? fromJson(got.slice(1)) : undefined;
     });
   }
 
-  /** Changes the code of a workflow while some of them run. `true` for those that hadn't come this far, and from
-   * then on it stays that way. `false` for those that did something else here:
-   *
-   *     if (await ctx.patched("ask first")) newWay(); else oldWay();
-   *
-   * Once no workflow from before is left, take out the call and the old way. Don't use the same name twice. */
-  patched(name: string): Promise<boolean> {
+  send(to: string, name: string, text: string): Promise<boolean> {
     return this.#enter(() => {
+      if (!this.#advance(`send ${to} ${name} ${text}`.toWellFormed())) this.#ask(1, to, w => w.text(name.toWellFormed()).text(text));
+      this.#hearFirst();
+      return this.#entry().answer === "sent";
+    });
+  }
+
+  start(id: string, kind: string, input: string): Promise<void> {
+    return this.#enter(() => {
+      if (!this.#advance(`call ${id} ${kind}`.toWellFormed())) this.#ask(2, id, w => w.text("").text(kind).text(input));
+    });
+  }
+
+  cancel(id: string): Promise<void> {
+    return this.#enter(() => {
+      if (!this.#advance(`cancel ${id}`)) this.#ask(6, id, () => {});
+      this.#hearFirst();
+    });
+  }
+
+  /** What it returned, as JSON. */
+  result(id: string): Promise<string> {
+    return this.#enter(() => {
+      if (!this.#advance(`result ${id}`)) this.#ask(this.#cancelled() ? 7 : 3, id, () => {});
+      if (this.#entry().state === State.Posted) this.#rest(FOREVER);
+      const got = this.#entry().answer;
+      if (got[0] === "+") return got.slice(1);
+      throw got[0] === "-" ? toFailure(got.slice(1)) : new Failure(`there's no workflow ${id}`);
+    });
+  }
+
+  async lock<T>(name: string, act: () => T | Promise<T>): Promise<T> {
+    const what = `lock ${name}`.toWellFormed();
+    await this.#enter(() => {
+      if (name === "") throw new Misuse("a lock needs a name");
+      if (this.#locked) throw new Misuse(`${what.replace(" ", ' "')}" is inside another lock, and then two workflows could wait for each other`);
+      if (!this.#advance(what)) this.#ask(10, name.toWellFormed(), () => {});
+      const { state } = this.#entry();
+      if (state === State.Posted) this.#rest(FOREVER);
+      // It's one of the workflow's own steps, and happens to have this name.
+      if (state !== State.Held && state !== State.Freed) this.#halt(How.Ended, 0n, `the code changed at step ${this.#step}`);
+      this.#locked = true;
+    });
+    let out: T;
+    try {
+      out = await act();
+    } catch (e) {
+      if (e instanceof Failure || e instanceof Interrupted) await this.#enter(() => this.#unlock(name));
+      else if (this.alive) this.#owed = name;
+      throw e;
+    }
+    await this.#enter(() => this.#unlock(name));
+    return out;
+  }
+
+  #unlock(name: string) {
+    const what = `unlock ${name}`.toWellFormed();
+    if (!this.#advance(what)) this.#set(what, "", State.Freed);
+    else if (this.#entry().state !== State.Freed) this.#halt(How.Ended, 0n, `the code changed at step ${this.#step}`);
+    this.#locked = false;
+  }
+
+  // ---- What doesn't have to wait
+
+  /** Milliseconds since 1970. */
+  now(): number {
+    return this.#quick("now()", () => Number(this.#record("now", () => String(this.#desk.now / 1000000n))));
+  }
+
+  patched(name: string): boolean {
+    return this.#quick("patched()", () => {
       const what = `patched ${name}`.toWellFormed();
       const history = this.#desk.lanes[this.#lane].history;
       let at = this.#step;
-      while (history[at]?.state === Step.Patched) {
+      while (history[at]?.state === State.Patched) {
         if (history[at++].what === what) {
           this.#step = at;
           return true;
@@ -435,175 +812,44 @@ export class Context {
       // It did something else here, or this branch had ended and what came after it depends on what it said.
       if (at < history.length || this.#past) return false;
       this.#step = at + 1;
-      this.#set(what, "", Step.Patched);
+      // That was for the step before.
+      this.#gave = undefined;
+      this.#set(what, "", State.Patched);
       return true;
     });
   }
 
-  /** Signals another workflow, exactly once. `false` if it isn't running. If it was started with a key, say which. */
-  send(to: string, name: string, payload: unknown = "", { key = "" }: Key = {}): Promise<boolean> {
-    return this.#enter(() => {
-      to = withKey(to, key);
-      const text = asText(payload);
-      const what = `send ${to} ${name} ${text}`.toWellFormed();
-      if (!this.#advance(what)) this.#ask(1, to, w => w.text(name).text(text));
-      this.#hearFirst();
-      return this.#entry().answer === "sent";
+  progress(value: unknown): void {
+    this.#quick("progress()", () => {
+      const text = toJson(value, "how far it is");
+      const d = this.#desk;
+      if (this.#wasHere() || d.progress === text) return;
+      d.progress = text;
+      d.line.pending.u8(63).u64(0n).text(text);
     });
   }
 
-  /** Starts another workflow, exactly once, and gives its id. Those with the same `key` run one at a time, and it's in
-   * their id. With `after`, it only begins after that many milliseconds. With `pool`, limits for that pool count for it,
-   * and not those for its kind. */
-  start(name: string, kind: string, input: unknown = "", { key = "", after = 0, pool = "" } = {}): Promise<string> {
-    return this.#enter(() => {
-      const id = this.#childId(name, kind, key);
-      if (!this.#advance(`call ${id} ${kind}`.toWellFormed())) this.#ask(pool ? 8 : after > 0 ? 5 : 2, id, w => {
-        w.text(key).text(kind).text(asText(input));
-        if (after > 0 || pool) w.u64(after > 0 ? this.#desk.now + toNanos(after) : 0n);
-        if (pool) w.text(pool);
-      });
-      return id;
-    });
+  /** Whether the workflow hasn't printed this yet. */
+  isNew(): boolean {
+    if (!this.alive) return false;
+    const { logs } = this.#desk;
+    const seen = ++this.#logs <= (logs[this.#lane] ?? 0);
+    if (!seen) logs[this.#lane] = this.#logs;
+    return !seen && !this.#wasHere();
   }
 
-  /** Before a child's key was in its id, it was called like one without. If that's what's written down, it still is. */
-  #childId(name: string, kind: string, key: string): string {
-    const old = `${this.id}/${name}`.toWellFormed();
-    if (key === "") return old;
-    const history = this.#desk.lanes[this.#lane].history;
-    let at = this.#step;
-    while (history[at]?.state === Step.Patched) at++;
-    return history[at]?.what === `call ${old} ${kind}`.toWellFormed() ? old : `@${escaped(key)}//${old}`;
-  }
-
-  /** Cancels another workflow, as `Client.cancel` does. `false` if it isn't running. */
-  cancel(id: string, { key = "" }: Key = {}): Promise<boolean> {
-    return this.#enter(() => {
-      id = withKey(id, key);
-      if (!this.#advance(`cancel ${id}`)) this.#ask(6, id, () => {});
-      this.#hearFirst();
-      return this.#entry().answer === "sent";
-    });
-  }
-
-  /** Waits for a workflow to end. The id that `start` gave has the key in it already. */
-  result(id: string, { key = "" }: Key = {}): Promise<Result> {
-    return this.#enter(() => this.#result(withKey(id, key)));
-  }
-
-  /** The same, but if that one failed, so does this. */
-  answer(id: string, { key = "" }: Key = {}): Promise<string> {
-    return this.#enter(() => {
-      const r = this.#result(withKey(id, key));
-      if (r.failed) throw new Failure(r.text, r.data);
-      return r.text;
-    });
-  }
-
-  /** A value that belongs to this workflow's key. */
-  get(name: string): Promise<string | undefined> {
-    name = name.toWellFormed();
-    return this.#enter(() => {
-      const got = this.#record(`get ${name}`, () => {
-        const v = this.#desk.values.get(name);
-        return v === undefined ? "-" : `+${v}`;
-      });
-      return got[0] === "+" ? got.slice(1) : undefined;
-    });
-  }
-
-  set(name: string, value: unknown): Promise<void> {
-    name = name.toWellFormed();
-    return this.#enter(() => {
-      const text = asText(value);
-      const what = `put ${name} ${text}`;
-      if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 10, what, name, value: text });
-    });
-  }
-
-  /** All values that belong to this workflow's key. */
-  values(): Promise<Record<string, string>> {
-    return this.#enter(() => {
-      const t = splitTexts(this.#record("values", () => joinTexts([...this.#desk.values].flat())));
-      const all: [string, string][] = [];
-      for (let i = 0; i < t.length; i += 2) all.push([t[i], t[i + 1]]);
-      return Object.fromEntries(all);
-    });
-  }
-
-  remove(name: string): Promise<void> {
-    name = name.toWellFormed();
-    return this.#enter(() => {
-      const what = `remove ${name}`;
-      if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 45, what, name });
-    });
-  }
-
-  /** Removes all values that belong to this workflow's key. */
-  clear(): Promise<void> {
-    return this.#enter(() => {
-      const what = "clear values";
-      if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 46, what });
-    });
-  }
-
-  /** Milliseconds since 1970, the same on every run. */
-  now(): Promise<number> {
-    return this.#enter(() => Number(this.#record("now", () => String(this.#desk.now / 1000000n))));
-  }
-
-  /** At least 0 and less than 1, the same on every run. */
-  random(): Promise<number> {
-    return this.#enter(() => Number(this.#record("random", () => String(Math.random()))));
-  }
-
-  /** An HTTP call that the engine makes, so this process is free meanwhile. It carries an
-   * `Idempotency-Key` that's the same on every try. */
-  fetch(url: string, options: FetchOptions): Promise<Response> {
-    const { method = "GET", headers = {}, body = "", timeout = 30000, mostBytes = 1048576 } = options;
-    const once = isNever(options.retry);
-    const b = nanos(options.backoff ?? { attempts: 1 });
-    return this.#enter(() => {
-      const what = `fetch ${method} ${url}`.toWellFormed();
-      if (this.#advance(what)) {
-        const e = this.#entry();
-        if (e.state === Step.Done) return toResponse(e.answer);
-        this.#stoppedForGood(e);
-        if (e.state === Step.Waiting && this.#desk.now < dueOf(e)) {
-          if (this.#cancelled()) {
-            // It isn't tried again. The workflow learns what's known about this one, and that it's cancelled
-            // when it waits for something else.
-            const maybe = e.answer.split(" ")[1].startsWith("+");
-            this.#set(what, joinTexts([maybe ? "unsure" : "not sent", CANCELLED]), Step.Done);
-            return toResponse(this.#entry().answer);
-          }
-          this.#halt(How.Suspended, dueOf(e));
-        }
-      }
-      const limit = toNanos(timeout);
-      const request = joinTexts([method, url, String(limit), String(mostBytes), body, ...Object.entries(headers).flat()]);
-      this.#ask(4, what, w => w.text(request).u64(limit).u8(once ? 0 : 1).u64(b.first).u64(b.factor).u64(b.longest).u64(b.attempts));
-    });
+  /** Whether an earlier run already got to what comes next. */
+  #wasHere(): boolean {
+    const at = this.#next();
+    return this.#past || at < this.#desk.lanes[this.#lane].history.length || this.#desk.rooms.has(`${this.#lane}.${at + 1}`);
   }
 
   // ---- Side by side
 
-  /** Runs functions side by side, each with a context of its own. While one waits for the engine, the
-   * others carry on; `run` steps happen one after another. Gives their answers, or throws the first one's
-   * `Failure` or `Interrupted` once all of them ended. */
-  async all<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<T[]> {
-    return (await this.allSettled(branches)).map(o => {
-      if (!o.ok) throw o.error;
-      return o.value;
-    });
-  }
-
-  /** The same, with the errors among the answers. */
-  allSettled<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<Settled<T>[]> {
+  all(branches: readonly (() => unknown)[]): Promise<unknown[]> {
     return this.#enter(async () => {
-      const first = this.#split(branches.length);
-      const out: Settled<T>[] = [];
+      const first = this.#split(branches);
+      const out: Settled[] = [];
       let worst: Stop | undefined;
       let anyKnows = this.#knows;
       for (const [i, branch] of branches.entries()) {
@@ -613,78 +859,49 @@ export class Context {
         anyKnows ||= knows;
       }
       this.#join(worst, anyKnows, first, branches.length);
-      return out;
+      return out.map(o => {
+        if (!o.ok) throw o.error;
+        return o.value;
+      });
     });
   }
 
-  /** Runs functions side by side until the first one ends, and gives its answer or throws its error. The others
-   * stop where they are, and nothing cleans up after them. A workflow that one of them started or waited for
-   * goes on, unless you cancel it. */
-  race<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<T> {
+  race(branches: readonly (() => unknown)[]): Promise<unknown> {
     return this.#enter(async () => {
-      const first = await this.#contest(`first of ${branches.length}`, () => true, branches);
-      if (!first) throw new Misuse("a race needs someone in it");
-      if (!first.ok) throw first.error;
-      return first.value;
+      if (branches.length === 0) throw new Misuse("a race needs someone in it");
+      const what = `first of ${branches.length}`;
+      const first = this.#split(branches);
+      // Once it's decided, only the winner runs again, to get at its answer.
+      const known = this.#desk.lanes[this.#lane].history[this.#step];
+      const winner = known?.what === what ? Number(known.answer) : undefined;
+      let worst: Stop | undefined;
+      let anyKnows = this.#knows;
+      for (const [i, branch] of branches.entries()) {
+        if (winner !== undefined && winner !== i) continue;
+        const [ended, stop, knows] = await this.#branch(first + i, branch);
+        worst = worse(worst, stop);
+        anyKnows ||= knows;
+        if (!ended) continue;
+        this.#record(what, () => String(i));
+        this.#join(undefined, knows, first + i, 1);
+        if (!ended.ok) throw ended.error;
+        return ended.value;
+      }
+      this.#join(worst, anyKnows, first, branches.length);
     });
-  }
-
-  /** The same, but until the first one ends well. If none of them does, that's `Failure`. */
-  any<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<T> {
-    return this.#enter(async () => {
-      const first = await this.#contest(`first good of ${branches.length}`, o => o.ok, branches);
-      if (!first?.ok) throw new Failure("none of them ended well");
-      return first.value;
-    });
-  }
-
-  /** Runs functions side by side until the first one fails, and throws its error. Then the others stop where they
-   * are, as in `race`. Otherwise gives everyone's answers. */
-  allGood<T>(branches: ((ctx: Context) => T | Promise<T>)[]): Promise<T[]> {
-    return this.#enter(async () => {
-      const out: T[] = [];
-      const bad = await this.#contest(`first bad of ${branches.length}`, o => {
-        if (o.ok) out.push(o.value);
-        return !o.ok;
-      }, branches);
-      if (bad && !bad.ok) throw bad.error;
-      return out;
-    });
-  }
-
-  /** Runs branches until `wins` says so, and gives that one. `undefined` if they all ended without. */
-  async #contest<T>(what: string, wins: (o: Settled<T>) => boolean, branches: ((ctx: Context) => T | Promise<T>)[]): Promise<Settled<T> | undefined> {
-    const first = this.#split(branches.length);
-    // Once it's decided, only the winner runs again, to get at its answer.
-    const known = this.#desk.lanes[this.#lane].history[this.#step];
-    const winner = known?.what === what ? Number(known.answer) : undefined;
-    // If they all ended and none of them won, that isn't written down. Running them again shows it.
-    if (known?.what.startsWith("first ") && winner === undefined) this.#halt(How.Diverged, BigInt(this.#step + 1));
-    let worst: Stop | undefined;
-    let anyKnows = this.#knows;
-    for (const [i, branch] of branches.entries()) {
-      if (winner !== undefined && winner !== i) continue;
-      const [ended, stop, knows] = await this.#branch(first + i, branch);
-      worst = worse(worst, stop);
-      anyKnows ||= knows;
-      if (!ended || !wins(ended)) continue;
-      this.#record(what, () => String(i));
-      this.#join(undefined, knows, first + i, 1);
-      return ended;
-    }
-    this.#join(worst, anyKnows, first, branches.length);
   }
 
   /** Gives the number of the first branch's lane. */
-  #split(count: number): number {
-    const what = `split ${count}`;
-    if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 8, what, count });
+  #split(branches: readonly unknown[]): number {
+    if (branches.some(b => typeof b !== "function")) throw new Misuse("all() and race() take functions: all([() => a(), () => b()])");
+    const what = `split ${branches.length}`;
+    if (!this.#advance(what)) this.#desk.change(this.#lane, this.#step, { tag: 8, what, count: branches.length });
     return Number(this.#entry().answer);
   }
 
-  async #branch<T>(lane: number, branch: (ctx: Context) => T | Promise<T>): Promise<[Settled<T> | undefined, Stop | undefined, boolean]> {
+  async #branch(lane: number, branch: () => unknown): Promise<[Settled | undefined, Stop | undefined, boolean]> {
     const d = this.#desk;
-    const own = new Context(d, lane, this.#knows, this.#past || d.lanes[this.#lane].history.length > this.#step);
+    const own = new Branch(d, lane, this);
     const ended = await own.attempt(branch);
     this.#alive();
     const stop = d.stop;
@@ -694,32 +911,38 @@ export class Context {
 
   /** What comes next depends on everything that these lanes did. */
   #join(stop: Stop | undefined, knows: boolean, first: number, count: number) {
-    if (stop) this.#halt(stop.how, stop.detail);
+    if (stop) this.#halt(stop.how, stop.detail, stop.why);
     this.#knows = knows;
     const { lanes } = this.#desk;
     const own = lanes[this.#lane];
     for (const l of lanes.slice(first, first + count)) own.last = Math.max(own.last, l.last);
   }
 
-  /** @internal Runs `act` until it ends, or has to stop. */
-  attempt<T>(act: (ctx: Context) => T | Promise<T>): Promise<Settled<T> | undefined> {
+  /** Runs `act` until it ends, or has to stop. */
+  attempt(act: () => unknown): Promise<Settled | undefined> {
     return new Promise((done, broken) => {
       this.#stopped = () => done(undefined);
-      const ended = (out: Settled<T>) => {
-        if (this.#over) return;
+      const ended = (out: Settled) => {
+        if (!this.alive) return;
+        if (this.#busy) return void this.refuse("it ended while a step was still going: put `await` before every step");
+        try {
+          if (this.#owed) this.#unlock(this.#owed);
+        } catch {
+          // It's a `Halted`, and says why itself.
+          this.#over = true;
+          return done(undefined);
+        }
         this.#over = true;
-        if (this.#busy) broken(new Misuse("it ended while a step was still going: `await` every step"));
-        else done(out);
+        done(out);
       };
       const threw = (error: unknown) => {
         if (error instanceof Failure || error instanceof Interrupted) return ended({ ok: false, error });
-        if (this.#over) return;
+        if (!this.alive) return;
         this.#over = true;
         broken(error);
       };
       try {
-        const value = act(this);
-        Promise.resolve(value).then(value => ended({ ok: true, value }), threw);
+        Promise.resolve(place.run(this, act)).then(value => ended({ ok: true, value }), threw);
       } catch (e) {
         threw(e);
       }
@@ -730,28 +953,49 @@ export class Context {
 
   /** Every step goes through here. If it has to stop, it never settles. */
   async #enter<T>(step: () => T | Promise<T>): Promise<Awaited<T>> {
-    if (this.#over || this.#run !== this.#desk.run) return never();
-    if (this.#busy) throw new Misuse("one step at a time: `await` each one, and use `ctx.all` for steps side by side");
+    if (!this.alive) return never();
+    if (this.#busy) throw this.refuse("two steps at once: put `await` before each one, or use all([() => a(), () => b()])");
     this.#busy = true;
     try {
+      if (this.#owed) this.#unlock(this.#owed), (this.#owed = "");
       return await step();
     } catch (e) {
+      if (e instanceof Misuse) throw this.refuse(e.message);
       if (!(e instanceof Halted)) throw e;
-      this.#over = true;
-      this.#stopped();
+      if (this.alive) {
+        this.#over = true;
+        this.#stopped();
+      }
       return never();
     } finally {
       this.#busy = false;
     }
   }
 
-  /** After waiting for someone else's code: the run may be over. */
-  #alive() {
-    if (this.#over || this.#run !== this.#desk.run) throw new Halted();
+  /** The same for what gives its answer at once. If it has to stop, it throws something, and nothing that the workflow does then counts. */
+  #quick<T>(what: string, act: () => T): T {
+    if (!this.alive) throw new Halted();
+    if (this.#busy) throw this.refuse(`${what} while a step was still going: put \`await\` before every step`);
+    try {
+      if (this.#owed) this.#unlock(this.#owed), (this.#owed = "");
+      return act();
+    } catch (e) {
+      if (e instanceof Misuse) throw this.refuse(e.message);
+      if (e instanceof Halted && this.alive) {
+        this.#over = true;
+        this.#stopped();
+      }
+      throw e;
+    }
   }
 
-  #halt(how: number, detail = 0n): never {
-    this.#desk.stop = { how, detail };
+  /** After waiting for someone else's code: the run may be over. */
+  #alive() {
+    if (!this.alive) throw new Halted();
+  }
+
+  #halt(how: number, detail = 0n, why?: string): never {
+    this.#desk.stop = { how, detail, why };
     throw new Halted();
   }
 
@@ -761,7 +1005,7 @@ export class Context {
 
   /** Tells the workflow that it's cancelled, instead of waiting. Only once, so it can wait while it cleans up. */
   #giveIn(what: string): never {
-    this.#set(what, CANCELLED, Step.Cancelled);
+    this.#set(what, CANCELLED, State.Cancelled);
     this.#knows = true;
     throw new Cancelled(CANCELLED);
   }
@@ -774,7 +1018,7 @@ export class Context {
 
   /** Another engine was asked, and hasn't answered yet. Being cancelled changes nothing about that. */
   #hearFirst() {
-    if (this.#entry().state === Step.Posted) this.#halt(How.Suspended, FOREVER);
+    if (this.#entry().state === State.Posted) this.#halt(How.Suspended, FOREVER);
   }
 
   #entry(): Entry {
@@ -785,28 +1029,64 @@ export class Context {
     return this.#lane === 0 ? `${this.id}#${this.#step}` : `${this.id}#${this.#lane}.${this.#step}`;
   }
 
+  /** What this step is part of, as a W3C `traceparent`. `undefined` if it isn't traced. */
+  get #traceparent(): string | undefined {
+    const t = this.#desk.trace;
+    if (t === "") return undefined;
+    const trace = t.slice(3, 35);
+    return `00-${trace}-${(hash(Buffer.from(`${trace} ${this.id} ${this.#lane} ${this.#step}`), 0n) || 1n).toString(16).padStart(16, "0")}-${t.slice(53)}`;
+  }
+
+  /** How many steps come before the next one. The code doesn't ask for patches in between any more. */
+  #next(): number {
+    const { history } = this.#desk.lanes[this.#lane];
+    let at = this.#step;
+    while (history[at]?.state === State.Patched) at++;
+    return at;
+  }
+
   /** Moves to the next step. `true` if it has been here before. */
-  #advance(what: string): boolean {
-    const history = this.#desk.lanes[this.#lane].history;
-    this.#step++;
-    // The code doesn't ask for these changes any more.
-    while (history[this.#step - 1]?.state === Step.Patched) this.#step++;
-    const e = history[this.#step - 1];
+  #advance(what: string, gave?: string): boolean {
+    this.#step = this.#next() + 1;
+    this.#gave = gave;
+    const e = this.#desk.lanes[this.#lane].history[this.#step - 1];
     if (!e) return false;
-    if (e.what !== what) this.#halt(How.Diverged, BigInt(this.#step));
-    if (e.state === Step.Cancelled) {
+    if (e.what !== what) this.#halt(How.Ended, 0n, otherStep(this.#before(), e.what, what));
+    if (e.input !== undefined && gave !== undefined && !sameJson(e.input, gave)) this.#halt(How.Ended, 0n, otherInput(what, e.input, gave));
+    if (e.state === State.Cancelled) {
       this.#knows = true;
       throw new Cancelled(CANCELLED);
     }
     return true;
   }
 
+  /** The step before this one, or before the split if this is the first in a branch. */
+  #before(): string | undefined {
+    let at: Branch | undefined = this;
+    let i = this.#step - 1;
+    while (at) {
+      const { history } = this.#desk.lanes[at.#lane];
+      while (i > 0) if (history[--i].state !== State.Patched) return history[i].what;
+      at = at.#parent;
+      if (at) i = at.#step;
+    }
+  }
+
+  /** What went into it is written down after the first record about it. */
+  #note() {
+    const e = this.#entry();
+    if (this.#gave === undefined || e.input !== undefined) return;
+    e.input = this.#gave;
+    this.#desk.line.pending.u8(62).u64(0n).u32(this.#lane).u32(this.#step).text(this.#gave);
+  }
+
   #set(what: string, answer: string, state: number) {
     this.#desk.change(this.#lane, this.#step, { tag: 3, what, answer, state });
+    this.#note();
   }
 
   #record(what: string, first: () => string): string {
-    if (!this.#advance(what)) this.#set(what, first(), Step.Done);
+    if (!this.#advance(what)) this.#set(what, first(), State.Done);
     return this.#entry().answer;
   }
 
@@ -816,50 +1096,33 @@ export class Context {
     this.#halt(How.Suspended, FOREVER);
   }
 
-  #result(id: string): Result {
-    if (!this.#advance(`result ${id}`)) this.#ask(this.#cancelled() ? 7 : 3, id, () => {});
-    if (this.#entry().state === Step.Posted) this.#rest(FOREVER);
-    const got = this.#entry().answer;
-    if (got[0] === "+") return { failed: false, text: got.slice(1) };
-    const why = toFailure(got[0] === "-" ? got.slice(1) : "no such workflow");
-    return { failed: true, text: why.message, ...(why.data && { data: why.data }) };
-  }
-
   /** Nothing may reach the outside before everything that led to it is on disk. */
   #settle() {
     if (this.#desk.lanes[this.#lane].last > this.#desk.saved) this.#halt(How.Saving);
   }
 
-  #untilDue(e: Entry) {
-    if (this.#desk.now < dueOf(e)) this.#rest(dueOf(e));
-  }
-
-  #stoppedForGood(e: Entry) {
-    if (e.state === Step.Lost) throw new Interrupted(`interrupted at step ${this.#step}`);
-    if (e.state === Step.Failed) throw toFailure(e.answer);
-  }
-
   /** The recorded answer, or `undefined` to do it now. */
-  #begin(what: string, once: boolean): string | undefined {
-    if (this.#advance(what)) {
+  #begin({ name, once }: Kind, input: string | undefined): string | undefined {
+    if (this.#advance(name, input)) {
       const e = this.#entry();
-      if (e.state === Step.Done) return e.answer;
-      this.#stoppedForGood(e);
-      if (e.state === Step.Away) this.#halt(How.Suspended, FOREVER);
-      if (e.state === Step.Asked) this.#halt(How.Diverged, BigInt(this.#step));
-      if (e.state === Step.Begun) {
+      if (e.state === State.Done) return e.answer;
+      if (e.state === State.Lost) throw new Interrupted(`interrupted at step ${this.#step}`);
+      if (e.state === State.Failed) throw toFailure(e.answer);
+      if (e.state === State.Away) this.#halt(How.Suspended, FOREVER);
+      if (e.state !== State.Begun && e.state !== State.Waiting) this.#halt(How.Ended, 0n, `the code changed at step ${this.#step}`);
+      if (e.state === State.Begun) {
         this.#settle();
         if (!once || e.fresh) {
           e.fresh = false;
           return undefined;
         }
-        this.#set(what, "", Step.Lost);
+        this.#set(name, "", State.Lost);
         throw new Interrupted(`interrupted at step ${this.#step}`);
       }
-      this.#untilDue(e);
+      if (this.#desk.now < dueOf(e)) this.#rest(dueOf(e));
     }
     if (once) {
-      this.#set(what, "", Step.Begun);
+      this.#set(name, "", State.Begun);
       this.#entry().fresh = true;
     }
     this.#settle();
@@ -876,12 +1139,57 @@ export class Context {
     // Or a mistake in the code would be tried for ever, and nobody would know.
     console.error(`clot: ${this.#key()} ${what}, attempt ${tries}: ${kind}: ${why}. Again in ${(Number(wait) / 1e9).toFixed(1)} s`);
     d.change(this.#lane, this.#step, { tag: 13, what, answer: `${due} -${why}`, tries });
+    this.#note();
     this.#halt(How.Suspended, due);
   }
 
   #giveUp(what: string, why: string): never {
-    this.#set(what, why, Step.Failed);
+    this.#set(what, why, State.Failed);
     throw toFailure(why);
+  }
+}
+
+// ---- Why a workflow no longer fits what it did. Blood says the same, in known.blood.
+
+function otherStep(before: string | undefined, was: string, now: string): string {
+  const how = before === undefined ? `the code now begins with ${inWords(now)}, but this workflow began with ${inWords(was)}` : `after ${inWords(before)}, the code now does ${inWords(now)}, but this workflow did ${inWords(was)}`;
+  return `${how}. If you added ${inWords(now)}, put it in: if (patched("…"))`;
+}
+
+function otherInput(what: string, was: string, now: string): string {
+  let at = 0;
+  while (at < was.length && at < now.length && was[at] === now[at]) at++;
+  const around = (s: string) => {
+    if (s.length <= 200) return s;
+    const from = Math.max(at - 60, 0);
+    return `${from > 0 ? "…" : ""}${s.slice(from, from + 200).toWellFormed()}${from + 200 < s.length ? "…" : ""}`;
+  };
+  return `${beginning(what)}: input was ${around(was)}, now ${around(now)}`;
+}
+
+function inWords(what: string): string {
+  const [first, ...rest] = what.split(" ");
+  if (first === "wait") return `signal "${rest.slice(0, -1).join(" ")}"`;
+  if (first === "sleep") return "a sleep";
+  if ((first === "lock" || first === "unlock") && rest.length) return `${first} "${rest.join(" ")}"`;
+  if (first === "call" && rest.length === 2) return `the start of ${rest[1]} ${rest[0]}`;
+  if (first === "result" && rest.length) return `the result of ${rest.join(" ")}`;
+  if (first === "split" && rest.length) return `${rest[0]} things side by side`;
+  return `"${beginning(what)}"`;
+}
+
+function beginning(s: string): string {
+  return s.length <= 100 ? s : `${s.slice(0, 100).toWellFormed()}…`;
+}
+
+/** The order of what's in an object doesn't matter. */
+function sameJson(a: string, b: string): boolean {
+  if (a === b) return true;
+  const sorted = (_: string, v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([x], [y]) => (x < y ? -1 : 1))) : v);
+  try {
+    return JSON.stringify(JSON.parse(a), sorted) === JSON.stringify(JSON.parse(b), sorted);
+  } catch {
+    return false;
   }
 }
 
@@ -902,20 +1210,27 @@ function isSoon(value: Promise<unknown>, patient: boolean): Promise<boolean> {
   });
 }
 
-function isNever(retry: Retry): boolean {
-  if (retry !== "safe" && retry !== "never") throw new Misuse('retry has to be "safe" or "never"');
-  return retry === "never";
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return typeof (value as { then?: unknown } | null | undefined)?.then === "function";
+}
+
+const UNITS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+
+/** How many milliseconds that is. */
+function millis(time: Time): number {
+  const [, n, unit] = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/.exec(String(time)) ?? [];
+  if (unit === undefined) throw new Misuse(`${JSON.stringify(time)} isn't a time: write "90s", "5m", "1h" or "3d"`);
+  const ms = Number(n) * UNITS[unit as keyof typeof UNITS];
+  if (ms > 9e12) throw new Misuse(`"${time}" is too long: at most 100,000 days`);
+  return ms;
 }
 
 function toNanos(ms: number): bigint {
   return BigInt(Math.round(ms * 1000)) * 1000n;
 }
 
-function nanos({ first = 100, factor = 2, longest = 60000, attempts }: Backoff = {}): Nanos {
-  return { first: toNanos(first), factor: BigInt(Math.trunc(factor)), longest: toNanos(longest), attempts: attempts === undefined || attempts === Infinity ? 2n ** 64n - 1n : BigInt(attempts) };
-}
-
-const USUAL = nanos();
+/** How long to wait before a step is tried again. */
+const USUAL: Nanos = { first: 100_000_000n, factor: 2n, longest: 60_000_000_000n, attempts: 2n ** 64n - 1n };
 
 /** When a step that failed is due again. */
 function dueOf(e: Entry): bigint {
@@ -926,28 +1241,11 @@ function least(a: bigint, b: bigint): bigint {
   return a < b ? a : b;
 }
 
-/** Which key a workflow was started with, if any. */
-export type Key = { key?: string };
-
-/** The first `/` is where the key ends, so it can't have one itself. */
-function escaped(key: string): string {
-  return key.toWellFormed().replaceAll("%", "%25").replaceAll("/", "%2F");
-}
-
-/** What the workflow `id` of `key` is called everywhere. The key may be in there already. */
-function withKey(id: string, key: string): string {
-  id = id.toWellFormed();
-  const its = `@${escaped(key)}/`;
-  return key === "" || id.startsWith(its) ? id : its + id;
-}
-
 function waitAfter(b: Nanos, n: bigint, key: string): bigint {
-  const longest = b.longest < 0n ? 0n : b.longest;
-  const factor = least(b.factor, 1000000n);
-  let ns = least(b.first < 0n ? 0n : b.first, longest);
+  let ns = least(b.first, b.longest);
   for (let i = 1n; i < n; i++) {
-    if (ns === 0n || factor <= 1n || ns >= longest) break;
-    ns = ns > longest / factor ? longest : ns * factor;
+    if (ns >= b.longest) break;
+    ns = ns > b.longest / b.factor ? b.longest : ns * b.factor;
   }
   return ns - (BigInt(crc32c(utf8.encode(`${key} ${n}`))) % (ns / 2n + 1n));
 }
@@ -955,21 +1253,21 @@ function waitAfter(b: Nanos, n: bigint, key: string): bigint {
 /** Which of two stops the whole run ends with. */
 function worse(a: Stop | undefined, b: Stop | undefined): Stop | undefined {
   if (!a || !b) return a ?? b;
-  for (const how of [How.Diverged, How.Saving]) {
+  for (const how of [How.Ended, How.Saving]) {
     if (a.how === how) return a;
     if (b.how === how) return b;
   }
   return b.detail < a.detail ? b : a;
 }
 
-/** Text goes as it is, and anything else as JSON. */
-function asText(value: unknown): string {
-  return typeof value === "string" ? value.toWellFormed() : asJson(value);
+function reasonOf(why: unknown): string {
+  return (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
 }
 
 /** A failure as one text. Most have no data, and then it's just the reason. */
 function fromFailure(e: Failure, reason: string): string {
-  return e.data || reason.startsWith(HAS_DATA) ? `${HAS_DATA}${utf8.encode(reason).length}:${reason}${e.data}` : reason;
+  const data = toJson(e.data, "the data of a Failure");
+  return data || reason.startsWith(HAS_DATA) ? `${HAS_DATA}${utf8.encode(reason).length}:${reason}${data}` : reason;
 }
 
 function toFailure(text: string): Failure {
@@ -977,40 +1275,47 @@ function toFailure(text: string): Failure {
   const bytes = utf8.encode(text.slice(colon + 1));
   const size = /^\d+$/.test(text.slice(1, colon)) ? Number(text.slice(1, colon)) : Infinity;
   if (!text.startsWith(HAS_DATA) || size > bytes.length || (bytes[size] & 0xc0) === 0x80) return new Failure(text);
-  return new Failure(text8.decode(bytes.subarray(0, size)), text8.decode(bytes.subarray(size)));
+  return new Failure(text8.decode(bytes.subarray(0, size)), fromJson(text8.decode(bytes.subarray(size))));
 }
 
-function asJson(value: unknown): string {
-  return JSON.stringify(value) ?? "null";
+/** Nothing at all is an empty text. */
+function toJson(value: unknown, what: string): string {
+  if (value === undefined) return "";
+  const why = isThenable(value) ? "is a promise: put `await` before it" : value instanceof Map || value instanceof Set ? `is a ${value.constructor.name}, and that isn't JSON` : "isn't JSON";
+  let text: string | undefined;
+  try {
+    if (why === "isn't JSON") text = JSON.stringify(value);
+  } catch (e) {
+    throw new Misuse(`${what} ${why}: ${reasonOf(e)}`);
+  }
+  if (text === undefined) throw new Misuse(`${what} ${why}`);
+  return text;
+}
+
+/** The same, but in a workflow it's a mistake in its code. */
+function given(value: unknown, what: string): string {
+  try {
+    return toJson(value, what);
+  } catch (e) {
+    const at = place.getStore();
+    throw at instanceof Branch ? at.refuse((e as Error).message) : e;
+  }
+}
+
+/** Something that others sent may be just a text. */
+function fromJson(text: string): unknown {
+  if (text === "") return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 // ---- Bytes
 
 const utf8 = new TextEncoder();
 const text8 = new TextDecoder("utf-8", { ignoreBOM: true });
-
-function joinTexts(texts: string[]): string {
-  return texts.map(t => t.toWellFormed()).map(t => `${utf8.encode(t).length}:${t}`).join("");
-}
-
-function splitTexts(joined: string): string[] {
-  const data = utf8.encode(joined);
-  const t: string[] = [];
-  for (let at = 0; at < data.length; ) {
-    const from = data.indexOf(58, at) + 1;
-    const to = from + Number(text8.decode(data.subarray(at, from - 1)));
-    t.push(text8.decode(data.subarray(from, to)));
-    at = to;
-  }
-  return t;
-}
-
-function toResponse(joined: string): Response {
-  const t = splitTexts(joined);
-  if (t[0] === "got") return { kind: "got", status: Number(t[1]), body: t[2] };
-  if (t[0] === "other") return { kind: "other", status: Number(t[1]) };
-  return { kind: t[0] as "not sent" | "unsure", reason: t[1] };
-}
 
 const table = Uint32Array.from({ length: 256 }, (_, n) => {
   for (let i = 0; i < 8; i++) n = (n >>> 1) ^ (n & 1 ? 0x82f63b78 : 0);
@@ -1089,16 +1394,22 @@ class Writer {
 }
 
 /** What one connection to the engine needs. It has one job at a time, so each can have one of these. */
+/** What one connection to the engine needs. It has one job at a time, so each can have one of these. */
 class Line {
   /** The records since the last reply. */
   pending = new Writer();
   asks = new Writer();
   reply = new Writer();
+  /** For steps that start other workflows. */
+  client: Engine;
   /** The workflow it's running. */
   now: Desk | undefined;
   /** Workflows that the engine asked to keep. */
   desks = new Map<number, Desk>();
   #ahead: bigint | undefined;
+  constructor(client: Engine) {
+    this.client = client;
+  }
   #sent = 0n;
   #read = 0;
   #tickets = 0;
@@ -1201,27 +1512,31 @@ function unpack(r: Reader, line: Line): Desk {
   const fresh = r.places();
   const unsaved = r.places();
   if (r.u8() !== 1) throw new Error("a job starts with its workflow");
-  [d.id, d.key, d.kind, d.input] = [r.text(), r.text(), r.text(), r.text()];
+  [d.id, , d.kind, d.input] = [r.text(), r.text(), r.text(), r.text()];
   while (r.left > 0) {
     const tag = r.u8();
     if (tag === 2 || tag === 12) {
       r.u64();
       d.inbox.push({ name: r.text(), payload: r.text(), bad: tag === 12 });
     } else if (tag === 11) {
-      r.text();
-      d.values.set(r.text(), r.text());
+      // Something that its key keeps. Only workflows from Blood use those.
+      for (let i = 0; i < 3; i++) r.text();
     } else if (tag === 16) {
       r.u64();
       d.cancelled = true;
     } else if (tag === 57) {
       r.u64();
       d.trace = r.text();
+    } else if (tag === 62) {
+      r.u64();
+      d.lanes[r.u32()].history[r.u32() - 1].input = r.text();
     } else {
       r.u64();
       const [lane, step, what] = [r.u32(), r.u32(), r.text()];
       if (tag === 3) d.apply(lane, step, { tag, what, answer: r.text(), state: r.u8() });
       else if (tag === 8) d.apply(lane, step, { tag, what, count: r.u32() });
       else if (tag === 13) d.apply(lane, step, { tag, what, answer: r.text(), tries: r.u64() });
+      else if (tag === 61) r.u64(), d.rooms.set(`${lane}.${step}`, { name: what, inside: r.u8() === 1 });
       else throw new Error(`record ${tag} is new to this version`);
     }
   }
@@ -1231,7 +1546,21 @@ function unpack(r: Reader, line: Line): Desk {
   return d;
 }
 
-async function runJob(r: Reader, line: Line, workflows: Record<string, Workflow>): Promise<Uint8Array> {
+type Table = Map<string, Workflow<never, unknown>>;
+
+/** What this program has, by name. */
+function tableOf(workflows: readonly Workflow<never, unknown>[]): Table {
+  if (!Array.isArray(workflows)) throw new TypeError("give the workflows in a list: serve([order])");
+  const table: Table = new Map();
+  for (const w of workflows) {
+    if (!(w instanceof Workflow)) throw new TypeError(`${typeof w === "function" ? w.name || "that" : JSON.stringify(w)} isn't a workflow: make it one with workflow("name", …)`);
+    if (table.has(w.name)) throw new Error(`there are two workflows called "${w.name}"`);
+    table.set(w.name, w);
+  }
+  return table;
+}
+
+async function runJob(r: Reader, line: Line, workflows: Table): Promise<Uint8Array> {
   r.u64();
   line.pending.clear();
   line.asks.clear();
@@ -1253,9 +1582,14 @@ async function runJob(r: Reader, line: Line, workflows: Record<string, Workflow>
   d.run++;
   let [status, text] = [3, ""];
   try {
-    if (!Object.hasOwn(workflows, d.kind)) throw new Error(`no workflow called ${JSON.stringify(d.kind)}`);
-    const ended = await new Context(d).attempt(ctx => workflows[d.kind](ctx, d.input));
-    if (ended) [status, text] = ended.ok ? [0, ended.value === undefined ? "" : asText(ended.value)] : [1, ended.error instanceof Failure ? fromFailure(ended.error, ended.error.message.toWellFormed()) : ended.error.message.toWellFormed()];
+    const its = workflows.get(d.kind);
+    if (!its) throw new Misuse(`this worker has no workflow called ${JSON.stringify(d.kind)}`);
+    const ended = await new Promise<Settled | undefined>((done, broken) => {
+      d.broke = broken;
+      new Branch(d).attempt(() => its.act(fromJson(d.input) as never)).then(done, broken);
+    });
+    if (ended?.ok) [status, text] = [0, toJson(ended.value, `what "${d.kind}" returned`)];
+    else if (ended) [status, text] = [1, ended.error instanceof Failure ? fromFailure(ended.error, ended.error.message.toWellFormed()) : reasonOf(ended.error)];
   } catch (e) {
     // A mistake in the code. Set aside, so that it can be fixed and tried again.
     console.error(e);
@@ -1281,23 +1615,35 @@ function say(data: Uint8Array) {
 }
 
 export type ServeOptions = {
-  /** Which version of the code this is, for example its commit. If it isn't given, it's `CLOT_VERSION`. A workflow stays with
-   * the version that it began on, so give it another name whenever the workflows change. */
+  /** Where the engine is: `CLOT_URL`, or this machine. For a cluster, all its machines, in `CLOT_URL` with commas between them. If the
+   * engine started this program, it already knows. */
+  url?: string | string[];
+  /** What the engine has as `CLOT_TOKEN`. */
+  token?: string;
+  /** Which version of the code this is, for example its commit. If it isn't given, it's `CLOT_VERSION`. A workflow stays with the version that
+   * it began on. Without one, there's nothing to keep apart, and `patched` is for changes. */
   version?: string;
+  /** How many workflows to run at once, each over its own connection. More than one only helps if steps keep this program busy without
+   * waiting. But if one crashes it, the engine can't tell which one it was. */
+  atOnce?: number;
+  /** How many workflows each connection can have at once, including those whose slow steps go on here. The next ones go to whoever has room
+   * first. Usually that's 1000, of which 256 can be waiting. */
+  ahead?: number;
 };
 
-/** How a worker says that it's here, which version of the workflows it has, and which workflows. */
-function helloOf(version: string | undefined, workflows: string[]): Uint8Array {
+/** How a worker says that it's here, which version of the workflows it has, which workflows, and which signals those wait for. */
+function helloOf(version: string | undefined, workflows: Table): Uint8Array {
   version ??= process.env.CLOT_VERSION ?? "";
   const name = utf8.encode(version);
   if (name.length > 200 || name.some(b => b < 33 || b === 127)) throw new Error(`"${version}" can't be a version: at most 200 bytes, without spaces`);
-  if (!workflows.length || workflows.length > 10000) throw new Error("a worker needs at least one workflow, and at most 10000");
-  const parts = [Buffer.from("ELLO"), u32(name.length), Buffer.from(name), u32(workflows.length)];
-  for (const kind of workflows) parts.push(u32(Buffer.byteLength(kind)), Buffer.from(kind));
-  // It doesn't say which signals there are.
-  parts.push(u32(0xffffffff));
+  if (!workflows.size || workflows.size > 10000 || signals.size > 10000) throw new Error("a worker needs at least one workflow, and at most 10000 of them and of signals");
+  const parts = [Buffer.from("ELLO"), u32(name.length), Buffer.from(name)];
+  for (const all of [[...workflows.keys()], [...signals]]) {
+    parts.push(u32(all.length));
+    for (const one of all) parts.push(u32(Buffer.byteLength(one)), Buffer.from(one));
+  }
   const all = Buffer.concat(parts);
-  if (all.length > 1 << 20) throw new Error("the names of these workflows are too long");
+  if (all.length > 1 << 20) throw new Error("the names of these workflows and signals are too long");
   return all;
 }
 
@@ -1307,15 +1653,31 @@ function u32(n: number): Buffer {
   return b;
 }
 
-/** Runs workflows for the engine that started this program, until it goes away. */
-export async function serve(workflows: Record<string, Workflow>, options: ServeOptions = {}): Promise<void> {
-  const hello = helloOf(options.version, Object.keys(workflows));
+function urlsOf(url: string | string[] | undefined): string | string[] {
+  return url ?? process.env.CLOT_URL?.split(",").map(u => u.trim()) ?? "http://127.0.0.1:7878";
+}
+
+/** Runs these workflows, until this program is told to stop.
+ *
+ * It connects to the engine, and again whenever the connection breaks. It only throws if the engine says no. On SIGTERM and SIGINT it finishes the
+ * steps it's on, and then exits. */
+export async function serve(workflows: readonly Workflow<never, unknown>[], options: ServeOptions = {}): Promise<never> {
+  const table = tableOf(workflows);
+  const hello = helloOf(options.version, table);
+  const token = options.token ?? process.env.CLOT_TOKEN ?? "";
+  // The engine that started this program talks to it here.
+  const isIts = process.env.CLOT_STDIO === "1";
+  delete process.env.CLOT_STDIO;
+  return isIts ? obey(table, hello, new Engine(urlsOf(undefined), { token })) : connect(table, hello, urlsOf(options.url), token, options);
+}
+
+async function obey(workflows: Table, hello: Uint8Array, client: Engine): Promise<never> {
   // Anything else that prints would garble what the engine hears, so that goes to stderr.
   process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
   // Bun's console doesn't go through there.
   console.log = console.info = console.debug = console.error;
   say(hello);
-  const line = new Line();
+  const line = new Line(client);
   line.say = say;
   let have: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin) {
@@ -1366,7 +1728,7 @@ function hash(b: Buffer, seed: bigint): bigint {
   return h ^ (h >> 32n);
 }
 
-/** Which engine has it, if there are several. This only saves a detour: whichever machine is asked knows where to go. */
+/** @internal Which engine has it, if there are several. This only saves a detour: whichever machine is asked knows where to go. */
 export function homeOf(path: string[], key: string | undefined, engines: number): number {
   const withKey = (k: string) => `@${k.replace(/%/g, "%25").replace(/\//g, "%2F")}`;
   const own = path[0] === "keys" ? withKey(path[1]) : key && !path[1].startsWith(`${withKey(key)}/`) ? withKey(key) : path[1].split("/")[0];
@@ -1436,33 +1798,14 @@ class Where {
   }
 }
 
-export type ConnectOptions = ServeOptions & {
-  /** What the engine has as `CLOT_TOKEN`. */
-  token?: string;
-  /** How many workflows to run at once, each over its own connection. More than one helps if they wait
-   * inside `run` steps. But if one crashes this process, the engine can't tell which one it was. */
-  atOnce?: number;
-  /** How many workflows each connection can have at once, including those whose slow steps go on here. The next ones go to whoever
-   * has room first. Usually that's 1000, of which 256 can be waiting. */
-  ahead?: number;
-};
-
-/** Runs workflows for an engine somewhere else, until this program is told to stop.
- *
- * For a cluster, give the addresses of all its machines. It connects again whenever the connection breaks. It only throws if the engine says no. On SIGTERM and
- * SIGINT it finishes the steps it's on, and then exits.
- *
- * Workers with a new `version` only get new workflows after `Client.promote`. The old ones have to stay until
- * `Client.versions` says that nothing of theirs is unfinished. */
-export async function connect(workflows: Record<string, Workflow>, url: string | string[] = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
+async function connect(workflows: Table, hello: Uint8Array, url: string | string[], token: string, options: ServeOptions): Promise<never> {
   new Where(url);
-  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version, Object.keys(workflows)), ahead: options.ahead, engines: 0 };
+  const life: Life = { leaving: false, watched: false, wake: new Set(), hello, client: new Engine(url, { token }), ahead: options.ahead, engines: 0 };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();
   };
   process.once("SIGTERM", leave).once("SIGINT", leave);
-  const token = options.token ?? process.env.CLOT_TOKEN ?? "";
   try {
     await new Promise<void>((done, broken) => {
       let open = 0;
@@ -1483,13 +1826,13 @@ export async function connect(workflows: Record<string, Workflow>, url: string |
   process.exit(0);
 }
 
-type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array; ahead?: number; tally?: Tally; engines: number; spread?: (engines: number) => void };
+type Life = { leaving: boolean; watched: boolean; wake: Set<() => void>; hello: Uint8Array; client: Engine; ahead?: number; tally?: Tally; engines: number; spread?: (engines: number) => void };
 
 /** What the connections of a function do. `last` is when one of them last did something. */
 type Tally = { busy: number; jobs: number; last: number; met: boolean };
 
 /** Keeps one connection. */
-async function stay(where: Where, token: string, workflows: Record<string, Workflow>, life: Life, engine = 0) {
+async function stay(where: Where, token: string, workflows: Table, life: Life, engine = 0) {
   // Leaders of a cluster come and go within half a second, and whatever they have waits for workers.
   const [first, grows, longest] = where.all.length > 1 ? [50, 1.5, 500] : [100, 2, 5000];
   let pause = first;
@@ -1522,7 +1865,7 @@ async function stay(where: Where, token: string, workflows: Record<string, Workf
 }
 
 /** One connection, from beginning to end. Gives where to go instead, if it's told to. */
-function visit(where: Where, token: string, workflows: Record<string, Workflow>, life: Life, engine = 0, met?: () => void): Promise<string | undefined> {
+function visit(where: Where, token: string, workflows: Table, life: Life, engine = 0, met?: () => void): Promise<string | undefined> {
   const from = where.at(engine);
   const at = new URL(from);
   return new Promise((done, broken) => {
@@ -1531,7 +1874,7 @@ function visit(where: Where, token: string, workflows: Record<string, Workflow>,
     const port = Number(at.port) || (secure ? 443 : 80);
     const socket = secure ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host }) : net.connect({ host, port });
     socket.setNoDelay(true);
-    const line = new Line();
+    const line = new Line(life.client);
     let have: Buffer = Buffer.alloc(0);
     let [open, busy, left, heard] = [false, false, false, Date.now()];
     const end = (why?: Error, to?: string) => {
@@ -1673,7 +2016,7 @@ export class Refused extends Error {
   }
 }
 
-/** The connection broke, and nobody knows whether the signal arrived. */
+/** The connection broke, and nobody knows whether the engine got it. */
 export class Unsure extends Error {
   name = "Unsure";
 }
@@ -1685,43 +2028,32 @@ export class TimedOut extends Error {
 
 export type Status =
   | { id: string; status: "running"; later_ms?: number }
-  | { id: string; status: "done"; result: string }
-  | { id: string; status: "failed" | "stuck"; reason: string; data?: string };
+  | { id: string; status: "done"; result: unknown }
+  | { id: string; status: "failed" | "stuck"; reason: string; data?: unknown };
 
 /** `unfinished` counts the workflows that began on it, and `ready` those that wait for a worker. They're not there
  * for workers without a version. If other workers run its workflows, `runs_on` says which. */
 export type Version = { version: string; current: boolean; workers: number; unfinished?: number; ready?: number; runs_on?: string };
 
-/** How many of a pool may run at once, how many do, and how many could go on but for this. */
-export type Limit = { pool: string; most: number; running: number; waiting: number };
-
 export interface ClientOptions {
   token?: string;
-  /** If the server can't be reached, how long to keep trying, in milliseconds. */
-  patience?: number;
+  /** If the engine can't be reached, how long to keep trying. Without this, 30 s. */
+  patience?: Time;
 }
 
-/** Starts workflows and talks to them, from any program.
- *
- *     const clot = new Client();
- *     await clot.start("order-1", "order", "a book");
- *     await clot.signal("order-1", "approval", "yes");
- *     console.log(await clot.result("order-1"));
- *
- * For a cluster, give the addresses of all its machines.
- *
- * A workflow with a key belongs to it, and another key can have one with the same id. So everything about it needs the key too:
- *
- *     await clot.start("order-1", "order", "a book", { key: "alice" });
- *     console.log(await clot.result("order-1", { key: "alice" }));
- *
- * Or use the id that's in `status` and `list`, which has the key in it: `@alice/order-1`.
- */
 /** Which workflows to list. `prefix` is what their id begins with. */
-export type Which = { status?: Status["status"] | "paused" | "unfinished"; doing?: Listed["doing"]; kind?: string; key?: string; version?: string; prefix?: string };
+export type Which = { status?: Status["status"] | "paused" | "unfinished"; doing?: Listed["doing"]; kind?: string; version?: string; prefix?: string };
 
 /** Times are in milliseconds since 1970. `wakes` is when it goes on by itself. */
-export type Listed = Status & { id: string; kind?: string; key?: string; version?: string; began?: number; ended?: number; wakes?: number; paused?: true   /** What it's doing now, unless it has ended. */
+export type Listed = Status & {
+  id: string;
+  kind?: string;
+  version?: string;
+  began?: number;
+  ended?: number;
+  wakes?: number;
+  paused?: true;
+  /** What it's doing now, unless it has ended. */
   doing?: "running" | "retrying" | "waiting" | "no worker" | "paused" | "stuck";
   /** Why it isn't further, in words. */
   why?: string;
@@ -1740,16 +2072,16 @@ export type Listed = Status & { id: string; kind?: string; key?: string; version
   more?: number;
 };
 
-/** One step. `until` is how long it waits. Answers are as the engine keeps them: that of a `wait` begins with `+`, or
- * `!` if it was rejected, or is `-` if the time was up. */
-export type Step = {
+/** One step. `until` is how long it waits. Answers and inputs are as the engine keeps them, so they're JSON. That of a `wait` has a `+` before it, or
+ * is `-` if the time was up. */
+export type Did = {
   step: number;
   branch?: number;
   what: string;
   state: "begun" | "done" | "waiting" | "calling" | "retrying" | "failed" | "unsure" | "cancelled" | "patched";
   answer?: string;
   /** What a failure came with. */
-  data?: string;
+  data?: unknown;
   /** What went into it, if the workflow says so. */
   input?: string;
   /** What went wrong the last time, if it's tried again. */
@@ -1760,197 +2092,172 @@ export type Step = {
 };
 
 export type History = Listed & {
-  pool?: string;
   waits_for?: string[];
   cancelled?: boolean;
   /** How far it says it is. */
-  progress?: string;
-  /** About how much memory it takes, with the values of its key. */
+  progress?: unknown;
+  /** About how much memory it takes, in bytes. */
   bytes?: number;
   input?: string;
-  steps?: Step[];
+  steps?: Did[];
   /** Those it hasn't read. */
-  signals?: { name: string; payload: string; rejected?: boolean }[];
+  signals?: { name: string; payload: string }[];
 };
 
-function of(key: string | undefined): Record<string, string> {
-  return key ? { key } : {};
+/** Starts workflows and talks to them, from any program, with an engine that you say.
+ *
+ *     const clot = new Client("https://clot.example.com", { token });
+ *     const h = await clot.start(order, "order-1", item);
+ *     console.log(await h.result());
+ *
+ * For a cluster, give the addresses of all its machines. */
+export class Client {
+  #engine: Engine;
+  constructor(url?: string | string[], options: ClientOptions = {}) {
+    this.#engine = new Engine(urlsOf(url), { token: options.token ?? process.env.CLOT_TOKEN, patience: options.patience });
+  }
+
+  /** The same as `start` and `get` for this engine. */
+  start<I, O>(flow: Workflow<I, O>, id: string, ...input: One<I>): Promise<Handle<O>> {
+    return this.#engine.begin(flow, id, input[0]);
+  }
+  get<O>(_flow: Workflow<never, O>, id: string): Handle<O> {
+    return new Handle<O>(id, this.#engine);
+  }
+
+  /** How it's doing, or `undefined` if there's no such workflow. */
+  async status(id: string): Promise<Status | undefined> {
+    const got = await this.#engine.call("GET", ["workflows", id], {}, undefined, 404);
+    return got.status === 404 ? undefined : readable(JSON.parse(got.text));
+  }
+
+  /** Every workflow that fits, one after the other. They come in no useful order, and one that ends meanwhile can come twice. */
+  async *list(which: Which = {}): AsyncGenerator<Listed> {
+    const query = Object.fromEntries(Object.entries(which).filter(([, v]) => v)) as Record<string, string>;
+    for (;;) {
+      const page: { workflows: Listed[]; next?: string } = JSON.parse((await this.#engine.call("GET", ["workflows"], query)).text);
+      yield* page.workflows.map(readable);
+      if (page.next === undefined) return;
+      query.from = page.next;
+    }
+  }
+
+  /** What a workflow did and what it waits for, or `undefined` if there's no such workflow. Once it has ended, it only has `steps` if it failed, or
+   * if the engine was told to keep them. */
+  async history(id: string): Promise<History | undefined> {
+    const got = await this.#engine.call("GET", ["workflows", id, "history"], {}, undefined, 404);
+    return got.status === 404 ? undefined : readable(JSON.parse(got.text));
+  }
+
+  /** Runs a stuck workflow again, once its code is fixed. */
+  async retry(id: string): Promise<void> {
+    await this.#engine.call("POST", ["workflows", id, "retry"], {});
+  }
+
+  /** Ends a workflow at once, stuck or not, without telling it. Nothing gets undone. */
+  async kill(id: string): Promise<void> {
+    await this.#engine.call("POST", ["workflows", id, "kill"], {});
+  }
+
+  /** Has a workflow do nothing until `resume`. Whatever it's in the middle of gets finished first. Signals and results still reach it, but it only
+   * looks at them later. */
+  async pause(id: string): Promise<void> {
+    await this.#engine.call("POST", ["workflows", id, "pause"], {});
+  }
+
+  async resume(id: string): Promise<void> {
+    await this.#engine.call("POST", ["workflows", id, "resume"], {});
+  }
+
+  /** Every version that has workers or unfinished workflows. Once nothing is unfinished and it isn't current, its workers can go. */
+  async versions(): Promise<Version[]> {
+    return JSON.parse((await this.#engine.call("GET", ["versions"], {})).text).versions;
+  }
+
+  /** New workflows get this version. Those that began stay with theirs. */
+  async promote(version: string): Promise<void> {
+    await this.#engine.call("POST", ["versions", version, "promote"], {});
+  }
+
+  /** Has the workers with version `to` run what began on `version`. Workflows that did something that `to` wouldn't have done get stuck. To undo
+   * it, move `version` to itself, and `retry` those. */
+  async moveVersion(version: string, to: string): Promise<void> {
+    await this.#engine.call("POST", ["versions", version, "move"], { to });
+  }
+
+  /** The same for one workflow. If it was stuck, `retry` it afterwards. */
+  async move(id: string, to: string): Promise<void> {
+    await this.#engine.call("POST", ["workflows", id, "move"], { to });
+  }
 }
 
-export class Client {
+/** Results and data are JSON, or a text from workflows that don't say. */
+function readable<T extends object>(s: T): T {
+  const its = s as Record<string, unknown>;
+  for (const k of ["result", "data", "progress"]) if (typeof its[k] === "string") its[k] = fromJson(its[k]);
+  return s;
+}
+
+/** Talks to an engine over HTTP. */
+class Engine {
   #where: Where;
   /** How many there are, as far as it knows. */
   #engines = 1;
   #headers: Record<string, string>;
   #patience: number;
 
-  constructor(url: string | string[] = "http://127.0.0.1:7878", { token, patience = 30_000 }: ClientOptions = {}) {
+  constructor(url: string | string[], { token, patience = "30s" }: ClientOptions = {}) {
     this.#where = new Where(url, token);
-    this.#headers = { "content-type": "text/plain; charset=utf-8", ...(token ? { authorization: `Bearer ${token}` } : {}) };
-    this.#patience = patience;
+    this.#headers = { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) };
+    this.#patience = millis(patience);
   }
 
-  /** Starts a workflow. `false` if it was there already, so it's safe to repeat. If there's a different one
-   * with this id and key, that's `Refused`. One with a `key` waits until those before it with that key ended.
-   * With `after`, it only begins after that many milliseconds, rounded up to a second. With `keep`, its result
-   * is remembered for that many milliseconds once it has ended, instead of a day or whatever the server was
-   * told. After that, starting it again runs it again. With `pool`, limits for that pool count for it, and not
-   * those for its kind. With `traceparent`, it's part of that OpenTelemetry trace. */
-  async start(id: string, kind: string, input: unknown = "", { key = "", after = 0, keep = undefined as number | undefined, pool = "", traceparent = undefined as string | undefined } = {}): Promise<boolean> {
-    const query = {
-      kind, ...(key && { key }), ...(pool && { pool }), ...(after > 0 && { after: `${Math.ceil(after / 1000)}` }),
-      ...(keep !== undefined && { keep: `${Math.ceil(Math.max(keep, 0) / 1000)}` }),
-    };
-    return (await this.#send("PUT", ["workflows", id], query, asText(input), [], (traceparent ??= runningTrace()) ? { ...this.#headers, traceparent } : this.#headers)).status === 201;
+  /** It's safe to repeat. If there's a different one with this id, that's `Refused`. */
+  async begin<O>(flow: Workflow<never, O>, id: string, input: unknown): Promise<Handle<O>> {
+    const h = new Handle<O>(id, this);
+    const traceparent = runningTrace();
+    await this.#send("PUT", ["workflows", h.id], { kind: flow.name }, given(input, `the input of ${id}`), [], traceparent ? { ...this.#headers, traceparent } : this.#headers);
+    return h;
   }
 
-  /** How it's doing, or `undefined` if there's no such workflow. */
-  async status(id: string, { key }: Key = {}): Promise<Status | undefined> {
-    const got = await this.#call("GET", ["workflows", id], of(key), undefined, 404);
-    return got.status === 404 ? undefined : JSON.parse(got.text);
-  }
-
-  /** Waits until it ends, and gives its result. Throws `Failure`, `Stuck`, or `TimedOut` after `timeout` ms. Instead of
-   * `{ timeout }`, a number will do. */
-  async result(id: string, options: number | (Key & { timeout?: number }) = {}): Promise<string> {
-    const { timeout = Infinity, key = "" } = typeof options === "number" ? { timeout: options } : options;
+  /** What it returned, as JSON. */
+  async result(id: string, timeout?: Time): Promise<string> {
     const began = performance.now();
-    const end = began + timeout;
+    const end = began + (timeout === undefined ? Infinity : millis(timeout));
     for (;;) {
       const left = Math.max(0, Math.min(30_000, end - performance.now()));
-      const s: Status = JSON.parse((await this.#call("GET", ["workflows", id], { ...of(key), wait: `${Math.ceil(left / 1000)}` })).text);
+      const s: { status: string; result: string; reason: string; data?: string; later_ms?: number } = JSON.parse((await this.call("GET", ["workflows", id], { wait: `${Math.ceil(left / 1000)}` })).text);
       if (s.status === "done") return s.result;
-      if (s.status === "failed") throw new Failure(s.reason, s.data);
+      if (s.status === "failed") throw new Failure(s.reason, fromJson(s.data ?? ""));
       if (s.status === "stuck") throw new Stuck(s.reason);
       if (performance.now() >= end) throw new TimedOut(`${id} is still running`);
       // The server has too few connections to let everyone wait. If it's wrong about when, the result is at most about a quarter late.
-      const later = s.status === "running" ? (s.later_ms ?? 0) : 0;
+      const later = s.later_ms ?? 0;
       if (later) await new Promise(done => setTimeout(done, Math.min(Math.max(later, (performance.now() - began) / 4) * (0.75 + Math.random() / 2), 12_000, end - performance.now())));
     }
   }
 
-  /** Sends a signal. `false` if that workflow isn't running. It's never sent twice, so if the connection
-   * breaks, it throws `Unsure`. */
-  async signal(id: string, name: string, payload: unknown = "", { key }: Key = {}): Promise<boolean> {
-    return (await this.#call("POST", ["workflows", id, "signals", name], of(key), asText(payload), 404, 409)).status === 202;
+  /** It's never sent twice, so if the connection breaks, this throws `Unsure`. */
+  async signal(id: string, name: string, text: string): Promise<boolean> {
+    return (await this.call("POST", ["workflows", id, "signals", name], {}, text, 404, 409)).status === 202;
   }
 
-  /** Tells a workflow that a signal won't come. Its `wait` throws `Failure`. */
-  async reject(id: string, name: string, reason = "", { key }: Key = {}): Promise<boolean> {
-    return (await this.#call("POST", ["workflows", id, "rejections", name], of(key), reason, 404, 409)).status === 202;
+  async progress(id: string): Promise<unknown> {
+    const { progress } = JSON.parse((await this.call("GET", ["workflows", id, "history"], {})).text);
+    return progress === undefined ? undefined : fromJson(progress);
   }
 
-  /** Asks a workflow to stop. The next time it would have to wait, that throws `Cancelled` instead, so it can undo
-   * what it did. It's told once, so it can still wait while it cleans up. One that hasn't begun never does. */
-  async cancel(id: string, { key }: Key = {}): Promise<void> {
-    await this.#call("POST", ["workflows", id, "cancel"], of(key));
+  async cancel(id: string): Promise<void> {
+    await this.call("POST", ["workflows", id, "cancel"], {});
   }
 
-  /** Ends a workflow at once, stuck or not, without telling it. Nothing gets undone. */
-  async kill(id: string, { key }: Key = {}): Promise<void> {
-    await this.#call("POST", ["workflows", id, "kill"], of(key));
-  }
-
-  /** Runs a stuck workflow again. */
-  async retry(id: string, { key }: Key = {}): Promise<void> {
-    await this.#call("POST", ["workflows", id, "retry"], of(key));
-  }
-
-  /** Has a workflow do nothing until `resume`. Whatever it's in the middle of gets finished first. Signals and results
-   * still reach it, but it only looks at them later. If it has a key, those behind it wait too. */
-  async pause(id: string, { key }: Key = {}): Promise<void> {
-    await this.#call("POST", ["workflows", id, "pause"], of(key));
-  }
-
-  async resume(id: string, { key }: Key = {}): Promise<void> {
-    await this.#call("POST", ["workflows", id, "resume"], of(key));
-  }
-
-  /** Every workflow that fits, one after the other. They come in no useful order, and one that ends meanwhile can
-   * come twice. */
-  async *list(which: Which = {}): AsyncGenerator<Listed> {
-    const query = Object.fromEntries(Object.entries(which).filter(([, v]) => v));
-    for (;;) {
-      const page: { workflows: Listed[]; next?: string } = JSON.parse((await this.#call("GET", ["workflows"], query)).text);
-      yield* page.workflows;
-      if (page.next === undefined) return;
-      query.from = page.next;
-    }
-  }
-
-  /** What a workflow did and what it waits for, or `undefined` if there's no such workflow. Once it has ended, it
-   * only has `steps` if it failed, or if the server was told to keep them. */
-  async history(id: string, { key }: Key = {}): Promise<History | undefined> {
-    const got = await this.#call("GET", ["workflows", id, "history"], of(key), undefined, 404);
-    return got.status === 404 ? undefined : JSON.parse(got.text);
-  }
-
-  /** Starts a workflow that has ended once more, as another one called `as` that has the same key. It doesn't do the
-   * first `steps` steps again, but takes them from the old one. It's safe to repeat. */
-  async restart(id: string, as: string, { steps = 0, key = "" } = {}): Promise<void> {
-    await this.#call("POST", ["workflows", id, "restart"], { ...of(key), as, ...(steps > 0 && { steps: `${steps}` }) });
-  }
-
-  /** Every version that has workers or unfinished workflows. Once nothing is unfinished and it isn't current, its
-   * workers can go. */
-  async versions(): Promise<Version[]> {
-    return JSON.parse((await this.#call("GET", ["versions"], {})).text).versions;
-  }
-
-  /** New workflows get this version. Those that began stay with theirs. */
-  async promote(version: string): Promise<void> {
-    await this.#call("POST", ["versions", version, "promote"], {});
-  }
-
-  /** Has the workers with version `to` run what began on `version`. Workflows that did something that `to`
-   * wouldn't have done get stuck. To undo it, move `version` to itself, and `retry` those. */
-  async moveVersion(version: string, to: string): Promise<void> {
-    await this.#call("POST", ["versions", version, "move"], { to });
-  }
-
-  /** The same for one workflow. If it was stuck, `retry` it afterwards. */
-  async move(id: string, to: string, { key }: Key = {}): Promise<void> {
-    await this.#call("POST", ["workflows", id, "move"], { ...of(key), to });
-  }
-
-  /** From now on, at most `most` workflows of this pool run at once. A workflow is in the pool it was started with,
-   * or else in the one named after its kind. One in `payment/acme` counts for `payment` too, and a limit for
-   * `payment/*` is for each of the pools right below. Only those that a worker has or whose `fetch` is under way
-   * count: one that waits makes room. `undefined` takes the limit away, and 0 holds them all back. */
-  async limit(pool: string, most: number | undefined): Promise<void> {
-    await this.#call(most === undefined ? "DELETE" : "PUT", ["limits"], { pool, ...(most !== undefined && { most: `${most}` }) });
-  }
-
-  async limits(): Promise<Limit[]> {
-    return JSON.parse((await this.#call("GET", ["limits"], {})).text).limits;
-  }
-
-  /** A value that the workflows with this key keep. */
-  async value(key: string, name: string): Promise<string | undefined> {
-    const got = await this.#call("GET", ["keys", key, name], {}, undefined, 404);
-    return got.status === 404 ? undefined : got.text;
-  }
-
-  async values(key: string): Promise<Record<string, string>> {
-    return JSON.parse((await this.#call("GET", ["keys", key], {})).text).values;
-  }
-
-  /** Changes a value of a key from outside. If a workflow has the key, that waits until it has ended, because it
-   * relies on nobody else changing them. Then this gives its id. */
-  async setValue(key: string, name: string, value: unknown): Promise<string | undefined> {
-    return JSON.parse((await this.#call("PUT", ["keys", key, name], {}, asText(value))).text).after;
-  }
-
-  /** The same, to remove one. Without `name`, that's all of them. */
-  async removeValue(key: string, name?: string): Promise<string | undefined> {
-    return JSON.parse((await this.#call("DELETE", ["keys", key, ...(name === undefined ? [] : [name])], {})).text).after;
-  }
-
-  #call(method: string, path: string[], query: Record<string, string>, body?: string, ...fine: number[]): Promise<{ status: number; text: string }> {
+  call(method: string, path: string[], query: Record<string, string>, body?: string, ...fine: number[]): Promise<{ status: number; text: string }> {
     return this.#send(method, path, query, body, fine, this.#headers);
   }
 
   async #send(method: string, path: string[], query: Record<string, string>, body: string | undefined, fine: number[], headers: Record<string, string>): Promise<{ status: number; text: string }> {
+    const within_ = place.getStore();
+    if (within_ instanceof Branch) throw within_.refuse("a workflow can't use a client. For other workflows there's start() and get(), and for all else a step");
     const asked = new URLSearchParams(query).toString();
     const target = `/${path.map(encodeURIComponent).join("/")}${asked && `?${asked}`}`;
     const where = this.#where;
@@ -1960,8 +2267,8 @@ export class Client {
     const end = performance.now() + this.#patience + 1000 * Number(query.wait ?? 0);
     let sentOn = 0;
     // The others go to all engines, so there's no place to remember.
-    const about = path.length > 1 && (path[0] === "workflows" || path[0] === "keys");
-    let engine = this.#engines === 1 ? 0 : about ? homeOf(path, query.key, this.#engines) : undefined;
+    const about = path.length > 1 && path[0] === "workflows";
+    let engine = this.#engines === 1 ? 0 : about ? homeOf(path, undefined, this.#engines) : undefined;
     let [at, asks] = [where.at(engine), target];
     for (let pause = 50; ; pause = Math.min(pause * 2, 1000)) {
       let status: number, text: string;
@@ -2014,7 +2321,9 @@ export class Client {
   }
 }
 
-export type OpenOptions = ServeOptions & {
+export type OpenOptions = {
+  /** See `serve`. */
+  version?: string;
   /** The engine's program. Otherwise it's `CLOT_ENGINE`, or `clot-server` from the `PATH`. */
   engine?: string;
   /** How many workflows can be in the middle of a step at once. */
@@ -2066,16 +2375,17 @@ export class Clot extends Client {
 
 /** Runs workflows in this very program, and keeps them in a file. There's no server to set up.
  *
- *     const clot = await open("app.log", { order });
- *     await clot.start("order-1", "order", "a book");
+ *     await using clot = await open("app.log", [order]);
+ *     await start(order, "order-1", item);
  *
  * Whatever was going on when the program last ended, however it did, goes on now. Only one program can have the file open. If another one
  * has it, this throws. The program doesn't end by itself before `close`. */
-export async function open(path: string, workflows: Record<string, Workflow>, options: OpenOptions = {}): Promise<Clot> {
+export async function open(path: string, workflows: readonly Workflow<never, unknown>[], options: OpenOptions = {}): Promise<Clot> {
   const { cluster } = options;
-  const token = options.token ?? ((cluster && process.env.CLOT_TOKEN) || randomBytes(24).toString("hex"));
+  const table = tableOf(workflows);
+  const token = options.token ?? ((cluster && process.env.CLOT_TOKEN) || nodeCrypto.randomBytes(24).toString("hex"));
   const engine = options.engine ?? (process.env.CLOT_ENGINE || "clot-server");
-  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version, Object.keys(workflows)), ahead: 4, engines: 0 };
+  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version, table), client: undefined as never, ahead: 4, engines: 0 };
   const own = cluster?.members[cluster.me - 1];
   if (cluster && !own) throw new TypeError(`me has to say which of the ${cluster.members.length} members this is, from 1`);
   // The others send clients and workers here, and this sends its own to them.
@@ -2129,14 +2439,17 @@ export async function open(path: string, workflows: Record<string, Workflow>, op
   };
   // Any of them can be the leader.
   const url = own ? [own, ...cluster!.members.filter(m => m !== own)].map(m => m.url) : `http://${at}`;
+  life.client = new Engine(url, { token });
+  opened.add(life.client);
   const lines: Promise<void>[] = [];
   life.spread = engines => {
     for (; life.engines < engines; life.engines++)
-      for (let i = 0; i < (options.atOnce ?? 16); i++) lines.push(stay(new Where(url, token), token, workflows, life, life.engines).catch(e => console.error(e)));
+      for (let i = 0; i < (options.atOnce ?? 16); i++) lines.push(stay(new Where(url, token), token, table, life, life.engines).catch(e => console.error(e)));
   };
   life.spread(1);
   let closing: Promise<void> | undefined;
   return new Clot(url, token, () => (closing ??= (async () => {
+    opened.delete(life.client);
     life.leaving = true;
     for (const w of life.wake) w();
     for (const l of lines) await l;
@@ -2154,25 +2467,25 @@ export type LendOptions = {
   version?: string;
   /** How many workflows can be in the middle of a step at once. */
   atOnce?: number;
-  /** After how many milliseconds without work it ends. You pay for those, but starting anew takes time too. */
-  idle?: number;
-  /** After how many milliseconds it starts on nothing new, even if there's more to do. Leave enough of what the platform
-   * allows for the longest step. */
-  most?: number;
+  /** How long it stays without work. You pay for that, but starting anew takes time too. */
+  idle?: Time;
+  /** After how long it starts on nothing new, even if there's more to do. Leave enough of what the platform allows for the longest step. */
+  most?: Time;
   /** Which engine to work for, if there are several. A call says which one made it. The others get one connection each. */
   engine?: number;
 };
 
 /** Is a worker for as long as there's something to do, and then returns how much it did. For functions that run somewhere
  * they're paid for by the second. `onRequest` and `onLambda` do this when the engine calls them. */
-export async function lend(workflows: Record<string, Workflow>, options: LendOptions = {}): Promise<number> {
-  const url = options.url ?? process.env.CLOT_URL?.split(",").map(u => u.trim());
-  if (!url) throw new Error("set CLOT_URL to where the engine is");
+export async function lend(workflows: readonly Workflow<never, unknown>[], options: LendOptions = {}): Promise<number> {
+  if (!options.url && !process.env.CLOT_URL) throw new Error("set CLOT_URL to where the engine is");
+  const url = urlsOf(options.url);
+  const table = tableOf(workflows);
   const token = options.token ?? process.env.CLOT_TOKEN ?? "";
-  const { idle = 300, most = 50_000 } = options;
+  const [idle, most] = [millis(options.idle ?? "300ms"), millis(options.most ?? "50s")];
   const [began, tally] = [performance.now(), { busy: 0, jobs: 0, last: 0, met: false }];
   // The platform stops a function that never ends.
-  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version, Object.keys(workflows)), ahead: 4, tally, engines: 0 };
+  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version, table), client: new Engine(url, { token }), ahead: 4, tally, engines: 0 };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();
@@ -2187,7 +2500,7 @@ export async function lend(workflows: Record<string, Workflow>, options: LendOpt
     for (let tries = 0; tries < 2 * where.all.length + 1 && !life.leaving; tries++) {
       try {
         const at = where.at(engine);
-        const to = await visit(where, token, workflows, life, engine);
+        const to = await visit(where, token, table, life, engine);
         if (!to) return;
         if (!where.follow(at, to, "/worker", engine)) where.next(at, engine);
       } catch (e) {
@@ -2215,7 +2528,7 @@ export async function lend(workflows: Record<string, Workflow>, options: LendOpt
 }
 
 /** What a call from the engine gets. Whoever doesn't know the token can't make this run. */
-async function answerCall(method: string, auth: string | null | undefined, caller: string | null | undefined, workflows: Record<string, Workflow>, options: LendOptions): Promise<[number, string]> {
+async function answerCall(method: string, auth: string | null | undefined, caller: string | null | undefined, workflows: readonly Workflow<never, unknown>[], options: LendOptions): Promise<[number, string]> {
   const token = options.token ?? process.env.CLOT_TOKEN ?? "";
   if (!token) return [500, "set CLOT_TOKEN to what the engine has"];
   const hash = (text: string) => createHash("sha256").update(text).digest();
@@ -2231,10 +2544,10 @@ async function answerCall(method: string, auth: string | null | undefined, calle
 
 /** A function for platforms that take a `Request` and give a `Response`, on Node or Bun:
  *
- *     export const POST = onRequest({ order });
+ *     export const POST = onRequest([order]);
  *
  * Give its URL to the engine with `--function`. */
-export function onRequest(workflows: Record<string, Workflow>, options: LendOptions = {}): (request: Request) => Promise<globalThis.Response> {
+export function onRequest(workflows: readonly Workflow<never, unknown>[], options: LendOptions = {}): (request: Request) => Promise<globalThis.Response> {
   return async request => {
     const [status, text] = await answerCall(request.method, request.headers.get("authorization"), request.headers.get("clot-engine"), workflows, options);
     return new Response(text, { status });
@@ -2243,14 +2556,14 @@ export function onRequest(workflows: Record<string, Workflow>, options: LendOpti
 
 /** A function for AWS Lambda with a function URL. Set its auth type to NONE, because this checks the token itself.
  *
- *     export const handler = onLambda({ order });
+ *     export const handler = onLambda([order]);
  */
-export function onLambda(workflows: Record<string, Workflow>, options: LendOptions = {}) {
+export function onLambda(workflows: readonly Workflow<never, unknown>[], options: LendOptions = {}) {
   return async (event: { headers?: Record<string, string | undefined>; requestContext?: { http?: { method?: string } } }, context?: { getRemainingTimeInMillis?: () => number }) => {
     const said = (header: string) => Object.entries(event.headers ?? {}).find(([name]) => name.toLowerCase() === header)?.[1];
     // Half of its time, or all but 10 s of it, so that a step that's under way can end.
     const left = context?.getRemainingTimeInMillis?.();
-    const most = options.most ?? (left === undefined ? undefined : Math.max(left / 2, left - 10_000));
+    const most = options.most ?? (left === undefined ? undefined : (`${Math.max(left / 2, left - 10_000, 0)}ms` as const));
     const [statusCode, body] = await answerCall(event.requestContext?.http?.method ?? "POST", said("authorization"), said("clot-engine"), workflows, { ...options, most });
     return { statusCode, body };
   };

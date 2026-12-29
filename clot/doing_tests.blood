@@ -6,6 +6,45 @@ fn many_parts(now: str) -> str needs { Journal, Signals } fails { Stop, Interrup
     "${all.len()}"
 }
 
+/// One of them waits, and the other one fails and waits to be tried again.
+fn torn(fails_first: bool) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    if !fails_first { return Signals.wait("go")? }
+    if Journal.begin("charge", .Safe)? is .None { Journal.failed("charge", "503", Backoff { first: std.time.seconds(60), factor: 1, attempts: 3 })? }
+    "never"
+}
+
+fn tell_of_parts() needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    let _ = all<str>(2) { i => try { Journal.progress("part $i")?; Signals.wait("$i")? } }?
+}
+
+fn both_torn(bad: str) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    let two = all<str>(2) { i => try { torn("$i" == bad)? } }?
+    "${two.len()}"
+}
+
+/// The first one stops right before a step, because the one before that isn't saved. The other one needs room, which someone else has.
+fn crowd(i: u64, input: str) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    if i == 0 {
+        if Journal.begin("first", .Never)? is .None { Journal.finish("first", "")? }
+        Journal.given("mine")?
+        if Journal.begin("second", .Safe)? is .None { Journal.finish("second", "")? }
+        return Signals.wait("go")?
+    }
+    if input == "says" { Journal.given("theirs")? }
+    visit_slowly("narrow", 1)?
+}
+
+fn crowd_race() -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    let first = race<str>(2) { i => try { if i == 0 { crowd(1, "says")? } else { "at once" } } }?
+    let _ = Signals.wait("end")?
+    "${first.which}"
+}
+
+fn crowd_all(input: str) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    let two = all<str>(2) { i => try { crowd(i, input)? } }?
+    "${two.len()}"
+}
+
 /// The code as it is now: `now` goes into the first step, and `code` says which steps there are.
 layer Counter(now: str): Workflows needs { Journal, Timers, Signals, Workers } {
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
@@ -29,6 +68,16 @@ layer Counter(now: str): Workflows needs { Journal, Timers, Signals, Workers } {
             "naps" => { Timers.sleep(hours(2))?; "up" }
             "asks" => { let kid = Workers.start("kid", "", "waits", "")?; Workers.answer(kid)? }
             "waits" => { let m = Signals.wait_for("approval", hours(5))?; m ?? "nobody" }
+            "torn" => both_torn(input)?
+            "tells of parts" => {
+                tell_of_parts()?
+                Journal.progress("both")?
+                Signals.wait("end")?
+            }
+            "races" => crowd_race()?
+            "narrows" => visit_slowly("narrow", 1)?
+            "nests" => { if Journal.begin("outer", if input == "once" { .Never } else { .Safe })? is .None { let _ = Signals.wait("go")? }; "" }
+            "crowds" => crowd_all(input)?
             "keeps" => { Journal.lock(input)?; let _ = Signals.wait("go")?; Journal.unlock(input)?; "kept" }
             "visits" => { let _ = visit_slowly("charge", 1)?; "seen" }
             "tells" => {
@@ -145,6 +194,24 @@ test "an input stays where it is when a step is tried again outside of a run" {
     }
 }
 
+layer Carded: Workflows needs { Journal } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { Journal.given("card")?; visit_slowly("charge", 0)? }
+}
+
+test "an input stays when its step ends outside of a run" {
+    for ends in [HandedEnd.Did { answer: "+" }, .GiveUp { why: "no" }, .Again { why: "no" }] { provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}), Carded } {
+            begin_all(["a"], "k", "")?
+            let all = visits()?
+            assert all.len() == 1 && tale("a").steps[0].input == .Some("card")
+            Store.handed_ended(all[0], ends.clone(), 0, 0)
+            assert tale("a").steps[0].input == .Some("card")
+            Store.save()?
+        }
+        for o in [REWRITES, Options {}] { provide { FileLog("/l", o), Ledger(o) } { assert Store.take_for([]).len() == 0 && tale("a").steps[0].input == .Some("card"); settle_down()? } }
+    } }
+}
+
 test "a workflow from before anyone said what goes in doesn't mind" {
     provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}) } {
         begin_all(["a"], "", "")?
@@ -228,6 +295,102 @@ test "a list says why each of them isn't further" {
     }
 }
 
+test "of all branches, a list shows the one that needs help the most" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}) } {
+        for bad in ["0", "1"] {
+            assert start("t$bad", "torn", bad)?
+            all_of(false, "")?
+            assert now_of("t$bad").doing == .Retrying && now_of("t$bad").step == "charge" && now_of("t$bad").more == 1
+        }
+    }
+}
+
+/// A branch asks for something, and the next one no longer does what it did.
+layer Splits(now: str): Workflows needs { Journal, Signals, Workers } {
+    fn run(_kind: str, input: str) -> str fails { Stop, Interrupted, Failure } { parted(input, now)? }
+}
+
+fn parted(input: str, now: str) -> str needs { Journal, Signals, Workers } fails { Stop, Interrupted, Failure } {
+    if input == "race" { let w = race<str>(2) { i => try { one_part(i, now)? } }?; return "${w.which}" }
+    let two = all<str>(2) { i => try { one_part(i, now)? } }?
+    "${two.len()}"
+}
+
+fn one_part(i: u64, now: str) -> str needs { Journal, Signals, Workers } fails { Stop, Interrupted, Failure } {
+    if i == 0 { let _ = Signals.wait("go")?; Workers.answer("nobody")? } else { let _ = Journal.record("then$now", "")?; Signals.wait("never")? }
+}
+
+test "if one branch no longer fits, that's what is said, whatever the others ask for" {
+    for (apart, how) in [(false, "all"), (true, "all"), (false, "race")] { provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}) } {
+        assert start("a", "k", how)?
+        provide { DurableSignals, DurableWorkers, Splits("") } { run_until_idle()? }
+        assert signal("a", "go", "")?
+        if apart { split_apart("2")? } else { provide { DurableSignals, DurableWorkers, Splits("2") } { run_until_idle()? } }
+        // The first one ended, so nobody needs the other any more.
+        if how == "race" { assert has_said("a")? == "0"; continue }
+        assert has_said("a")? == "stuck: the code now begins with \"then2\", but this workflow began with \"then\". If you added \"then2\", put it in: if patched(\"…\")"
+        // The one that asked got its answer meanwhile.
+        assert retry("a")?
+        provide { DurableSignals, DurableWorkers, Splits("") } { run_until_idle()? }
+        assert has_said("a")? == "running"
+    } }
+}
+
+/// Starts one with an id that someone else may have used.
+layer Takes(input: str): Workflows needs { Journal, Workers } {
+    fn run(kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        if kind != "takes" { return "other" }
+        Journal.call("kid", "", "other", input, 0, "")?
+        "ok"
+    }
+}
+
+test "a child with the id of something else isn't mistaken for it" {
+    for (apart, over) in [(false, false), (false, true), (true, false), (true, true)] { provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}) } {
+        assert start("kid", "other", "1")?
+        if over { provide { DurableWorkers, Takes("1") } { run_until_idle()? } }
+        assert start("a", "takes", "")? && start("b", "takes", "")?
+        if apart { take_apart("2")? } else { provide { DurableWorkers, Takes("2") } { run_until_idle()? } }
+        assert has_said("a")? == "stuck: kid is there already, but as a different workflow, or something else went into it" && has_said("b")? == has_said("a")?
+        // The step isn't there yet, so the code can still change.
+        assert retry("a")?
+        provide { DurableWorkers, Takes("1") } { run_until_idle()? }
+        assert has_said("a")? == "ok" && has_said("kid")? == "other"
+    } }
+}
+
+/// In a worker's place, that only knows what the engine sent it.
+fn split_apart(now: str) needs { Store, Journal, Now } fails { LogError } {
+    while true {
+        Store.save()?
+        let jobs = Store.take_for([Room { version: "", places: 9, workers: 1 }].to_vec())
+        if jobs.len() == 0 && !Store.has_more() { return }
+        for j in jobs { provide { SameTime, WorkerDesk, DurableTimers, DurableSignals, DurableWorkers, Splits(now) } { Store.hand_in(j.who, run_job(Store.hand_out(j.who, NOWHERE, false).view_of()).view_of()) } }
+    }
+}
+
+fn take_apart(input: str) needs { Store, Journal, Now } fails { LogError } {
+    while true {
+        Store.save()?
+        let jobs = Store.take_for([Room { version: "", places: 9, workers: 1 }].to_vec())
+        if jobs.len() == 0 && !Store.has_more() { return }
+        for j in jobs { provide { SameTime, WorkerDesk, DurableWorkers, Takes(input) } { Store.hand_in(j.who, run_job(Store.hand_out(j.who, NOWHERE, false).view_of()).view_of()) } }
+    }
+}
+
+test "those that no worker has are easy to find, on disk as well" {
+    let o = Options { compact_over: 1, compact_first: true, park_after: hours(0), park_over: 0, queue_over: 0, queue_least: 0 }
+    provide { std.sys.MemFs, TestTime, FileLog("/l", o), Ledger(o) } {
+        assert Store.take_for([room("", ["pay"], 9)].to_vec()).len() == 0
+        for i in 0..50u64 { assert start("r$i", "refund", "")? }
+        settle_down()?
+        for i in 0..50u64 { assert now_of("r$i").doing == .NoWorker && now_of("r$i").why == "refund" }
+        assert turn_pages(Filter { doing: "no worker" }, 100)?.len() == 50
+        let needs = needs_now()
+        assert Store.counts().0 < 10 && needs.len() == 1 && needs[0].kind == "refund" && needs[0].ready == 50
+    }
+}
+
 test "those that no worker has are easy to find" {
     provide { std.sys.MemFs, TestTime, Remembered, FileLog("/l", Options {}), Ledger(Options {}) } {
         Calendar.pass(HOUR)
@@ -275,6 +438,11 @@ test "what no worker ever had is a mistake, also after a restart" {
             // One that doesn't say may have anything.
             Store.hear_of(Said { kinds: .Some(["mail"].to_vec()) })
             assert Store.take_for([]).len() == 0 && Store.no_such_kind("x") is .Some(_) && Store.no_such_signal("og") is .None
+            // Neither does a function, until it's called.
+            expect_versions(["f"].to_vec())?
+            assert Store.no_such_kind("x") is .None && Store.no_such_signal("og") is .None
+            expect_versions(Vec.new())?
+            assert Store.no_such_kind("x") is .Some(_)
             Store.hear_of(Said {})
             assert Store.no_such_kind("x") is .None
             Store.save()?
@@ -312,6 +480,21 @@ test "it's known which patches are in use, and who may still need the old way" {
     }
 }
 
+test "a patch stays known when everyone who took it is forgotten" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}) } {
+            Calendar.pass(HOUR)
+            assert start_kept(std.time.seconds(1), "a", "", "k", "")?
+            with_code("?x")?
+        }
+        Calendar.pass(HOUR)
+        for o in [REWRITES, Options {}, REWRITES, Options {}] { provide { FileLog("/l", o), Ledger(o) } {
+            settle_down()?
+            assert Store.inspect("a") is .None && Store.patches() == [PatchUse { kind: "k", name: "x", first_ns: HOUR, last_ns: HOUR }].to_vec()
+        } }
+    }
+}
+
 test "how far a workflow says it is never goes back" {
     for apart in [false, true] { provide { std.sys.MemFs, TestTime } {
         for (at, says) in [("", "one of two"), ("go", "two of two")] {
@@ -321,15 +504,43 @@ test "how far a workflow says it is never goes back" {
                 all_of(apart, "")?
                 assert tale("t").progress == says
                 settle_down()?
+            } }
+            provide { FileLog("/l", Options {}), Ledger(Options {}) } {
                 let before = log_long()?
-                assert signal("t", "nothing", "")?
                 all_of(apart, "")?
                 // It ran again, and didn't write anything about it.
-                assert tale("t").progress == says && (o.compact_first || log_long()? < before + 60)
+                assert tale("t").progress == says && log_long()? == before
                 settle_down()?
-            } }
+            }
         }
     } }
+}
+
+test "what a branch says about how far it is doesn't count once the workflow has gone on" {
+    for apart in [false, true] { provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}) } {
+        assert start("t", "tells of parts", "")?
+        all_of(apart, "")?
+        assert tale("t").progress == "part 1" && signal("t", "0", "")? && signal("t", "1", "")?
+        all_of(apart, "")?
+        assert tale("t").progress == "both"
+        }
+        provide { FileLog("/l", Options {}), Ledger(Options {}) } {
+            let before = log_long()?
+            all_of(apart, "")?
+            assert tale("t").progress == "both" && log_long()? == before
+        }
+    } }
+}
+
+test "a patch isn't a step that anyone would look for" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}) } {
+        begin_all(["a"], "", "")?
+        with_code("!p one wait")?
+        assert signal("a", "go", "")?
+        with_code("!p two wait")?
+        assert has_said("a")? == "stuck: the code now begins with \"two\", but this workflow began with \"one\". If you added \"two\", put it in: if patched(\"…\")"
+    }
 }
 
 test "a worker can't make up what went into a step that's over" {
@@ -340,6 +551,10 @@ test "a worker can't make up what went into a step that's over" {
         assert admit(l.state, 0, given) is .None
         commit(mut l, .Set { who: 0, lane: 0, step: 1, what: "s", answer: "", state: .Done })
         assert admit(l.state, 0, given) is .Some(_)
+        // It's under way outside of a run, and whoever has it said long ago what goes in.
+        l.state.all[0].lanes[0].history[0].out = true
+        assert admit(l.state, 0, given) is .None
+        l.state.all[0].lanes[0].history[0].out = false
         commit(mut l, given)
         assert admit(l.state, 0, given) is .None
         commit(mut l, .Set { who: 0, lane: 0, step: 2, what: "s", answer: "", state: .Done })
@@ -347,4 +562,43 @@ test "a worker can't make up what went into a step that's over" {
         assert admit(l.state, 0, .Given { who: 0, lane: 0, step: 2, input: "x" }) is .None
         assert admit(l.state, 0, .Known { kinds: ["x"].to_vec(), signals: Vec.new() }) is .None && admit(l.state, 0, .PatchUse { kind: "k", name: "x", first_ns: 0, last_ns: 0 }) is .None
     }
+}
+
+test "what goes into a step isn't mistaken for what goes into another branch's, not even if that one is cancelled" {
+    let seen = 0u64
+    for apart in [false, true] { for at_once in [false, true] { for says in ["says", ""] { provide { std.sys.MemFs, TestTime, FileLog("/l", Options { history: .All }), Ledger(Options { history: .All }) } {
+        assert start("other", "narrows", "")?
+        all_of(apart, "")?
+        assert start("t", "crowds", says)?
+        // Before it's in line, and after.
+        if !at_once { all_of(apart, "")? }
+        assert cancel("t")?
+        all_of(apart, "")?
+        for s in tale("t").steps {
+            let gave = s.input ?? "nothing"
+            if s.what == "second" { assert gave == "mine"; seen += 1
+            } else if s.what == "narrow" { assert s.state == .Cancelled && gave == (if says == "" { "nothing" } else { "theirs" }); seen += 1
+            } else { assert gave == "nothing" }
+        }
+    } } } }
+    // Both steps, each time.
+    assert seen == 16
+}
+
+test "what goes into a step of a branch that lost isn't mistaken for what the race says" {
+    for apart in [false, true] { provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}) } {
+        assert start("t", "races", "")?
+        all_of(apart, "")?
+        let steps = tale("t").steps
+        assert steps.any({ s => s.what.starts_with(RACE) })
+        for s in steps { assert s.input is .None }
+    } }
+}
+
+test "a step in a step is a mistake, and doesn't take anyone down" {
+    for apart in [false, true] { for input in ["once", ""] { provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}) } {
+        assert start("t", "nests", input)?
+        all_of(apart, "")?
+        assert has_said("t")? == "stuck: wait go is inside a step, and there can't be a step in a step"
+    } } }
 }
