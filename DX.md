@@ -67,6 +67,8 @@ await clot.get(order, "order-1").send(approval, true);      // from outside
 
 **A workflow's `key` is called `lock`:** `start(order, "order-1", item, { lock: "alice" })`, `lock="alice"`. Only one workflow has it at a time, from beginning to end, also while it waits. The others get it first come, first served, which the docs have to say, because locks elsewhere don't promise that. In `clot list`: `for lock "alice", held by order-1`.
 
+**The SDKs don't have the values that a key keeps today** (`ctx.get`, `set`, `values`, `remove`, `clear`, and the client's). People have a database, and a step can write there, with `key()` to spot a repeat. The engine keeps them, in case someone asks.
+
 The docs follow this order. Something new has to fit into a level, or needs a very good reason.
 
 ### What gets caught, and when
@@ -187,7 +189,6 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **Do the values that a key keeps stay in the SDKs?** Proposed: no, because people have a database.
 - **What reads the time in a workflow?** `now()`, or a step.
 - **How do private inputs stay out of the log and the dashboard?**
 - **The name of the package.**
