@@ -51,7 +51,7 @@ def order(item: Item) -> Receipt:
 | 1 | `workflow`, `step`, `start(order, "order-1", item)` | The first five minutes |
 | 2 | `sleep("3d")`, `approval.wait("1h")` | Something has to wait |
 | 3 | `Failure`, `key()`, `once` | Money is involved |
-| 4 | `lock`, `limit`, `all`, `race`, `progress`, child workflows, versions | It grows |
+| 4 | `lock`, `limit`, `all`, `race`, `progress`, child workflows, `patched` | It grows |
 
 **A signal is called a signal**, because Temporal and Restate call it that too. The docs explain it in one sentence: *a signal is a message for a workflow that's running, and the workflow gets it where it waits for it.* The first example is an approval.
 
@@ -94,6 +94,21 @@ await lock("dune", async () => {
 **Tracing works by itself.** You only say where traces go (`--traces`), and nothing in a workflow changes. `start` joins the trace that's running in the caller, and inside a step the step is the current trace, so HTTP libraries that use OpenTelemetry show up below it. Without OpenTelemetry in the program nothing happens, and it isn't a dependency. `traceparent` goes from the SDKs. Nobody has tried this yet.
 
 **A workflow says how far it is with `clot.progress("packing")`**, `progress("packing")`, and `c.get(order, "order-1").progress()` reads it. It's anything that's JSON, and only the last one counts. It's kept through crashes, and doesn't go back while the workflow runs again from the top. Clients ask again when they want to know more. Clot doesn't send changes by itself yet, and it isn't for streaming text word by word.
+
+**`patched` is the one way to change the code of workflows that are running:**
+
+```python
+if clot.patched("check first"):     # no for those that had already come past here
+    check(item)
+charge(item)
+```
+
+- What a step does inside can always change, and so can anything that a workflow hasn't reached yet.
+- There can be several in a workflow. Each workflow gets its own answers and keeps them, because a yes is in its history. If two places belong together, ask once and keep the answer in a variable. `clot show` lists them.
+- Once nobody with a no is left, the `if` can go, also while others that got a yes are running. (Tried on today's engine, with two patches.)
+- Forgetting it can be fixed: the workflow is stuck, and goes on after adding `patched` and `retry`, without doing anything twice. (Tried too.) The message has to help: `the code now begins with "check", but this workflow began with "charge". If you added "check", put it in: if clot.patched("…")`.
+- Keeping old workers for old versions stays in the engine and in the docs about running clot. It needs nothing in a workflow.
+- Later, maybe: clot says which workflows still have a no.
 
 **The SDKs don't have the values that a key keeps today** (`ctx.get`, `set`, `values`, `remove`, `clear`, and the client's). People have a database, and a step can write there, with `key()` to spot a repeat. The engine keeps them, in case someone asks.
 
@@ -158,7 +173,7 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 ### What it costs
 
 - `await charge(item)` doesn't show that it's a step.
-- Changing what a step gets is a change of the code, so running workflows need [versions](README.md#changing-the-code) sooner.
+- Changing what a step gets is a change of the code, so running workflows need `patched` sooner.
 - Inputs take space, and can be private. Clot does nothing about that for now: the docs say that everything that goes into a step is stored and shown, that passwords and keys are read inside a step, and that an id is better than the data.
 
 ### What the engine and the protocol need
