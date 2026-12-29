@@ -45,6 +45,9 @@ pub service Journal {
     /// Call this in place of `finish` if the effect didn't work. It's tried again later, or if it's
     /// had all its attempts, this fails with `why`. `run` does this for you.
     fn failed(what: str, why: str, backoff: Backoff) fails { Stop, Failure }
+    /// Call this in place of `finish` if the effect goes on outside of this run, for at most `limit_ns`. The run ends here. Whoever
+    /// does the effect says under this `ticket` how it ended, and then the workflow runs again.
+    fn hand_over(what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff) fails { Stop, Failure }
     /// The recorded answer, or `answer` if this is the first time here.
     fn record(what: str, answer: str) -> str fails { Stop, Failure }
     /// Has the courier make a call, and gives its answer. The run ends until that's here.

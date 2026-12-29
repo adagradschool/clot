@@ -52,6 +52,27 @@ fn take_over_step(mut l: Log, h: Handed, what: str) -> bool {
     true
 }
 
+/// The run's side: `begin` said that it's to be done, and it takes a while.
+fn mark_begun(mut l: Log, what: str) fails { Stop, Failure } {
+    if stopped(l) is .Some(s) { fail s }
+    if l.run.step > l.state.all[l.run.who].lanes[l.run.lane].history.len() || state(l) != .Begun { set(mut l, what, "", .Begun) }
+}
+
+fn desk_hand_over(mut d: Desk, what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff) fails { Stop, Failure } {
+    mark_begun(mut d.log, what)?
+    d.asks.push(.HandOver { lane: d.log.run.lane, step: d.log.run.step, what: what.clone(), ticket, limit_ns, retry, backoff })
+    halt<()>(mut d.log, .Suspended { until_ns: FOREVER })?
+}
+
+/// The same without a worker.
+fn hand_over_here(mut l: Log, what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff) fails { Stop, Failure } {
+    mark_begun(mut l, what)?
+    let who = l.run.who
+    let h = Handed { who, born: l.state.all[who].born, lane: l.run.lane, step: l.run.step, ticket, retry, backoff, limit_ns }
+    let _ = take_over_step(mut l, h, what)
+    halt<()>(mut l, .Suspended { until_ns: FOREVER })?
+}
+
 /// Whether the workflow still waits for it. Another one may have its position by now.
 fn is_handed(s: State, h: Handed) -> bool {
     if h.who >= s.all.len() || s.all[h.who].born != h.born || !is_running(s, h.who) || h.lane >= s.all[h.who].lanes.len() || h.step > s.all[h.who].lanes[h.lane].history.len() { return false }
@@ -79,8 +100,8 @@ fn handed_ended(mut l: Log, h: Handed, how: HandedEnd, now: i64) {
     handed_back(mut l, h)
 }
 
-/// Its worker is gone. That doesn't count as a try, because it may have been about another step. But there's a pause, or a step
-/// that crashes its worker would do so all the time.
+/// Its worker is gone. That counts as a try, or a step that crashes its worker would do so all the time, without a pause. But it
+/// may have been about another step, so it's never the last one.
 fn handed_lost(mut l: Log, h: Handed, now: i64) {
     if !is_handed(l.state, h) { return }
     if h.retry == .Never { handed_ended(mut l, h, .Unsure, now); return }

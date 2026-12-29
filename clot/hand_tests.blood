@@ -1,0 +1,250 @@
+/// Steps that go on outside of a run. The simulation in `dst_tests.blood` has them too, with everything else that can happen.
+namespace clot
+
+/// Every step here takes long.
+fn slow_step(what: str, retry: Retry, attempts: u64) -> str needs { Journal } fails { Stop, Interrupted, Failure } {
+    if Journal.begin(what, retry)? is .Some(a) { return a.clone() }
+    Journal.hand_over(what, 7, HOUR, retry, Backoff { first: std.time.seconds(1), attempts })?
+    "it went on"
+}
+
+fn both_slow() -> str needs { Journal } fails { Stop, Interrupted, Failure } {
+    let r = all<str>(3) { i => try { slow_step("s$i", .Safe, 1000)? } }?
+    let out = ""
+    for a in r { match a { .Some(x) => out = "$out$x ", .None => out = "$out- " } }
+    out
+}
+
+fn race_slow() -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    let r = race<str>(2) { i => try { if i == 0 { slow_step("s", .Safe, 1000)? } else { Signals.wait("go")? } } }?
+    let b = slow_step("t", .Safe, 1000)?
+    let first = match r.answer { .Some(x) => x.clone(), .None => "-" }
+    "$first $b"
+}
+
+layer Slowly: Workflows needs { Journal, Signals } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "safe" => slow_step("s", .Safe, std.num.parse_u64(input) ?? 1000)?
+            "once" => slow_step("s", .Never, 1000)?
+            "then" => { let a = slow_step("s", .Safe, 1000)?; let b = slow_step("t", .Safe, 1000)?; "$a $b" }
+            "waits" => { let a = slow_step("s", .Safe, 1000)?; let _ = Signals.wait("go")?; a }
+            "both" => both_slow()?
+            "race" => race_slow()?
+            _ => "no such workflow"
+        }
+    }
+}
+
+fn run_all_due() needs { Store, Workflows } fails { LogError } { while run_due()? > 0 { } }
+
+/// The only step that was handed over since the last time.
+fn the_step() -> Handed needs { Store } { let all = Store.take_handed(); assert all.len() == 1; all[0] }
+
+test "a workflow goes on when its slow step ends" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+        let _ = start("a", "then", "")?
+        run_all_due()?
+        assert status("a")? == .Some(.Running)
+        let first = the_step()
+        // Looking at it again doesn't begin it again.
+        let _ = signal("a", "other", "")?
+        run_all_due()?
+        assert Store.take_handed().len() == 0
+        Store.handed_ended(first, .Did { answer: "1" }, 0, 0)
+        run_all_due()?
+        let second = the_step()
+        assert second.step == 2
+        // Only the first time counts.
+        Store.handed_ended(first, .Did { answer: "9" }, 0, 0)
+        Store.handed_lost(first)
+        Store.handed_ended(second, .Did { answer: "2" }, 0, 0)
+        run_all_due()?
+        assert status("a")? == .Some(.Done { result: "1 2" })
+    }
+}
+
+test "slow steps of branches go on side by side" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+        let _ = start("a", "both", "")?
+        run_all_due()?
+        let steps = Store.take_handed()
+        assert steps.len() == 3
+        for i in [2u64, 0, 1] { Store.handed_ended(steps[i], .Did { answer: "$i" }, 0, 0); run_all_due()? }
+        assert status("a")? == .Some(.Done { result: "0 1 2 " })
+    }
+}
+
+test "a slow step that fails is tried again after a pause, until it has no tries left" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+        let _ = start("a", "safe", "3")?
+        for n in 0..3u64 {
+            run_all_due()?
+            Store.handed_ended(the_step(), .Again { why: "full $n" }, 0, 0)
+            run_all_due()?
+            if n < 2 {
+                assert Store.take_handed().len() == 0 && next_wake() is .Some(_)
+                Calendar.pass(HOUR)
+            }
+        }
+        assert status("a")? == .Some(.Failed { reason: "full 2" })
+        // This one says itself that trying again is no use.
+        let _ = start("b", "safe", "3")?
+        run_all_due()?
+        Store.handed_ended(the_step(), .GiveUp { why: "closed" }, 0, 0)
+        run_all_due()?
+        assert status("b")? == .Some(.Failed { reason: "closed" })
+    }
+}
+
+test "if a worker dies in a slow step it's done again, but never one that must not be repeated" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+        // Even the only try it has isn't used up by that.
+        let _ = start("a", "safe", "1")?
+        for _ in 0..4u64 {
+            run_all_due()?
+            Store.handed_lost(the_step())
+            run_all_due()?
+            assert Store.take_handed().len() == 0
+            Calendar.pass(HOUR)
+        }
+        run_all_due()?
+        Store.handed_ended(the_step(), .Did { answer: "ok" }, 0, 0)
+        run_all_due()?
+        assert status("a")? == .Some(.Done { result: "ok" })
+        for lost in [true, false] {
+            let id = if lost { "b" } else { "c" }
+            let _ = start(id, "once", "")?
+            run_all_due()?
+            let h = the_step()
+            if lost { Store.handed_lost(h) } else { Store.handed_ended(h, .Unsure, 0, 0) }
+            run_all_due()?
+            assert status(id)? is .Some(.Failed { reason }) && reason.starts_with("interrupted")
+        }
+    }
+}
+
+test "after a restart, a slow step is as if it had been interrupted" {
+    provide { std.sys.MemFs, TestTime, FakeWorld } {
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+            let _ = start("a", "safe", "")?
+            let _ = start("b", "once", "")?
+            run_all_due()?
+            Store.save()?
+            assert Store.take_handed().len() == 2
+        }
+        provide { FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+            run_all_due()?
+            assert status("b")? is .Some(.Failed { .. })
+            Store.handed_ended(the_step(), .Did { answer: "ok" }, 0, 0)
+            run_all_due()?
+            assert status("a")? == .Some(.Done { result: "ok" })
+        }
+    }
+}
+
+test "nobody hears about a slow step whose workflow is over" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options { keep: std.time.seconds(1800) }), DurableSignals, Slowly } {
+        let _ = start("a", "safe", "")?
+        run_all_due()?
+        let old = the_step()
+        assert kill("a")?
+        Store.save()?
+        // Another one, which may well be in the same place.
+        Calendar.pass(HOUR)
+        run_all_due()?
+        let _ = start("a", "safe", "")?
+        run_all_due()?
+        let new = the_step()
+        Store.handed_ended(old, .Did { answer: "old" }, 0, 0)
+        Store.handed_lost(old)
+        run_all_due()?
+        assert status("a")? == .Some(.Running)
+        Store.handed_ended(new, .Did { answer: "new" }, 0, 0)
+        run_all_due()?
+        assert status("a")? == .Some(.Done { result: "new" })
+    }
+}
+
+test "a slow step in a branch that lost the race changes nothing" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+        let _ = start("a", "race", "")?
+        run_all_due()?
+        let loser = the_step()
+        let _ = signal("a", "go", "went")?
+        run_all_due()?
+        let next = the_step()
+        Store.handed_ended(loser, .Did { answer: "late" }, 0, 0)
+        Store.handed_ended(next, .Did { answer: "on" }, 0, 0)
+        run_all_due()?
+        assert status("a")? == .Some(.Done { result: "went on" })
+    }
+}
+
+test "a workflow that's cancelled hears what its slow step did first" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+        let _ = start("a", "waits", "")?
+        run_all_due()?
+        let h = the_step()
+        assert cancel("a")?
+        run_all_due()?
+        assert status("a")? == .Some(.Running) && Store.take_handed().len() == 0
+        Store.handed_ended(h, .Did { answer: "ok" }, 0, 0)
+        run_all_due()?
+        assert status("a")? == .Some(.Failed { reason: "cancelled" })
+    }
+}
+
+test "a step whose code is wrong sets the workflow aside, and it can be tried again" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}), DurableSignals, Slowly } {
+        let _ = start("a", "safe", "")?
+        run_all_due()?
+        Store.handed_ended(the_step(), .Broken { why: "that isn't JSON" }, 0, 0)
+        run_all_due()?
+        assert status("a")? == .Some(.Stuck { reason: "that isn't JSON" })
+        assert retry("a")?
+        run_all_due()?
+        Store.handed_ended(the_step(), .Did { answer: "ok" }, 0, 0)
+        run_all_due()?
+        assert status("a")? == .Some(.Done { result: "ok" })
+    }
+}
+
+fn said_so(state: Step) -> Record { Record.Set { who: 0, lane: 0, step: 1, what: "s", answer: "", state } }
+
+test "a worker can't touch a step while it goes on somewhere else" {
+    provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+        let l = Log {}
+        let _ = add(mut l, "a", "", "order", "tea", 0, -1, 0, "", "")
+        commit(mut l, said_so(.Begun))
+        let h = Handed { who: 0, born: l.state.all[0].born, lane: 0, step: 1, ticket: 1, retry: .Safe, backoff: Backoff {}, limit_ns: HOUR }
+        assert !take_over_step(mut l, h, "other") && !take_over_step(mut l, Handed { who: 0, born: h.born, lane: 0, step: 1, ticket: 1, retry: .Safe, backoff: Backoff {}, limit_ns: 0 }, "s")
+        assert admit(l.state, 0, said_so(.Done)) is .Some(_) && admit(l.state, 0, said_so(.Away)) is .None
+        assert take_over_step(mut l, h, "s") && !take_over_step(mut l, h, "s")
+        assert admit(l.state, 0, said_so(.Done)) is .None && admit(l.state, 0, said_so(.Begun)) is .None
+        handed_ended(mut l, h, .Did { answer: "" }, 0)
+        assert !is_handed(l.state, h) && l.state.all[0].lanes[0].history[0].state == .Done
+    }
+}
+
+test "what a worker says about its steps is read exactly" (seed: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(STEP_ENDED)
+    b.push_u64_le(12)
+    b.push_byte(1)
+    put_text(mut b, "full")
+    b.push_u64_le(3)
+    b.push_u64_le(4)
+    let n = read_news(b.view_of())?
+    assert n.ticket == 12 && n.end is .Again { why: "full" } && n.from_ns == 3 && n.to_ns == 4
+    for cut in 0..b.len() { assert (try { let _ = read_news(b.view_of()[0..cut])?; true } catch { _ => false }) == false }
+    b.push_byte(0)
+    assert (try { let _ = read_news(b.view_of())?; true } catch { _ => false }) == false
+    provide { Seeded(seed) } {
+        for _ in 0..200u64 {
+            let garbled = std.bytes.Bytes.new()
+            for x in b.view_of() { garbled.push_byte(if Dice.roll(6) == 0 { Dice.roll(256).to_u8() } else { x }) }
+            let _ = try { let _ = read_news(garbled.view_of())?; true } catch { _ => false }
+        }
+    }
+}

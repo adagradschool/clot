@@ -163,6 +163,9 @@ struct Facts {
     /// Results as first seen. They must never change.
     results: std.Map<str, str> = std.Map.new()
     crashes: u64 = 0
+    /// Steps that went on outside of a run and were heard of, or cut off.
+    slow: u64 = 0
+    cut_off: u64 = 0
     errors: u64 = 0
     problem: Option<str> = .None
     visits: Vec<Visits> = Vec.new()
@@ -206,6 +209,7 @@ shareable service Outside {
     fn accept_start(i: u64)
     fn saw_result(id: str, result: str)
     fn count(crash: bool)
+    fn count_slow(heard: bool)
     fn complain(what: str)
     fn program(i: u64) -> Vec<Op>
     fn facts() -> Facts
@@ -244,6 +248,7 @@ layer Recorder(programs: Vec<Vec<Op>>): Outside {
         }
     }
     fn count(crash: bool) { std.sync.Shared.with_mutex(f) { mut s => if crash { s.crashes += 1 } else { s.errors += 1 } } }
+    fn count_slow(heard: bool) { std.sync.Shared.with_mutex(f) { mut s => if heard { s.slow += 1 } else { s.cut_off += 1 } } }
     fn complain(what: str) { std.sync.Shared.with_mutex(f) { mut s => if s.problem is .None { s.problem = .Some(what.clone()) } } }
     fn program(i: u64) -> Vec<Op> { std.sync.Shared.with_mutex(f) { mut s => s.programs[i].clone() } }
     fn facts() -> Facts { std.sync.Shared.with_mutex(f) { mut s => s.clone() } }
@@ -251,8 +256,8 @@ layer Recorder(programs: Vec<Vec<Op>>): Outside {
 
 /// The outside services. While one is busy, messages may arrive from elsewhere, so signals land
 /// in the middle of a run as well as between runs.
-layer BusyShop: Shop needs { Outside, Now, Dice, Store, Where } {
-    fn charge(key: str, note: str) -> str { interrupt(); Outside.charge(key, note, Now.ns()); interrupt(); "txn" }
+layer BusyShop: Shop needs { Outside, Calendar, Dice, Store, Where } {
+    fn charge(key: str, note: str) -> str { interrupt(); Outside.charge(key, note, Calendar.today()); interrupt(); "txn" }
     fn email(text: str) { interrupt(); Outside.email(text); interrupt() }
     fn pack(key: str) { }
     fn book(_key: str, label: str) -> Attempt {
@@ -287,8 +292,40 @@ layer Programs: Workflows needs { Outside, DurableShop, Web, Timers, Signals, Wo
 /// Calls on their way. They're outside, so they survive the engine: it may be dead by the time one
 /// gets through, and then nobody hears the answer.
 struct Parcel { call: Call, orphan: bool = false, me: u64 }
-shareable service Van { fn add(c: Call); fn unload() -> Vec<Parcel>; fn put_back(p: Parcel) }
+shareable service Van {
+    fn add(c: Call)
+    fn unload() -> Vec<Parcel>
+    fn put_back(p: Parcel)
+    /// The same for steps that go on outside of a run.
+    fn set_out(deed: Deed) -> u64
+    fn take_deeds() -> Vec<Away>
+    fn put_deed(d: Away)
+}
+
+/// What a step does.
+enum Deed { Charge { key: str, note: str }, Email { text: str }, Book { key: str, label: str } }
+
+/// Without `step`, the engine doesn't know about it.
+struct Away { ticket: u64, deed: Deed, step: Option<Handed> = .None, me: u64 }
+struct Benches { next: u64 = 1, all: Vec<Away> = Vec.new() }
+
 layer Road: Van needs { Where } {
+    let b: std.sync.Shared<std.sync.Mutex<Benches>> = std.sync.Shared.new_mutex<Benches>(Benches {})
+    fn set_out(deed: Deed) -> u64 {
+        let me = Where.me()
+        std.sync.Shared.with_mutex(b) { mut s => { s.next += 1; s.all.push(Away { ticket: s.next, deed: deed.clone(), me }); s.next } }
+    }
+    fn take_deeds() -> Vec<Away> {
+        let me = Where.me()
+        std.sync.Shared.with_mutex(b) { mut s => {
+            let mine: Vec<Away> = Vec.new()
+            let others: Vec<Away> = Vec.new()
+            for d in std.mem.replace<Vec<Away>>(mut s.all, Vec.new()) { if d.me == me { mine.push(d.clone()) } else { others.push(d.clone()) } }
+            s.all = others
+            mine
+        } }
+    }
+    fn put_deed(d: Away) { std.sync.Shared.with_mutex(b) { mut s => s.all.push(d.clone()) } }
     let v: std.sync.Shared<std.sync.Mutex<Vec<Parcel>>> = std.sync.Shared.new_mutex<Vec<Parcel>>(Vec.new())
     fn add(c: Call) { std.sync.Shared.with_mutex(v) { mut s => s.push(Parcel { call: c.clone(), me: Where.me() }) } }
     fn unload() -> Vec<Parcel> {
@@ -304,8 +341,87 @@ layer Road: Van needs { Where } {
     fn put_back(p: Parcel) { std.sync.Shared.with_mutex(v) { mut s => s.push(p.clone()) } }
 }
 
+/// Steps that take longer than a run, some of the time.
+layer SlowShop: DurableShop needs { Shop, Journal, Dice, Van } {
+    fn charge(note: str) -> str fails { Stop, Interrupted, Failure } {
+        if Journal.begin("charge", .Safe)? is .Some(a) { return a.clone() }
+        if Dice.roll(2) == 0 { Journal.hand_over("charge", Van.set_out(.Charge { key: Journal.key(), note: note.clone() }), HOUR, .Safe, Backoff {})? }
+        let txn = Shop.charge(Journal.key(), note)
+        Journal.finish("charge", txn)?
+        txn
+    }
+    fn email(text: str) fails { Stop, Interrupted, Failure } {
+        if Journal.begin("email $text", .Never)? is .Some(_) { return }
+        if Dice.roll(2) == 0 { Journal.hand_over("email $text", Van.set_out(.Email { text: text.clone() }), HOUR, .Never, Backoff {})? }
+        Shop.email(text)
+        Journal.finish("email $text", "")?
+    }
+    fn pack() fails { Stop, Interrupted, Failure } { }
+    fn book(label: str, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } {
+        if Journal.begin("book $label", retry)? is .Some(a) { return a.clone() }
+        if Dice.roll(2) == 0 { Journal.hand_over("book $label", Van.set_out(.Book { key: Journal.key(), label: label.clone() }), HOUR, retry, backoff)? }
+        match Shop.book(Journal.key(), label) {
+            .Did { answer } => { Journal.finish("book $label", answer)?; answer }
+            .Again { reason } => { Journal.failed("book $label", reason, backoff)?; "" }
+            .GiveUp { reason } => fail Failure { reason }
+        }
+    }
+}
+
+fn do_deed(d: Deed) -> HandedEnd needs { Shop } {
+    match d {
+        .Charge { key, note } => .Did { answer: Shop.charge(key, note) }
+        .Email { text } => { Shop.email(text); .Did { answer: "" } }
+        .Book { key, label } => match Shop.book(key, label) { .Did { answer } => .Did { answer }, .Again { reason } => .Again { why: reason }, .GiveUp { reason } => .GiveUp { why: reason } }
+    }
+}
+
+/// Ends steps in any order, and sometimes the worker that does them all dies.
+layer WithSlowSteps: Runs needs { Runs, Store, Shop, Van, Dice, Outside } {
+    fn due() -> u64 fails { LogError } {
+        let all = Van.take_deeds()
+        let dies = Dice.roll(15) == 0
+        for d in all {
+            let .Some(h) = d.step else {
+                // Nobody waits for it any more, but it may still happen.
+                if Dice.roll(3) == 0 { Van.put_deed(d) } else if Dice.roll(2) == 0 { let _ = do_deed(d.deed) }
+                continue
+            }
+            if dies {
+                // That counts as a try, unless it's the last one.
+                if d.deed is .Book { label, .. } { Outside.book(label, false) }
+                if Dice.roll(2) == 0 { let _ = do_deed(d.deed) }
+                Store.handed_lost(h)
+                Outside.count_slow(false)
+                continue
+            }
+            match Dice.roll(16) {
+                x if x < 8 => Van.put_deed(d)
+                // It took too long. It isn't over, though.
+                8 => {
+                    if d.deed is .Book { label, .. } && h.retry == .Safe { Outside.book(label, false) }
+                    Store.handed_ended(h, if h.retry == .Never { .Unsure } else { .Again { why: "it took too long" } }, 0, 0)
+                    Van.put_deed(Away { ticket: d.ticket, deed: d.deed.clone(), me: d.me })
+                }
+                _ => { let end = do_deed(d.deed); Outside.count_slow(true); Store.handed_ended(h, end, 0, 0) }
+            }
+        }
+        let n = Runs.due()?
+        let known = Store.take_handed()
+        for d in Van.take_deeds() {
+            let step = d.step
+            for h in known { if h.ticket == d.ticket { step = .Some(h) } }
+            Van.put_deed(Away { ticket: d.ticket, deed: d.deed.clone(), step, me: d.me })
+        }
+        all.len() + n
+    }
+}
+
 /// The engine that sent these is gone.
-fn orphan_all() needs { Van, Dice } { for p in Van.unload() { if Dice.roll(3) > 0 { Van.put_back(Parcel { call: p.call, orphan: true, me: p.me }) } } }
+fn orphan_all() needs { Van, Dice } {
+    for d in Van.take_deeds() { if Dice.roll(3) > 0 { Van.put_deed(Away { ticket: d.ticket, deed: d.deed.clone(), me: d.me }) } }
+    for p in Van.unload() { if Dice.roll(3) > 0 { Van.put_back(Parcel { call: p.call, orphan: true, me: p.me }) } }
+}
 
 fn get_through(c: Call) needs { Outside, Calendar } {
     let .Some(r) = read_request(c.request) else { Outside.complain("a call lost its request"); return }
@@ -484,7 +600,7 @@ fn watched(count: u64, calm: bool, apart: bool, options: Options) -> bool needs 
 
 fn engine(count: u64, calm: bool, apart: bool, options: Options) -> bool needs { std.sys.Fs, Paper, Van, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Ledger(options) } {
-        if apart { provide { SameTime, WorkerDesk, BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Memory, Apart(12) } { one_life(count, calm)? } }
+        if apart { provide { SameTime, WorkerDesk, BusyShop, SlowShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Memory, Apart(12), WithSlowSteps } { one_life(count, calm)? } }
         else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } { one_life(count, calm)? } }
     }
 }
@@ -696,7 +812,7 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
                 .Book { never, attempts } => {
                     let good = f.booked.get("$id.$n") ?? 0
                     let bad = f.full.get("$id.$n") ?? 0
-                    let honest = match what { "booked" => good >= 1, "gave up: full" => bad >= attempts && (good == 0 || !never), "unsure" => never, _ => false }
+                    let honest = match what { "booked" => good >= 1, "gave up: full" | "gave up: it took too long" => bad >= attempts && (good == 0 || !never), "unsure" => never, _ => false }
                     if !honest || (never && good > 1) { return .Some("$id.$n: booked $good times, and failed $bad times of $attempts, but said $what") }
                 }
                 .Sleep { hours } => slept += hours * HOUR
@@ -768,9 +884,13 @@ test "the simulation is rough enough to mean something" {
         let not = 0u64
         let booked = 0u64
         let gave_up = 0u64
+        let slow = 0u64
+        let cut_off = 0u64
         for seed in 1000..1120u64 {
             let f = play(seed)?.facts
             crashes += f.crashes
+            slow += f.slow
+            cut_off += f.cut_off
             errors += f.errors
             charges += f.charged_at.len()
             for (_, r) in f.results.entries() {
@@ -784,8 +904,8 @@ test "the simulation is rough enough to mean something" {
                 counts += r.split("count ").len() - 1
             }
         }
-        let _ = dbg("120 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent, $booked booked, $gave_up gave up")
-        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10 && got > 10 && not > 0 && booked > 5 && gave_up > 5
+        let _ = dbg("120 seeds: $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent, $booked booked, $gave_up gave up, $slow slow steps, $cut_off cut off")
+        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10 && got > 10 && not > 0 && booked > 5 && gave_up > 5 && slow > 50 && cut_off > 5
     }
 }
 

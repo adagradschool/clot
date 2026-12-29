@@ -368,6 +368,9 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => failed(mut l, what, why, backoff, now)? }
     }
+    fn hand_over(what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff) fails { Stop, Failure } {
+        std.sync.Shared.with_mutex(log) { mut l => hand_over_here(mut l, what, ticket, limit_ns, retry, backoff)? }
+    }
     fn finish(what: str, answer: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => finish(mut l, what, answer)? } }
     fn record(what: str, answer: str) -> str fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => record(mut l, what, answer)? } }
     fn outside(what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } {
