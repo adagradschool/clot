@@ -1,0 +1,165 @@
+# How clot should feel to use
+
+The plan for the SDKs, the command line and what clot says when something is wrong. Nothing of this is built. Breaking changes are fine, because nobody uses clot yet.
+
+**[Decided](#decided)** can be built. **[Proposed](#proposed)** has been talked about, but nobody has said yes to it, so ask first. **[Open](#open)** needs a decision.
+
+## Decided
+
+### The rules
+
+1. **There's one way to do each thing**, like in Go. When there are two, one goes.
+2. **It's learned a little at a time.** Whoever stops at a level has code that works, except that money needs level 3.
+3. **Mistakes are caught early:** in the editor, or else at the call, or else before the next step.
+4. **Clot stops when it knows that something is wrong. Otherwise it shows what it's waiting for, and for how long.** It says facts, and gives advice only when it's certain.
+
+### Two words: workflow and step
+
+Both are ordinary functions. There's no `ctx`.
+
+```ts
+const charge = step("charge", (item: Item) => pay(item));
+const ship = step("ship", (item: Item) => post(item));
+
+const order = workflow("order", async (item: Item) => {
+  const receipt = await charge(item);
+  await ship(item);
+  return receipt;
+});
+```
+
+```python
+@clot.step
+def charge(item: Item) -> Receipt: ...
+
+@clot.workflow
+def order(item: Item) -> Receipt:
+    receipt = charge(item)
+    ship(item)
+    return receipt
+```
+
+- **This is the only way to write a step.** `ctx.run` goes, and so do names and lambdas at the place of the call.
+- **Outside a workflow, a step just runs.** So it can be tested like any function.
+- **What goes into a step is kept, and compared when the workflow runs again.** If it's something else, the workflow gets stuck there.
+- TypeScript needs the name as text, because minifiers change the names of functions. Python takes the function's name.
+
+### Four levels
+
+| | What | When |
+|---|---|---|
+| 1 | `workflow`, `step`, `start(order, "order-1", item)` | The first five minutes |
+| 2 | `sleep("3d")`, `approval.wait("1h")` | Something has to wait |
+| 3 | `Failure`, `key()`, `once` | Money is involved |
+| 4 | Keys, `all`, `race`, child workflows, versions | It grows |
+
+The docs follow this order. Something new has to fit into a level, or needs a very good reason.
+
+### What gets caught, and when
+
+| Mistake | Caught |
+|---|---|
+| `Math.random()`, `crypto.randomUUID()` or `fetch()` in a workflow | At the call: `Math.random() in a workflow: call it in a step` |
+| The same in Python: `random.random()`, `uuid.uuid4()` and the like | At the call, unless it was imported by name before clot, or it's a `random.Random()` of their own |
+| Anything else that changes from run to run | Before the next step, because a step got something else |
+| A workflow or a signal that doesn't exist | When it's started or sent, with the names that do exist |
+| The wrong input | In the editor, and when it arrives |
+| A step inside a step, or `Promise.all` | At the call |
+
+Refusing is better than quietly making these repeatable: in Python that can't be done for all of them, and then nobody would know which calls are safe.
+
+**The clock isn't refused**, because loggers read it all the time.
+
+**It isn't caught** when a workflow writes to a database outside a step, or when the first step that gets a wrong value has already run.
+
+### Seeing what's going on
+
+```
+$ clot list
+order-17  stuck      2h   charge: input was {"id":"0.71"}, now {"id":"0.82"}
+order-22  retrying   40m  charge, 12 tries: card service: 503
+order-31  no worker  3h   refund
+order-40  waiting    6d   signal "approval", until 2 Jan
+```
+
+- **Everything that hasn't ended, and why it isn't moving.** Only `stuck` surely needs a person. For the rest it says how long, because clot can't know what's normal.
+- **It doesn't guess.** Changed code and hidden randomness look the same to clot, so it doesn't say which it was. It doesn't claim that a step ran twice either, because it doesn't know.
+- `clot show order-22` has the steps, with what went in and came out.
+- **Every command that shows something has `--json`**, for scripts and coding agents.
+
+**A small dashboard**, built into the engine as one page: the list, and one workflow with its steps over time. It has buttons for what the API does already: retry, cancel, pause and signal. No charts, because `/metrics` is there for that, and no accounts. Away from this machine it needs the token. Today the engine turns web pages away so that no website can start workflows here, so the dashboard needs a safe way in.
+
+**MCP comes later**, if people ask. An agent with a terminal has `--json`. When it's built, it only reads at first, because text in a workflow's input could try to talk an agent into something.
+
+In this order: the API gives all the facts, then `list` and `show`, then the dashboard.
+
+### What it costs
+
+- `await charge(item)` doesn't show that it's a step.
+- Changing what a step gets is a change of the code, so running workflows need [versions](README.md#changing-the-code) sooner.
+- Inputs take space, and can be private.
+
+### What the engine and the protocol need
+
+- **A step's input**, next to its name. The SDK compares, since it has both. The reason for `stuck` says what it was and what it is.
+- **Every worker says which workflows it has, and their signals.** Today only `partial` ones do, and only the names of the workflows. So then the engine can refuse what doesn't exist, and `partial` can go. To decide: what happens before any worker has connected.
+- **The last error of a step that's tried again**, in the API. It's in the log already, but `history` leaves it out.
+- **`retrying`, `waiting` and `no worker` in the list**, with since when and why. Today all of them are `running`.
+- Not `the code changed at step 1`, because often it didn't.
+
+### Does it work?
+
+[dx/sketch.ts](dx/sketch.ts) and [dx/sketch.py](dx/sketch.py) do the main part with today's SDKs and engine. A value that changed on every run, and that no guard knew about, went into two steps. It was stopped before the second one in 40 of 40 runs, in both languages. Today it's never caught.
+
+## Proposed
+
+These fit what's decided, but they aren't.
+
+**A handle for everything about one workflow**, from outside and for children. Then the key is only said once, and there's no `clot.signal(id, …)` next to it:
+
+```ts
+const h = await clot.start(order, "order-1", item, { key: "alice" });
+await h.signal(approval, "yes");
+const receipt = await h.result();
+```
+
+**Signals are declared once, with their type, and listed on the workflow:**
+
+```ts
+const approval = signal<"yes" | "no">("approval");
+const order = workflow("order", { signals: [approval] }, async (item: Item) => { … });
+```
+
+**A step has options where it's declared:** `step("email", send, { once: true, tries: 5 })`, `@clot.step(once=True, tries=5)`. Without `once`, a crash can make it run again, and `key()` is how the other side can tell. `retry: "safe" | "never"` goes.
+
+**Times have a unit**, `"90s"`, `"1h"`, `"3d"`, in both languages and on the command line. Today `sleep(5)` is 5 ms in TypeScript and 5 s in Python.
+
+**Side by side is `all` and `race`**, with functions, and really at the same time. Today three steps of 300 ms take 908 ms:
+
+```ts
+const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
+```
+
+**Everything is JSON**, with types from the function. Python turns it into dataclasses and back. TypeScript can take a schema to check it.
+
+**Python workflows are plain `def`.** Steps can be `async def`. An `async def` workflow is refused when the program starts.
+
+**One `serve`**, whether the engine started it or it connects by itself, so `connect` goes. `node orders.ts` alone prints `ELLO` and hangs today. `open` stays, and so do the functions for serverless.
+
+**`npm install` and `pip install` bring the engine along**, ready built. `clot dev orders.ts` restarts on changes and prints each step. `clot` is taken on npm and PyPI.
+
+**Tests** use the real engine. Time only moves while the test waits, like in Go's `synctest`. If nothing can happen any more, the test fails and says why. Every step makes the workflow run again from the top. Steps can be replaced. With `fuzz: 500` it goes through every place where it could crash, then makes up trouble from a seed, and shows the shortest way to a failure. This is where a step that ignores `key()` is found. It needs an engine whose clock and crashes the test decides, in memory, and that stops quickly: today that takes 200 ms.
+
+**`clot replay order-1 orders.ts`** runs local code against the history of a real workflow. Nothing really happens. It's for debugging, and for asking whether new code still fits.
+
+**`log(...)`** in a workflow only prints the first time. `console.log` prints on every run.
+
+## Open
+
+- **Does a step run again after a crash unless it says `once`?** Or does it have to say, as today? Flawless assumes the opposite.
+- **`key()` in a step and a workflow's `key` are two things with one name.** One needs another.
+- **What reads the time in a workflow?** `now()`, or a step.
+- **How do private inputs stay out of the log and the dashboard?**
+- **The name of the package.**
+- **Limits, tracing, and letting clients see progress.**
+- **How much of this is for Blood too?** Its compiler already refuses hidden side effects.
