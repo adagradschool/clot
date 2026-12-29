@@ -85,6 +85,12 @@ await lock("dune", async () => {
 - **One at a time.** A lock inside a lock is refused, so two workflows can't wait for each other.
 - In `clot list`: `for lock "dune", held by order-1`.
 
+**A limit goes on the step that needs it:** `step("charge", pay, { limit: 10 })`, `@clot.step(limit=10)`. At most 10 of them run at once, across all workers and engines, and the rest wait their turn. In `clot list`: `for room in "charge", 10 of 10 running`.
+
+- It's in the code, so changing it is a deploy. If workers disagree, the newest version wins.
+- After a crash there can be more for a moment, as with today's limits.
+- The SDKs don't have pools (`client.limit`, `limits`, `pool`). The engine keeps them. A limit for each customer and limits per second wait until someone asks.
+
 **The SDKs don't have the values that a key keeps today** (`ctx.get`, `set`, `values`, `remove`, `clear`, and the client's). People have a database, and a step can write there, with `key()` to spot a repeat. The engine keeps them, in case someone asks.
 
 **Python uses lambdas for what runs side by side**, like TypeScript its arrow functions. `all` takes them one after the other, like `asyncio.gather`, because with a list around them type checkers can't tell their types apart:
@@ -157,6 +163,7 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 - **Every worker says which workflows it has, and their signals.** Today only `partial` ones do, and only the names of the workflows. So then the engine can refuse what doesn't exist, and `partial` can go. To decide: what happens before any worker has connected.
 - **The last error of a step that's tried again**, in the API. It's in the log already, but `history` leaves it out.
 - **Locks that a workflow takes and gives back while it runs.** Today a key lasts from beginning to end. Nobody has tried this yet, also not with several engines.
+- **Limits that count steps.** Today they count workflows that a worker has. Nobody has tried this yet, also not with several engines.
 - **`retrying`, `waiting` and `no worker` in the list**, with since when and why. Today all of them are `running`.
 - Not `the code changed at step 1`, because often it didn't.
 
