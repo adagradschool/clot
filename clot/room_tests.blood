@@ -227,3 +227,19 @@ test "a step that began before a restart, and then its workflow is paused and ca
         }
     }
 }
+
+test "nor does one that's cancelled right after a restart, in a worker or not" {
+    for apart in [false, true] {
+        provide { std.sys.MemFs, TestTime } {
+            for part in 0..2u64 {
+                provide { FileLog("/l", rewrites()), Ledger(rewrites()), DurableSignals, Visitors } {
+                    if part == 0 { begin_all(["a"], "visit", "1")?; assert cancel("a")?; continue }
+                    if apart { provide { SameTime, WorkerDesk, DurableSignals, Visitors } {
+                        for _ in 0..3u64 { for j in Store.take_ready(9) { let tray = Store.hand_out(j.who, NOWHERE, false); let reply = run_job(tray.view_of()); Store.hand_in(j.who, reply.view_of()) } }
+                    } }
+                    assert visits()?.len() == 0 && has_said("a")? == "failed: cancelled" && Store.rooms().len() == 0
+                }
+            }
+        }
+    }
+}

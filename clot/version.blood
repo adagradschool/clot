@@ -275,6 +275,9 @@ fn take_jobs(mut s: State, line: Option<u64>, room: Room, at: u64, most: u64, mu
         s.all[who].wake_ns = 0
         s.all[who].watching = false
         s.all[who].awaits.clear()
+        s.all[who].knew = s.all[who].cancelled && was_told(s.all[who])
+        s.all[who].blind = s.all[who].cancelled && !s.all[who].placed && !s.all[who].knew
+        s.all[who].placed = false
         s.all[who].ran = true
         jobs.push(Job { who, kind: s.all[who].kind.clone(), input: s.all[who].input.clone(), version: room.version.clone(), room: at, risky: is_about_to(s, who) })
         n += 1

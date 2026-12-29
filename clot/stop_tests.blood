@@ -65,6 +65,21 @@ fn contests(how: str) -> str needs { Timers, Signals, Workers, Web, Journal } fa
             let f = race<str>(2) { i => try { if i == 0 { Workers.answer(kid)? } else { Timers.sleep(hours(1))?; "slept" } } }?
             "${f.which} ${f.answer ?? "none"}"
         }
+        // The sleep is told first, and that ends the race.
+        "timed child" => {
+            let kid = Workers.start("kid", "", "lasts", "100")?
+            let _ = Workers.start("other", "", "lasts", "100")?
+            let f = race<str>(3) { i => try { if i == 0 { Timers.sleep(hours(50))?; "slept" } else if i == 1 { Workers.answer(kid)? } else { Workers.answer("someone's")? } } }?
+            "${f.which} ${f.answer ?? "none"}"
+        }
+        // It isn't waiting for its child yet when it's cancelled.
+        "child after a sleep" | "child in a later branch" => {
+            Timers.sleep(hours(1))?
+            let kid = Workers.start("kid", "", "lasts", "100")?
+            let f = race<str>(2) { i => try { if (i == 0) == (how == "child after a sleep") { Workers.answer(kid)? } else { Timers.sleep(hours(50))?; "slept" } } }?
+            "${f.which} ${f.answer ?? "none"}"
+        }
+        "helped" => try { Signals.wait("go")? } catch { Failure { .. } => Workers.answer(Workers.start("helper", "", "lasts", "3")?)?, _ => ? }
         // There's nothing to wait for after the last attempt, so its own failure is what counts.
         "last attempt" => { let _ = Signals.wait("go")?; run("book", .Safe, Backoff { attempts: 1 }) { Attempt.Again { reason: "full" } }? }
         // The first is told that it's cancelled, and carries on. The second wins without knowing.
@@ -127,6 +142,96 @@ test "a cancelled workflow is told at its next wait, whatever it waits for, and 
                     if op == "child" { assert failure_of("@desk//w/kid")? == "undone: cancelled" }
                 }
             }
+        }
+    }
+}
+
+fn finish_apart(apart: bool) needs { Store, Paper, Now, Dice, Shop, Journal } fails { LogError } {
+    if apart { provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { idle_apart()? } }
+    else { provide { LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { run_until_idle()? } }
+}
+
+test "one that's cancelled in a race takes the child it waited for with it, and nobody else" {
+    for apart in [false, true] {
+        // 0: it waits. 1: the engine has just been restarted. 2: a worker has it. 3: that worker crashes. 4: it hasn't begun.
+        for moment in 0..5u64 {
+            provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1) } {
+                for part in 0..3u64 {
+                    provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }) } {
+                        if part == 0 { let _ = start("someone's", "lasts", "100")? && start("w", "contests", "timed child")? }
+                        if part == 0 && moment == 4 || part == 1 && moment == 1 { assert cancel("w")? }
+                        finish_apart(apart)?
+                        if part == 1 && moment == 0 { assert cancel("w")?; finish_apart(apart)? }
+                        if part == 1 && (moment == 2 || moment == 3) {
+                            // Something wakes it, and it's cancelled while it's away.
+                            assert signal("w", "nothing", "")?
+                            for j in Store.take_ready(9) {
+                                let tray = Store.hand_out(j.who, NOWHERE, false)
+                                assert cancel("w")?
+                                if moment == 2 { let reply = provide { SameTime, WorkerDesk, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Stoppable } { run_job(tray.view_of()) }; Store.hand_in(j.who, reply.view_of()) } else { Store.lost(j.who, "crashed", 9) }
+                            }
+                            finish_apart(apart)?
+                        }
+                    }
+                }
+                provide { FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+                    assert status("w")? == .Some(Status.Done { result: "0 none" }) && failure_of("w/kid")? == CANCELLED
+                    assert status("w/other")? == .Some(Status.Running) && status("someone's")? == .Some(Status.Running)
+                }
+            }
+        }
+    }
+}
+
+test "one that's killed takes the child it waited for with it, also right after a restart" {
+    for restarts in [false, true] {
+        provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1) } {
+            for part in 0..2u64 {
+                provide { FileLog("/clot.log", Options { compact_over: 0 }), Ledger(Options { compact_over: 0 }) } {
+                    if part == 0 { let _ = start("someone's", "lasts", "100")? && start("w", "contests", "timed child")? }
+                    if part == 0 || !restarts { finish_apart(false)? }
+                    if part == 1 {
+                        assert kill("w")?
+                        for id in ["w", "w/kid"] { assert failure_of(id)? == KILLED }
+                        for id in ["w/other", "someone's"] { assert status(id)? == .Some(Status.Running) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a child that it starts just before it's told is cancelled too, if it's what it waits for" {
+    for apart in [false, true] {
+        for how in ["child after a sleep", "child in a later branch"] {
+            provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1), FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+                let _ = start("w", "contests", how)?
+                finish_apart(apart)?
+                assert cancel("w")?
+                Calendar.pass(HOUR)
+                finish_apart(apart)?
+                assert status("w")? is .Some(.Done { .. }) && failure_of("w/kid")? == CANCELLED
+            }
+        }
+    }
+}
+
+test "whoever helps to clean up isn't cancelled" {
+    for apart in [false, true] {
+        provide { std.sys.MemFs, TestTime, FakeWorld, Seeded(1), FileLog("/clot.log", Options {}), Ledger(Options {}) } {
+            let _ = start("w", "contests", "helped")?
+            finish_apart(apart)?
+            assert cancel("w")?
+            for _ in 0..3u64 {
+                finish_apart(apart)?
+                assert status("w")? == .Some(.Running) && status("w/helper")? == .Some(.Running)
+                // It runs again, and still waits.
+                assert signal("w", "nothing", "")? && cancel("w")?
+                finish_apart(apart)?
+                Calendar.pass(HOUR)
+            }
+            finish_apart(apart)?
+            assert status("w")? == .Some(Status.Done { result: "false" })
         }
     }
 }

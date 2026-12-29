@@ -157,6 +157,8 @@ fn room_step(mut l: Log, what: str, most: u64, retry: Retry, now: i64) fails { S
     let before = l.run.step
     if !needs_room(mut l, what, retry, now)? { return }
     let (who, lane, step) = (l.run.who, l.run.lane, l.run.step)
+    // It's about to be told, and then it won't do this.
+    if l.state.all[who].blind { halt<()>(mut l, .Suspended { until_ns: FOREVER })? }
     ask_for_room(mut l, who, lane, step, what, most)
     if find_room(l.state, who, lane, step) is .Some(i) { if l.state.all[who].rooms[i].inside { l.run.step = before; return } }
     halt<()>(mut l, .Suspended { until_ns: FOREVER })?

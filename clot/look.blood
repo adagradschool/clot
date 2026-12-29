@@ -282,7 +282,7 @@ fn about_parked(item: Found) -> Listed fails { Unreadable } {
             .At { ns } => now = ns
             .Start { key, kind, .. } => { w.key = key.clone(); w.kind = kind.clone(); w.began_ns = now; started = true }
             .Pause { on, .. } => w.paused = on
-            .Pool { .. } | .Traced { .. } => ()
+            .Pool { .. } | .Traced { .. } | .Child { .. } => ()
             .Pin { version, .. } => { w.version = version.clone(); return w }
             _ => if started { return w }
         }

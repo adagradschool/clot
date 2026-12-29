@@ -205,7 +205,7 @@ bytes, `:`, the reason, and the data. If what follows the byte 1 makes no sense,
 | `u8`, `u64` | 6 and 0 |
 | `u8`, text | how it ended. 0: done, and the result. 1: failed, and why. 2: it's broken, and why (with 3 for how it stopped); it's set aside until someone fixes the code and retries it. 3: it didn't end |
 | places | fresh steps |
-| `u32`, asks | what only the engine can do. The engine ignores those of branches that lost a race, except that an ask 7 still cancels the child. If it ended, done or failed, there can't be any others. If it's broken there can, and the engine does those too |
+| `u32`, asks | what only the engine can do. The engine ignores those of branches that lost a race. If it ended, done or failed, there can't be any others. If it's broken there can, and the engine does those too |
 | records | everything it did, in order, up to the end |
 
 An ask is a tag, an entry and what follows. In the entry, what the step is called is replaced as shown:

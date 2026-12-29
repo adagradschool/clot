@@ -53,6 +53,7 @@ python3 conformance/cluster_check.py bin/clot typescript python 5000 60   # thre
 python3 conformance/forget_check.py bin/clot                      # results kept for 3 seconds, with `kill -9`
 REPLACE=1 python3 conformance/cluster_check.py bin/clot python python 9000 75   # and lost disks, with new machines for old ones
 python3 conformance/network_check.py bin/clot                     # three network stacks with a slow, lossy, broken network in between. Needs root
+python3 conformance/child_check.py bin/clot python 3            # what becomes of the workflows that one started, when it is cancelled, killed or slow. Also typescript and bun
 python3 conformance/peer_check.py bin/clot                        # strangers, recordings and nonsense between machines. Needs `pip install noiseprotocol`
 CLUSTER=3 python3 conformance/forget_check.py bin/clot            # and with machines that are away for long
 python3 conformance/results_check.py bin/clot                     # results on disk, with `kill -9`. With CLUSTER=3, disks damage files too

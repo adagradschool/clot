@@ -84,7 +84,7 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     }
     for r in w.rooms { encode(mut b, .Room { who: 0, lane: r.lane, step: r.step, name: r.name.clone(), ticket: r.ticket, inside: r.inside }) }
     for m in w.inbox { encode(mut b, .Signal { to: 0, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
-    if w.cancelled { encode(mut b, .Cancel { who: 0 }) }
+    if w.cancelled && !w.blind { encode(mut b, .Cancel { who: 0 }) }
     move b
 }
 
@@ -469,10 +469,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         // can have been begun before.
         if !has_place(l.state, who, lane, step) { fail Unreadable {} }
         // It asked, and then another branch won the race.
-        if l.state.all[who].lanes[lane].lost {
-            if a is .Result { id, cancelled: true, .. } && l.state.all[who].cancelled { if l.state.by_id.get_cloned(id) is .Some(other) { cancel_child(mut l, who, other) } }
-            continue
-        }
+        if l.state.all[who].lanes[lane].lost { continue }
         // If one branch is broken, the others have still asked.
         if stop is .None && !broken { fail Unreadable {} }
         let next = l.state.all[who].lanes[lane].history.len() + 1
@@ -484,7 +481,8 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         if a is .Room { what, most, .. } {
             if step != next { let e = l.state.all[who].lanes[lane].history[step - 1]; if e.what != what || e.out || (e.state != .Begun && e.state != .Waiting) { fail Unreadable {} } }
             if most == 0 || most > MOST_LIMIT { fail Unreadable {} }
-            ask_for_room(mut l, who, lane, step, what, most)
+            // It's about to be told, and then it won't do this.
+            if !l.state.all[who].blind { ask_for_room(mut l, who, lane, step, what, most) }
             continue
         }
         l.run = Run { who, lane, step: step - 1, knows: !(a is .Result { cancelled: true, .. }) }

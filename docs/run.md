@@ -206,7 +206,7 @@ Each workflow is a span, and so is each thing it does: steps, sleeps, waits and 
 ## Pausing and stopping
 
 - **A paused workflow first finishes what it's in the middle of.** It misses nothing: signals, results and timers wait until it goes on. It stays paused after a restart, and can still be cancelled, which it hears of when it goes on, or killed.
-- **A cancelled one gets `Cancelled`** the next time it would have to wait, and so do the children that it waits for. Others it started go on. Every branch that waits is told, because each may have something to undo. In a `race`, the first one that's told ends it.
+- **A cancelled one gets `Cancelled`** the next time it would have to wait, and so do the workflows it started and waits for. Those it doesn't wait for go on, and so does one that someone else had started. Every branch that waits is told, because each may have something to undo. In a `race`, the first one that's told ends it.
 - **If it's cancelled and never waits again, it just finishes.** One that hasn't begun never does.
 - **`kill` ends a workflow at once**, with the children it waits for. It's also the way to get rid of one that's stuck.
 

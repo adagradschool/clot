@@ -145,7 +145,7 @@ fn halt<T>(mut l: Log, s: Stop) -> T fails { Stop } {
 fn stopped(l: Log) -> Option<Stop> { if l.run.killed { .Some(.Saving) } else { l.run.stop } }
 
 /// Whether it's been cancelled and hasn't noticed yet. It does when it would have to wait.
-fn is_cancelled(l: Log) -> bool { !l.run.knows && l.state.all[l.run.who].cancelled }
+fn is_cancelled(l: Log) -> bool { !l.run.knows && l.state.all[l.run.who].cancelled && !l.state.all[l.run.who].blind }
 
 /// Tells the workflow, instead of waiting. It's told once, so it can still wait for
 /// whatever it does to clean up. Branches are each told, because each may have something to undo.
@@ -398,10 +398,12 @@ fn child_id(l: Log, name: str, key: str, kind: str) -> str {
 fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) needs { Paper } fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { not_taken(mut l, id)?; return }
+    // It may be about to wait for this one, and that has to show before it's told.
+    if is_cancelled(l) { l.state.all[l.run.who].blind = true }
     if elsewhere(l.state, id) is .Some(e) {
         let version = if at_ns == 0 && l.state.all[l.run.who].version is .Some(v) { l.state.versions[v].name.clone() } else { "" }
         let asker = asker_for(l.state, e)
-        ask_there(mut l, what, e, asker, .Begin { asker, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, version, pool: pool.clone(), trace: pass_on(l.state, l.run.who, l.run.lane, l.run.step) })
+        ask_there(mut l, what, e, asker, .Begin { asker, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns, version, pool: pool.clone(), trace: pass_on(l.state, l.run.who, l.run.lane, l.run.step), by: l.state.all[l.run.who].id.clone() })
     } else if is_known(mut l, id) && !is_same(mut l, id, key, kind, input) { halt<()>(mut l, is_taken(id))?
     } else if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { set(mut l, what, "", .Done) } else if find_past(mut l, id) is .Some(p) {
         // This workflow may ask how it ended for as long as it runs. A box doesn't wait for that.
@@ -431,7 +433,7 @@ fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failur
     if !advance(mut l, what)? {
         if elsewhere(l.state, id) is .Some(e) {
             let asker = asker_for(l.state, e)
-            ask_there(mut l, what, e, asker, .Cancel { asker, id: id.clone() })
+            ask_there(mut l, what, e, asker, .Cancel { asker, id: id.clone(), by: "" })
         } else if fetch(mut l, id) is .Some(target) {
             set(mut l, what, "sent", .Done)
             cancel_one(mut l, target)
@@ -441,9 +443,30 @@ fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failur
     answer(l) == "sent"
 }
 
-/// Its own child has no one to work for any more. Another one's has.
-fn cancel_child(mut l: Log, who: u64, other: u64) {
-    if is_under(l.state.all[other].id, l.state.all[who].id) && is_there(l.state, other) { cancel_one(mut l, other) }
+/// Whether `by` started `id`, and it hasn't ended.
+fn is_child(mut l: Log, id: str, by: str) -> bool needs { Paper } { if fetch(mut l, id) is .Some(other) { l.state.all[other].parent == by } else { false } }
+
+/// Its own child has no one to work for any more, wherever that is. Another one's has.
+fn cancel_child(mut l: Log, who: u64, id: str) needs { Paper } {
+    let me = l.state.all[who].id.clone()
+    if elsewhere(l.state, id) is .Some(to) {
+        // Only the other engine knows whether it was there before.
+        if own_call(l.state, who, id) is .Some(e) && e.state == .Posted { send_errand(mut l, to, .Cancel { asker: NOBODY, id: id.clone(), by: me }) }
+    } else if is_child(mut l, id, me) { let _ = cancel_by_id(mut l, id) }
+}
+
+/// Writes down whom it waits for. When it's cancelled, a race may end before the branch that waits for a child gets to say so. And
+/// when it's killed, it doesn't say anything.
+fn note_waits(mut l: Log, who: u64) {
+    let ids = l.state.all[who].awaits.filter({ id => l.state.wanted.contains(id) })
+    if ids != l.state.all[who].waits { commit(mut l, .Waits { who, ids }) }
+}
+
+/// It's just been told, so those that it waited for have no one to work for any more.
+fn take_along(mut l: Log, who: u64) needs { Paper } {
+    if !l.state.all[who].cancelled || l.state.all[who].knew || !was_told(l.state.all[who]) { return }
+    l.state.all[who].knew = true
+    for id in l.state.all[who].waits.clone() { cancel_child(mut l, who, id) }
 }
 
 /// One that has surely never run just ends. Any other is told, also if it's stuck: then it hears of it once it goes on.
@@ -460,7 +483,8 @@ fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure }
             if e.state != .Posted { set(mut l, what, e.answer, .Done); return how_it_ended(answer(l)) }
             // As with one that's here, it comes back to this and waits again.
             if is_cancelled(l) {
-                if elsewhere(l.state, id) is .Some(to) { send_errand(mut l, to, .Cancel { asker: NOBODY, id: id.clone() }) }
+                let who = l.run.who
+                cancel_child(mut l, who, id)
                 give_in<()>(mut l, what)?
             }
             let who = l.run.who
@@ -475,7 +499,7 @@ fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure }
             // Not written down: a run after a restart comes back here and watches again.
             let who = l.run.who
             if is_cancelled(l) {
-                cancel_child(mut l, who, other)
+                cancel_child(mut l, who, id)
                 give_in<()>(mut l, what)?
             }
             let me = Watcher { who, born: l.state.all[who].born }

@@ -99,6 +99,10 @@ enum Record {
     Pool { who: u64, pool: str }
     /// What it's part of: see `trace.blood`.
     Traced { who: u64, parent: str }
+    /// The workflow `parent` started it.
+    Child { who: u64, parent: str }
+    /// It rests, and waits for these. Only written down if that has changed, and only those that someone started.
+    Waits { who: u64, ids: Vec<str> }
     /// From when to when a worker was busy with a step. Only in what workers say, right before the step itself.
     Took { lane: u64, step: u64, from_ns: u64, to_ns: u64 }
     /// Its last step in this lane was begun, but nobody ever started on it. So it's as if it wasn't there.
@@ -196,6 +200,17 @@ struct Workflow {
     due_ns: i64 = 0
     /// Whether it has noticed is in its history.
     cancelled: bool = false
+    /// The id of the workflow that started it, if one did.
+    parent: str = ""
+    /// Of those it waited for when it last rested, the ones that someone started. It takes its own with it if it's cancelled
+    /// or killed.
+    waits: Vec<str> = Vec.new()
+    /// It rests, and `awaits` says for whom it waits. Not known after a restart, or while it runs.
+    placed: bool = false
+    /// It's cancelled, but this run isn't told: it only finds out for whom it waits.
+    blind: bool = false
+    /// It had been told before this run.
+    knew: bool = false
     queued: bool = false
     /// A worker has it. Whatever would wake it now wakes it when it's back.
     away: bool = false
@@ -212,7 +227,7 @@ struct Workflow {
     version: Option<u64> = .None
     /// It waits for another workflow.
     watching: bool = false
-    /// Those of its children at other engines that it waits for.
+    /// The ids of those it waits for.
     awaits: Vec<str> = Vec.new()
     /// How long to keep its result, or less than 0 for as long as usual.
     keep_ns: i64 = -1
@@ -287,6 +302,8 @@ struct State {
     all: Vec<Workflow> = Vec.new()
     /// Those that haven't ended.
     by_id: std.Map<str, u64> = std.Map.new()
+    /// Workflows that others have started and may still ask about, with how many steps say so.
+    wanted: std.Map<str, u64> = std.Map.new()
     /// Those that have, unless they're in a box by now. Only what's in `past` can get more.
     past: std.Map<str, Past> = std.Map.new()
     past_weight: u64 = 0
@@ -349,20 +366,35 @@ struct State {
 fn nobody() -> Workflow { Workflow { id: "", kind: "", input: "", status: .Done { result: "" } } }
 
 /// Whether nobody remembers how this one ended. Nobody can ask any more once it's too long ago, except
-/// the workflows that it worked for. See `is_under`.
+/// the workflows that started it.
 fn is_forgotten(s: State, id: str, until_ns: i64, now: i64) -> bool {
     until_ns <= now && !has_parent(s, id)
 }
 
-/// Whether one that it worked for hasn't ended.
-fn has_parent(s: State, id: str) -> bool {
-    let at = id.clone()
-    loop {
-        let b = std.bytes.of_str(at)
-        for i in 0..b.len() { if b[i] == 47 && s.by_id.contains(at[0..i].clone()) { return true } }
-        at = keyless(at) ?? return false
-    }
+/// Whether one that started it, or found it there when it wanted to, hasn't ended.
+fn has_parent(s: State, id: str) -> bool { s.wanted.contains(id) }
+
+/// Whom a step starts, if that's what it does: `call ID KIND`.
+fn whom_it_calls(what: str) -> Option<str> {
+    if !what.starts_with("call ") { return .None }
+    let b = std.bytes.of_str(what)
+    let i = b.len()
+    while i > 5 { i -= 1; if b[i] == 32 { return .Some(what[5..i].clone()) } }
+    .None
 }
+
+fn want(mut s: State, what: str) { if whom_it_calls(what) is .Some(id) { let n = s.wanted.get_cloned(id) ?? 0; let _ = s.wanted.insert(id, n + 1) } }
+
+fn want_no_more(mut s: State, what: str) {
+    let id = whom_it_calls(what) ?? return
+    let n = s.wanted.get_cloned(id) ?? return
+    if n > 1 { let _ = s.wanted.insert(id, n - 1) } else { let _ = s.wanted.remove(id) }
+}
+
+fn want_none_of(mut s: State, w: Workflow) { for lane in w.lanes { for e in lane.history { want_no_more(mut s, e.what) } } }
+
+/// Whether it knows that it's cancelled. Some branches may still have to hear of it.
+fn was_told(w: Workflow) -> bool { for lane in w.lanes { for e in lane.history { if e.state == .Cancelled { return true } } }; false }
 
 /// How `id` ended, if that's in memory. The last time counts, if there were more.
 fn past_of(s: State, id: str) -> Option<Past> {
@@ -443,11 +475,13 @@ fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: 
         let old = s.all[who].lanes[lane].history[step - 1]
         if in_lock(old) { s.all[who].locks -= 1 }
         if old.state == .Posted { let _ = s.errands.remove(ticket_of(old)) }
+        if old.what != what { want_no_more(mut s, old.what); want(mut s, what) }
         resize(mut s, who, weigh_entry(entry), weigh_entry(old))
         s.all[who].lanes[lane].history[step - 1] = move entry
     } else {
         resize(mut s, who, weigh_entry(entry), 0)
         s.all[who].lanes[lane].history.push(move entry)
+        want(mut s, what)
     }
     s.all[who].lanes[lane].last = s.count
     if state != .Begun { step_left(mut s, who, lane, step) }
@@ -546,6 +580,7 @@ fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     for g in old.kept { make_room_at(mut s, g) }
     for w in old.watchers { if s.all[w.who].born == w.born { wake(mut s, w.who) } }
     unpin(mut s, old)
+    want_none_of(mut s, old)
     drop_tickets(mut s, old)
     if old.key is .Some(k) { leave_key(mut s, k, who) }
 }
@@ -598,7 +633,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } | .Given { who, .. } | .Progress { who, .. } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Child { who, .. } | .Waits { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } | .Given { who, .. } | .Progress { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -616,6 +651,8 @@ fn apply(mut s: State, r: Record) {
         .Tell { who } => s.all[who].told = true
         .Pool { who, pool } => s.all[who].pool = pool.clone()
         .Traced { who, parent } => s.all[who].trace = parent.clone()
+        .Child { who, parent } => s.all[who].parent = parent.clone()
+        .Waits { who, ids } => s.all[who].waits = ids.clone()
         .Took { .. } => ()
         .Limit { pool, most } => set_limit(mut s, pool, most)
         .Pause { who, on } => {
@@ -694,7 +731,9 @@ fn apply(mut s: State, r: Record) {
         .Call { who, lane, step, what, to, id, key, kind, input, at_ns } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
             begin_workflow(mut s, to, id, key, kind, input, at_ns, if at_ns == 0 { s.all[who].version } else { .None })
-            if s.all[who].trace != "" { s.all[if to == NEXT { s.all.len() - 1 } else { to }].trace = pass_on(s, who, lane, step) }
+            let kid = if to == NEXT { s.all.len() - 1 } else { to }
+            s.all[kid].parent = s.all[who].id.clone()
+            if s.all[who].trace != "" { s.all[kid].trace = pass_on(s, who, lane, step) }
         }
         .Put { who, lane, step, what, name, value } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
@@ -786,7 +825,7 @@ fn fits(s: State, r: Record) -> bool {
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
-        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Hold { who, .. } | .Pin { who, .. } | .Pool { who, .. } | .Pause { who, .. } => is_there(s, who)
+        .Close { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Hold { who, .. } | .Pin { who, .. } | .Pool { who, .. } | .Pause { who, .. } | .Child { who, .. } | .Waits { who, .. } => is_there(s, who)
         .Traced { who, parent } => is_there(s, who) && read_parent_again(parent)
         .Took { .. } => false
         .Due { who } | .Lined { who, .. } => is_there(s, who) && s.all[who].due_ns != 0

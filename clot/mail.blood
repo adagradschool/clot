@@ -63,14 +63,15 @@ struct Mailroom {
 
 enum Errand {
     /// Runs it unless it's there already, and says how it ended once it has.
-    Begin { asker: Asker, id: str, key: str, kind: str, input: str, at_ns: i64, version: str, pool: str, trace: str }
+    Begin { asker: Asker, id: str, key: str, kind: str, input: str, at_ns: i64, version: str, pool: str, trace: str, by: str }
     Signal { asker: Asker, id: str, name: str, payload: str, bad: bool }
-    Cancel { asker: Asker, id: str }
+    /// With `by`, only if that's the workflow that started it.
+    Cancel { asker: Asker, id: str, by: str }
     /// Says how it ended, once it has.
     Watch { asker: Asker, id: str }
     /// What the step will have as its answer.
     Answer { ticket: u64, text: str }
-    Kill { id: str }
+    Kill { id: str, by: str }
     /// The workflow `id` wants a lock, and later it doesn't any more. See `lock.blood`.
     Lock { asker: Asker, name: str, id: str, most: u64, newest: bool }
     Unlock { asker: Asker, name: str }
@@ -82,12 +83,12 @@ fn get_asker(mut r: std.bytes.Reader) -> Asker fails { Unreadable } { Asker { en
 fn write_errand(e: Errand) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     match e {
-        .Begin { asker, id, key, kind, input, at_ns, version, pool, trace } => { b.push_byte(1); put_asker(mut b, asker); put_text(mut b, id); put_text(mut b, key); put_text(mut b, kind); put_text(mut b, input); put_text(mut b, version); put_text(mut b, pool); put_text(mut b, trace); b.push_u64_le(at_ns.to_u64()) }
+        .Begin { asker, id, key, kind, input, at_ns, version, pool, trace, by } => { b.push_byte(1); put_asker(mut b, asker); put_text(mut b, id); put_text(mut b, key); put_text(mut b, kind); put_text(mut b, input); put_text(mut b, version); put_text(mut b, pool); put_text(mut b, trace); put_text(mut b, by); b.push_u64_le(at_ns.to_u64()) }
         .Signal { asker, id, name, payload, bad } => { b.push_byte(3); put_asker(mut b, asker); put_text(mut b, id); put_text(mut b, name); put_text(mut b, payload); b.push_byte(if bad { 1 } else { 0 }) }
-        .Cancel { asker, id } => { b.push_byte(4); put_asker(mut b, asker); put_text(mut b, id) }
+        .Cancel { asker, id, by } => { b.push_byte(4); put_asker(mut b, asker); put_text(mut b, id); put_text(mut b, by) }
         .Watch { asker, id } => { b.push_byte(5); put_asker(mut b, asker); put_text(mut b, id) }
         .Answer { ticket, text } => { b.push_byte(6); b.push_u64_le(ticket); put_text(mut b, text) }
-        .Kill { id } => { b.push_byte(7); put_text(mut b, id) }
+        .Kill { id, by } => { b.push_byte(7); put_text(mut b, id); put_text(mut b, by) }
         .Lock { asker, name, id, most, newest } => { b.push_byte(8); put_asker(mut b, asker); put_text(mut b, name); put_text(mut b, id); b.push_u64_le(most); b.push_byte(if newest { 1 } else { 0 }) }
         .Unlock { asker, name } => { b.push_byte(9); put_asker(mut b, asker); put_text(mut b, name) }
     }
@@ -103,17 +104,18 @@ fn read_errand(b: std.bytes.Bytes) -> Errand fails { Unreadable } {
             let (input, version, pool) = (get_text(mut r)?, get_text(mut r)?, get_text(mut r)?)
             let trace = get_text(mut r)?
             if trace != "" && !read_parent_again(trace) { fail Unreadable {} }
-            .Begin { asker, id, key, kind, input, version, pool, trace, at_ns: get_u64(mut r)?.to_i64() }
+            let by = get_text(mut r)?
+            .Begin { asker, id, key, kind, input, version, pool, trace, by, at_ns: get_u64(mut r)?.to_i64() }
         }
         3 => {
             let asker = get_asker(mut r)?
             let (id, name, payload) = (get_text(mut r)?, get_text(mut r)?, get_text(mut r)?)
             .Signal { asker, id, name, payload, bad: get_byte(mut r)? == 1 }
         }
-        4 => { let asker = get_asker(mut r)?; .Cancel { asker, id: get_text(mut r)? } }
+        4 => { let asker = get_asker(mut r)?; let id = get_text(mut r)?; .Cancel { asker, id, by: get_text(mut r)? } }
         5 => { let asker = get_asker(mut r)?; .Watch { asker, id: get_text(mut r)? } }
         6 => { let ticket = get_u64(mut r)?; .Answer { ticket, text: get_text(mut r)? } }
-        7 => .Kill { id: get_text(mut r)? }
+        7 => { let id = get_text(mut r)?; .Kill { id, by: get_text(mut r)? } }
         8 => { let asker = get_asker(mut r)?; let (name, id, most) = (get_text(mut r)?, get_text(mut r)?, get_u64(mut r)?); .Lock { asker, name, id, most, newest: get_byte(mut r)? == 1 } }
         9 => { let asker = get_asker(mut r)?; .Unlock { asker, name: get_text(mut r)? } }
         _ => fail Unreadable {}
@@ -220,13 +222,14 @@ fn watch_for(mut l: Log, id: str, asker: Asker) needs { Paper } {
 
 fn run_errand(mut l: Log, move e: Errand) needs { Paper } {
     match move e {
-        .Begin { asker, id, key, kind, input, at_ns, version, pool, trace } => {
+        .Begin { asker, id, key, kind, input, at_ns, version, pool, trace, by } => {
             if is_known(mut l, id) { if !is_same(mut l, id, key, kind, input) { reply_to(mut l, asker, TAKEN); return } } else {
                 fetch_key(mut l, key)
                 let who = free_place(mut l)
                 commit(mut l, .Start { who, id: id.clone(), key, kind, input, at_ns })
                 if pool != "" { commit(mut l, .Pool { who, pool }) }
                 if trace != "" { commit(mut l, .Traced { who, parent: trace }) }
+                if by != "" { commit(mut l, .Child { who, parent: by }) }
                 if version != "" { commit(mut l, .Pin { who, version, back: false }) }
             }
             watch_for(mut l, id, asker)
@@ -236,12 +239,12 @@ fn run_errand(mut l: Log, move e: Errand) needs { Paper } {
             let there = post(mut l, id, name, payload, bad)
             reply_to(mut l, asker, if there { "sent" } else { "gone" })
         }
-        .Cancel { asker, id } => {
-            let there = cancel_by_id(mut l, id)
+        .Cancel { asker, id, by } => {
+            let there = (by == "" || is_child(mut l, id, by)) && cancel_by_id(mut l, id)
             reply_to(mut l, asker, if there { "sent" } else { "gone" })
         }
         .Watch { asker, id } => watch_for(mut l, id, asker)
-        .Kill { id } => { let _ = kill_by_id(mut l, id) }
+        .Kill { id, by } => if is_child(mut l, id, by) { let _ = kill_by_id(mut l, id) }
         .Lock { asker, name, id, most, newest } => get_lock(mut l, name, asker, id, most, newest)
         .Unlock { asker, name } => let_go_of_lock(mut l, name, asker)
     }

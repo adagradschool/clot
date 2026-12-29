@@ -54,6 +54,8 @@ fn describe(s: State, who: u64) -> str {
     for r in w.rooms { out = "$out [${r.lane}.${r.step} ${r.name} ${r.ticket} ${r.inside}]" }
     out = "$out ${w.locks} ${w.progress} ${if w.paused || w.status is .Stuck { .. } { w.still_ns } else { 0 }}"
     for m in w.inbox { out = "$out <${m.name} ${m.payload} ${m.bad}>" }
+    out = "$out ${w.parent}"
+    for id in w.waits { out = "$out +$id" }
     out
 }
 
@@ -74,6 +76,16 @@ fn describe_lines(s: State) -> Vec<str> {
     out.sort()
     out
 }
+
+/// The index says the same as all the steps.
+fn has_wants(s: State) -> bool {
+    let all: std.Map<str, u64> = std.Map.new()
+    for w in s.all { for lane in w.lanes { for e in lane.history { if whom_it_calls(e.what) is .Some(id) { let n = all.get_cloned(id) ?? 0; let _ = all.insert(id, n + 1) } } } }
+    if all.len() != s.wanted.len() { return false }
+    for (id, n) in all.entries() { if s.wanted.get_cloned(id) != .Some(n) { return false } }
+    true
+}
+
 fn difference(a: State, b: State, now: i64) -> Option<str> {
     for who in 0..std.num.max(a.all.len(), b.all.len()) {
         if is_there(a, who) != is_there(b, who) { return .Some("only one of them has $who") }
@@ -97,6 +109,7 @@ fn difference(a: State, b: State, now: i64) -> Option<str> {
     // What's sealed goes away all at once, so it has to be sealed in both.
     for i in 0..b.sealed.len() { let id = std.Map.keys_view(b.sealed)[i]; if !a.sealed.contains(id) { return .Some("$id was never sealed") } }
     assert has_places(a) && has_places(b)
+    if !has_wants(a) || !has_wants(b) { return .Some("who needs whom is wrong") }
     if a.clock != b.clock { return .Some("it's ${a.clock} and ${b.clock}") }
     if describe_lines(a) != describe_lines(b) { return .Some("lines: ${describe_lines(a)} is ${describe_lines(b)}") }
     if a.boxes != b.boxes { return .Some("they don't have the same boxes") }

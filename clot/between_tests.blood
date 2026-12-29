@@ -88,6 +88,27 @@ test "one that's cancelled or killed takes the child it waits for with it, where
     } } }
 }
 
+test "one that was there before goes on, whatever happens to those that wait for it" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        let key = key_at(1, 2)
+        let (a, b) = (id_at("a", 0, 2), id_at("b", 0, 2))
+        enter(mut c, 1)
+        for id in [a.clone(), b.clone()] { assert start_with_key("/$id/kid", key, "waits", "")? }
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        let _ = start(a, "keyed", key)? && start(b, "keyed", key)?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(a)? == "running" && cancel(a)? && kill(b)?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(a)? == "failed: cancelled" && has_said(b)? == "failed: killed"
+        enter(mut c, 1)
+        for id in [a.clone(), b.clone()] { assert has_said("@$key//$id/kid")? == "running" }
+    } } }
+}
+
 test "a child with its key elsewhere is started by one errand, and its result comes with another" {
     provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(3) } { provide { Drawers(3, Options {}) } { provide { Ledger(Options {}) } {
         let c = all_there(3, Options {})?
@@ -390,7 +411,7 @@ test "a child elsewhere has the version and the pool of the errand" {
         enter(mut c, 1)
         let id = "@${key_at(1, 2)}//p/kid"
         let errands: Vec<std.bytes.Bytes> = Vec.new()
-        errands.push(write_errand(.Begin { asker: Asker { engine: 0, ticket: 1 }, id: id.clone(), key: key_at(1, 2), kind: "waits", input: "", at_ns: 0, version: "v7", pool: "slow", trace: "" }))
+        errands.push(write_errand(.Begin { asker: Asker { engine: 0, ticket: 1 }, id: id.clone(), key: key_at(1, 2), kind: "waits", input: "", at_ns: 0, version: "v7", pool: "slow", trace: "", by: "" }))
         Store.bring_mail(0, Mail { first: 1, errands, got: 0, had: 0 })
         Store.save()?
         assert left_on("v7") == 1

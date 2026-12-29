@@ -816,8 +816,11 @@ fn kill_by_id(mut l: Log, id: str) -> bool needs { Paper } {
     // Those it waits for have no one to work for any more. It's rare, so looking at all is fine.
     let doomed: Vec<str> = Vec.new()
     let me = Watcher { who, born: l.state.all[who].born }
-    for w in l.state.all { if w.watchers.contains(me) && is_under(w.id, id) { doomed.push(w.id.clone()) } }
-    for kid in l.state.all[who].awaits.clone() { if elsewhere(l.state, kid) is .Some(to) { send_errand(mut l, to, .Kill { id: kid.clone() }) } }
+    for w in l.state.all { if w.watchers.contains(me) && w.parent == id { doomed.push(w.id.clone()) } }
+    // While it runs, or right after a restart, only the log says for whom it waited.
+    let kids = if l.state.all[who].placed { l.state.all[who].awaits.clone() } else { l.state.all[who].waits.clone() }
+    for kid in kids { if elsewhere(l.state, kid) is .None && is_child(mut l, kid, id) && !doomed.contains(kid) { doomed.push(kid.clone()) } }
+    for kid in kids { if elsewhere(l.state, kid) is .Some(to) { send_errand(mut l, to, .Kill { id: kid.clone(), by: id.clone() }) } }
     if l.run.who == who { l.run.killed = true }
     close(mut l, who, .Failed { reason: KILLED })
     for kid in doomed { let _ = kill_by_id(mut l, kid) }
@@ -909,13 +912,18 @@ fn wake_all_due(mut l: Log, now: i64, most: u64) needs { Paper } {
 }
 
 /// Ends a run. What the journal saw counts for more than what the workflow returned.
-fn leave(mut l: Log, ended: Status) {
+fn leave(mut l: Log, ended: Status) needs { Paper } {
     let who = l.run.who
     if !is_running(l.state, who) { return }
+    take_along(mut l, who)
+    let waits = l.run.stop is .Some(.Suspended { .. })
+    if waits { note_waits(mut l, who); l.state.all[who].placed = true }
     match l.run.stop {
         .Some(.Suspended { until_ns }) => {
             l.state.all[who].wake_ns = until_ns
             if until_ns < FOREVER { l.state.alarms.push(std.Reverse { value: Alarm { at_ns: until_ns, who } }) }
+            // Now it can be told.
+            if l.state.all[who].blind { l.state.all[who].blind = false; l.state.all[who].changed = true; wake(mut l.state, who) }
         }
         .Some(.Saving) => wake_after_save(mut l.state, who)
         .Some(.Broken { why }) => close(mut l, who, .Stuck { reason: why.clone() })
@@ -1046,7 +1054,7 @@ pub fn start_kept(keep: std.time.Duration, id: str, key: str, kind: str, input: 
 
 /// Asks a workflow to stop. The next time it would have to wait, that fails with `CANCELLED`
 /// instead, so it can undo what it did. It's only told once, so while it cleans up it can wait again.
-/// If it was waiting for a workflow that it started, that one is cancelled too. One that's still in
+/// If it was waiting for a workflow that it started, that one is cancelled too, once it's been told. One that's still in
 /// line never begins, and one that's stuck hears of it once it goes on. `false` if there's none, or it has ended.
 ///
 /// An outside call that's on its way isn't cut off, so the workflow always learns how it went.
