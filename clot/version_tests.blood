@@ -22,6 +22,7 @@ layer Walks(version: str): Workflows needs { WhoRan, Journal, Timers, Signals, W
         match kind {
             "waits" => { let _ = Signals.wait("go")? }
             "naps" => Timers.sleep(hours(1))?
+            "keeps" => { Journal.lock(input)?; let _ = Signals.wait("go")?; Journal.unlock(input)? }
             "parent" => {
                 let kid = Workers.start("kid", "", "waits", "")?
                 let next = Workers.start_after(hours(1), "next", "", "waits", "")?

@@ -23,6 +23,10 @@ pub enum Step {
     Posted
     /// A worker is doing it outside of a run: see `hand.blood`. Only a job says so, never the log.
     Away
+    /// It has the lock. The answer is still the ticket: see `lock.blood`.
+    Held
+    /// It had the lock, or this is where it gave it back.
+    Freed
 }
 
 /// Every way the state can change. `who` and `to` are positions in `State.all`. A position is used
@@ -122,6 +126,9 @@ enum Record {
     Cleared { to: u64, number: u64 }
     /// Another engine wants to hear how it ends.
     Watched { who: u64, asker: Asker }
+    /// These two are about the line for a lock. This one gets in at the end.
+    InLock { name: str, asker: Asker, id: str }
+    OutOfLock { name: str, asker: Asker }
 }
 
 struct Entry {
@@ -217,6 +224,10 @@ struct Workflow {
     asked: u64 = 0
     /// See `mail.blood`.
     far: Vec<Asker> = Vec.new()
+    /// What it got an answer to since a worker has it.
+    heard: Vec<Place> = Vec.new()
+    /// How many of its steps are in line for a lock, or have it.
+    locks: u64 = 0
     /// See `weight.blood`.
     bytes: u64 = 0
     /// See `trace.blood`. Empty if it isn't traced.
@@ -297,6 +308,12 @@ struct State {
     routes: Vec<Route> = Vec.new()
     /// Who waits for the answer to an errand.
     errands: std.Map<u64, Target> = std.Map.new()
+    /// See `lock.blood`.
+    locks: Vec<Lock> = Vec.new()
+    by_lock: std.Map<str, u64> = std.Map.new()
+    free_locks: Vec<u64> = Vec.new()
+    /// The last ticket that this engine gave to one of its own.
+    tickets: u64 = 0
 }
 
 /// A position that nobody has.
@@ -394,6 +411,7 @@ fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: 
         entry.tries = s.all[who].lanes[lane].history[step - 1].tries
         entry.from_ns = s.all[who].lanes[lane].history[step - 1].from_ns
         let old = s.all[who].lanes[lane].history[step - 1]
+        if in_lock(old) { s.all[who].locks -= 1 }
         if old.state == .Posted { let _ = s.errands.remove(ticket_of(old)) }
         resize(mut s, who, weigh_entry(entry), weigh_entry(old))
         s.all[who].lanes[lane].history[step - 1] = move entry
@@ -402,6 +420,8 @@ fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: 
         s.all[who].lanes[lane].history.push(move entry)
     }
     s.all[who].lanes[lane].last = s.count
+    let e = s.all[who].lanes[lane].history[step - 1]
+    if in_lock(e) { s.all[who].locks += 1; note_ticket(mut s, ticket_of(e)) }
     if state == .Posted { expect_answer(mut s, std.num.parse_u64(answer) ?? 0, Target { who, lane, step }) }
 }
 
@@ -670,6 +690,8 @@ fn apply(mut s: State, r: Record) {
         .Got { from, number } => s.routes[from].got = number
         .Cleared { to, number } => while s.routes[to].cleared < number { s.routes[to].cleared += 1; let _ = s.routes[to].out.pop_front() }
         .Watched { who, asker } => s.all[who].far.push(asker)
+        .InLock { name, asker, id } => get_in_lock(mut s, name, LockSeat { asker, id: id.clone() })
+        .OutOfLock { name, asker } => get_out_of_lock(mut s, name, asker)
     }
 }
 
@@ -727,6 +749,8 @@ fn fits(s: State, r: Record) -> bool {
         .Got { from, number } => is_other(s, from) && number == s.routes[from].got + 1
         .Cleared { to, number } => is_other(s, to) && number > s.routes[to].cleared && number <= s.routes[to].last
         .Watched { who, .. } => is_there(s, who)
+        .InLock { .. } => true
+        .OutOfLock { name, .. } => s.by_lock.contains(name)
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)
         .Park { note } => find_park(s, note.id) is .None && note.count <= MOST_ITEMS

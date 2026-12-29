@@ -71,6 +71,9 @@ enum Errand {
     /// What the step will have as its answer.
     Answer { ticket: u64, text: str }
     Kill { id: str }
+    /// The workflow `id` wants a lock, and later it doesn't any more. See `lock.blood`.
+    Lock { asker: Asker, name: str, id: str }
+    Unlock { asker: Asker, name: str }
 }
 
 fn put_asker(mut b: std.bytes.Bytes, a: Asker) { b.push_u64_le(a.engine); b.push_u64_le(a.ticket) }
@@ -85,6 +88,8 @@ fn write_errand(e: Errand) -> std.bytes.Bytes {
         .Watch { asker, id } => { b.push_byte(5); put_asker(mut b, asker); put_text(mut b, id) }
         .Answer { ticket, text } => { b.push_byte(6); b.push_u64_le(ticket); put_text(mut b, text) }
         .Kill { id } => { b.push_byte(7); put_text(mut b, id) }
+        .Lock { asker, name, id } => { b.push_byte(8); put_asker(mut b, asker); put_text(mut b, name); put_text(mut b, id) }
+        .Unlock { asker, name } => { b.push_byte(9); put_asker(mut b, asker); put_text(mut b, name) }
     }
     move b
 }
@@ -109,6 +114,8 @@ fn read_errand(b: std.bytes.Bytes) -> Errand fails { Unreadable } {
         5 => { let asker = get_asker(mut r)?; .Watch { asker, id: get_text(mut r)? } }
         6 => { let ticket = get_u64(mut r)?; .Answer { ticket, text: get_text(mut r)? } }
         7 => .Kill { id: get_text(mut r)? }
+        8 => { let asker = get_asker(mut r)?; let name = get_text(mut r)?; .Lock { asker, name, id: get_text(mut r)? } }
+        9 => { let asker = get_asker(mut r)?; .Unlock { asker, name: get_text(mut r)? } }
         _ => fail Unreadable {}
     }
 }
@@ -141,7 +148,7 @@ fn ticket_of(e: Entry) -> u64 { std.num.parse_u64(e.answer) ?? 0 }
 
 /// It ends, so its steps don't wait for anything any more.
 fn drop_tickets(mut s: State, w: Workflow) {
-    if s.of == 1 { return }
+    if s.of == 1 && w.locks == 0 { return }
     for lane in w.lanes { for e in lane.history { if e.state == .Posted { let _ = s.errands.remove(ticket_of(e)) } } }
 }
 
@@ -196,8 +203,10 @@ fn write_ending(s: Status) -> str {
 fn hear_answer(mut l: Log, ticket: u64, text: str) {
     let .Some(t) = l.state.errands.get_cloned(ticket) else { return }
     let what = l.state.all[t.who].lanes[t.lane].history[t.step - 1].what.clone()
-    commit(mut l, .Set { who: t.who, lane: t.lane, step: t.step, what, answer: text.clone(), state: .Done })
+    let locks = what.starts_with(LOCK)
+    commit(mut l, .Set { who: t.who, lane: t.lane, step: t.step, what, answer: if locks { "$ticket" } else { text.clone() }, state: if locks { .Held } else { .Done } })
     l.state.all[t.who].changed = true
+    if l.state.all[t.who].away { l.state.all[t.who].heard.push(Place { lane: t.lane, step: t.step }) }
     if !l.state.all[t.who].lanes[t.lane].lost { wake(mut l.state, t.who) }
 }
 
@@ -232,6 +241,8 @@ fn run_errand(mut l: Log, move e: Errand) needs { Paper } {
         }
         .Watch { asker, id } => watch_for(mut l, id, asker)
         .Kill { id } => { let _ = kill_by_id(mut l, id) }
+        .Lock { asker, name, id } => get_lock(mut l, name, asker, id)
+        .Unlock { asker, name } => let_go_of_lock(mut l, name, asker)
     }
 }
 

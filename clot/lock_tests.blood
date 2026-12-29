@@ -1,0 +1,202 @@
+/// Locks around a part of a workflow, one rule at a time. `dst_tests.blood` and `mail_tests.blood` do this at random.
+namespace clot
+
+/// `input` is the lock. What they did while they had it goes into the result.
+layer Guards: Workflows needs { Journal, Timers, Signals, Workers } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            // Has it until someone says so.
+            "keeps" => { Journal.lock(input)?; let m = Signals.wait("go")?; Journal.unlock(input)?; let _ = Signals.wait("end")?; m }
+            "gives up" => {
+                Journal.lock(input)?
+                try { let _ = Signals.wait("go")? } catch { Failure { .. } => { }, _ => ? }
+                Journal.unlock(input)?
+                "gave it back"
+            }
+            "nested" => { Journal.lock(input)?; Journal.lock("other")?; "both" }
+            "nested deep" => { Journal.lock(input)?; branch_with_lock()?; "both" }
+            // One after the other is no trouble, and nor are branches that have one each.
+            "twice" => { for name in [input.clone(), "other", input.clone()] { Journal.lock(name)?; Journal.unlock(name)? }; "twice" }
+            "each" => one_each(input)?
+            // The first branch wins while the second one has the lock.
+            "races" => {
+                let first = race_for(input)?
+                let _ = Signals.wait("end")?
+                "$first"
+            }
+            // This has the name of a lock, and has nothing to do with it.
+            "looks like it" => { let _ = Journal.record("lock $input", "1")?; let _ = Signals.wait("end")?; "no" }
+            "changed" => { if input == "old" { let _ = Journal.record("lock a", "1")? } else { Journal.lock("a")? }; "?" }
+            _ => ""
+        }
+    }
+}
+
+fn race_for(name: str) -> u64 needs { Journal, Signals } fails { Stop, Failure } {
+    let first = race<bool>(2) { i => try { if i == 1 { Journal.lock(name)? }; let _ = Signals.wait(if i == 0 { "go" } else { "never" })?; true } }?
+    first.which
+}
+
+fn branch_with_lock() needs { Journal } fails { Stop, Failure } { let _ = all<bool>(2) { i => try { if i == 1 { Journal.lock("other")? }; true } }? }
+
+fn one_each(name: str) -> str needs { Journal, Timers } fails { Stop, Failure } {
+    let got = all<str>(3) { i => try { Journal.lock(name)?; let _ = Journal.record("in $i", "")?; Timers.sleep(hours(1))?; Journal.unlock(name)?; "$i" } }?
+    let out = ""
+    for g in got { out = "$out${g ?? "?"}" }
+    out
+}
+
+fn who_has(name: str) -> str needs { Store } { for l in Store.locks() { if l.name == name { return "${l.holder}+${l.waiting}" } }; "nobody" }
+
+fn guards_run() needs { Store, Journal, Timers, Signals, Workers } fails { LogError } { provide { Guards, InPlace } { idle()? } }
+
+fn begin_all(ids: [str], kind: str, name: str) needs { Store } fails { LogError } { for id in ids { assert start(id, kind, name)? } }
+
+test "a lock is for one at a time, first come, first served, and it lasts until it's given back" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers } {
+        begin_all(["a", "b", "c", "d"], "keeps", "x")?
+        begin_all(["e"], "keeps", "y")?
+        guards_run()?
+        assert who_has("x") == "a+3" && who_has("y") == "e+0"
+        // Signals that come early don't change the order.
+        for id in ["c", "b"] { assert signal(id, "go", id)? }
+        guards_run()?
+        assert who_has("x") == "a+3" && has_said("b")? == "running"
+        assert signal("a", "go", "a")?
+        guards_run()?
+        // The next two had all they needed. `a` goes on without it.
+        assert who_has("x") == "d+0" && has_said("a")? == "running"
+        for id in ["a", "b", "c", "d", "e"] { let _ = signal(id, "end", "")? && signal(id, "go", "late")? }
+        guards_run()?
+        assert has_said("a")? == "a" && has_said("b")? == "b" && has_said("c")? == "c" && has_said("d")? == "late" && who_has("x") == "nobody" && Store.locks().len() == 0
+    }
+}
+
+test "someone who's cancelled, killed or stuck" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers } {
+        begin_all(["a", "b", "c", "d", "e"], "gives up", "x")?
+        guards_run()?
+        // In the middle of the line, and at its end.
+        assert kill("c")? && cancel("e")?
+        guards_run()?
+        assert who_has("x") == "a+2" && has_said("e")? == "failed: cancelled"
+        // It's told, and may clean up first.
+        assert cancel("a")?
+        assert who_has("x") == "a+2"
+        guards_run()?
+        assert who_has("x") == "b+1" && has_said("a")? == "gave it back"
+        assert kill("b")? && who_has("x") == "d+0"
+        assert kill("d")? && who_has("x") == "nobody"
+        begin_all(["n"], "nested", "x")?
+        guards_run()?
+        begin_all(["o"], "keeps", "x")?
+        guards_run()?
+        // Someone has to look at it. Until then nobody else may.
+        assert has_said("n")? == "stuck: there's a lock inside a lock at step 2" && who_has("x") == "n+1" && who_has("other") == "nobody"
+        assert kill("n")? && who_has("x") == "o+0"
+        begin_all(["m"], "nested deep", "z")?
+        guards_run()?
+        assert has_said("m")? == "stuck: there's a lock inside a lock at step 1" && who_has("other") == "nobody"
+    }
+}
+
+test "branches can each have one, and one that loses a race gives it back" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers } {
+        begin_all(["a"], "twice", "x")?
+        begin_all(["b"], "each", "x")?
+        guards_run()?
+        assert has_said("a")? == "twice" && who_has("x") == "b+2"
+        for left in [1u64, 0] { Calendar.pass(HOUR); guards_run()?; assert who_has("x") == "b+$left" }
+        Calendar.pass(HOUR)
+        guards_run()?
+        assert has_said("b")? == "012" && who_has("x") == "nobody"
+        begin_all(["r"], "races", "x")?
+        begin_all(["s"], "keeps", "x")?
+        guards_run()?
+        assert who_has("x") == "r+1" && signal("r", "go", "")?
+        guards_run()?
+        assert who_has("x") == "s+0" && has_said("r")? == "running"
+        // This one loses while it waits for it.
+        begin_all(["t"], "races", "x")?
+        guards_run()?
+        assert who_has("x") == "s+1" && signal("t", "go", "")?
+        guards_run()?
+        assert who_has("x") == "s+0"
+        // When a workflow ends, one of its branches may be next in line after another one.
+        begin_all(["u"], "each", "v")?
+        begin_all(["w"], "keeps", "v")?
+        guards_run()?
+        assert who_has("v") == "u+3" && kill("u")? && who_has("v") == "w+0"
+        assert Store.locks().len() == 2
+    }
+}
+
+test "a step that's called like a lock isn't one" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers } {
+        begin_all(["a"], "looks like it", "x")?
+        begin_all(["b"], "keeps", "x")?
+        guards_run()?
+        assert who_has("x") == "b+0" && kill("a")? && who_has("x") == "b+0"
+        begin_all(["c"], "changed", "old")?
+        guards_run()?
+        assert has_said("c")? == "?" && who_has("a") == "nobody"
+    }
+}
+
+fn after_restart(ids: str, o: Options) needs { std.sys.Fs, Now, Calendar } fails { LogError } {
+    provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers } {
+        assert who_has("x") == ids
+        guards_run()?
+        assert who_has("x") == ids
+    }
+}
+
+test "who has a lock and who waits for it survives a restart, a rewritten log and a rest on disk" {
+    for how in 0..3u64 {
+        provide { std.sys.MemFs, TestTime } {
+            let o = match how { 0 => Options {}, 1 => Options { compact_over: 0, compact_first: true }, _ => parks() }
+            provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers } {
+                begin_all(["a", "b", "c", "d"], "keeps", "x")?
+                guards_run()?
+                Calendar.pass(HOUR)
+                for _ in 0..20u64 { Calendar.pass(HOUR); Store.save()? }
+                // The one that has it is on disk by now. Those in line aren't.
+                if how == 2 { assert Store.counts().1 == 1 }
+            }
+            after_restart("a+3", o)?
+            provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers } {
+                // A ticket that's used again mustn't be anyone's.
+                begin_all(["e"], "keeps", "y")?
+                assert signal("a", "go", "")? && kill("c")?
+                guards_run()?
+                assert who_has("x") == "b+1" && who_has("y") == "e+0"
+            }
+            after_restart("b+1", o)?
+            provide { FileLog("/l", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers } {
+                assert kill("b")? && who_has("x") == "d+0"
+                for id in ["d", "e", "a"] { let _ = signal(id, "go", id)? && signal(id, "end", "")? }
+                guards_run()?
+                assert Store.locks().len() == 0 && has_said("d")? == "d" && has_said("e")? == "e" && Store.counts() == (0, 0)
+            }
+        }
+    }
+}
+
+test "a worker can't take a lock, or give back what it doesn't have" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers } {
+        begin_all(["a", "b"], "keeps", "x")?
+        guards_run()?
+        let l = Store.swap(empty_log())
+        let (a, b) = (l.state.by_id.get_cloned("a") ?? 9, l.state.by_id.get_cloned("b") ?? 9)
+        let ticket = l.state.all[b].lanes[0].history[0].answer.clone()
+        let set = Record.Set { who: 0, lane: 0, step: 1, what: "lock x", answer: ticket.clone(), state: .Held }
+        assert admit(l.state, b, set) is .None && admit(l.state, a, set) is .None
+        assert admit(l.state, b, .Set { who: 0, lane: 0, step: 1, what: "lock x", answer: "", state: .Freed }) is .None
+        assert admit(l.state, b, .Set { who: 0, lane: 0, step: 2, what: "unlock x", answer: "", state: .Freed }) is .None
+        assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "unlock y", answer: "", state: .Freed }) is .None
+        assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "lock x", answer: "", state: .Freed }) is .None
+        assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "unlock x", answer: "", state: .Freed }) is .Some(_)
+        // Nobody has cancelled it.
+        assert admit(l.state, b, .Set { who: 0, lane: 0, step: 1, what: "lock x", answer: CANCELLED, state: .Cancelled }) is .None
+    }
+}

@@ -294,6 +294,8 @@ pub service Store {
     /// Gives what's wrong, if anything is.
     fn limit(pool: str, most: Option<u64>) -> Option<str>
     fn limits() -> Vec<LimitInfo>
+    /// The locks that this engine has the line of, and which workflow has each: see `lock.blood`.
+    fn locks() -> Vec<LockInfo>
     /// The next four are for several engines: see `mail.blood`. What each other one has to be told, as far as it's saved here. It's
     /// told again only after `send_again`.
     fn take_mail() -> Vec<(u64, Mail)>
@@ -386,6 +388,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input, at_ns, pool)? } }
     fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => cancel_step(mut l, id)? } }
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
+    fn lock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => lock_step(mut l, name)? } }
+    fn unlock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => if unlock_step(mut l, name)? { let who = l.run.who; let lane = l.run.lane; unlock_here(mut l, who, lane, name) } } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
     fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => put_value(mut l, name, value)? } }
     fn drop(name: Option<str>) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => drop_value(mut l, name)? } }
@@ -394,7 +398,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn enter_branch(i: u64) { std.sync.Shared.with_mutex(log) { mut l => enter_branch(mut l, i) } }
     fn leave_branch() -> bool { std.sync.Shared.with_mutex(log) { mut l => leave_branch(mut l) } }
     fn winner(what: str) -> Option<u64> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => winner(mut l, what)? } }
-    fn won(what: str, i: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => won(mut l, what, i)? } }
+    fn won(what: str, i: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => { won(mut l, what, i)?; let who = l.run.who; free_lost(mut l, who) } } }
     fn patched(name: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => is_patched(mut l, name)? } }
     fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
     fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
@@ -452,7 +456,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn promise_save() { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); l.saved = l.state.count } } }
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; l.state.all[who].handed_ns = now; pack_job(mut l, who, now, place, has_it) } }
+        std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; l.state.all[who].heard.clear(); l.state.all[who].handed_ns = now; pack_job(mut l, who, now, place, has_it) } }
     }
     fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply); settle_pool(mut l, who) } } }
     fn take_handed() -> Vec<Handed> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<Handed>>(mut l.handed, Vec.new()) } }
@@ -496,6 +500,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn send_again(to: u64) { std.sync.Shared.with_mutex(log) { mut l => send_again(mut l, to) } }
     fn swap(move l: Log) -> Log { std.sync.Shared.with_mutex(log) { mut now => std.mem.replace<Log>(mut now, move l) } }
     fn named(id: str, key: str) -> str { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; given(mut l, id, key).0 } } }
+    fn locks() -> Vec<LockInfo> { std.sync.Shared.with_mutex(log) { mut l => list_locks(l.state) } }
     fn limits() -> Vec<LimitInfo> { std.sync.Shared.with_mutex(log) { mut l => list_limits(l.state) } }
     fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut l => metrics_of(l) } }
     fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_of(mut l, id) } } }
@@ -876,6 +881,7 @@ fn leave(mut l: Log, ended: Status) {
         }
         .Some(.Saving) => wake_after_save(mut l.state, who)
         .Some(.Diverged { step }) => close(mut l, who, .Stuck { reason: "the code changed at step $step" })
+        .Some(.Nested { step }) => close(mut l, who, .Stuck { reason: nested_at(step) })
         .None => close(mut l, who, ended)
     }
 }
@@ -883,13 +889,15 @@ fn leave(mut l: Log, ended: Status) {
 fn close(mut l: Log, who: u64, status: Status) {
     let ends = !(status is .Stuck { .. })
     let until_ns = if !ends { 0 } else { std.num.max(later(l.now, keep_of(l, who)), 1) }
-    if ends { tell_others(mut l, who, status) }
+    if ends { free_all(mut l, who); tell_others(mut l, who, status) }
     if ends && keeps_history(l, who, status) { commit(mut l, .Tell { who }) }
     commit(mut l, .Close { who, status: status.clone(), until_ns })
     if ends { l.leaving.push(who) }
     settle_pool(mut l, who)
     if l.report { l.finished.push((l.state.all[who].id.clone(), status.clone())) }
 }
+
+fn nested_at(step: u64) -> str { "there's a lock inside a lock at step $step" }
 
 fn keep_of(l: Log, who: u64) -> std.time.Duration {
     if l.state.all[who].keep_ns >= 0 { return std.time.Duration { ns: l.state.all[who].keep_ns } }
@@ -1097,7 +1105,7 @@ fn run_one(kind: str, input: str) -> Status needs { Workflows } {
     } catch {
         Interrupted { step } => Status.Failed { reason: "interrupted at step $step" }
         Failure { reason, data } => Status.Failed { reason, data }
-        Stop.Suspended { .. } | Stop.Saving | Stop.Diverged { .. } => Status.Running
+        Stop.Suspended { .. } | Stop.Saving | Stop.Diverged { .. } | Stop.Nested { .. } => Status.Running
     }
 }
 

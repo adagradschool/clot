@@ -1,0 +1,182 @@
+/// Locks: a part of a workflow that only one of them at a time may be in.
+///
+/// A lock belongs to the engine that its name says, and that one keeps the line. Whoever is first in line has the lock. So it's
+/// first come, first served, counted from when they get there. Asking is a step, which has a ticket like any other question to an
+/// engine (see `mail.blood`), also if it's the same engine. Whoever leaves the line, for whatever reason, does so in the same
+/// frame of the log as that reason, and the next one hears of it in that frame as well. So a crash can't lose a lock, or give it
+/// to two.
+///
+/// It says when a workflow may begin its steps, not when a step ends. If a workflow is killed, or a branch loses a race, a step
+/// that a worker was in the middle of may still go on for a while.
+namespace clot
+
+/// A step that wants the lock, and the workflow it's in.
+struct LockSeat { asker: Asker, id: str }
+
+/// Without anyone in line, it isn't there.
+struct Lock { name: str, line: std.VecDeque<LockSeat> = std.VecDeque.new() }
+
+pub struct LockInfo { pub name: str, pub holder: str, pub waiting: u64 }
+
+const LOCK: str = "lock "
+const UNLOCK: str = "unlock "
+
+/// Whether this step is in line, or has the lock.
+fn in_lock(e: Entry) -> bool { e.state == .Held || e.state == .Posted && e.what.starts_with(LOCK) }
+
+fn lock_name(e: Entry) -> str { e.what[LOCK.len()..e.what.len()].clone() }
+
+/// Tickets of other engines have another number there. After a rewritten log, one that nobody uses any more can come again.
+fn own_ticket(s: State) -> u64 { (s.me << 48) | (s.tickets + 1) }
+
+fn note_ticket(mut s: State, ticket: u64) { if ticket >> 48 == s.me { s.tickets = std.num.max(s.tickets, ticket & 281474976710655) } }
+
+// What the log says.
+
+fn get_in_lock(mut s: State, name: str, w: LockSeat) {
+    let i = if s.by_lock.get_cloned(name) is .Some(i) { i } else {
+        let i = s.free_locks.pop() ?? s.locks.len()
+        if i == s.locks.len() { s.locks.push(Lock { name: name.clone() }) } else { s.locks[i] = Lock { name: name.clone() } }
+        let _ = s.by_lock.insert(name.clone(), i)
+        i
+    }
+    s.locks[i].line.push_back(w.clone())
+}
+
+fn get_out_of_lock(mut s: State, name: str, a: Asker) {
+    let i = s.by_lock.get_cloned(name) ?? return
+    if holds(s, i, a) { let _ = s.locks[i].line.pop_front() } else {
+        let left: std.VecDeque<LockSeat> = std.VecDeque.new()
+        while s.locks[i].line.pop_front() is .Some(w) { if w.asker != a { left.push_back(w) } }
+        s.locks[i].line = move left
+    }
+    if s.locks[i].line.len() > 0 { return }
+    let _ = s.by_lock.remove(name)
+    s.locks[i] = Lock { name: "" }
+    s.free_locks.push(i)
+}
+
+fn holds(s: State, i: u64, a: Asker) -> bool { s.locks[i].line.get(0) is .Some(w) && w.asker == a }
+
+fn is_in_line(s: State, i: u64, a: Asker) -> bool {
+    for k in 0..s.locks[i].line.len() { if s.locks[i].line.get(k) is .Some(w) { if w.asker == a { return true } } }
+    false
+}
+
+/// Among the first records of a log that's rewritten.
+fn tell_locks(s: State) -> Vec<Record> {
+    let out: Vec<Record> = Vec.new()
+    for l in s.locks { for k in 0..l.line.len() { if l.line.get(k) is .Some(w) { out.push(.InLock { name: l.name.clone(), asker: w.asker, id: w.id.clone() }) } } }
+    move out
+}
+
+fn list_locks(s: State) -> Vec<LockInfo> {
+    let out: Vec<LockInfo> = Vec.new()
+    for l in s.locks { if l.line.get(0) is .Some(w) { out.push(LockInfo { name: l.name.clone(), holder: w.id.clone(), waiting: l.line.len() - 1 }) } }
+    move out
+}
+
+// At the engine that has the lock.
+
+fn get_lock(mut l: Log, name: str, asker: Asker, id: str) {
+    commit(mut l, .InLock { name: name.clone(), asker, id: id.clone() })
+    if l.state.by_lock.get_cloned(name) is .Some(i) { if holds(l.state, i, asker) { reply_to(mut l, asker, "") } }
+}
+
+/// It has the lock no more, or doesn't want it any more. The same can come twice.
+fn let_go_of_lock(mut l: Log, name: str, a: Asker) {
+    let i = l.state.by_lock.get_cloned(name) ?? return
+    let first = holds(l.state, i, a)
+    if !first && !is_in_line(l.state, i, a) { return }
+    commit(mut l, .OutOfLock { name: name.clone(), asker: a })
+    if !first || l.state.by_lock.get_cloned(name) != .Some(i) { return }
+    let next: Option<Asker> = if l.state.locks[i].line.get(0) is .Some(w) { .Some(w.asker) } else { .None }
+    if next is .Some(n) { reply_to(mut l, n, "") }
+}
+
+// At the engine that has the workflow.
+
+fn leave_lock(mut l: Log, name: str, ticket: u64) {
+    let a = Asker { engine: l.state.me, ticket }
+    let home = home_of_key(name, l.state.of)
+    if home == l.state.me { let_go_of_lock(mut l, name, a) } else { send_errand(mut l, home, .Unlock { asker: a, name: name.clone() }) }
+}
+
+/// The step is there. Goes on if it has the lock, or had it.
+fn has_lock(mut l: Log, what: str) fails { Stop, Failure } {
+    match state(l) {
+        .Held | .Freed => ()
+        .Posted => rest_until<()>(mut l, what, FOREVER)?
+        // It's one of the workflow's own steps, and happens to have this name.
+        _ => halt<()>(mut l, .Diverged { step: l.run.step })?
+    }
+}
+
+/// Two workflows could wait for each other for ever.
+fn no_lock_yet(mut l: Log) fails { Stop } { if l.run.locked && stopped(l) is .None { halt<()>(mut l, .Nested { step: l.run.step + 1 })? } }
+
+fn lock_step(mut l: Log, name: str) fails { Stop, Failure } {
+    let what = "$LOCK$name"
+    no_lock_yet(mut l)?
+    if !advance(mut l, what)? {
+        let home = home_of_key(name, l.state.of)
+        let id = l.state.all[l.run.who].id.clone()
+        if home == l.state.me {
+            let asker = Asker { engine: home, ticket: own_ticket(l.state) }
+            set(mut l, what, "${asker.ticket}", .Posted)
+            get_lock(mut l, name, asker, id)
+        } else {
+            let asker = asker_for(l.state, home)
+            ask_there(mut l, what, home, asker, .Lock { asker, name: name.clone(), id })
+        }
+    }
+    let ticket = ticket_of(l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1])
+    try { has_lock(mut l, what)? } catch { Failure { reason } => { leave_lock(mut l, name, ticket); fail Failure { reason } }, _ => ? }
+    l.run.locked = true
+}
+
+/// Says that the part with the lock is over. Whoever has the log then does the rest: `unlock_here`.
+fn unlock_step(mut l: Log, name: str) -> bool fails { Stop, Failure } {
+    let what = "$UNLOCK$name"
+    let known = advance(mut l, what)?
+    if known && state(l) != .Freed { halt<()>(mut l, .Diverged { step: l.run.step })? }
+    if !known { set(mut l, what, "", .Freed) }
+    l.run.locked = false
+    !known
+}
+
+/// The step in this lane that has the lock `name`.
+fn find_held(s: State, who: u64, lane: u64, name: str) -> Option<u64> {
+    let i = s.all[who].lanes[lane].history.len()
+    while i > 0 {
+        i -= 1
+        let e = s.all[who].lanes[lane].history[i]
+        if e.state == .Held && lock_name(e) == name { return .Some(i + 1) }
+    }
+    .None
+}
+
+fn free_step(mut l: Log, who: u64, lane: u64, step: u64) {
+    let e = l.state.all[who].lanes[lane].history[step - 1].clone()
+    commit(mut l, .Set { who, lane, step, what: e.what.clone(), answer: "", state: .Freed })
+    leave_lock(mut l, lock_name(e), ticket_of(e))
+}
+
+fn unlock_here(mut l: Log, who: u64, lane: u64, name: str) { if find_held(l.state, who, lane, name) is .Some(step) { free_step(mut l, who, lane, step) } }
+
+/// The branches that lost a race never get to where they'd give them back.
+fn free_lost(mut l: Log, who: u64) {
+    if l.state.all[who].locks == 0 { return }
+    for lane in 0..l.state.all[who].lanes.len() {
+        if !l.state.all[who].lanes[lane].lost { continue }
+        for i in 0..l.state.all[who].lanes[lane].history.len() { if in_lock(l.state.all[who].lanes[lane].history[i]) { free_step(mut l, who, lane, i + 1) } }
+    }
+}
+
+/// It ends, so it leaves all lines. One branch may stand right behind another, so first of all, find out which.
+fn free_all(mut l: Log, who: u64) {
+    if l.state.all[who].locks == 0 { return }
+    let all: Vec<(str, u64)> = Vec.new()
+    for lane in l.state.all[who].lanes { for e in lane.history { if in_lock(e) { all.push((lock_name(e), ticket_of(e))) } } }
+    for (name, ticket) in all { leave_lock(mut l, name, ticket) }
+}

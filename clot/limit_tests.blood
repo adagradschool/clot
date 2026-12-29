@@ -445,7 +445,7 @@ test "one with no worker doesn't keep its place between two steps" {
 }
 
 test "a child that a worker starts gets its pool" {
-    provide { std.sys.MemFs, TestTime, Seeded(1), FileLog("/l", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers, Memory, Apart(1000000) } {
+    provide { std.sys.MemFs, TestTime, Seeded(1), FileLog("/l", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, DurableWeb, DurableTimers, DurableSignals, DurableWorkers, Askers, Memory, Silence, Apart(1000000) } {
         let _ = start("f", "fan", "")?
         for _ in 0..20u64 { let _ = Runs.due()? }
         assert tale("f/0").pool == "scope/key"

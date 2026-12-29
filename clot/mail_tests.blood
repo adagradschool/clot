@@ -56,6 +56,10 @@ fn trade(me: u64, calm: bool) -> u64 needs { Store, Wire, Dice } fails { LogErro
     n
 }
 
+layer Chatter: Meanwhile needs { Store, Wire, Where, Dice } {
+    fn hear() fails { LogError } { if Dice.roll(3) == 0 { let _ = trade(Where.me(), false)? } }
+}
+
 fn obey(me: u64, o: Bid, s: Seats) -> Report needs { Store, Runs, Van, Wire, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     match o {
         .Anything => {
@@ -280,7 +284,7 @@ fn with_stage(steps: u64, s: Seats, options: Options) needs { std.sys.Fs, Wire, 
 
 fn with_store(steps: u64, s: Seats, options: Options) needs { std.sys.Fs, Turn, Desks, Paper, Kept, Van, Wire, Where, Outside, Dice, Now, Calendar } fails { LogError } {
     provide { Ledger(options) } {
-        if steps > 0 && Dice.roll(2) == 0 { provide { SameTime, WorkerDesk, BusyShop, SlowShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Apart(12), WithSlowSteps } { perform(steps, s, options) } }
+        if steps > 0 && Dice.roll(2) == 0 { provide { SameTime, WorkerDesk, BusyShop, SlowShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, Chatter, Apart(12), WithSlowSteps } { perform(steps, s, options) } }
         else { provide { BusyShop, LoggedShop, DurableTimers, DurableSignals, DurableWorkers, DurableValues, DurableWeb, Programs, InPlace } { perform(steps, s, options) } }
     }
 }

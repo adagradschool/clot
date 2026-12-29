@@ -33,6 +33,7 @@ fn new_copy(s: State, frames: u64) -> Copying {
     for r in tell_routes(s) { encode(mut out, r) }
     for r in tell_versions(s) { encode(mut out, r) }
     for r in tell_limits(s) { encode(mut out, r) }
+    for r in tell_locks(s) { encode(mut out, r) }
     Copying { out: move out, all: s.all.len(), done: Vec.filled<bool>(s.all.len(), false), keys: s.keys.len(), keys_done: Vec.filled<bool>(s.keys.len(), false), sealed: s.sealed.len(), past: s.past.len(), parks, frames, clock: s.clock }
 }
 
@@ -66,7 +67,7 @@ fn before_change(mut c: Copying, s: State, r: Record) {
         // Results never change. None goes into a box, and no box is dropped, until the copy is done.
         .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Seal | .Box { .. } | .Emptied | .Unbox { .. } | .Park { .. } | .There { .. } => ()
         // The copy begins with these.
-        .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Split { .. } | .Route { .. } | .Post { .. } | .Got { .. } | .Cleared { .. } | .Took { .. } => ()
+        .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Split { .. } | .Route { .. } | .Post { .. } | .Got { .. } | .Cleared { .. } | .Took { .. } | .InLock { .. } | .OutOfLock { .. } => ()
     }
 }
 

@@ -10,13 +10,14 @@ enum Ask {
     /// `cancelled` if it shouldn't wait for it.
     Result { lane: u64, step: u64, id: str, cancelled: bool }
     Cancel { lane: u64, step: u64, id: str }
+    Lock { lane: u64, step: u64, name: str }
     Outside { lane: u64, step: u64, what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff }
     /// It has begun this step, and goes on with it outside of the run.
     HandOver { lane: u64, step: u64, what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff }
 }
 
 /// A step that was begun but certainly not attempted.
-@derive(Copy) struct Place { lane: u64, step: u64 }
+@derive(Copy, Eq) struct Place { lane: u64, step: u64 }
 
 fn untried(s: State, who: u64) -> Vec<Place> {
     let out: Vec<Place> = Vec.new()
@@ -176,6 +177,13 @@ fn desk_cancel(mut d: Desk, id: str) -> bool fails { Stop, Failure } {
     hear_first(mut d.log)?
     answer(d.log) == "sent"
 }
+fn desk_lock(mut d: Desk, name: str) fails { Stop, Failure } {
+    let what = "$LOCK$name"
+    no_lock_yet(mut d.log)?
+    if !advance(mut d.log, what)? { ask(mut d, .Lock { lane: d.log.run.lane, step: d.log.run.step, name: name.clone() })? }
+    has_lock(mut d.log, what)?
+    d.log.run.locked = true
+}
 fn desk_result(mut d: Desk, id: str) -> Status fails { Stop, Failure } {
     if !advance(mut d.log, "result $id")? { ask(mut d, .Result { lane: d.log.run.lane, step: d.log.run.step, id: id.clone(), cancelled: is_cancelled(d.log) })? }
     if state(d.log) == .Posted { rest_until<()>(mut d.log, "result $id", FOREVER)? }
@@ -197,7 +205,7 @@ fn desk_outside(mut d: Desk, what: str, request: str, limit_ns: i64, retry: Retr
             }
             // The engine knows whether it's on its way.
             .Asked | .Begun => ()
-            .Posted | .Away => halt<()>(mut d.log, .Diverged { step: d.log.run.step })?
+            .Posted | .Away | .Held | .Freed => halt<()>(mut d.log, .Diverged { step: d.log.run.step })?
         }
     }
     ask(mut d, .Outside { lane: d.log.run.lane, step: d.log.run.step, what: what.clone(), request: request.clone(), limit_ns, retry, backoff })?
@@ -226,6 +234,8 @@ pub layer WorkerDesk: Journal, Seat, Now needs { Watch } {
     fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_call(mut o.desks[o.now_at], id, key, kind, input, at_ns, pool)? } }
     fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_cancel(mut o.desks[o.now_at], id)? } }
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_result(mut o.desks[o.now_at], id)? } }
+    fn lock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_lock(mut o.desks[o.now_at], name)? } }
+    fn unlock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => { let _ = unlock_step(mut o.desks[o.now_at].log, name)? } } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => get(mut o.desks[o.now_at].log, name)? } }
     fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => put_value(mut o.desks[o.now_at].log, name, value)? } }
     fn drop(name: Option<str>) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => drop_value(mut o.desks[o.now_at].log, name)? } }
@@ -265,9 +275,12 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
         .Some(.Suspended { until_ns }) => { b.push_byte(0); b.push_u64_le(until_ns.to_u64()) }
         .Some(.Saving) => { b.push_byte(1); b.push_u64_le(0) }
         .Some(.Diverged { step }) => { b.push_byte(2); b.push_u64_le(step) }
-        .None => { b.push_byte(3); b.push_u64_le(0) }
+        // It's over, like for any other mistake in the code.
+        .Some(.Nested { .. })
+        | .None => { b.push_byte(3); b.push_u64_le(0) }
     }
-    encode(mut b, .Close { who: 0, status: ended.clone(), until_ns: 0 })
+    let status = if d.log.run.stop is .Some(.Nested { step }) { Status.Stuck { reason: nested_at(step) } } else { ended.clone() }
+    encode(mut b, .Close { who: 0, status, until_ns: 0 })
     put_places(mut b, untried(d.log.state, 0))
     b.push_u32_le(d.asks.len().to_u32())
     for a in d.asks {
@@ -283,6 +296,7 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
             }
             .Result { lane, step, id, cancelled } => put_entry(mut b, if cancelled { 7 } else { 3 }, 0, lane, step, id)
             .Cancel { lane, step, id } => put_entry(mut b, 6, 0, lane, step, id)
+            .Lock { lane, step, name } => put_entry(mut b, 10, 0, lane, step, name)
             .HandOver { lane, step, what, ticket, limit_ns, retry, backoff } => {
                 put_entry(mut b, 9, 0, lane, step, what)
                 b.push_u64_le(ticket)
@@ -329,18 +343,29 @@ fn admit(s: State, who: u64, r: Record) -> Option<Record> {
     let gives_in = real is .Set { state: .Cancelled, .. }
     if gives_in && !s.all[who].cancelled { return .None }
     // Only the engine asks others.
-    if real is .Set { state: .Posted, .. } || real is .Set { state: .Away, .. } { return .None }
+    if real is .Set { state: .Posted, .. } || real is .Set { state: .Away, .. } || real is .Set { state: .Held, .. } { return .None }
+    // It can only give back what it has.
+    if real is .Set { state: .Freed, .. } && (step <= s.all[who].lanes[lane].history.len() || !what.starts_with(UNLOCK) || find_held(s, who, lane, what[UNLOCK.len()..what.len()].clone()) is .None) { return .None }
     if step <= s.all[who].lanes[lane].history.len() {
         // Whoever has it says how it ends.
         if s.all[who].lanes[lane].history[step - 1].handed { return .None }
         let before = s.all[who].lanes[lane].history[step - 1].state
         // A sleep is written down as done when it begins.
         let woken = gives_in && before == .Done && what.starts_with("sleep ")
-        // One that waits for a result from another engine.
-        let stops = gives_in && before == .Posted && what.starts_with("result ")
+        // One that waits for a result from another engine, or for a lock. It may have come since the worker has the workflow. Then
+        // nobody saw it yet.
+        let stops = gives_in && (before == .Posted || s.all[who].heard.contains(Place { lane, step })) && (what.starts_with("result ") || what.starts_with(LOCK))
         if (before != .Begun && before != .Waiting && !woken && !stops) || s.all[who].lanes[lane].history[step - 1].what != what { return .None }
     }
     .Some(real)
+}
+
+/// The lock and the ticket of a step that doesn't wait for it any more.
+fn ticket_given_up(s: State, r: Record) -> Option<(str, u64)> {
+    let .Set { who, lane, step, state: .Cancelled, .. } = r else { return .None }
+    if step > s.all[who].lanes[lane].history.len() { return .None }
+    let e = s.all[who].lanes[lane].history[step - 1]
+    if in_lock(e) { .Some((lock_name(e), ticket_of(e))) } else { .None }
 }
 
 /// Believes a reply, as far as it's allowed to be true.
@@ -372,6 +397,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
             }
             3 | 7 => asks.push(.Result { lane, step, id, cancelled: tag == 7 })
             6 => asks.push(.Cancel { lane, step, id })
+            10 => asks.push(.Lock { lane, step, name: id })
             4 => {
                 let request = get_text(mut r)?
                 let limit_ns = get_u64(mut r)?.to_i64()
@@ -397,8 +423,12 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         let said = decode(mut r)?
         if said is .Took { lane, step, from_ns, to_ns } { hear_took(mut l, lane, step, from_ns, to_ns); continue }
         let .Some(real) = admit(l.state, who, said) else { fail Unreadable {} }
+        let before = ticket_given_up(l.state, real)
         commit(mut l, real)
+        if real is .Set { state: .Freed, lane, what, .. } { unlock_here(mut l, who, lane, what[UNLOCK.len()..what.len()].clone()) }
+        if before is .Some(t) { leave_lock(mut l, t.0, t.1) }
     }
+    free_lost(mut l, who)
     for lane in 0..l.state.all[who].lanes.len() { for i in 0..l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[i].fresh = false } }
     for p in fresh {
         if !has_place(l.state, who, p.lane, p.step) || p.step > l.state.all[who].lanes[p.lane].history.len() { fail Unreadable {} }
@@ -413,7 +443,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
     }
     if asks.len() > 0 { l.state.all[who].changed = true }
     for a in asks {
-        let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Cancel { lane, step, .. } | .Outside { lane, step, .. } | .HandOver { lane, step, .. } => (lane, step) }
+        let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Cancel { lane, step, .. } | .Lock { lane, step, .. } | .Outside { lane, step, .. } | .HandOver { lane, step, .. } => (lane, step) }
         // Always the next step of a lane: an answer that's there already isn't asked for. Only a call
         // can have been begun before.
         if !has_place(l.state, who, lane, step) { fail Unreadable {} }
@@ -436,6 +466,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
                 .Call { id, key, kind, input, at_ns, pool, .. } => call(mut l, id, key, kind, input, at_ns, pool)?
                 .Cancel { id, .. } => { let _ = cancel_step(mut l, id)? }
                 .Result { id, .. } => { let _ = result(mut l, id)? }
+                .Lock { name, .. } => lock_step(mut l, name)?
                 // The worker already saw that it's due.
                 .HandOver { .. } => ()
                 .Outside { what, request, limit_ns, retry, backoff, .. } => { let _ = outside(mut l, what, request, limit_ns, retry, backoff, FOREVER)? }

@@ -8,6 +8,10 @@ layer InPlace: Runs needs { Store, Workflows } { fn due() -> u64 fails { LogErro
 
 /// Which workflows the worker still has, and at which desk. A new worker has none.
 service Kept { fn has(who: u64) -> bool; fn set(who: u64, yes: bool); fn clear(); fn desk(who: u64) -> u64 }
+/// What other engines say while workers are busy.
+service Meanwhile { fn hear() fails { LogError } }
+layer Silence: Meanwhile { fn hear() fails { LogError } { } }
+
 layer Memory: Kept {
     let k: std.sync.Shared<std.sync.Mutex<std.Set<u64>>> = std.sync.Shared.new_mutex<std.Set<u64>>(std.Set.new())
     fn has(who: u64) -> bool { std.sync.Shared.with_mutex(k) { mut s => s.contains(who) } }
@@ -18,7 +22,7 @@ layer Memory: Kept {
 
 /// Hands out a few workflows at once, like the crew does. A worker may die before, during or after
 /// any of them, and then the ones behind it were never started.
-layer Apart(one_in: u64): Runs needs { Store, Seat, Workflows, Dice, Kept } {
+layer Apart(one_in: u64): Runs needs { Store, Seat, Workflows, Dice, Kept, Meanwhile } {
     fn due() -> u64 fails { LogError } {
         let jobs = Store.take_ready(1 + Dice.roll(5))
         // The real crew does this first. Then a worker may carry on with what it has.
@@ -29,6 +33,7 @@ layer Apart(one_in: u64): Runs needs { Store, Seat, Workflows, Dice, Kept } {
         if Dice.roll(2) == 0 { Store.save()? }
         let dead = false
         for i in 0..jobs.len() {
+            Meanwhile.hear()?
             let who = jobs[i].who
             if dead { Store.give_back(who); continue }
             let fate = if Dice.roll(one_in) == 0 { 1 + Dice.roll(3) } else { 0 }
@@ -47,7 +52,7 @@ layer Apart(one_in: u64): Runs needs { Store, Seat, Workflows, Dice, Kept } {
 
 fn idle() needs { Runs } fails { LogError } { while Runs.due()? > 0 { } }
 
-fn idle_apart() needs { Store, Seat, Workflows, Dice } fails { LogError } { provide { Memory, Apart(1000000) } { idle()? } }
+fn idle_apart() needs { Store, Seat, Workflows, Dice } fails { LogError } { provide { Memory, Silence, Apart(1000000) } { idle()? } }
 
 test "a worker can't change anyone else's history" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {

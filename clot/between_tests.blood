@@ -475,3 +475,106 @@ test "a letter to another machine says the same there, and garbled ones say noth
         assert read_mail(b.view_of()) is .None
     }
 }
+
+test "an answer that comes while a worker is giving up on it is no lie of the worker's" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        let (id, other) = (id_at("a", 0, 2), id_at("b", 1, 2))
+        enter(mut c, 1)
+        let _ = start(other, "waits", "")?
+        enter(mut c, 0)
+        let _ = start(id, "asks", other)?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 1)
+        assert signal(other, "go", "")?
+        work_with(["v1"])?
+        let mail = Store.take_mail()
+        // Its worker hears that it's cancelled, and nothing of the answer that's on its way.
+        enter(mut c, 0)
+        let _ = cancel(id)?
+        Store.save()?
+        let jobs = Store.take_for(rooms_of(["v1"]))
+        assert jobs.len() == 1
+        let job = Store.hand_out(jobs[0].who, 0, false)
+        for (_, m) in mail { Store.bring_mail(1, m) }
+        let reply = provide { SameTime, WorkerDesk } { provide { DurableTimers, DurableSignals, DurableWorkers, Walks("v1") } { run_job(job.view_of()) } }
+        Store.hand_in(jobs[0].who, reply.view_of())
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(id)? == "failed: cancelled"
+    } } }
+}
+
+/// Who has it, by what the engine says that keeps the line, and which of them know that they have it.
+fn has_and_knows(mut c: Cast, name: str, ids: [str]) -> str needs { Store, Turn } {
+    enter(mut c, home_of_key(name, c.of))
+    let out = who_has(name)
+    for id in ids {
+        enter(mut c, home_of(id, c.of))
+        let l = Store.swap(empty_log())
+        if l.state.by_id.get_cloned(id) is .Some(who) { for e in l.state.all[who].lanes[0].history { if e.state == .Held { out = "$out, $id knows" } } }
+        let _ = Store.swap(move l)
+    }
+    out
+}
+
+test "a lock that another engine keeps" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(3) } { provide { Drawers(3, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(3, Options {})?
+        let name = key_at(1, 3)
+        let ids: Vec<str> = Vec.new()
+        for i in 0..5u64 { ids.push(id_at("w$i", [0u64, 2, 1, 0, 2][i], 3)) }
+        for id in ids { enter(mut c, home_of(id, 3)); assert start(id, "keeps", name)?; go_on(mut c, ["v1"])? }
+        assert has_and_knows(mut c, name, ids) == "${ids[0]}+4, ${ids[0]} knows"
+        // Everyone restarts, one after the other.
+        for i in 0..3u64 { come_back(mut c, i)? }
+        go_on(mut c, ["v1"])?
+        assert has_and_knows(mut c, name, ids) == "${ids[0]}+4, ${ids[0]} knows"
+        enter(mut c, 0)
+        assert signal(ids[0], "go", "")?
+        go_on(mut c, ["v1"])?
+        enter(mut c, 0)
+        assert has_said(ids[0])? == "v1" && has_and_knows(mut c, name, ids) == "${ids[1]}+3, ${ids[1]} knows"
+        // One that has it and one that waits.
+        enter(mut c, 2)
+        assert kill(ids[1])?
+        enter(mut c, 0)
+        assert cancel(ids[3])?
+        go_on(mut c, ["v1"])?
+        assert has_and_knows(mut c, name, ids) == "${ids[2]}+1, ${ids[2]} knows"
+        enter(mut c, 1)
+        assert signal(ids[2], "go", "")?
+        go_on(mut c, ["v1"])?
+        assert has_and_knows(mut c, name, ids) == "${ids[4]}+0, ${ids[4]} knows"
+        enter(mut c, 2)
+        assert signal(ids[4], "go", "")?
+        go_on(mut c, ["v1"])?
+        assert has_and_knows(mut c, name, ids) == "nobody"
+        for i in 0..3u64 { enter(mut c, i); assert Store.counts() == (0, 0) }
+    } } }
+}
+
+test "a lock that comes just as its workflow gives up goes to the next one" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(2, Options {})?
+        let (name, first, id, next) = (key_at(1, 2), id_at("a", 1, 2), id_at("b", 0, 2), id_at("c", 0, 2))
+        for i in [first.clone(), id.clone(), next.clone()] { enter(mut c, home_of(i, 2)); assert start(i, "keeps", name)?; go_on(mut c, ["v1"])? }
+        enter(mut c, 1)
+        assert signal(first, "go", "")?
+        work_with(["v1"])?
+        let mail = Store.take_mail()
+        enter(mut c, 0)
+        let _ = cancel(id)?
+        Store.save()?
+        let jobs = Store.take_for(rooms_of(["v1"]))
+        assert jobs.len() == 1
+        let job = Store.hand_out(jobs[0].who, 0, false)
+        for (_, m) in mail { Store.bring_mail(1, m) }
+        let reply = provide { SameTime, WorkerDesk } { provide { DurableTimers, DurableSignals, DurableWorkers, Walks("v1") } { run_job(job.view_of()) } }
+        Store.hand_in(jobs[0].who, reply.view_of())
+        go_on(mut c, ["v1"])?
+        assert has_and_knows(mut c, name, [first.clone(), id.clone(), next.clone()]) == "$next+0, $next knows"
+        enter(mut c, 0)
+        assert has_said(id)? == "failed: cancelled"
+    } } }
+}

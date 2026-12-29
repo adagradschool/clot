@@ -156,7 +156,7 @@ fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, bac
             .Done | .Patched => return answer(l)
             .Lost => fail Interrupted { step: l.run.step }
             .Asked => ()
-            .Posted | .Away => halt<()>(mut l, .Diverged { step: l.run.step })?
+            .Posted | .Away | .Held | .Freed => halt<()>(mut l, .Diverged { step: l.run.step })?
             .Begun => again = true
             .Failed | .Cancelled => fail read_failure(answer(l))
             .Waiting => {

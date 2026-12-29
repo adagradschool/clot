@@ -13,6 +13,8 @@ pub enum Stop {
     Saving
     /// The code asked for something else at this step than it did last time.
     Diverged { step: u64 }
+    /// It asked for a lock while it had one.
+    Nested { step: u64 }
 }
 
 /// This effect was started before a crash, and nobody knows whether it happened.
@@ -85,6 +87,10 @@ pub service Journal {
     fn patched(name: str) -> bool fails { Stop, Failure }
     /// Ends the run if any branch still has something to wait for.
     fn join() fails { Stop, Failure }
+    /// Waits until no other workflow has the lock `name`, and then this one has it, also through crashes and while it waits for
+    /// something, until `unlock` or its end. There's no lock inside a lock. `Failure` if it's cancelled meanwhile.
+    fn lock(name: str) fails { Stop, Failure }
+    fn unlock(name: str) fails { Stop, Failure }
     /// The id of the workflow that's running.
     fn id() -> str
     /// What the workflow that the next step starts is called.
@@ -102,6 +108,8 @@ struct Run {
     splits: Vec<Split> = Vec.new()
     /// It has noticed that it's cancelled. That follows from the history.
     knows: bool = false
+    /// It has a lock.
+    locked: bool = false
     /// It was killed in the middle of this run.
     killed: bool = false
 }
@@ -109,7 +117,7 @@ struct Run {
 /// Where a workflow split, and what its branches have come to so far.
 struct Split { lane: u64, step: u64, first: u64, count: u64, stop: Option<Stop> = .None
     /// Who noticed that it's cancelled: it did before the split, the branch that was left last, or any.
-    knew: bool, last_knows: bool, any_knows: bool }
+    locked: bool = false, knew: bool, last_knows: bool, any_knows: bool }
 
 /// Ends this run, and every later effect in it, so a workflow can't carry on past a `Stop`.
 fn halt<T>(mut l: Log, s: Stop) -> T fails { Stop } {
@@ -216,7 +224,7 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
             .None
         }
         .Away => halt<Option<str>>(mut l, .Suspended { until_ns: FOREVER })?
-        .Asked | .Posted => halt<Option<str>>(mut l, .Diverged { step: l.run.step })?
+        .Asked | .Posted | .Held | .Freed => halt<Option<str>>(mut l, .Diverged { step: l.run.step })?
         .Begun => {
             settle(mut l)?
             if retry == .Safe || l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh {
@@ -446,7 +454,7 @@ fn split(mut l: Log, count: u64) fails { Stop, Failure } {
     let what = "$SPLIT$count"
     if !advance(mut l, what)? { commit(mut l, .Fork { who: l.run.who, lane: l.run.lane, step: l.run.step, what, count }) }
     let first = std.num.parse_u64(answer(l)) ?? 0
-    l.run.splits.push(Split { lane: l.run.lane, step: l.run.step, first, count, knew: l.run.knows, last_knows: false, any_knows: l.run.knows })
+    l.run.splits.push(Split { lane: l.run.lane, step: l.run.step, first, count, locked: l.run.locked, knew: l.run.knows, last_knows: false, any_knows: l.run.knows })
 }
 
 fn enter_branch(mut l: Log, i: u64) {
@@ -454,6 +462,7 @@ fn enter_branch(mut l: Log, i: u64) {
     l.run.lane = l.run.splits[top].first + i
     l.run.step = 0
     l.run.knows = l.run.splits[top].knew
+    l.run.locked = l.run.splits[top].locked
 }
 
 fn leave_branch(mut l: Log) -> bool {
@@ -463,6 +472,7 @@ fn leave_branch(mut l: Log) -> bool {
     l.run.splits[top].last_knows = l.run.knows
     if l.run.knows { l.run.splits[top].any_knows = true }
     l.run.knows = l.run.splits[top].knew
+    l.run.locked = l.run.splits[top].locked
     l.run.stop = .None
     l.run.lane = l.run.splits[top].lane
     l.run.step = l.run.splits[top].step
@@ -494,8 +504,8 @@ fn won(mut l: Log, what: str, i: u64) fails { Stop, Failure } {
 fn worse(a: Option<Stop>, b: Option<Stop>) -> Option<Stop> {
     let .Some(x) = a else { return b }
     let .Some(y) = b else { return a }
-    if x is .Diverged { .. } { return a }
-    if y is .Diverged { .. } { return b }
+    if x is .Diverged { .. } || x is .Nested { .. } { return a }
+    if y is .Diverged { .. } || y is .Nested { .. } { return b }
     if x is .Saving || y is .Saving { return .Some(.Saving) }
     if x is .Suspended { until_ns: p } && y is .Suspended { until_ns: q } && q < p { return b }
     a
