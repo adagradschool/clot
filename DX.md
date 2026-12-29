@@ -66,6 +66,10 @@ The docs follow this order. Something new has to fit into a level, or needs a ve
 | The wrong input | In the editor, and when it arrives |
 | A step inside a step, or `Promise.all` | At the call |
 
+**A `catch` can't turn a mistake into something else.** Once clot has refused something, the workflow is stuck, and no step runs any more in this run, also not in a `catch` or `finally`. Otherwise `Math.random()` in a `try` would give a customer their money back. After the fix it goes on from there. In TypeScript the code in the `catch` still runs, because `Math.random()` has to throw something, but its steps do nothing. In Python the error isn't an `Exception`, so only a bare `except:` sees it, and the same goes for its steps.
+
+This is only about what clot refuses. A bug in the workflow's own code, like a `TypeError`, still gets to its `catch`. So only calls of steps belong in the `try`, and in Python it's `except clot.Failure`.
+
 Refusing is better than quietly making these repeatable: in Python that can't be done for all of them, and then nobody would know which calls are safe.
 
 **The clock isn't refused**, because loggers read it all the time.
@@ -128,6 +132,22 @@ const receipt = await h.result();
 ```ts
 const approval = signal<"yes" | "no">("approval");
 const order = workflow("order", { signals: [approval] }, async (item: Item) => { … });
+```
+
+**Failing.** Any error in a step is tried again, and the workflow doesn't see it. `Failure` is final and reaches the `catch`. The docs say when to throw it: only if the workflow can't go on without this step. A receipt that bounces doesn't undo a paid order, so that step returns `"not sent"`:
+
+```ts
+const order = workflow("order", async (item: Item) => {
+  const receipt = await charge(item);
+  await start(sendReceipt, `receipt-${item.id}`, { item, receipt });   // on its own, so it doesn't hold up the order
+  try {
+    await ship(item);              // throws Failure("out of stock")
+  } catch (e) {
+    await refund(receipt);
+    throw e;
+  }
+  return receipt;
+});
 ```
 
 **A step has options where it's declared:** `step("email", send, { once: true, tries: 5 })`, `@clot.step(once=True, tries=5)`. Without `once`, a crash can make it run again, and `key()` is how the other side can tell. `retry: "safe" | "never"` goes.
