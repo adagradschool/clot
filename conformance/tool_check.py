@@ -2,7 +2,7 @@
 
     python3 conformance/tool_check.py bin/clot [ENGINES]
 """
-import json, os, re, signal, subprocess, sys, tempfile, time
+import json, os, re, signal, socket, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from raw import Raw, clot
@@ -180,7 +180,10 @@ finally:
     server_is.kill(); server_is.wait()
 
 # In a cluster, any machine will do.
-at = [f"127.0.0.1:{port + 10 + i}" for i in range(6)]
+free = [socket.socket() for _ in range(6)]
+for f in free: f.bind(("127.0.0.1", 0))
+at = ["127.0.0.1:%d" % f.getsockname()[1] for f in free]
+for f in free: f.close()
 members = ",".join(f"{at[i]}=http://{at[i + 3]}" for i in range(3))
 machines = [subprocess.Popen([server, "--listen", at[i + 3], "--log", os.path.join(folder, f"log{i}"), "--engines", engines, "--member", str(i + 1), "--members", members, "--first-time", "--workers", "1", "--", "python3", os.path.join(folder, "worker.py")],
     env={**os.environ, "SDK": os.path.join(root, "sdk/python"), "CODE": "new", "CLOT_TOKEN": token, "CLOT_SECRET": "a secret for three machines"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(3)]

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds clot and checks it from outside: real servers, workers and clients, many of which get killed.
 #
-#     conformance/all.sh          # everything, 15 to 20 minutes on 4 cores
+#     conformance/all.sh          # everything, about 6 minutes on 4 cores
 #     conformance/all.sh quick    # what every change should pass, a few minutes
 #
 # Needs blood, node, bun and python3, and `tsc` for the types of the examples. What each check said is in conformance/said.

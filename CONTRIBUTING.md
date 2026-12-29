@@ -10,7 +10,7 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.23, clang 16 or later, 
 blood pkg fetch
 blood check && blood test             # the engine, in memory, with simulated crashes and disk errors
 conformance/all.sh quick              # real programs, a few minutes
-conformance/all.sh                    # all of them, 15 to 20 minutes
+conformance/all.sh                    # all of them, about 6 minutes on 4 cores
 ```
 
 [docs/develop.md](docs/develop.md) says how clot works, what each file is for, and what every check does. [docs/design](docs/design) says why it's like this.
