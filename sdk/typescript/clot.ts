@@ -1098,6 +1098,7 @@ class Line {
 
   /** The engine has the answer in which these steps were handed over. So now it can hear how they end. */
   told() {
+    if (!this.#untold.length) return;
     for (const ticket of this.#untold.splice(0)) {
       const a = this.#away.get(ticket)!;
       a.told = true;

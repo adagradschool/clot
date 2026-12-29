@@ -34,8 +34,22 @@ def json(ctx, _):
 
 
 def late_nap(ctx, _):
-    ctx.run("a", lambda key: time.sleep(0.1), retry="safe")
+    time.sleep(0.1)
     ctx.sleep(1)
+
+
+def slow(ctx, _):
+    def do(key):
+        time.sleep(0.2)
+        return "done"
+    return ctx.run("a", do, retry="safe")
+
+
+def slow_bad(ctx, _):
+    def do(key):
+        time.sleep(0.2)
+        raise ValueError("who knows")
+    return ctx.run("a", do, retry="never", timeout=2)
 
 
 clot.serve({
@@ -48,5 +62,7 @@ clot.serve({
     "nothing": lambda ctx, _: None,
     "nap": lambda ctx, _: ctx.sleep(1),
     "late nap": late_nap,
+    "slow": slow,
+    "slow bad": slow_bad,
     "fast": lambda ctx, _: ctx.run("a", lambda key: 1, retry="safe"),
 })

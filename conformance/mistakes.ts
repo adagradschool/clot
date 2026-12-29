@@ -35,9 +35,11 @@ serve({
   nothing: () => {},
   nap: ctx => ctx.sleep(1000),
   "late nap": async ctx => {
-    await ctx.run("a", safe, () => new Promise(done => setTimeout(done, 101)));
+    await new Promise(done => setTimeout(done, 101));
     await ctx.sleep(1000);
   },
+  slow: ctx => ctx.run("a", safe, () => new Promise(done => setTimeout(done, 201, "done"))),
+  "slow bad": ctx => ctx.run("a", { retry: "never", timeout: 2000 }, () => new Promise((_, fail) => setTimeout(fail, 201, new Error("who knows")))),
   fast: ctx => ctx.run("a", safe, () => 1),
   // Only here:
   "no await": async ctx => {

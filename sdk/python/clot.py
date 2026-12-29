@@ -16,6 +16,7 @@ answered from its history. So all it does to the outside, and all it learns from
 through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says. With `connect` instead of
 `serve`, you start it yourself, on any machine that can reach the engine.
 """
+import contextvars as _contextvars
 import dataclasses as _dataclasses
 import hmac as _hmac
 import http.client as _http
@@ -40,7 +41,7 @@ __all__ = ["serve", "connect", "lend", "on_lambda", "on_request", "Cluster", "Fa
 
 FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
-_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED, _PATCHED, _POSTED = range(9)
+_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED, _PATCHED, _POSTED, _AWAY = range(10)
 _SUSPENDED, _SAVING, _DIVERGED, _ENDED = range(4)
 
 
@@ -92,8 +93,16 @@ class _Stop(BaseException):
     """Ends a run that has to wait. Not an `Exception`, so `except Exception` lets it through."""
 
 
+class _Gone(BaseException):
+    """This thread was in a step for longer than a moment, so another one goes on with the workflow. See `_Hands`."""
+
+
 class _Misuse(BaseException):
     """A mistake that trying again won't fix, so `run` mustn't catch it."""
+
+
+def _ns(seconds):
+    return round(seconds * 1000000) * 1000
 
 
 class Backoff:
@@ -112,6 +121,9 @@ class Backoff:
                 break
             ns = longest if ns > longest // factor else ns * factor
         return ns - _crc32c(f"{key} {n}".encode()) % (ns // 2 + 1)
+
+
+_USUAL, _MINUTE = Backoff(), _ns(60)
 
 
 class Response:
@@ -156,6 +168,10 @@ class _Desk:
         self.asked, self.stop, self.cancelled = 0, None, False
         # What it's part of, if it's traced.
         self.trace, self.clock = "", None
+        # Counts runs, so that a thread that was left behind can't change anything later.
+        self.run, self.hands = 0, None
+        # The asks that hand steps over, and how many. They stay when the run is done over.
+        self.handed, self.handed_count = bytearray(), 0
 
     @property
     def now(self):
@@ -239,7 +255,7 @@ class Context:
         self._past = past
         # It has been told that it's cancelled. That follows from its history.
         self._knows = knows
-        self._desk, self._lane, self._step, self._busy = desk, lane, 0, False
+        self._desk, self._lane, self._step, self._busy, self._run = desk, lane, 0, False, desk.run
         # It's inside a step right now.
         self._inside = False
         #: The workflow's id.
@@ -257,38 +273,53 @@ class Context:
 
     # ---- Steps
 
-    def run(self, what, do, *, retry, backoff=None):
+    def run(self, what, do, *, retry, backoff=None, timeout=60):
         """Does `do(key)` once and remembers what it returned, which has to fit in JSON.
 
         If a crash gets in between, `retry="safe"` does it again: use that if repeating is harmless, or if
         whoever does it can spot the repeat by `key`. With `retry="never"` you get `Interrupted`.
 
         If `do` raises, it's tried again after a while. `Failure` ends that at once. A `never` step is only
-        tried again after `NotDone`; anything else could mean that it happened, so that's `Interrupted` too."""
-        never, backoff = _never(retry), backoff or Backoff()
+        tried again after `NotDone`; anything else could mean that it happened, so that's `Interrupted` too.
+
+        After `timeout` seconds it's tried again like after any error, or with `never` it's `Interrupted`. Nothing can stop what
+        `do` has begun, so the old try may still end. While it takes long, this process does other things in other threads."""
+        never, backoff, limit = _never(retry), backoff or _USUAL, _MINUTE if timeout == 60 else _ns(timeout)
+        if limit <= 0:
+            raise _Misuse("a step's timeout has to be more than 0")
         e = self._begin(what, never)
         if e is not None:
             return _json.loads(e)
-        key = self._key()
         self._busy = self._inside = True
-        began = _time.monotonic_ns()
+        hands, step = self._desk.hands, _Step(self._lane, self._step, self._key(), what, never, backoff, limit)
+        hands.enter(step)
+        why = None
         try:
-            answer = _json.dumps(do(key), ensure_ascii=False, separators=(",", ":"))
-        except Failure as why:
-            self._desk.took(self._lane, self._step, began)
-            self._give_up(what, why._text())
-        except Exception as why:
-            if never and not isinstance(why, NotDone):
-                self._desk.took(self._lane, self._step, began)
-                self._set(what, "", _LOST)
-                raise Interrupted(self._step) from why
-            self._again(what, str(why) or type(why).__name__, backoff, type(why).__name__)
-        finally:
-            self._busy = self._inside = False
-        self._desk.took(self._lane, self._step, began)
-        self._set(what, answer, _DONE)
+            how, text = 0, _json.dumps(do(step.key), ensure_ascii=False, separators=(",", ":"))
+        except Failure as e:
+            how, text, why = 2, e._text(), e
+        except Exception as e:
+            how, text, why = (3, "", e) if never and not isinstance(e, NotDone) else (1, str(e) or type(e).__name__, e)
+        except BaseException as e:
+            if hands.back(step):
+                raise
+            how, text, why = 4, str(e) or type(e).__name__, e
+        if not hands.back(step):
+            hands.ended(step, how, text, why)
+            raise _Gone()
+        self._busy = self._inside = False
+        if how != 1:
+            self._desk.took(self._lane, self._step, step.began)
+        if how == 1:
+            self._again(what, text, backoff, type(why).__name__)
+        if how == 2:
+            self._give_up(what, text)
+        if how == 3:
+            self._set(what, "", _LOST)
+            raise Interrupted(self._step) from why
+        self._set(what, text, _DONE)
         # What a later run gets too.
-        return _json.loads(answer)
+        return _json.loads(text)
 
     def sleep(self, seconds):
         ns = _ns(seconds)
@@ -576,6 +607,8 @@ class Context:
 
     def _advance(self, what):
         """Moves to the next step. `True` if it has been here before."""
+        if self._run != self._desk.run:
+            raise _Gone()
         if self._desk.stop:
             raise _Stop()
         if self._busy:
@@ -601,6 +634,8 @@ class Context:
             if ctx.patched("ask first"): new_way() else: old_way()
 
         Once no workflow from before is left, take out the call and the old way. Don't use the same name twice."""
+        if self._run != self._desk.run:
+            raise _Gone()
         if self._desk.stop:
             raise _Stop()
         if self._busy:
@@ -656,6 +691,8 @@ class Context:
             if e.state == _DONE:
                 return e.answer
             self._stopped_for_good(e)
+            if e.state == _AWAY:
+                self._halt(_SUSPENDED, FOREVER)
             if e.state == _ASKED:
                 self._halt(_DIVERGED, self._step)
             if e.state == _BEGUN:
@@ -702,10 +739,6 @@ def _never(retry):
 def _due(entry):
     """When a step that failed is due again."""
     return int(entry.answer.split(" ")[0])
-
-
-def _ns(seconds):
-    return round(seconds * 1000000) * 1000
 
 
 def _as_text(value):
@@ -846,37 +879,242 @@ class _Clock:
         self.sent, self.read = sent, read
 
 
-def _run_job(job, desks, workflows, clock):
-    r = _Reader(job)
-    who, place, sent, carry_on = r.take("QIQB")
-    clock.hear(sent)
-    if carry_on:
-        d = desks[place]
-        d.pending, d.asks, d.asked, d.stop = bytearray(), bytearray(), 0, None
-        # The job before may have said that some lanes weren't saved. That's over, even if nothing was added since.
-        for lane in d.lanes:
-            lane.last = 0
-    else:
-        d = _unpack(r)
-        if place != _NOWHERE:
-            desks[place] = d
-    d.saved, d.clock = d.count, clock
-    try:
-        if d.kind not in workflows:
-            raise LookupError(f"no workflow called {d.kind!r}")
-        out = workflows[d.kind](Context(d), d.input)
-        status, text = 0, _as_text("" if out is None else out)
-    except _Stop:
-        status, text = 3, ""
-    except (Failure, Interrupted) as e:
-        status, text = 1, e._text() if isinstance(e, Failure) else str(e)
-    except (Exception, _Misuse) as e:
-        # A mistake in the code. Set aside, so that it can be fixed and tried again.
-        _traceback.print_exc()
-        status, text, d.stop = 2, str(e) if isinstance(e, _Misuse) else f"{type(e).__name__}: {e}", None
-    if d.stop:
-        status, text = 3, ""
-    return d.reply(status, text)
+class _Step:
+    """A step that's under way."""
+    __slots__ = ("lane", "step", "key", "what", "never", "backoff", "limit", "began", "ticket", "away", "told", "end")
+
+    def __init__(self, lane, step, key, what, never, backoff, limit):
+        self.lane, self.step, self.key, self.what, self.never, self.backoff, self.limit = lane, step, key, what, never, backoff, limit
+        self.began, self.ticket, self.away, self.told, self.end = _time.monotonic_ns(), 0, False, False, None
+
+
+class _Hands:
+    """Runs what the engine sends, one workflow after the other. A step that takes longer than a moment doesn't hold up the others:
+    a second thread, which is always looking, then takes over. It hands the step over to the engine, runs the workflow again to
+    see what else there is to do, and goes on with the next one. The first thread only finishes its step. So as long as
+    steps are quick, everything stays in one thread, and nothing has to change hands."""
+
+    MOMENT = 0.005
+
+    def __init__(self, workflows, send, tally=None):
+        self.workflows, self.send, self.tally = workflows, send, tally
+        self.desks, self.clock, self.desk = {}, _Clock(), None
+        # When the workflow that's running began, for `_Line.look`.
+        self.since = None
+        self.lock, self.step = _threading.Lock(), None
+        self.away, self.untold, self.news, self.tickets, self.first = {}, [], [], 0, FOREVER
+        self.awake, self.asleep = _threading.Event(), False
+        self.over, self.why = _threading.Event(), None
+        self.context = _contextvars.copy_context()
+        self.hears, self.wakes = _os.pipe()
+        _os.set_blocking(self.hears, False)
+        _os.set_blocking(self.wakes, False)
+
+    def work(self, loop):
+        """Runs `loop`, which gives jobs to `run`, until it returns. That may be in another thread by then."""
+        self.loop = loop
+        _threading.Thread(target=self._look, daemon=True).start()
+        try:
+            self._go()
+            self.over.wait()
+        finally:
+            self.over.set()
+            self.awake.set()
+        if self.why:
+            raise self.why
+
+    def _go(self, first=None):
+        try:
+            if first:
+                first()
+            self.loop()
+        except _Gone:
+            return
+        except BaseException as e:
+            self.why = e
+        self.over.set()
+
+    def run(self, job):
+        r = _Reader(job)
+        who, place, sent, carry_on = r.take("QIQB")
+        self.clock.hear(sent)
+        if carry_on:
+            d = self.desks[place]
+            d.pending, d.asks, d.asked, d.stop = bytearray(), bytearray(), 0, None
+            # The job before may have said that some lanes weren't saved. That's over, even if nothing was added since.
+            for lane in d.lanes:
+                lane.last = 0
+        else:
+            d = _unpack(r)
+            if place != _NOWHERE:
+                self.desks[place] = d
+        d.saved, d.clock, d.hands, d.handed, d.handed_count = d.count, self.clock, self, bytearray(), 0
+        self.desk = d
+        if self.tally:
+            self.tally.start()
+        self._run()
+
+    def _run(self):
+        d, self.since = self.desk, _time.monotonic()
+        d.run += 1
+        try:
+            if d.kind not in self.workflows:
+                raise LookupError(f"no workflow called {d.kind!r}")
+            out = self.workflows[d.kind](Context(d), d.input)
+            status, text = 0, _as_text("" if out is None else out)
+        except _Stop:
+            status, text = 3, ""
+        except (Failure, Interrupted) as e:
+            status, text = 1, e._text() if isinstance(e, Failure) else str(e)
+        except (Exception, _Misuse) as e:
+            # A mistake in the code. Set aside, so that it can be fixed and tried again.
+            _traceback.print_exc()
+            status, text, d.stop = 2, str(e) if isinstance(e, _Misuse) else f"{type(e).__name__}: {e}", None
+        if d.stop:
+            status, text = 3, ""
+        out = d.reply(status, text)
+        self.since = None
+        # Before the next one starts, because that might be the last thing this process does.
+        self.send(_struct.pack("<I", len(out)) + out)
+        if self.tally:
+            self.tally.did(1)
+        if self.untold:
+            # Only now does the engine know about them.
+            with self.lock:
+                for s in self.untold:
+                    s.told = True
+                    if s.end:
+                        self._close(s)
+                self.untold = []
+            self.tell()
+
+    # ---- Steps that go on by themselves
+
+    def enter(self, step):
+        self.step = step
+        if self.asleep:
+            self.awake.set()
+
+    def back(self, step):
+        """`False` if someone else has taken over."""
+        with self.lock:
+            if step.away:
+                return False
+            self.step = None
+            return True
+
+    def _look(self):
+        seen, quiet = None, 0
+        while not self.over.is_set():
+            s = self.step
+            if s and s is seen:
+                with self.lock:
+                    if self.step is not s:
+                        continue
+                    self.step, s.away, self.tickets = None, True, self.tickets + 1
+                    s.ticket = self.tickets
+                    self.away[s.ticket] = s
+                    self.untold.append(s)
+                    self.first = min(self.first, s.began + s.limit)
+                if self.tally:
+                    self.tally.step(1)
+                _threading.Thread(target=self._look, daemon=True).start()
+                self.context.copy().run(self._go, lambda: self._take_over(s))
+                return
+            seen, quiet = s, 0 if s else quiet + 1
+            now = _time.monotonic_ns()
+            if now >= self.first:
+                self._too_late(now)
+            if quiet < 200:
+                # The next branches are waiting for this one.
+                _time.sleep(0.001 if s and s.lane else self.MOMENT)
+                continue
+            self.awake.clear()
+            self.asleep = True
+            if not self.step:
+                self.awake.wait(None if self.first == FOREVER else max(self.first - now, 0) / 1e9)
+            self.asleep, quiet = False, 0
+
+    def _take_over(self, s):
+        d = self.desk
+        # Whatever the other thread still does with it counts for nothing.
+        d.run += 1
+        history = d.lanes[s.lane].history
+        if s.step > len(history) or history[s.step - 1].state != _BEGUN:
+            d.change(3, s.lane, s.step, s.what, "", _BEGUN)
+        history[s.step - 1].state = _AWAY
+        b = s.backoff
+        d.handed += _entry(9, s.lane, s.step, s.what) + _struct.pack("<QQBQQQQ", s.ticket, s.limit, 0 if s.never else 1, b.first, b.factor, b.longest, b.attempts)
+        d.handed_count += 1
+        # The rest is asked again.
+        d.asks, d.asked, d.stop = bytearray(d.handed), d.handed_count, None
+        self._run()
+
+    def _too_late(self, now):
+        with self.lock:
+            late = [s for s in self.away.values() if not s.end and s.began + s.limit <= now]
+            self.first = min((s.began + s.limit for s in self.away.values() if not s.end and s not in late), default=FOREVER)
+        for s in late:
+            self.ended(s, 3 if s.never else 1, "" if s.never else f"it took longer than {s.limit / 1e9:g} s", None)
+
+    def ended(self, s, how, text, why):
+        """Only the first time counts: a step can still end after it took too long."""
+        text = _text(text)
+        with self.lock:
+            if s.end:
+                return
+            s.end = _struct.pack("<BQB", 4, s.ticket, how) + text + _struct.pack("<QQ", s.began + self.clock.ahead, _time.monotonic_ns() + self.clock.ahead)
+            if s.told:
+                self._close(s)
+        if how != 0:
+            print(f"clot: {s.key} {s.what}: {type(why).__name__ + ': ' + str(why) if why else 'it took too long'}", file=_sys.stderr)
+        try:
+            _os.write(self.wakes, b".")
+        except (BlockingIOError, OSError):
+            pass
+
+    def _close(self, s):
+        del self.away[s.ticket]
+        self.news.append(s.end)
+        if self.tally:
+            self.tally.step(-1)
+
+    def tell(self):
+        """Sends how steps ended. Only for the thread that runs workflows, because a connection can't be shared."""
+        if self.news:
+            with self.lock:
+                news, self.news = self.news, []
+            self.send(b"".join(_struct.pack("<I", len(n)) + n for n in news))
+
+    def close(self):
+        # Steps that are still going may want to say something later. So nobody else may get this number.
+        with self.lock:
+            hears, self.hears = self.hears, None
+        if hears is not None:
+            _os.close(hears)
+
+
+class _Inbox:
+    """What came in, cut into frames."""
+
+    def __init__(self, have=b""):
+        self.have, self.at = bytearray(have), 0
+
+    def add(self, data):
+        if self.at:
+            del self.have[:self.at]
+            self.at = 0
+        self.have += data
+
+    def take(self):
+        """The next frame, or `None` if it isn't all there."""
+        if len(self.have) - self.at < 4:
+            return None
+        size = int.from_bytes(self.have[self.at:self.at + 4], "little")
+        if len(self.have) - self.at - 4 < size:
+            return None
+        self.at += 4 + size
+        return bytes(self.have[self.at - size:self.at])
 
 
 def _hello(version, some=None):
@@ -915,19 +1153,24 @@ def serve(workflows, version=None, partial=False):
     _os.dup2(nothing, 0)
     _os.close(nothing)
     _say(says, hello)
-    desks, clock, have = {}, _Clock(), bytearray()
-    while data := _os.read(hears, 1 << 20):
-        have += data
-        at = 0
-        while len(have) - at >= 4:
-            size = int.from_bytes(have[at:at + 4], "little")
-            if len(have) - at - 4 < size:
-                break
-            out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, workflows, clock)
-            # Before the next one starts, because that might be the last thing this process does.
-            _say(says, _struct.pack("<I", len(out)) + out)
-            at += 4 + size
-        del have[:at]
+    inbox, hands, ready = _Inbox(), _Hands(workflows, lambda data: _say(says, data)), _selectors.DefaultSelector()
+    ready.register(hears, _selectors.EVENT_READ)
+    ready.register(hands.hears, _selectors.EVENT_READ)
+
+    def loop():
+        while True:
+            while job := inbox.take():
+                hands.run(job)
+            hands.tell()
+            # If no step goes on by itself, none can begin to while this waits.
+            for fd in [key.fd for key, _ in ready.select()] if hands.away or hands.news else (hears,):
+                data = _os.read(fd, 1 << 20)
+                if fd == hears:
+                    if not data:
+                        return
+                    inbox.add(data)
+
+    hands.work(loop)
     _sys.stderr.flush()
 
 
@@ -1138,12 +1381,12 @@ class _Line:
     def __init__(self, where, token, workflows, leaving, hello, ahead=None, engine=0, spread=None):
         self.engine, self.spread = engine, spread
         self.where, self.token, self.workflows, self.leaving, self.hello, self.ahead = where, token, workflows, leaving, hello, ahead
-        self.since = self.limit = self.tally = None
+        self.hands = self.limit = self.tally = None
         self.nap, self.met = 0.5, 0
 
     def look(self):
         """The main thread calls this all the time, also while this line's own thread is busy."""
-        since = self.since
+        since = self.hands and self.hands.since
         if since and self.limit and _time.monotonic() - since > self.limit:
             # Nothing else can stop a thread. The engine has given up on it already.
             print(f"clot: a workflow ran for more than {self.limit:g} s without waiting, so this process ends", file=_sys.stderr, flush=True)
@@ -1213,53 +1456,57 @@ class _Line:
             s.close()
 
     def work(self, s, have):
-        desks, clock, heard = {}, _Clock(), _time.monotonic()
-        spoke = heard
         # In a cluster another machine takes over in less than a second, so then it looks more often.
         often = 1 if len(self.where.all) > 1 else 5
-        s.settimeout(self.nap)
-        while True:
-            at = 0
-            while len(have) - at >= 4 and not self.leaving.is_set():
-                size = int.from_bytes(have[at:at + 4], "little")
-                if len(have) - at - 4 < size:
-                    break
-                if size:
-                    self.since = _time.monotonic()
-                    if self.tally:
-                        self.tally.start()
-                    out = _run_job(bytes(have[at + 4:at + 4 + size]), desks, self.workflows, clock)
-                    self.since = None
-                    if self.tally:
-                        self.tally.did(1)
-                    s.settimeout(30)
-                    s.sendall(_struct.pack("<I", len(out)) + out)
-                    s.settimeout(self.nap)
-                at += 4 + size
-            if at:
-                heard = _time.monotonic()
-            del have[:at]
-            if self.leaving.is_set():
-                break
-            try:
-                data = s.recv(1 << 20)
-            except TimeoutError:
-                if _time.monotonic() - heard > 20:
-                    raise ConnectionError("it's gone silent") from None
-                if _time.monotonic() - heard > 1.2 * often and self.where.gone(self.url, self.engine):
-                    raise ConnectionError("it's gone") from None
-                data = None
-            # While there's work, nobody expects this.
-            if _time.monotonic() - spoke > often:
-                spoke = _time.monotonic()
-                s.sendall(_HERE)
-            if data is None:
-                continue
-            if not data:
-                raise ConnectionError("the connection closed")
-            heard = _time.monotonic()
-            have += data
-        s.sendall(_GOODBYE)
+        s.settimeout(30)
+        inbox, hands, ready = _Inbox(have), _Hands(self.workflows, s.sendall, self.tally), _selectors.DefaultSelector()
+        ready.register(s, _selectors.EVENT_READ)
+        ready.register(hands.hears, _selectors.EVENT_READ)
+        self.hands = hands
+        left, heard, spoke = False, _time.monotonic(), _time.monotonic()
+
+        def loop():
+            nonlocal left, heard, spoke
+            while True:
+                while not self.leaving.is_set() and (job := inbox.take()) is not None:
+                    if job:
+                        hands.run(job)
+                        heard = _time.monotonic()
+                hands.tell()
+                if self.leaving.is_set() and not left:
+                    # The engine gives the rest to others, but it still wants to hear how the steps end that go on here.
+                    left = True
+                    s.sendall(_GOODBYE)
+                if left and not hands.away and not hands.news:
+                    return
+                # Some of it may have been read from the socket already.
+                came = [s] if isinstance(s, _ssl.SSLSocket) and s.pending() else [key.fileobj for key, _ in ready.select(self.nap)]
+                if hands.hears in came:
+                    _os.read(hands.hears, 1 << 16)
+                if s in came:
+                    data = s.recv(1 << 20)
+                    if not data:
+                        raise ConnectionError("the connection closed")
+                    heard = _time.monotonic()
+                    if not left:
+                        inbox.add(data)
+                elif _time.monotonic() - heard > 20:
+                    raise ConnectionError("it's gone silent")
+                elif _time.monotonic() - heard > 1.2 * often and self.where.gone(self.url, self.engine):
+                    raise ConnectionError("it's gone")
+                # While there's work, nobody expects this.
+                if _time.monotonic() - spoke > often:
+                    spoke = _time.monotonic()
+                    s.sendall(_HERE)
+
+        try:
+            hands.work(loop)
+        finally:
+            self.hands = None
+            if self.tally:
+                self.tally.step(-len(hands.away))
+            ready.close()
+            hands.close()
         # The engine hangs up. If we did, it might not get the last answers.
         s.settimeout(2)
         try:
@@ -1695,6 +1942,10 @@ class _Tally:
     def start(self):
         with self.lock:
             self.busy += 1
+
+    def step(self, by):
+        with self.lock:
+            self.busy, self.last = self.busy + by, _time.monotonic()
 
     def did(self, n):
         with self.lock:

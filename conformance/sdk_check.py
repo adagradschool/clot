@@ -94,6 +94,25 @@ back = naps(now() - 3600 * 10**9, "nap")[0]
 if not (close(one, 1) and close(late, 1.1) and close(behind, 1.1) and close(back, 1)):
     wrong += 1
     print(f"WRONG {LANGUAGE}: sleeps of a second end after {one}, {late} (behind a step), {behind} (behind another job) and {back} (with the clock set back)")
+# A slow step is handed over, and the next job doesn't wait for it. How it ended comes later, by itself.
+p.stdin.write(job("slow") + job("fast") + job("slow bad", begun=True) + job("fast"))
+p.stdin.flush()
+said, sent = [], time.time()
+while len(said) < 6:
+    f = p.stdout.read(int.from_bytes(p.stdout.read(4), "little"))
+    said.append((f, time.time() - sent))
+replies, news = [f for f in said if f[0][0] != 4], [f for f in said if f[0][0] == 4]
+ends = {}
+for f, _ in news:
+    ticket, how, n = struct.unpack_from("<QBI", f, 1)
+    ends[ticket] = (how, f[14:14 + n].decode(), struct.unpack_from("<QQ", f, 14 + n))
+asks = []
+for f, _ in replies[::2]:
+    at = f.index(struct.pack("<BQII", 9, 0, 0, 1) + text("a"))
+    asks.append(struct.unpack_from("<QQB", f, at + 17 + len(text("a"))))
+good = (len(replies) == 4 and [f[0] for f, _ in replies] == [SUSPENDED, ENDED, SUSPENDED, ENDED] and max(t for _, t in replies) < 0.15 and [a[1:] for a in asks] == [(60 * 10**9, 1), (2 * 10**9, 0)]
+        and ends[asks[0][0]][:2] == (0, '"done"') and ends[asks[1][0]][0] == 3 and all(0.19 < (e[2][1] - e[2][0]) / 1e9 < 0.3 for e in ends.values()))
+if not good: wrong += 1; print(f"WRONG {LANGUAGE}: slow steps: {said}")
 N, batch, t = 20000, job("fast") * 200, time.time()
 for _ in range(N // 200):
     p.stdin.write(batch)
