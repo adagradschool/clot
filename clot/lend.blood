@@ -443,6 +443,8 @@ fn look_after(mut s: State) {
             s.lend.free.push(i)
             continue
         }
+        // It can go once what's on its way has left.
+        if settled && (l.touched || l.leaves) { next = std.num.min(next, now + SAY_AGAIN) }
         if settled || l.home == s.me { continue }
         if now >= l.told_ns + SAY_AGAIN { say_ask(mut s, i); s.lend.leases[i].told_ns = now }
         next = std.num.min(next, s.lend.leases[i].told_ns + SAY_AGAIN)

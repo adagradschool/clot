@@ -100,6 +100,13 @@ fn home_view(c: Scene, pool: str) -> u64 {
     n
 }
 
+/// How many places the engines have, whether they use them or not.
+fn places_in(c: Scene, pool: str) -> u64 {
+    let n = 0u64
+    for e in c.engines { if e.lend.by_name.get_cloned(pool) is .Some(i) { n += places_of(e.lend.leases[i]) } }
+    n
+}
+
 fn has_unheard(c: Scene, pool: str) -> bool {
     let h = home_of_key(pool, c.engines.len())
     for e in c.engines {
@@ -117,10 +124,10 @@ fn check_all(mut c: Scene) {
         let most = most_at(c.engines[0], pool)
         let n = count_in(c, pool)
         // A home that has just begun may not have heard of all of them.
-        let has = 0u64
-        for e in c.engines { if e.lend.by_name.get_cloned(pool) is .Some(i) { has += places_of(e.lend.leases[i]) } }
-        let lent = std.num.max(home_view(c, pool), has)
-        if n <= most && lent <= most { let _ = c.loose.remove(pool) }
+        let lent = std.num.max(home_view(c, pool), places_in(c, pool))
+        // One that gave up on someone may still find out that they have places.
+        let home = c.engines[home_of_key(pool, c.engines.len())]
+        if n <= most && lent <= most && !(home.lend.ready && is_unsure(home)) { let _ = c.loose.remove(pool) }
         // These ran already when the limit was new, and the home hasn't heard of them yet.
         if has_unheard(c, pool) { let _ = c.loose.insert(pool.clone()) }
         let room = std.num.max(most, std.num.min(c.room.get_cloned(pool) ?? most, lent))
@@ -140,7 +147,8 @@ fn set_bounds(mut c: Scene, pool: str, most: u64) {
     for p in SPOTS { before.push(most_at(c.engines[0], p)) }
     c.limits.retain({ l => l.0 != pool })
     if most != NO_LIMIT { c.limits.push((pool.clone(), most)) }
-    for i in 0..SPOTS.len() { let _ = c.room.insert(SPOTS[i].clone(), std.num.max(home_view(c, SPOTS[i]), count_in(c, SPOTS[i]))) }
+    // Whoever has a place may still use it when the limit gets lower, even if the home began anew and doesn't know of it yet.
+    for i in 0..SPOTS.len() { let _ = c.room.insert(SPOTS[i].clone(), std.num.max(std.num.max(home_view(c, SPOTS[i]), places_in(c, SPOTS[i])), count_in(c, SPOTS[i]))) }
     for e in 0..c.engines.len() { c.engines[e].lend.now = c.now; set_limit(mut c.engines[e], pool, most) }
     // Those that ran without a limit were never counted, and it takes a slip until the home knows of them.
     for i in 0..SPOTS.len() { if before[i] == NO_LIMIT && most_at(c.engines[0], SPOTS[i]) != NO_LIMIT { let _ = c.loose.insert(SPOTS[i].clone()) } }

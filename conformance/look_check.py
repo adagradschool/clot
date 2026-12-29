@@ -142,14 +142,15 @@ while True:
     leads = lambda m, g: m.get("clot_leader" if size == 1 or engines == 1 else f'clot_leader{{engine="{g}"}}', 1)
     leaders = [m for g in range(engines if size > 1 else 1) for m in all if leads(m, g)]
     late = [m for m in leaders for k, v in m.items() if k.startswith("clot_member_behind") and v > 0 or k.startswith("clot_member_silent") and v > 1]
-    if len(leaders) == (engines if size > 1 else 1) and not late: break
-    if time.time() > end: wrong.append(f"{len(leaders)} lead, {len(late)} are behind"); break
+    # A new leader needs a moment until it says how the others are doing.
+    known = sum(k.startswith("clot_member_behind") for m in leaders for k in m)
+    if len(leaders) == (engines if size > 1 else 1) and not late and known == (size - 1) * (engines if size > 1 else 1): break
+    if time.time() > end: wrong.append(f"{len(leaders)} lead, {len(late)} are behind, and they know of {known} others"); break
     time.sleep(0.1)
 if leaders:
     # What each machine says is about the engines that it leads.
     m = {k: sum(x.get(k, 0) for x in ([leaders[0]] if size == 1 else all)) for x in all for k in x}
     if m["clot_waiting_on_disk"] + m["clot_workflows_in_memory"] < total // 3 or m['clot_workers{version=""}'] < 1 or m["clot_flush_seconds_count"] < 1 or m["clot_round_seconds_count"] < 1: wrong.append(f"the numbers are {m}")
-    if size > 1 and sum(k.startswith("clot_member_behind") for k in m) != (size - 1) * engines: wrong.append("someone is missing in the numbers")
 for p in children: p.kill()
 said.close()
 bad = [l for l in open(said.name) if "clot:" in l and "damag" in l]

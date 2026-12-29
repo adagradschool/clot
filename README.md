@@ -177,7 +177,7 @@ await client.limits();                        // [{ pool: "payment", most: 10, r
 - **Limits are in the log**, so set them once. They can change at any time. Lowering one doesn't stop anyone who's running. `undefined` takes it away, and 0 holds everyone back.
 - **`history` says `doing: "limited"`** and which pool it's `behind`. `clot_limit_waiting` in `/metrics` says how many that are.
 - **With [several engines](#using-more-cores), "first come, first served" is about engines**: a free place goes to the engine that has waited longest, which then chooses. When a machine takes over an engine, it can take up to 3 seconds before that one lends places again, if another engine can't be reached.
-- After a crash or when another machine takes over, workers and calls of the old engine may still be busy for a moment. The new one can't know about them, so there can be more than the limit until they're done.
+- After a crash or when another machine takes over, workers and calls of the old engine may still be busy for a moment. The new one can't know about them, so there can be more than the limit until they're done. The same goes if an engine starts again and can't reach another one for 3 seconds: then it goes on without knowing what runs there.
 - **Those that wait for room stay in memory.**
 
 ## How long workflows are remembered
@@ -535,6 +535,8 @@ await ctx.run("charge", { retry: "safe" }, (key) => pay(key, { headers: { tracep
 - **Without a `traceparent`, a workflow begins a trace of its own.** `--traced 5` only does that for 5% of them. Whoever gives one decides that themselves, with its last digit.
 - **It outlives crashes**, sleeps of months, and moving to another machine. But spans are sent about once a second, and a crash can lose those that weren't.
 - **The span of a workflow is only sent when it ends**, so until then its steps have a parent that isn't there yet.
+- **It costs little:** with every step of 6,000 ten-step workflows a second traced, the engine used 8% more CPU. Without `--traces` it costs nothing that
+  we could measure.
 - **If nobody takes the spans, workflows don't wait.** Clot keeps the last 20,000, tries again, and counts what it lost in `clot_spans_lost_total`.
 - **Names and errors are in the traces, but no inputs or answers.** Calls are there without what follows the `?` in their URL.
 - `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME` work as usual.
