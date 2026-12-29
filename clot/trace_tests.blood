@@ -4,6 +4,13 @@ namespace clot
 const PARENT: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 const UNSAMPLED: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"
 
+fn quicker() -> str needs { Journal, Timers, Signals } fails { Stop, Failure } {
+    let first = race<str>(2) { i => try {
+        if i == 0 { Signals.wait("go")? } else { Timers.sleep(hours(1))?; "late" }
+    } }?
+    first.answer ?? ""
+}
+
 layer Greeters: Workflows needs { Journal, Timers, Signals, Workers, Web } {
     fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
         match kind {
@@ -12,6 +19,8 @@ layer Greeters: Workflows needs { Journal, Timers, Signals, Workers, Web } {
             "calls" => { let _ = Web.fetch(Request { url: "https://shop.example/a?token=secret" }, .Safe)?; "ok" }
             "fails" => { let _ = Journal.record("a", "")?; fail Failure { reason: "no $input" } }
             "waits" => Signals.wait("go")?
+            "races" => quicker()?
+            "naps" => { Timers.sleep(hours(1))?; let _ = Journal.record("after", "")?; Timers.sleep(hours(2))?; Journal.record("later", "x")? }
             _ => "ok"
         }
     }
@@ -83,6 +92,29 @@ test "what went wrong is in the trace, and what nobody wants isn't" {
         run_until_idle()?
         let ended = spans_now()
         assert named(ended, "wait go").error == .Some("cancelled") && named(ended, "waits").error == .Some("cancelled")
+    } }
+}
+
+test "each sleep has a span, for as long as it took" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", traced()), Ledger(traced()), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+        begin_traced("n", "naps", PARENT)
+        run_until_idle()?
+        for _ in 0..3u64 { Calendar.pass(HOUR); run_until_idle()? }
+        assert spans_now().map({ s => (s.name.clone(), s.to_ns - s.from_ns) }) == [("sleep", HOUR), ("after", 0i64), ("sleep", 2 * HOUR), ("later", 0i64), ("naps", 3 * HOUR)]
+    } }
+}
+
+test "a race has a span for each branch, and none for who won" {
+    provide { std.sys.MemFs, TestTime } { provide { FileLog("/l", traced()), Ledger(traced()), DurableTimers, DurableSignals, DurableWorkers, DurableWeb, Greeters } {
+        begin_traced("r", "races", PARENT)
+        run_until_idle()?
+        assert Store.signal("r", "go", "yes", false)
+        run_until_idle()?
+        assert Store.status("r") == .Some(.Done { result: "yes" })
+        let all = spans_now()
+        // The sleep was given up on.
+        assert all.map({ s => s.name.clone() }) == ["wait go", "sleep", "races"]
+        for s in all { assert s.to_ns == s.from_ns }
     } }
 }
 

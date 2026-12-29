@@ -253,6 +253,7 @@ priv layer Elsewhere: Front needs { Accent, Here, replica.Office } {
         if is_health(a) { return health("follower", share) }
         // Every machine speaks for itself.
         if is_for_metrics(a) { return .Text { body: of_cluster(false, share) } }
+        if a.path.len() == 1 && a.path[0] == "openapi.json" { return openapi(a) }
         let .Some(url) = replica.Office.lead().url else { return .Json { status: 503, body: "{\"error\":\"the cluster is choosing a leader\",\"again\":true}" } }
         if onward(a) is .Some(target) { .Moved { to: "$url$target" } } else { refuse(501, "there are too many of them to list in a cluster with several engines") }
     }

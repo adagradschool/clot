@@ -164,7 +164,7 @@ pub layer Api: Front needs { clot.Store, clot.Now, Here } {
             "limits" if p.len() == 1 => limits(a)
             "metrics" if p.len() == 1 => if a.method == "GET" { .Text { body: clot.Store.metrics() } } else { refuse(405, "only GET works here") }
             "health" if p.len() == 1 => .Json { status: 200, body: "{\"ok\":true}" }
-            "openapi.json" if p.len() == 1 => if a.method == "GET" { .Json { status: 200, body: OPENAPI.clone() } } else { refuse(405, "only GET works here") }
+            "openapi.json" if p.len() == 1 => openapi(a)
             _ => refuse(404, "there's nothing here")
         }
     }

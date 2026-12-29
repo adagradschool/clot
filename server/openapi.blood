@@ -52,3 +52,5 @@ const OPENAPI: str = r##"{
 "Health":{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"},"role":{"type":"string","description":"In a cluster: `leader` or `follower`."},"leader":{"type":"string","nullable":true,"description":"In a cluster: where the leader is, if there is one."},"engine":{"type":"integer","format":"int64"},"engines":{"type":"integer","format":"int64"}}},
 "Error":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"again":{"type":"boolean","description":"Nothing has happened. Try again."},"busy":{"type":"boolean","description":"And no other machine could do it instead."}}}
 }}}"##
+
+fn openapi(a: Ask) -> Plan { if a.method == "GET" { .Json { status: 200, body: OPENAPI.clone() } } else { refuse(405, "only GET works here") } }

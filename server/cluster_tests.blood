@@ -269,6 +269,7 @@ test "a machine that doesn't lead sends everyone on, with their whole request" {
     provide { Pretend, NoAccent, At(Share {}), Elsewhere } {
         let .Whole { ask, .. } = hear(std.bytes.of_str("PUT /workflows/a%2Fb?kind=x&key=%20 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"), 100) else { assert false; return }
         assert Front.plan(ask) is .Moved { to } && to == "http://leader/workflows/a%2Fb?kind=x&key=%20"
+        assert Front.plan(ask_of("GET /openapi.json")) is .Json { status, .. } && status == 200
     }
 }
 
