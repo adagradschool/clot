@@ -28,11 +28,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcess } from "node:child_process";
 import nodeCrypto, { createHash, timingSafeEqual } from "node:crypto";
-import { writeSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
 import inspector from "node:inspector";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 import { Worker as Thread } from "node:worker_threads";
 
 // ---- What a workflow is made of
@@ -2388,7 +2389,7 @@ class Engine {
 export type OpenOptions = {
   /** See `serve`. */
   version?: string;
-  /** The engine's program. Otherwise it's `CLOT_ENGINE`, or `clot` from the `PATH`. */
+  /** The engine's program. Otherwise it's `CLOT_ENGINE`, the one that came with the package, or `clot` from the `PATH`. */
   engine?: string;
   /** How many workflows can be in the middle of a step at once. */
   atOnce?: number;
@@ -2449,11 +2450,17 @@ export function open(path: string, workflows: readonly Workflow<never, unknown>[
   return launch(path, workflows, options);
 }
 
+/** The engine that came with the package from npm, if this is it and it has one for this system. */
+function packaged(): string | undefined {
+  const path = fileURLToPath(new URL(`./engine/${process.platform}-${process.arch}/clot`, import.meta.url));
+  return existsSync(path) ? path : undefined;
+}
+
 async function launch(path: string, workflows: readonly Workflow<never, unknown>[], options: OpenOptions, stage?: Stage): Promise<Clot> {
   const { cluster } = options;
   const table = tableOf(workflows);
   const token = options.token ?? ((cluster && process.env.CLOT_TOKEN) || nodeCrypto.randomBytes(24).toString("hex"));
-  const engine = options.engine ?? (process.env.CLOT_ENGINE || "clot");
+  const engine = options.engine ?? (process.env.CLOT_ENGINE || packaged() || "clot");
   const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version, table), client: undefined as never, ahead: 4, engines: 0 };
   const own = cluster?.members[cluster.me - 1];
   if (cluster && !own) throw new TypeError(`me has to say which of the ${cluster.members.length} members this is, from 1`);
@@ -2484,7 +2491,7 @@ async function launch(path: string, workflows: readonly Workflow<never, unknown>
     });
     gone = new Promise(over => {
       const end = (why: string) => (over(), failed(new Error(why)));
-      its.on("error", e => end(`can't start ${engine}: ${e.message}`));
+      its.on("error", e => end(`can't start ${engine}: ${e.message}${engine === "clot" ? ". The package has no engine for this system. If you have one, say where it is in CLOT_ENGINE" : ""}`));
       its.on("close", (code, signal) => {
         end(complained.trim() || `${engine} ended with ${signal ?? code}`);
         if (there && !life.leaving) void again(1);

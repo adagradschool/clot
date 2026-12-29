@@ -66,7 +66,7 @@ The three days can go by with nothing running. A crash, a deploy or a reboot in 
 
 ## The first five minutes
 
-You need Node 22.18 or later, Bun, or Python 3.10 or later. It isn't on npm or PyPI yet, so build the engine, and import [clot.ts](sdk/typescript/clot.ts) or [clot.py](sdk/python/clot.py) by its path. Each SDK is one file without dependencies.
+You need Node 22.18 or later, Bun, or Python 3.10 or later. It isn't on npm or PyPI yet, so build the engine, and import [clot.ts](sdk/typescript/clot.ts) or [clot.py](sdk/python/clot.py) by its path. Each SDK is one file without dependencies. Or [make the packages](docs/develop.md#packages) and install those: they have the engine inside.
 
 ```sh
 blood pkg fetch                                 # once, after cloning

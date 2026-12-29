@@ -53,6 +53,9 @@ should be random, for example from `openssl rand -hex 32`."
 
 pub struct Usage { pub why: str }
 
+/// The SDKs and the packages have the same one. See `packages/make.py`.
+const VERSION: str = "0.1.0"
+
 struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, traces: str, first_time: bool, replace: bool, embedded: bool, stage: bool, private: Vec<str>, functions: Vec<Function>, most_calls: u64, engines: u64, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
@@ -203,7 +206,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     if token == "" && !is_here(g.address) { fail Usage { why: "set CLOT_TOKEN to listen on ${g.address.ip()}, or anyone who reaches it could start workflows" } }
     if token == "" && g.embedded && !g.keep.tell { fail Usage { why: "--embedded needs a CLOT_TOKEN" } }
     if token == "" && g.functions.len() > 0 { fail Usage { why: "--function needs a CLOT_TOKEN, or anyone could call the function" } }
-    let courier: Vec<str> = [std.sys.Fs.resolve("/proc/self/exe")?, "courier"]
+    let courier: Vec<str> = [own_path()?, "courier"]
     if g.allow_http { courier.push("--allow-http") }
     if g.allow_private { courier.push("--allow-private") }
     let traces = target_of(g.traces, courier[0])?
@@ -244,13 +247,23 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     }
 }
 
+/// Where this program is, to start another one of it. Only Linux has a file that says so.
+fn own_path() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(path) { return path }
+    let name = if std.sys.Env.arg0_bytes() is .Some(b) { b.to_str() ?? "clot" } else { "clot" }
+    if name.contains("/") { return std.sys.Fs.resolve(name)? }
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") { if folder != "" && (try std.sys.Fs.resolve("$folder/$name")) is .Ok(path) { return path } }
+    fail std.sys.IoError { kind: .NotFound, path: name }
+}
+
 pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Usage, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let args: Vec<str> = Vec.new()
     let i = 0u64
     while std.sys.Env.arg(i) is .Some(a) { args.push(a); i += 1 }
     if args.contains("--help") && !args.contains("--") { std.sys.Stdio.write_out("$HELP\n\n$TOOLS")?; return }
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("clot $VERSION\n")?; return }
     if args.len() > 0 && is_tool(args[0]) {
-        let why = try { provide { http.DnsLookup, http.tls.Live } { if args[0] == "dev" { develop(args, std.sys.Fs.resolve("/proc/self/exe")?)? } else { use_tool(args)? } }; return } catch { Cannot { why } => why, std.sys.IoError { kind, path } => why_io(kind, path) }
+        let why = try { provide { http.DnsLookup, http.tls.Live } { if args[0] == "dev" { develop(args, own_path()?)? } else { use_tool(args)? } }; return } catch { Cannot { why } => why, std.sys.IoError { kind, path } => why_io(kind, path) }
         std.sys.Stdio.write_err_bytes("clot: $why\n")?
         std.sys.Process.exit(1)
         return

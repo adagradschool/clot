@@ -208,7 +208,7 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 
 ## Running it
 
-- **`npm install useclot` and `pip install useclot` bring the engine along**, ready built. `clot` is taken on both. The command is `clot`, Python has `import clot`, and TypeScript `import { workflow, step } from "useclot"`. Both names were free on 29 December 2026, and have to be registered.
+- **`npm install useclot` and `pip install useclot` bring the engine along**, ready built. `clot` is taken on both. The command is `clot`, Python has `import clot`, and TypeScript `import { workflow, step } from "useclot"`. Both names were free on 29 December 2026, and have to be registered. `packages/make.py` makes both, so far with engines for Linux on x64 and ARM. The one for Macs has to be built on a Mac.
 - **`clot dev orders.ts`** starts everything, restarts on changes and prints each step. After a change, it tries the stuck ones again.
 - **There's one `serve`**, whether the engine started it or it connects by itself. `open` stays for clot inside a program, and so do the functions for serverless.
 - **A worker does many steps at once**, unless told otherwise.

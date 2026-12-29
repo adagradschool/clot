@@ -63,6 +63,7 @@ import urllib.parse as _urls
 import uuid as _uuid
 
 # `id`, `all` and `open` are here too. They aren't in this list, so that `from clot import *` leaves Python's own alone.
+__version__ = "0.1.0"
 __all__ = ["step", "workflow", "signal", "start", "get", "sleep", "now", "key", "log", "progress", "patched", "lock", "race", "serve", "lend",
            "on_lambda", "on_request", "Client", "Clot", "Cluster", "Handle", "Workflow", "Signal", "Failure", "Cancelled", "Interrupted", "NotDone",
            "Stuck", "Refused", "Unsure", "TimedOut"]
@@ -2738,11 +2739,20 @@ class _Engine:
         raise Refused(status, why)
 
 
+_NO_ENGINE = ". The package has no engine for this system. If you have one, say where it is in CLOT_ENGINE"
+
+
+def _packaged():
+    """The engine that came with the package from PyPI, if this is it and it has one for this system."""
+    path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "_engine")
+    return path if _os.path.isfile(path) else None
+
+
 class Clot(Client):
     """What `open` gives: a client for an engine that belongs to this program."""
 
     def __init__(self, path, workflows, engine, at_once, version, args, engines, cluster, token, listen, stage=None):
-        self._program = engine or _os.environ.get("CLOT_ENGINE") or "clot"
+        self._program = engine or _os.environ.get("CLOT_ENGINE") or _packaged() or "clot"
         self._token = token or cluster and _os.environ.get("CLOT_TOKEN") or _secrets.token_hex(24)
         self._env, self._first, where = {}, [], []
         args = ["--engines", str(engines), *args]
@@ -2794,7 +2804,7 @@ class Clot(Client):
             self._child = _subprocess.Popen([self._program, "--listen", at, *self._args, *self._first], stdin=_subprocess.PIPE, stdout=_subprocess.PIPE,
                                             stderr=_subprocess.PIPE, env={**_os.environ, "CLOT_TOKEN": self._token, **self._env})
         except OSError as e:
-            raise RuntimeError(f"can't start {self._program}: {e.strerror}") from None
+            raise RuntimeError(f"can't start {self._program}: {e.strerror}{_NO_ENGINE if self._program == 'clot' else ''}") from None
         said = self._child.stdout.readline().decode().strip()
         if not said:
             why = self._child.communicate()[1].decode(errors="replace").strip()

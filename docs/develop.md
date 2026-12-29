@@ -83,6 +83,19 @@ python3 conformance/dev_check.py bin/clot python                   # `clot dev`,
 python3 conformance/http_check.py bin/clot                        # rude clients, and answers only after the flush. With a 3 at the end, for three engines
 ```
 
+## Packages
+
+`useclot` for npm and PyPI has the SDK and the engine in it, so there's nothing else to install. The engines for Linux are static and run on any distribution, and on any CPU of their kind:
+
+```sh
+BLOOD_CPU=generic blood build server.main --release --target x86_64-unknown-linux-musl -o clot-linux-x64       # needs musl-dev
+BLOOD_CPU=generic blood build server.main --release --target aarch64-unknown-linux-musl -o clot-linux-arm64    # needs BLOOD_MUSL_SYSROOT too
+python3 packages/make.py dist tsc linux-x64=clot-linux-x64 linux-arm64=clot-linux-arm64
+python3 packages/check.py dist                  # installs them with npm, Bun, pnpm, pip and uv, and kills what they start
+```
+
+The first two need musl for that system: `BLOOD_MUSL_SYSROOT` is where Debian's `musl-dev` for arm64 was unpacked. The engine for ARM has only run in an emulator so far, where a workflow survived `kill -9`. What makes HTTP calls for workflows can't start in there, so that's untested on ARM. The one for Macs (`darwin-arm64`) has to be built on a Mac, and nobody has tried yet. `make.py` takes it when it's there. The version is in `server/main.blood` and in `clot.py`, and both have to be the same.
+
 ## Benchmark
 
 ```sh
