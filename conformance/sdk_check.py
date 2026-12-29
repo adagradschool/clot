@@ -25,8 +25,19 @@ p = subprocess.Popen(WORKER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stde
 assert p.stdout.read(4) == b"ELLO"
 
 
+def number(): return int.from_bytes(p.stdout.read(4), "little")
+
+
+assert number() == 0
+has = [p.stdout.read(number()).decode() for _ in range(number())]
+assert "swallow" in has and "json" in has, has
+assert number() == 0xFFFFFFFF
+
+
 def hear():
-    r = p.stdout.read(int.from_bytes(p.stdout.read(4), "little"))
+    r = b"\4"
+    # On a busy machine, any step can be a slow one. How it ended comes between two replies.
+    while r[:1] == b"\4": r = p.stdout.read(int.from_bytes(p.stdout.read(4), "little"))
     (how, detail), status, n = struct.unpack_from("<BQ", r), r[18], int.from_bytes(r[19:23], "little")
     return how, status, r[23:23 + n].decode(), r[23 + n:]
 

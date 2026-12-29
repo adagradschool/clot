@@ -25,4 +25,4 @@ const all: Record<string, any> = {
   },
 };
 const mine = { [kind]: all[kind] };
-if (urls) await connect(mine, urls.split(","), { atOnce: 2, partial: true }); else await serve(mine, { partial: true });
+if (urls) await connect(mine, urls.split(","), { atOnce: 2 }); else await serve(mine);

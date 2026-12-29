@@ -117,6 +117,8 @@ fn put_text(mut b: std.bytes.Bytes, s: str) {
     b.push_str(s)
 }
 
+fn put_texts(mut b: std.bytes.Bytes, all: Vec<str>) { b.push_u32_le(all.len().to_u32()); for s in all { put_text(mut b, s) } }
+
 fn put_entry(mut b: std.bytes.Bytes, tag: u8, who: u64, lane: u64, step: u64, what: str) {
     b.push_byte(tag)
     b.push_u64_le(who)
@@ -353,6 +355,10 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
             put_text(mut b, pool)
         }
         .Traced { who, parent } => { b.push_byte(57); b.push_u64_le(who); put_text(mut b, parent) }
+        .Given { who, lane, step, input } => put_entry(mut b, 62, who, lane, step, input)
+        .Progress { who, value } => { b.push_byte(63); b.push_u64_le(who); put_text(mut b, value) }
+        .Known { kinds, signals } => { b.push_byte(64); put_texts(mut b, kinds); put_texts(mut b, signals) }
+        .PatchUse { kind, name, first_ns, last_ns } => { b.push_byte(65); put_text(mut b, kind); put_text(mut b, name); b.push_u64_le(first_ns.to_u64()); b.push_u64_le(last_ns.to_u64()) }
         .Took { lane, step, from_ns, to_ns } => { b.push_byte(58); b.push_u32_le(lane.to_u32()); b.push_u32_le(step.to_u32()); b.push_u64_le(from_ns); b.push_u64_le(to_ns) }
         .Pause { who, on } => {
             b.push_byte(44)
@@ -418,6 +424,12 @@ fn get_text(mut r: std.bytes.Reader) -> str fails { Unreadable } {
     let .Some(n) = r.u32_le() else { fail Unreadable {} }
     let .Some(bytes) = r.take(n.to_u64()) else { fail Unreadable {} }
     try { std.text.from_utf8(std.slice.to_vec(bytes))? } catch { _ => fail Unreadable {} }
+}
+
+fn get_texts(mut r: std.bytes.Reader) -> Vec<str> fails { Unreadable } {
+    let out: Vec<str> = Vec.new()
+    for _ in 0..get_u32(mut r)? { out.push(get_text(mut r)?) }
+    out
 }
 
 fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
@@ -527,6 +539,10 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
         }
         39 => .At { ns: get_u64(mut r)?.to_i64() }
         57 => { let who = get_u64(mut r)?; .Traced { who, parent: get_text(mut r)? } }
+        62 => { let (who, lane, step) = (get_u64(mut r)?, get_u32(mut r)?, get_u32(mut r)?); .Given { who, lane, step, input: get_text(mut r)? } }
+        63 => { let who = get_u64(mut r)?; .Progress { who, value: get_text(mut r)? } }
+        64 => { let kinds = get_texts(mut r)?; .Known { kinds, signals: get_texts(mut r)? } }
+        65 => { let (kind, name, first) = (get_text(mut r)?, get_text(mut r)?, get_u64(mut r)?); .PatchUse { kind, name, first_ns: first.to_i64(), last_ns: get_u64(mut r)?.to_i64() } }
         58 => { let lane = get_u32(mut r)?; let step = get_u32(mut r)?; let from_ns = get_u64(mut r)?; .Took { lane, step, from_ns, to_ns: get_u64(mut r)? } }
         40 => .Tell { who: get_u64(mut r)? }
         42 => {

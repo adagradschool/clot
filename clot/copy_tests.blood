@@ -49,10 +49,10 @@ fn describe(s: State, who: u64) -> str {
     for lane in w.lanes {
         // The engine finds out again which branches lost, so that needn't be the same.
         out = "$out |"
-        for e in lane.history { out = "$out ${e.what}=${e.answer}:${e.state}:${e.tries}@${e.at_ns}" }
+        for e in lane.history { out = "$out ${e.what}(${e.input ?? "-"})=${e.answer}:${e.state}:${e.tries}@${e.from_ns}-${e.at_ns}" }
     }
     for r in w.rooms { out = "$out [${r.lane}.${r.step} ${r.name} ${r.ticket} ${r.inside}]" }
-    out = "$out ${w.locks}"
+    out = "$out ${w.locks} ${w.progress} ${if w.paused || w.status is .Stuck { .. } { w.still_ns } else { 0 }}"
     for m in w.inbox { out = "$out <${m.name} ${m.payload} ${m.bad}>" }
     out
 }
@@ -68,6 +68,9 @@ fn describe_lines(s: State) -> Vec<str> {
         for k in 0..l.line.len() { if l.line.get(k) is .Some(w) { one = "$one ${w.id} ${w.asker.engine} ${w.asker.ticket}" } }
         out.push(one)
     }
+    for p in s.patches { out.push("${p.kind} ${p.name} ${p.first_ns} ${p.last_ns}") }
+    for (k, _) in s.known.kinds.entries() { out.push("kind $k") }
+    for (n, _) in s.known.signals.entries() { out.push("signal $n") }
     out.sort()
     out
 }

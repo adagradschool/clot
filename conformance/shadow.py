@@ -20,8 +20,13 @@ def differs(job, a, b):
 
 
 def hello(f):
-    head = f.read(4)
-    return head + frame(f) if head == b"ELLV" else head
+    """`ELLO`, the version, and the names of its workflows and signals."""
+    said = f.read(4) + frame(f)
+    for _ in range(2):
+        count = f.read(4)
+        said += count
+        if count != b"\xff" * 4: said += b"".join(frame(f) for _ in range(int.from_bytes(count, "little")))
+    return said
 
 
 hellos = [hello(p.stdout) for p in both]

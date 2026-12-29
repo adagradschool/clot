@@ -1,0 +1,133 @@
+/// What the engine remembers about the code: which workflows and signals there are, and since when each patch is in use.
+namespace clot
+
+/// Every worker says which workflows and signals it has. That stays known when the worker is gone, so a restart or a deploy
+/// doesn't make the engine refuse anything that it took before. `ANY` is among them if one of them didn't say.
+struct Known { kinds: std.Map<str, bool> = std.Map.new(), signals: std.Map<str, bool> = std.Map.new() }
+
+/// A worker says that it has these. Without a list, it doesn't say.
+pub struct Said { pub kinds: Option<Vec<str>> = .None, pub signals: Option<Vec<str>> = .None }
+
+/// Nobody can call a workflow or a signal that.
+const ANY: str = ""
+
+fn knows(all: std.Map<str, bool>, name: str) -> bool { all.contains(name) || all.contains(ANY) }
+
+fn know(mut s: State, kinds: Vec<str>, signals: Vec<str>) {
+    for k in kinds { let _ = s.known.kinds.insert(k.clone(), true) }
+    for n in signals { let _ = s.known.signals.insert(n.clone(), true) }
+}
+
+fn hear_of(mut l: Log, said: Said) {
+    let kinds = (said.kinds ?? [ANY.clone()].to_vec()).filter({ k => !l.state.known.kinds.contains(k) })
+    let signals = (said.signals ?? [ANY.clone()].to_vec()).filter({ n => !l.state.known.signals.contains(n) })
+    if kinds.len() + signals.len() > 0 { commit(mut l, .Known { kinds, signals }) }
+}
+
+/// Why nobody can start one of these, if so. As long as no worker was ever here, or if one didn't say what it has, there's no telling. The same if there
+/// are functions, because they only say it once there's something to do.
+fn no_such_kind(l: Log, kind: str) -> Option<str> {
+    if l.state.known.kinds.len() == 0 || l.takes_all || l.callable.len() > 0 || knows(l.state.known.kinds, kind) { return .None }
+    .Some("there's no workflow called \"$kind\". ${there_is(l.state.known.kinds)}")
+}
+
+fn no_such_signal(l: Log, name: str) -> Option<str> {
+    // Whoever has no signals at all still said so.
+    if l.state.known.kinds.len() == 0 || l.takes_all || l.callable.len() > 0 || knows(l.state.known.signals, name) { return .None }
+    .Some("there's no signal called \"$name\". ${there_is(l.state.known.signals)}")
+}
+
+/// Not more than this many names.
+const NAMES: u64 = 20
+
+fn there_is(all: std.Map<str, bool>) -> str {
+    let names: Vec<str> = Vec.new()
+    for (n, _) in all.entries() { names.push(n.clone()) }
+    if names.len() == 0 { return "There are none" }
+    names.sort()
+    let out = if names.len() == 1 { "There's only " } else { "There are " }
+    for i in 0..std.num.min(names.len(), NAMES) { out = "$out${if i == 0 { "" } else if i + 1 == names.len() { " and " } else { ", " }}${names[i]}" }
+    if names.len() > NAMES { "$out and ${names.len() - NAMES} more" } else { out }
+}
+
+const PATCHED: str = "patched "
+
+/// When workflows of this kind first and last took this patch. Those that began long enough before `first_ns` and never did may still need
+/// the old way.
+@derive(Eq, Show) pub struct PatchUse { pub kind: str, pub name: str, pub first_ns: i64, pub last_ns: i64 }
+
+fn note_patch(mut s: State, kind: str, name: str, first_ns: i64, last_ns: i64) {
+    for i in 0..s.patches.len() {
+        if s.patches[i].kind != kind || s.patches[i].name != name { continue }
+        s.patches[i].first_ns = std.num.min(s.patches[i].first_ns, first_ns)
+        s.patches[i].last_ns = std.num.max(s.patches[i].last_ns, last_ns)
+        return
+    }
+    s.patches.push(PatchUse { kind: kind.clone(), name: name.clone(), first_ns, last_ns })
+}
+
+/// Whether it ever took this patch.
+fn took_patch(s: State, who: u64, name: str) -> bool {
+    let what = "$PATCHED$name"
+    for lane in s.all[who].lanes { for e in lane.history { if e.state == .Patched && e.what == what { return true } } }
+    false
+}
+
+/// Among the first records of a log that's rewritten.
+fn tell_known(s: State) -> Vec<Record> {
+    let out: Vec<Record> = Vec.new()
+    if s.known.kinds.len() + s.known.signals.len() > 0 {
+        let kinds: Vec<str> = Vec.new()
+        for (k, _) in s.known.kinds.entries() { kinds.push(k.clone()) }
+        let signals: Vec<str> = Vec.new()
+        for (n, _) in s.known.signals.entries() { signals.push(n.clone()) }
+        out.push(.Known { kinds, signals })
+    }
+    for p in s.patches { out.push(.PatchUse { kind: p.kind.clone(), name: p.name.clone(), first_ns: p.first_ns, last_ns: p.last_ns }) }
+    move out
+}
+
+// What to say when the code has changed under a workflow.
+
+/// A step, in the words of whoever wrote it.
+fn in_words(what: str) -> str {
+    let parts = what.split(" ")
+    if what.starts_with("wait ") { return "signal \"${plainly(what)[5..plainly(what).len()]}\"" }
+    if what.starts_with("sleep ") { return "a sleep" }
+    if what.starts_with(LOCK) || what.starts_with(UNLOCK) { return "${parts[0]} \"${what[parts[0].len() + 1..what.len()]}\"" }
+    if what.starts_with("call ") && parts.len() == 3 { return "the start of ${parts[2]} ${parts[1]}" }
+    if what.starts_with("result ") { return "the result of ${what[7..what.len()]}" }
+    if split_size(what) is .Some(n) { return "$n things side by side" }
+    "\"${beginning(what, 100)}\""
+}
+
+/// `i`, or a little less, so that no letter is cut in two.
+fn cut_at(s: str, i: u64) -> u64 {
+    let b = std.bytes.of_str(s)
+    let at = std.num.min(i, b.len())
+    while at > 0 && at < b.len() && b[at] & 0xC0 == 0x80 { at -= 1 }
+    at
+}
+
+fn beginning(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${s[0..cut_at(s, most)]}…" } }
+
+/// The part of a long text where the difference is.
+fn around(s: str, at: u64) -> str {
+    if s.len() <= 200 { return s.clone() }
+    let from = cut_at(s, at - std.num.min(at, 60))
+    let to = cut_at(s, from + 200)
+    "${if from > 0 { "…" } else { "" }}${s[from..to]}${if to < s.len() { "…" } else { "" }}"
+}
+
+fn other_input(what: str, was: str, now: str) -> str {
+    let (a, b) = (std.bytes.of_str(was), std.bytes.of_str(now))
+    let at = 0u64
+    while at < a.len() && at < b.len() && a[at] == b[at] { at += 1 }
+    "${beginning(what, 100)}: input was ${around(was, at)}, now ${around(now, at)}"
+}
+
+/// `before` is the step before it, if there's one.
+fn other_step(before: Option<str>, was: str, now: str) -> str {
+    let how = if before is .Some(b) { "after ${in_words(b)}, the code now does ${in_words(now)}, but this workflow did ${in_words(was)}" } else { "the code now begins with ${in_words(now)}, but this workflow began with ${in_words(was)}" }
+    "$how. If you added ${in_words(now)}, put it in: if patched(\"…\")"
+}

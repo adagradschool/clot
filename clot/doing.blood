@@ -1,0 +1,147 @@
+/// What a workflow is doing, and why it isn't further: one line for people, and the parts of it for programs.
+namespace clot
+
+/// `Nothing` once it has ended. `Ready` could go on, but every worker is busy. `Later` hasn't begun yet. `InLine` waits for its key,
+/// and `Limited` for a limit on how many run at once.
+@derive(Copy, Eq, Show) pub enum Doing { Nothing, Working, Ready, Retrying, Waiting, Later, InLine, Limited, NoWorker, Paused, Stuck }
+
+/// What it's called in lists.
+pub fn name_of_doing(d: Doing) -> str {
+    match d {
+        .Nothing => ""
+        .Working => "running"
+        .Retrying => "retrying"
+        .Ready | .Waiting | .Later | .InLine | .Limited => "waiting"
+        .NoWorker => "no worker"
+        .Paused => "paused"
+        .Stuck => "stuck"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Activity {
+    pub doing: Doing = .Nothing
+    /// In words, without any times: they'd be wrong a moment later.
+    pub why: str = ""
+    pub since_ns: i64 = 0
+    /// The step that this is about, how often it was tried, and what went wrong the last time.
+    pub step: str = ""
+    pub tries: u64 = 0
+    pub error: str = ""
+    /// It waits for this lock, or for room for this step. Only the engine that has the line knows who's in there.
+    pub lock: str = ""
+    pub room: str = ""
+    /// Who has its key now, if it's in line for that. Or the pool that has no room for it.
+    pub behind: str = ""
+    /// How many other branches do something else, or wait for something else.
+    pub more: u64 = 0
+}
+
+/// Whether there's a worker that could go on with one of these.
+fn has_worker(l: Log, version: str, kind: str) -> bool {
+    if l.takes_all { return true }
+    let name = if version == "" { current(l.state) } else { version.clone() }
+    if find_version(l.state, name) is .Some(v) { name = l.state.versions[runs_on(l.state, v)].name.clone() }
+    if l.rooms.any({ r => r.workers > 0 && r.version == name && has_kind(r, kind) }) { return true }
+    // A function comes when it's called. If it never was, it may have anything.
+    l.callable.contains(name) && (l.state.known.kinds.len() == 0 || knows(l.state.known.kinds, kind))
+}
+
+/// When it last got any further. That's in the log, unlike when a worker last had it.
+fn last_moved(w: Workflow) -> i64 {
+    let ns = w.began_ns
+    for lane in w.lanes { if lane.history.len() > 0 { ns = std.num.max(ns, lane.history[lane.history.len() - 1].at_ns) } }
+    ns
+}
+
+/// `s` is the engine's state, or if it's in a file, one with nobody else. Then it goes on at `due_ns`.
+fn activity(l: Log, s: State, who: u64, parked: bool, due_ns: i64) -> Activity {
+    let w = s.all[who]
+    if w.status is .Stuck { reason } { return Activity { doing: .Stuck, why: reason.clone(), since_ns: w.still_ns } }
+    if !(w.status is .Running) { return Activity {} }
+    let works = !parked && (w.away || l.in_run && l.run.who == who)
+    if !works {
+        if w.paused { return Activity { doing: .Paused, since_ns: w.still_ns } }
+        if w.due_ns != 0 && !(parked && due_ns <= l.now) { return Activity { doing: .Later, why: "to begin", since_ns: w.began_ns } }
+        if !parked && !has_turn(s, who) {
+            let a = Activity { doing: .InLine, why: "for its key", since_ns: w.began_ns }
+            if w.key is .Some(k) { if next_in_line(s, k) is .Some(first) { a.behind = s.all[first].id.clone(); a.why = "for its key, which ${a.behind} has" } }
+            return a
+        }
+        if w.held is .Some(g) { let pool = s.gates.all[g].name.clone(); return Activity { doing: .Limited, why: "for room in the limit \"$pool\"", since_ns: w.woke_ns, behind: pool } }
+        // One in a file always looks like it's queued, because it was told from the start.
+        if !parked && w.queued || parked && (due_ns <= l.now || did_nothing(s, who)) {
+            let version = if w.version is .Some(v) { s.versions[v].name.clone() } else { "" }
+            let since_ns = if parked { std.num.max(if due_ns < FOREVER { due_ns } else { 0 }, w.began_ns) } else { w.woke_ns }
+            if has_worker(l, version, w.kind) { return Activity { doing: .Ready, why: "for a free worker", since_ns } }
+            if version == "" { version = current(l.state) }
+            return Activity { doing: .NoWorker, why: "${w.kind}${if version == "" { "" } else { ", version $version" }}", since_ns }
+        }
+    }
+    let all: Vec<Activity> = Vec.new()
+    let best: Option<u64> = .None
+    let first = (std.u64.MAX, std.i64.MAX)
+    for lane in 0..w.lanes.len() {
+        if w.lanes[lane].lost { continue }
+        let Some((rank, until_ns, a)) = open_step(l, s, who, lane) else { continue }
+        if (rank, until_ns) < first { first = (rank, until_ns); best = .Some(all.len()) }
+        all.push(a)
+    }
+    for id in w.awaits { if best is .None { best = .Some(all.len()) }; all.push(Activity { doing: .Waiting, why: "for the result of $id", since_ns: last_moved(w), step: "result $id" }) }
+    let found = if best is .Some(i) { all[i].clone() } else { Activity { doing: .Waiting, since_ns: last_moved(w) } }
+    if best is .Some(_) { found.more = all.len() - 1 }
+    // Whatever it waited for, a worker has it now.
+    if works && found.doing != .Working { return Activity { doing: .Working, since_ns: std.num.max(w.handed_ns, last_moved(w)), more: found.more } }
+    found
+}
+
+/// The last step of a branch, if it hasn't ended: how much it says about the whole workflow, until when it waits, and what it is.
+fn open_step(l: Log, s: State, who: u64, lane: u64) -> Option<(u64, i64, Activity)> {
+    let w = s.all[who]
+    for r in w.rooms { if r.lane == lane && !r.inside {
+        let step = bare(r.name)
+        return .Some((2, FOREVER, Activity { doing: .Waiting, why: "for room in ${in_words(step)}${who_is_in(l, r.name)}", since_ns: last_moved(w), room: step.clone(), step }))
+    } }
+    let n = w.lanes[lane].history.len()
+    if n == 0 { return .None }
+    let e = w.lanes[lane].history[n - 1]
+    let a = Activity { doing: .Waiting, since_ns: e.from_ns, step: plainly(e.what), tries: e.tries }
+    let until_ns = until_of(e)
+    match e.state {
+        .Waiting => {
+            let f = read_failure(why_again(e.answer))
+            a.doing = .Retrying
+            a.error = f.reason.clone()
+            a.why = "${beginning(e.what, 100)}, ${e.tries} ${if e.tries == 1 { "try" } else { "tries" }}: ${beginning(f.reason, 300)}"
+            return .Some((1, until_ns, a))
+        }
+        .Begun if e.what.starts_with("wait ") => { a.why = in_words(e.what); return .Some((2, until_ns, a)) }
+        .Begun | .Away | .Asked => { a.doing = .Working; a.why = beginning(e.what, 100); return .Some((0, 0, a)) }
+        .Posted if e.what.starts_with(LOCK) => {
+            a.lock = bare(e.what)
+            a.why = "for ${in_words(e.what)}${who_is_in(l, e.what)}"
+            return .Some((2, FOREVER, a))
+        }
+        // How it ended comes back into this step. The workflow may not care.
+        .Posted if e.what.starts_with("call ") => return .None
+        .Posted => { a.why = "for ${in_words(e.what)}"; return .Some((2, FOREVER, a)) }
+        .Done if until_ns > l.now => { a.why = "asleep"; return .Some((2, until_ns, a)) }
+        _ => return .None
+    }
+}
+
+/// Of a lock or a room, if its line is here.
+fn who_is_in(l: Log, name: str) -> str {
+    let Some(x) = line_info(l, name) else { return "" }
+    if name.starts_with(LOCK) { ", held by ${x.holder}" } else { ", ${x.inside} of ${x.most} running" }
+}
+
+/// A lock has a `holder`, and a room several.
+@derive(Eq, Show) pub struct LineInfo { pub holder: str, pub most: u64, pub inside: u64, pub waiting: u64 }
+
+fn line_info(l: Log, name: str) -> Option<LineInfo> {
+    let i = l.state.by_lock.get_cloned(name) ?? return .None
+    let x = l.state.locks[i]
+    if x.has.len() == 0 { return .None }
+    .Some(LineInfo { holder: x.has[0].id.clone(), most: x.most, inside: x.has.len(), waiting: x.line.len() })
+}

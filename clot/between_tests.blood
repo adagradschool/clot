@@ -156,7 +156,7 @@ test "a child that gets stuck elsewhere can be helped there, and its parent wait
         assert move_workflow(kid, "v2")? is .None && signal(kid, "go", "")?
         go_on(mut c, ["v2"])?
         enter(mut c, 1)
-        assert has_said(kid)? == "stuck: the code changed at step 1"
+        assert has_said(kid)? == "stuck: ${changed_first("v1 begins", "v2 begins")}"
         enter(mut c, 0)
         assert has_said(id)? == "running"
         enter(mut c, 1)

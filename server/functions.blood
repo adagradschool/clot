@@ -21,6 +21,11 @@ struct Calling {
     /// How many went wrong in a row, and when to try again.
     fails: u64 = 0
     again: u64 = 0
+    /// What it has, as far as anyone knows: what the worker had that came after the last call. Before that, it may have anything.
+    has: Option<clot.Room> = .None
+    /// It was also called for something that it didn't have. When to look again, because it may have changed.
+    vain: u64 = 0
+    look_again: u64 = 0
     went_well: u64 = 0
     went_badly: u64 = 0
 }
@@ -40,6 +45,10 @@ fn how_many(f: Calling, ready: u64, here: u64, most: u64, now: u64) -> u64 {
     std.num.min(std.num.max(f.calls.len(), 1), std.num.min(most - f.calls.len(), ready))
 }
 
+fn pause_after(times: u64) -> u64 { std.num.min(1000000000u64 << std.num.min(times - 1, 10), LONGEST_REST) }
+
+fn does(f: Calling, kind: str) -> bool { if f.has is .Some(r) { clot.has_kind(r, kind) } else { true } }
+
 /// It answered. That's only good if a worker really came.
 fn ended(mut f: Calling, number: u64, r: clot.Response, now: u64) -> Option<str> {
     let since = 0u64
@@ -56,7 +65,7 @@ fn ended(mut f: Calling, number: u64, r: clot.Response, now: u64) -> Option<str>
     if why == "" { f.fails = 0; f.again = 0; f.went_well += 1; return .None }
     f.went_badly += 1
     f.fails += 1
-    f.again = now + std.num.min(1000000000u64 << std.num.min(f.fails - 1, 10), LONGEST_REST)
+    f.again = now + pause_after(f.fails)
     .Some(why)
 }
 
@@ -78,11 +87,25 @@ fn call_functions(mut s: Server, mut courier: clot.Courier, crew: clot.Crew, nee
     let share = Here.share()
     for i in 0..s.functions.len() {
         let workers = 0u64
-        // A function has all the workflows. Those that only have some don't make up for it.
-        for r in here { if r.version == s.functions[i].version && r.kinds is .None { workers = r.workers } }
-        if workers > 0 { s.functions[i].seen = s.now }
+        let f = s.functions[i].version.clone()
+        if clot.newcomer(crew, f, s.functions[i].called) is .Some(r) {
+            s.functions[i].seen = s.now
+            if s.functions[i].has is .Some(old) { if old.kinds != r.kinds { s.functions[i].vain = 0; s.functions[i].look_again = 0 } }
+            s.functions[i].has = .Some(r)
+        }
         let ready = 0u64
-        for n in needed { if n.version == s.functions[i].version { ready = n.ready } }
+        let odd = 0u64
+        for n in needed { if n.version == f { if does(s.functions[i], n.kind) { ready += n.ready } else { odd += n.ready } } }
+        // Other workers may have the same version and other workflows. They don't make up for it.
+        for r in here { if r.version == f && needed.any({ n => n.version == f && does(s.functions[i], n.kind) && clot.has_kind(r, n.kind) }) { workers += r.workers } }
+        if workers > 0 { s.functions[i].seen = s.now }
+        if ready == 0 && odd > 0 {
+            s.hurry = true
+            if s.now < s.functions[i].look_again || s.functions[i].calls.len() > 0 { continue }
+            s.functions[i].vain += 1
+            s.functions[i].look_again = s.now + pause_after(s.functions[i].vain)
+            ready = 1
+        }
         if ready == 0 { s.functions[i].short = 0; continue }
         s.hurry = true
         if s.functions[i].short == 0 { s.functions[i].short = s.now }

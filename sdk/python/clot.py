@@ -1150,35 +1150,30 @@ class _Inbox:
         return bytes(self.have[self.at - size:self.at])
 
 
-def _hello(version, some=None):
-    """How a worker says that it's here, and which version of the workflows it has. If it only wants some of them, also which."""
+def _hello(version, workflows):
+    """How a worker says that it's here, which version of the workflows it has, and which workflows."""
     version = _os.environ.get("CLOT_VERSION", "") if version is None else version
-    if not version and some is None:
-        return b"ELLO"
     name = version.encode()
     if len(name) > 200 or any(b < 33 or b == 127 for b in name):
         raise ValueError(f"{version!r} can't be a version: at most 200 bytes, without spaces")
-    if some is None:
-        return b"ELLV" + _struct.pack("<I", len(name)) + name
-    if not 0 < len(some) <= 1000:
-        raise ValueError("a partial worker needs at least one workflow, and at most 1000")
-    kinds = [kind.encode() for kind in some]
-    hello = b"ELLK" + _struct.pack("<I", len(name)) + name + _struct.pack("<I", len(kinds)) + b"".join(_struct.pack("<I", len(k)) + k for k in kinds)
+    if not 0 < len(workflows) <= 10000:
+        raise ValueError("a worker needs at least one workflow, and at most 10000")
+    kinds = [kind.encode() for kind in workflows]
+    hello = b"ELLO" + _struct.pack("<I", len(name)) + name + _struct.pack("<I", len(kinds)) + b"".join(_struct.pack("<I", len(k)) + k for k in kinds) + b"\xff\xff\xff\xff"
     if len(hello) > 1 << 20:
         raise ValueError("the names of these workflows are too long")
     return hello
 
 
-def serve(workflows, version=None, partial=False):
+def serve(workflows, version=None):
     """Runs workflows for the engine that started this program, until it goes away. `workflows` maps each kind to a function that gets
     a `Context` and the input, and returns the answer.
 
     `version` says which version of the code this is, for example its commit. If it isn't given, it's CLOT_VERSION.
     A workflow stays with the version that it began on, so give it another name whenever the workflows change.
 
-    `partial` says that other workers have other workflows, so this one only wants those it has. Then all of them have to say
-    this, because one that doesn't gets every workflow. One that no worker has waits until there is one, also if its name is only a typo."""
-    hello = _hello(version, workflows if partial else None)
+    It only gets the workflows it has, so other workers can have others."""
+    hello = _hello(version, workflows)
     # Anything else that prints would garble what the engine hears, so that goes to stderr.
     hears, says = _os.dup(0), _os.dup(1)
     _os.dup2(2, 1)
@@ -1356,7 +1351,7 @@ class _Moved(Exception):
     pass
 
 
-def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, version=None, ahead=None, partial=False):
+def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, version=None, ahead=None):
     """Runs workflows for an engine somewhere else, until this program is told to stop.
 
     For a cluster, give a list with the addresses of all its machines.
@@ -1369,9 +1364,8 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
     which one it was. `token` is what the engine has as `CLOT_TOKEN`. `version` is as in `serve`. Workers with a
     new version only get new workflows after `Client.promote`. The old ones have to stay until `Client.versions` says that nothing
     of theirs is unfinished. `ahead` is how many workflows each connection can have at once,
-    including those whose slow steps go on here. The next ones go to whoever has room first. Usually that's 1000, of which 256 can be waiting.
-    `partial` is as in `serve`."""
-    hello = _hello(version, workflows if partial else None)
+    including those whose slow steps go on here. The next ones go to whoever has room first. Usually that's 1000, of which 256 can be waiting."""
+    hello = _hello(version, workflows)
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, no = _threading.Event(), []
     lines, threads, lock = [], [], _threading.Lock()
@@ -1854,7 +1848,7 @@ class Clot(Client):
         # The workflows run in here, so a time limit would only end this program. An hour is for connections that hang.
         self._args = ["--embedded", "--log", _os.fspath(path), "--limit", "3600", *args]
         self._leaving, self._closing = _threading.Event(), _threading.Lock()
-        hello = _hello(version)
+        hello = _hello(version, workflows)
         self._launch(listen or "127.0.0.1:0")
         # Only this once. If it has to start again, it has a file.
         self._first = []
@@ -1999,7 +1993,7 @@ def lend(workflows, url=None, token=None, version=None, at_once=8, idle=0.3, mos
     if not url:
         raise ValueError("set CLOT_URL to where the engine is")
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
-    leaving, tally, hello, why = _threading.Event(), _Tally(), _hello(version), []
+    leaving, tally, hello, why = _threading.Event(), _Tally(), _hello(version, workflows), []
 
     def stay(engine):
         line = _Line(_Where(url, token), token, workflows, leaving, hello, 4, engine, spread)

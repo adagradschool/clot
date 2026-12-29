@@ -239,6 +239,8 @@ pub layer WorkerDesk: Journal, Seat, Now needs { Watch } {
     fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_call(mut o.desks[o.now_at], id, key, kind, input, at_ns, pool)? } }
     fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_cancel(mut o.desks[o.now_at], id)? } }
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_result(mut o.desks[o.now_at], id)? } }
+    fn given(input: str) fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => say_given(mut o.desks[o.now_at].log, input)? } }
+    fn progress(value: str) fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => say_progress(mut o.desks[o.now_at].log, value)? } }
     fn lock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_lock(mut o.desks[o.now_at], name)? } }
     fn unlock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => { let _ = unlock_step(mut o.desks[o.now_at].log, name)? } } }
     fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); desk_room(mut o.desks[o.now_at], what, most, retry)? } } }
@@ -280,12 +282,13 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
     match d.log.run.stop {
         .Some(.Suspended { until_ns }) => { b.push_byte(0); b.push_u64_le(until_ns.to_u64()) }
         .Some(.Saving) => { b.push_byte(1); b.push_u64_le(0) }
+        .Some(.Diverged { .. }) if d.log.run.why != "" => { b.push_byte(3); b.push_u64_le(0) }
         .Some(.Diverged { step }) => { b.push_byte(2); b.push_u64_le(step) }
         // It's over, like for any other mistake in the code.
         .Some(.Nested { .. })
         | .None => { b.push_byte(3); b.push_u64_le(0) }
     }
-    let status = if d.log.run.stop is .Some(.Nested { step }) { Status.Stuck { reason: nested_at(step) } } else { ended.clone() }
+    let status = if d.log.run.stop is .Some(.Nested { step }) { Status.Stuck { reason: nested_at(step) } } else if d.log.run.why != "" { Status.Stuck { reason: d.log.run.why.clone() } } else { ended.clone() }
     encode(mut b, .Close { who: 0, status, until_ns: 0 })
     put_places(mut b, untried(d.log.state, 0))
     b.push_u32_le(d.asks.len().to_u32())
@@ -336,6 +339,8 @@ fn admit(s: State, who: u64, r: Record) -> Option<Record> {
     let real: Record = match r {
         .Set { who: 0, lane, step, what, answer, state } => .Set { who, lane, step, what: what.clone(), answer: answer.clone(), state }
         .Again { who: 0, lane, step, what, answer, tries } => .Again { who, lane, step, what: what.clone(), answer: answer.clone(), tries }
+        .Given { who: 0, lane, step, input } => { let to: Record = .Given { who, lane, step, input: input.clone() }; return if fits(s, to) && takes_input(s, who, lane, step) { .Some(to) } else { .None } }
+        .Progress { who: 0, value } => return .Some(.Progress { who, value: value.clone() })
         .Take { who: 0, lane, step, what, name } => .Take { who, lane, step, what: what.clone(), name: name.clone() }
         .Fork { who: 0, lane, step, what, count } if split_size(what) == .Some(count) && count <= MOST_BRANCHES => .Fork { who, lane, step, what: what.clone(), count }
         .Drop { who: 0, lane, step, what, name } => .Drop { who, lane, step, what: what.clone(), name: name.clone() }
@@ -365,6 +370,12 @@ fn admit(s: State, who: u64, r: Record) -> Option<Record> {
         if (before != .Begun && before != .Waiting && !woken && !stops) || s.all[who].lanes[lane].history[step - 1].what != what { return .None }
     }
     .Some(real)
+}
+
+/// Only the last step of a lane can still say what went into it, and only once.
+fn takes_input(s: State, who: u64, lane: u64, step: u64) -> bool {
+    let e = s.all[who].lanes[lane].history[step - 1]
+    step == s.all[who].lanes[lane].history.len() && e.input is .None && !e.handed && !e.out
 }
 
 /// The lock and the ticket of a step that doesn't wait for it any more.

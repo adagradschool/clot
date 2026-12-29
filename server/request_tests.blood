@@ -138,7 +138,7 @@ test "what a failure comes with, who is paused and the values of a key are in th
         assert body_of(Front.plan(ask("POST", "/workflows/b/pause?key=q", "Host: h")?)) == ""
         clot.run_until_idle()?
         assert body_of(Front.plan(ask("GET", "/workflows/a/history", "Host: h")?)).contains("\"status\":\"failed\",\"reason\":\"no\",\"data\":\"{\\\"a\\\":\\\"☃\\\"}\"")
-        assert body_of(Front.plan(ask("GET", "/workflows?status=paused", "Host: h")?)) == "{\"workflows\":[{\"id\":\"@q/b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\",\"paused\":true}]}"
+        assert body_of(Front.plan(ask("GET", "/workflows?status=paused", "Host: h")?)) == "{\"workflows\":[{\"id\":\"@q/b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\",\"paused\":true,\"doing\":\"paused\"}]}"
         assert body_of(Front.plan(ask("GET", "/workflows/@q%2Fb/history", "Host: h")?)).contains("\"doing\":\"paused\"")
         assert body_of(Front.plan(ask("PUT", "/keys/q/v", "Host: h")?)) == "{\"ok\":true,\"after\":\"@q/b\"}"
         for (name, value) in [("a%22", "x"), ("b", "")] { let _ = clot.set_value("free", if name == "b" { "b" } else { "a\"" }, value)? }
@@ -155,7 +155,7 @@ test "a list and a history are JSON, whatever is in them" {
     provide { At(Share {}), std.sys.MemFs, Noon, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), Refuses, Api } {
         assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[]}"
         assert put("/workflows/a%22b?kind=k&key=q")? == 201
-        assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[{\"id\":\"@q/a\\\"b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\"}]}"
+        assert body_of(Front.plan(ask("GET", "/workflows", "Host: h")?)) == "{\"workflows\":[{\"id\":\"@q/a\\\"b\",\"status\":\"running\",\"kind\":\"k\",\"key\":\"q\",\"doing\":\"waiting\",\"why\":\"for a free worker\"}]}"
         clot.run_until_idle()?
         assert body_of(Front.plan(ask("GET", "/workflows/a%22b/history?key=q", "Host: h")?)) == "{\"id\":\"@q/a\\\"b\",\"status\":\"failed\",\"reason\":\"a \\\"bad\\\" day\",\"kind\":\"k\",\"key\":\"q\",\"input\":\"\",\"steps\":[],\"signals\":[]}"
         assert Front.plan(ask("POST", "/workflows/a%22b/restart?as=c&key=q", "Host: h")?) is .Follow { id, .. } && id == "@q/c" && clot.status("@q/c")? == .Some(.Running)

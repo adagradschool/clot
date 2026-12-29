@@ -230,6 +230,15 @@ pub service Store {
     fn expect(versions: Vec<str>)
     /// A worker has said which version it has. `own` if the engine started it.
     fn meet(version: str, own: bool)
+    /// What a worker says that it has.
+    fn hear_of(said: Said)
+    /// Why nobody can start one of these, or send that, if so.
+    fn no_such_kind(kind: str) -> Option<str>
+    fn no_such_signal(name: str) -> Option<str>
+    fn patches() -> Vec<PatchUse>
+    /// Who has a lock, or how many are in a room. `.None` if nobody is, or if it's at another engine.
+    fn lock_info(name: str) -> Option<LineInfo>
+    fn room_info(step: str) -> Option<LineInfo>
     fn versions() -> Vec<VersionInfo>
     /// These give what's wrong, if anything is.
     /// With several engines, all have to hear about the next two. With `certain`, one of them already looked whether it can be done,
@@ -392,6 +401,8 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => cancel_step(mut l, id)? } }
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
     fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => room_step(mut l, what, most, retry, now)? } }
+    fn given(input: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => say_given(mut l, input)? } }
+    fn progress(value: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => say_progress(mut l, value)? } }
     fn lock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => lock_step(mut l, name)? } }
     fn unlock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => if unlock_step(mut l, name)? { let who = l.run.who; let lane = l.run.lane; unlock_here(mut l, who, lane, name) } } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
@@ -438,6 +449,12 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn needs_of() -> Vec<Need> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; list_needs(mut l, now, options.round) } } }
     fn expect(versions: Vec<str>) { std.sync.Shared.with_mutex(log) { mut l => expect_workers(mut l, versions) } }
     fn has_more() -> bool { std.sync.Shared.with_mutex(log) { mut l => { call_in(mut l.state); waiting_here(l) > 0 } } }
+    fn hear_of(said: Said) { std.sync.Shared.with_mutex(log) { mut l => hear_of(mut l, said) } }
+    fn no_such_kind(kind: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => no_such_kind(l, kind) } }
+    fn no_such_signal(name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => no_such_signal(l, name) } }
+    fn patches() -> Vec<PatchUse> { std.sync.Shared.with_mutex(log) { mut l => l.state.patches.clone() } }
+    fn lock_info(name: str) -> Option<LineInfo> { std.sync.Shared.with_mutex(log) { mut l => line_info(l, "$LOCK$name") } }
+    fn room_info(step: str) -> Option<LineInfo> { std.sync.Shared.with_mutex(log) { mut l => line_info(l, "$ROOM_LINE$step") } }
     fn meet(version: str, own: bool) { std.sync.Shared.with_mutex(log) { mut l => meet(mut l, version, own) } }
     fn versions() -> Vec<VersionInfo> { std.sync.Shared.with_mutex(log) { mut l => list_versions(l) } }
     fn promote(version: str, certain: bool) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => promote(mut l, version, certain) } }
@@ -889,7 +906,7 @@ fn leave(mut l: Log, ended: Status) {
             if until_ns < FOREVER { l.state.alarms.push(std.Reverse { value: Alarm { at_ns: until_ns, who } }) }
         }
         .Some(.Saving) => wake_after_save(mut l.state, who)
-        .Some(.Diverged { step }) => close(mut l, who, .Stuck { reason: "the code changed at step $step" })
+        .Some(.Diverged { step }) => close(mut l, who, .Stuck { reason: if l.run.why != "" { l.run.why.clone() } else { "the code changed at step $step" } })
         .Some(.Nested { step }) => close(mut l, who, .Stuck { reason: nested_at(step) })
         .None => close(mut l, who, ended)
     }

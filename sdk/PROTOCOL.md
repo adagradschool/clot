@@ -10,16 +10,24 @@ A worker can also be started by someone else, on any machine, and [connect to th
 
 ## Frames
 
-The worker first sends the four bytes `ELLO`. If this protocol ever changes in a way that old workers
-can't handle, those bytes will too.
+The worker first says what it has:
 
-If it knows which version of the workflows it has, it sends `ELLV` instead, and then the version as a text: 1 to 200 bytes,
-without spaces or control characters. It only gets workflows that began on that version, and new ones while it's the current
-one. An SDK takes it as an option, and otherwise from `CLOT_VERSION`.
+| | |
+|---|---|
+| 4 bytes | `ELLO`. If this protocol ever changes in a way that old workers can't handle, these will too |
+| text | its version of the code, or nothing. At most 200 bytes, without spaces or control characters |
+| `u32` | how many workflows it has, and then the name of each as a text. Or `0xFFFFFFFF`: it doesn't say |
+| `u32` | how many signals its workflows wait for, and then the name of each as a text. Or `0xFFFFFFFF`: it doesn't say |
 
-If it only has some of the workflows, and other workers have the rest, it sends `ELLK`, the version as a text, which can be empty here,
-how many workflows it has as a `u32`, and the name of each as a text. It only gets those. That's at most 1000 names, and 1 MiB in all.
-Everyone who doesn't do this gets every workflow. A function shouldn't do it: the engine can't tell what a function has before it calls it.
+With a version, it only gets workflows that began on that version, and new ones while it's the current one. An SDK takes it as an
+option, and otherwise from `CLOT_VERSION`.
+
+It only gets the workflows it has, so other workers can have others. One that doesn't say gets every workflow. That's at most 10000 names
+of each, and 1 MiB in all.
+
+The engine remembers the names, also after a restart. If someone starts a workflow or sends a signal that no worker ever had, the
+engine refuses that and says which ones there are. It doesn't if a worker is here that doesn't say, or if there are functions, because
+nobody knows what a function has before it's called.
 
 After that, both sides send frames: the length as a `u32`, then that many bytes. The engine sends jobs and
 the worker sends one reply for each, in the same order. **It has to send a reply before it starts on the
@@ -61,6 +69,8 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 46 | remove all values | entry | | yes |
 | 57 | what the workflow is part of | `u64`, a W3C `traceparent`: text | yes | |
 | 61 | room for a step: see *Limits* | entry, a number: `u64`, `u8` 1 if it has it by now | yes | |
+| 62 | what went into a step. Right after the first record of that step, whichever that is | `u64` 0, lane, step: `u32`, input: text | yes | yes |
+| 63 | how far the workflow says it is, for people | `u64` 0, text | | yes |
 | 58 | how long a step took | lane, step: `u32`, from, to: `u64` | | yes |
 
 States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched, 8 another engine was asked, 9 it goes on
@@ -102,7 +112,13 @@ Run the workflow's code from the top. Each step it takes is compared with the sa
 
 - **It isn't there yet:** do it, and add records.
 - **It's there, and it's called the same:** use its answer.
-- **It's there, and it's called something else:** the code has changed. Stop as *diverged*.
+- **It's there, and it's called something else:** the code has changed. The workflow is broken, and why.
+- **It's there, and something else went into it** (62), if both the history and the code say what: the same.
+
+Say what was there and what's there now, because someone has to find the place. The reasons that the SDKs give:
+
+    charge: input was {"id":"0.71"}, now {"id":"0.82"}
+    after "charge", the code now does "check", but this workflow did signal "go". If you added "check", put it in: if patched("…")
 
 Before each comparison, skip any steps in the history that are *patched* (7): the code no longer asks about those changes.
 
@@ -185,7 +201,7 @@ bytes, `:`, the reason, and the data. If what follows the byte 1 makes no sense,
 |---|---|
 | `u8`, `u64` | how it stopped. 0: suspended, until when. 1: saving. 2: diverged, at which step. 3: it ended |
 | `u8`, `u64` | 6 and 0 |
-| `u8`, text | how it ended. 0: done, and the result. 1: failed, and why. 2: it's broken, and why; it's set aside until someone fixes the code and retries it. 3: it didn't end |
+| `u8`, text | how it ended. 0: done, and the result. 1: failed, and why. 2: it's broken, and why (with 3 for how it stopped); it's set aside until someone fixes the code and retries it. 3: it didn't end |
 | places | fresh steps |
 | `u32`, asks | what only the engine can do. The engine ignores those of branches that lost a race, except that an ask 7 still cancels the child. If it ended, there can't be any others |
 | records | everything it did, in order, up to the end |
@@ -280,7 +296,7 @@ Authorization: Bearer TOKEN      (if the engine has a CLOT_TOKEN)
 ```
 
 The engine answers with `101`, and `Clot-Limit-Ms` says how long a workflow may run without waiting. From then on
-the connection takes the place of stdin and stdout: first `ELLO`, then the same frames. Any other 4xx means
+the connection takes the place of stdin and stdout: first what the worker has, then the same frames. Any other 4xx means
 no, and trying again won't help. After a 5xx, or when the connection breaks, connect again after a moment.
 
 In a cluster, a machine that doesn't lead answers `307` with the leader's address in `Location`, or `503` while there's none.

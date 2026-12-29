@@ -1286,26 +1286,16 @@ export type ServeOptions = {
   version?: string;
 };
 
-export type WorkerOptions = ServeOptions & {
-  /** Other workers have other workflows, so this one only wants those it has. Then all of them have to say this, because one that
-   * doesn't gets every workflow. One that no worker has waits until there is one, also if its name is only a typo. */
-  partial?: boolean;
-};
-
-/** How a worker says that it's here, and which version of the workflows it has. If it only wants some of them, also which. */
-function helloOf(version: string | undefined, some?: string[]): Uint8Array {
+/** How a worker says that it's here, which version of the workflows it has, and which workflows. */
+function helloOf(version: string | undefined, workflows: string[]): Uint8Array {
   version ??= process.env.CLOT_VERSION ?? "";
-  if (!version && !some) return utf8.encode("ELLO");
   const name = utf8.encode(version);
   if (name.length > 200 || name.some(b => b < 33 || b === 127)) throw new Error(`"${version}" can't be a version: at most 200 bytes, without spaces`);
-  const out = Buffer.alloc(8 + name.length);
-  out.write(some ? "ELLK" : "ELLV");
-  out.writeUInt32LE(name.length, 4);
-  out.set(name, 8);
-  if (!some) return out;
-  if (!some.length || some.length > 1000) throw new Error("a partial worker needs at least one workflow, and at most 1000");
-  const parts = [out, u32(some.length)];
-  for (const kind of some) parts.push(u32(Buffer.byteLength(kind)), Buffer.from(kind));
+  if (!workflows.length || workflows.length > 10000) throw new Error("a worker needs at least one workflow, and at most 10000");
+  const parts = [Buffer.from("ELLO"), u32(name.length), Buffer.from(name), u32(workflows.length)];
+  for (const kind of workflows) parts.push(u32(Buffer.byteLength(kind)), Buffer.from(kind));
+  // It doesn't say which signals there are.
+  parts.push(u32(0xffffffff));
   const all = Buffer.concat(parts);
   if (all.length > 1 << 20) throw new Error("the names of these workflows are too long");
   return all;
@@ -1318,8 +1308,8 @@ function u32(n: number): Buffer {
 }
 
 /** Runs workflows for the engine that started this program, until it goes away. */
-export async function serve(workflows: Record<string, Workflow>, options: WorkerOptions = {}): Promise<void> {
-  const hello = helloOf(options.version, options.partial ? Object.keys(workflows) : undefined);
+export async function serve(workflows: Record<string, Workflow>, options: ServeOptions = {}): Promise<void> {
+  const hello = helloOf(options.version, Object.keys(workflows));
   // Anything else that prints would garble what the engine hears, so that goes to stderr.
   process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
   // Bun's console doesn't go through there.
@@ -1446,7 +1436,7 @@ class Where {
   }
 }
 
-export type ConnectOptions = WorkerOptions & {
+export type ConnectOptions = ServeOptions & {
   /** What the engine has as `CLOT_TOKEN`. */
   token?: string;
   /** How many workflows to run at once, each over its own connection. More than one helps if they wait
@@ -1466,7 +1456,7 @@ export type ConnectOptions = WorkerOptions & {
  * `Client.versions` says that nothing of theirs is unfinished. */
 export async function connect(workflows: Record<string, Workflow>, url: string | string[] = "http://127.0.0.1:7878", options: ConnectOptions = {}): Promise<never> {
   new Where(url);
-  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version, options.partial ? Object.keys(workflows) : undefined), ahead: options.ahead, engines: 0 };
+  const life: Life = { leaving: false, watched: false, wake: new Set(), hello: helloOf(options.version, Object.keys(workflows)), ahead: options.ahead, engines: 0 };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();
@@ -1728,10 +1718,27 @@ export interface ClientOptions {
  * Or use the id that's in `status` and `list`, which has the key in it: `@alice/order-1`.
  */
 /** Which workflows to list. `prefix` is what their id begins with. */
-export type Which = { status?: Status["status"] | "paused"; kind?: string; key?: string; version?: string; prefix?: string };
+export type Which = { status?: Status["status"] | "paused" | "unfinished"; doing?: Listed["doing"]; kind?: string; key?: string; version?: string; prefix?: string };
 
 /** Times are in milliseconds since 1970. `wakes` is when it goes on by itself. */
-export type Listed = Status & { id: string; kind?: string; key?: string; version?: string; began?: number; ended?: number; wakes?: number; paused?: true };
+export type Listed = Status & { id: string; kind?: string; key?: string; version?: string; began?: number; ended?: number; wakes?: number; paused?: true   /** What it's doing now, unless it has ended. */
+  doing?: "running" | "retrying" | "waiting" | "no worker" | "paused" | "stuck";
+  /** Why it isn't further, in words. */
+  why?: string;
+  /** Since when, in milliseconds. */
+  since?: number;
+  /** The step that this is about, how often that was tried, and what went wrong the last time. */
+  step?: string;
+  tries?: number;
+  error?: string;
+  /** The lock it waits for, or the step that has no room for it. */
+  lock?: string;
+  room?: string;
+  /** Who has what it waits for: a workflow, or the pool that has no room for it. */
+  behind?: string;
+  /** How many other branches are doing or waiting for something. */
+  more?: number;
+};
 
 /** One step. `until` is how long it waits. Answers are as the engine keeps them: that of a `wait` begins with `+`, or
  * `!` if it was rejected, or is `-` if the time was up. */
@@ -1743,18 +1750,21 @@ export type Step = {
   answer?: string;
   /** What a failure came with. */
   data?: string;
+  /** What went into it, if the workflow says so. */
+  input?: string;
+  /** What went wrong the last time, if it's tried again. */
+  error?: string;
   tries?: number;
   at?: number;
   until?: number;
 };
 
 export type History = Listed & {
-  /** `behind` is who has its key, if it's in line for that, or the pool that has no room for it. */
-  doing?: "working" | "ready" | "waiting" | "later" | "in line" | "limited" | "paused";
   pool?: string;
-  behind?: string;
   waits_for?: string[];
   cancelled?: boolean;
+  /** How far it says it is. */
+  progress?: string;
   /** About how much memory it takes, with the values of its key. */
   bytes?: number;
   input?: string;
@@ -2065,7 +2075,7 @@ export async function open(path: string, workflows: Record<string, Workflow>, op
   const { cluster } = options;
   const token = options.token ?? ((cluster && process.env.CLOT_TOKEN) || randomBytes(24).toString("hex"));
   const engine = options.engine ?? (process.env.CLOT_ENGINE || "clot-server");
-  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version), ahead: 4, engines: 0 };
+  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version, Object.keys(workflows)), ahead: 4, engines: 0 };
   const own = cluster?.members[cluster.me - 1];
   if (cluster && !own) throw new TypeError(`me has to say which of the ${cluster.members.length} members this is, from 1`);
   // The others send clients and workers here, and this sends its own to them.
@@ -2162,7 +2172,7 @@ export async function lend(workflows: Record<string, Workflow>, options: LendOpt
   const { idle = 300, most = 50_000 } = options;
   const [began, tally] = [performance.now(), { busy: 0, jobs: 0, last: 0, met: false }];
   // The platform stops a function that never ends.
-  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version), ahead: 4, tally, engines: 0 };
+  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version, Object.keys(workflows)), ahead: 4, tally, engines: 0 };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();

@@ -108,7 +108,7 @@ def orderly(name, path):
             # A worker that only has other workflows doesn't make up for a function.
             w.quiet()
             with socket.create_connection(("127.0.0.1", w.at), timeout=10) as s:
-                s.sendall(b"GET /worker HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: clot-worker-1\r\nAuthorization: Bearer secret\r\n\r\nELLK" + struct.pack("<III", 0, 1, 5) + b"other")
+                s.sendall(b"GET /worker HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: clot-worker-1\r\nAuthorization: Bearer secret\r\n\r\nELLO" + struct.pack("<III", 0, 1, 5) + b"other" + b"\0\0\0\0")
                 w.check("a partial worker gets in", b" 101 " in s.recv(4096))
                 time.sleep(0.2)
                 c.start("beside", "steps", "1 0")

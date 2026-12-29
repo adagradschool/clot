@@ -90,6 +90,8 @@ fn put_off(mut l: Log, who: u64, lane: u64, step: u64, what: str, why: str, mayb
 }
 
 /// When a step that failed is due again.
+/// What went wrong the last time, after when it's tried again and whether it may have happened.
+fn why_again(answer: str) -> str { let due = answer.split(" ")[0].len(); if answer.len() < due + 2 { "" } else { answer[due + 2..answer.len()].clone() } }
 fn due_again(answer: str) -> i64 { std.num.parse_i64(answer.split(" ")[0]) ?? 0 }
 
 /// The effect that was just attempted didn't work.
@@ -101,6 +103,7 @@ fn failed(mut l: Log, what: str, why: str, backoff: Backoff, now: i64) fails { S
     // After the last attempt it wouldn't wait, so it isn't told here.
     if is_cancelled(l) && 1 + tries_of(l, who, lane, step) < backoff.attempts { give_in<()>(mut l, what)? }
     if put_off(mut l, who, lane, step, what, why, false, backoff, now) {
+        note_input(mut l)
         halt<()>(mut l, .Suspended { until_ns: due_again(answer(l)) })?
     }
     set(mut l, what, why, .Failed)

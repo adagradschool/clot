@@ -27,4 +27,4 @@ def kid(ctx, _):
 
 
 workflows = {"order": order, "kid": kid}
-clot.connect({k: workflows[k] for k in ONLY or workflows}, URL.split(","), at_once=2, version=VERSION, partial=bool(ONLY))
+clot.connect({k: workflows[k] for k in ONLY or workflows}, URL.split(","), at_once=2, version=VERSION)

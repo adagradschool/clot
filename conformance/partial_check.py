@@ -40,8 +40,8 @@ if len(sys.argv) > 1 and sys.argv[1] == "work":
         ctx.sleep(0.1)
         return ctx.run("send", lambda key: f"to-{input}", retry="safe")
     mine = {kind: {"order": order, "pay": pay, "mail": mail}[kind]}
-    if len(sys.argv) > 4: clot.connect(mine, sys.argv[4].split(","), at_once=2, partial=True)
-    else: clot.serve(mine, partial=True)
+    if len(sys.argv) > 4: clot.connect(mine, sys.argv[4].split(","), at_once=2)
+    else: clot.serve(mine)
     sys.exit()
 
 args = sys.argv[1:] + ["python,typescript,bun", "1500", "14", str(random.randrange(10**6))][len(sys.argv) - 2:]

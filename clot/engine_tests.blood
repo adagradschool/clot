@@ -58,7 +58,7 @@ test "changed code gets stuck instead of guessing, and carries on once it's put 
         provide { ShopWorkflows } { run_until_idle()? }
         Calendar.set(30 * DAY)
         provide { EditedWorkflows } { run_until_idle()? }
-        assert status("s")? == .Some(Status.Stuck { reason: "the code changed at step 1" })
+        assert has_said("s")? == "stuck: ${changed_first("charge", "email new first step")}"
         assert World.seen().emails == 0
         assert retry("s")?
         provide { ShopWorkflows } {

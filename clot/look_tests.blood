@@ -146,7 +146,7 @@ test "it says what a workflow did, when, and what it waits for" {
                 if life == 0 {
                     Calendar.pass(HOUR)
                     assert start_with_key("o", "k", "order", "5")? && start_with_key("p", "k", "order", "6")? && start("dad", "parent", "")? && start_after(hours(3), "later", "", "x", "")?
-                    assert first_of(inspect("@k/o")).doing == .Ready && first_of(inspect("later")).doing == .Later && first_of(inspect("later")).about.wakes_ns == 4 * HOUR
+                    assert first_of(inspect("@k/o")).about.now.doing == .Ready && first_of(inspect("later")).about.now.doing == .Later && first_of(inspect("later")).about.wakes_ns == 4 * HOUR
                     Calendar.pass(HOUR)
                     run_until_idle()?
                     assert signal("@k/o", "hello", "you")?
@@ -154,13 +154,13 @@ test "it says what a workflow did, when, and what it waits for" {
                 run_until_idle()?
                 let t = first_of(inspect("@k/o"))
                 assert t.told && t.input == "5" && t.about.kind == "order" && t.about.key == "k" && t.about.began_ns == HOUR && t.about.ended_ns == 0
-                assert t.doing == .Waiting && t.waits_for == ["wait approval"].to_vec() && t.unread == [("hello", "you", false)].to_vec()
+                assert t.about.now.doing == .Waiting && t.waits_for == ["wait approval"].to_vec() && t.unread == [("hello", "you", false)].to_vec()
                 let names: Vec<str> = Vec.new()
                 for s in t.steps { assert s.at_ns == 2 * HOUR; names.push("${s.lane}.${s.step} ${s.what}") }
                 assert names == ["0.1 price", "0.2 split 2", "0.3 wait approval", "1.1 side 0", "2.1 side 1"].to_vec()
                 if life > 0 { assert whole_of(t) == before }
                 before = whole_of(t)
-                assert first_of(inspect("@k/p")).doing == .InLine && first_of(inspect("@k/p")).behind == "@k/o"
+                assert first_of(inspect("@k/p")).about.now.doing == .InLine && first_of(inspect("@k/p")).about.now.behind == "@k/o"
                 run_until_idle()?
                 assert first_of(inspect("dad")).waits_for == ["result dad/kid"].to_vec()
                 assert inspect("nobody") is .None
@@ -173,7 +173,7 @@ test "it says what a workflow did, when, and what it waits for" {
             run_until_idle()?
             for _ in 0..2u64 {
                 let t = first_of(inspect("@k/o"))
-                assert t.about.status == .Done { result: "5 yes" } && t.about.began_ns == HOUR && t.about.ended_ns == 3 * HOUR && t.told && t.doing == .Nothing && t.waits_for.len() == 0
+                assert t.about.status == .Done { result: "5 yes" } && t.about.began_ns == HOUR && t.about.ended_ns == 3 * HOUR && t.told && t.about.now.doing == .Nothing && t.waits_for.len() == 0
                 assert t.steps.len() == 5 && t.steps[0].at_ns == 2 * HOUR && t.steps[2].at_ns == 3 * HOUR && t.steps[2].answer == "+yes"
                 settle_down()?
             }
@@ -222,7 +222,7 @@ test "one that failed can start again as another, from the start or from where i
                 // This one doesn't have the key, so it isn't in the way.
                 assert restart_as("@k/o", "all", 2)? is .None && restart_as("@k/o", "@k/some", 2)? is .None && restart_as("@k/o", "other", 0)? == .Some("there's another workflow called @k/other") && restart_as("x", "x2", 0)? == .Some("its history wasn't kept, so nobody knows what it was started with")
                 // They have the same key, so it's one after the other.
-                assert first_of(inspect("@k/all")).doing == .Waiting && first_of(inspect("@k/some")).doing == .InLine
+                assert first_of(inspect("@k/all")).about.now.doing == .Waiting && first_of(inspect("@k/some")).about.now.doing == .InLine
                 assert signal("@k/all", "approval", "yes")? && signal("@k/some", "approval", "yes")?
                 run_until_idle()?
                 assert status("@k/all")? == .Some(.Done { result: "5 yes" }) && status("@k/some")? == .Some(.Done { result: "5 yes" })

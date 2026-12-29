@@ -33,7 +33,7 @@ test "ConcurrencyLimitTest: concurrencyLimitIsRespected" {
         let calls = Store.take_calls(10)?
         assert calls.len() == 3
         assert info_of("scope") == LimitInfo { pool: "scope", most: 2, running: 2, waiting: 2 }
-        assert tale("w2").doing == .Limited && tale("w2").behind == "scope" && tale("w2").pool == "scope"
+        assert tale("w2").about.now.doing == .Limited && tale("w2").about.now.behind == "scope" && tale("w2").pool == "scope"
         assert next_wake() == .None
         // One ends, and the next one goes on.
         for i in 0..2u64 {
@@ -218,11 +218,11 @@ fn judge(mut j: Judge) needs { Store } fails { LogError } {
 fn check_lines(j: Judge, ids: Vec<str>) needs { Store } {
     for id in ids {
         let Some(t) = Store.inspect(id) else { continue }
-        assert t.doing != .Ready
-        if t.doing != .Limited { continue }
-        assert is_below(pool_by_id(id), t.behind)
-        let most = limit_for(j, t.behind) ?? 1000000
-        assert count_out(j, t.behind) >= most
+        assert t.about.now.doing != .Ready
+        if t.about.now.doing != .Limited { continue }
+        assert is_below(pool_by_id(id), t.about.now.behind)
+        let most = limit_for(j, t.about.now.behind) ?? 1000000
+        assert count_out(j, t.about.now.behind) >= most
     }
 }
 
@@ -475,7 +475,7 @@ test "new ones only get a version once there's room, and those in line move with
         let _ = signal("p", "go", "")?
         let jobs = Store.take_for(rooms_of(["v2"]))
         let _ = start_in("a", "q", "", "x", "")?
-        assert jobs.len() == 1 && Store.take_for(rooms_of(["v2"])).len() == 0 && tale("q").doing == .Limited
+        assert jobs.len() == 1 && Store.take_for(rooms_of(["v2"])).len() == 0 && tale("q").about.now.doing == .Limited
         assert move_workflow("q", "v1")? is .None
         assert Store.take_for(rooms_of(["v1", "v2"])).len() == 0 && info_of("a") == LimitInfo { pool: "a", most: 1, running: 1, waiting: 1 }
         let reply = run_as(jobs[0].who, "v2")
@@ -510,11 +510,11 @@ test "whoever got through one limit keeps its turn for the next one" {
         for (id, pool) in [("p", "a/x"), ("z", "a/y"), ("q", "a/x")] { let _ = start_in(pool, id, "", "asks", "")? }
         run_until_idle()?
         let calls = Store.take_calls(9)?
-        assert calls.len() == 2 && tale("q").behind == "a"
+        assert calls.len() == 2 && tale("q").about.now.behind == "a"
         for c in calls { if c.key.starts_with("z#") { Store.call_done(c, got("y")) } }
         let _ = start_in("a/x", "r", "", "asks", "")?
         run_until_idle()?
-        assert tale("q").behind == "a/x" && tale("r").behind == "a/x"
+        assert tale("q").about.now.behind == "a/x" && tale("r").about.now.behind == "a/x"
         for c in calls { if c.key.starts_with("p#") { Store.call_done(c, got("y")) } }
         run_until_idle()?
         assert Store.take_calls(9)?[0].key.starts_with("q#")
@@ -530,7 +530,7 @@ test "a call that lost a race doesn't count" {
         assert calls.len() == 1 && info_of("a").running == 1
         let _ = signal("r", "go", "")?
         run_until_idle()?
-        assert tale("r").doing == .Waiting && info_of("a").running == 0
+        assert tale("r").about.now.doing == .Waiting && info_of("a").running == 0
         answer_all(calls)
         assert info_of("a").running == 0
     } }

@@ -317,6 +317,8 @@ fn at_place(r: Record, who: u64) -> Record {
         .Pin { who: _, version, .. } => .Pin { who, version: version.clone(), back: true }
         .Lined { who: _, turn } => .Lined { who, turn }
         .Fork { who: _, lane, step, what, count } => .Fork { who, lane, step, what: what.clone(), count }
+        .Given { who: _, lane, step, input } => .Given { who, lane, step, input: input.clone() }
+        .Progress { who: _, value } => .Progress { who, value: value.clone() }
         .Again { who: _, lane, step, what, answer, tries } => .Again { who, lane, step, what: what.clone(), answer: answer.clone(), tries }
         .Set { who: _, lane, step, what, answer, state } => .Set { who, lane, step, what: what.clone(), answer: answer.clone(), state }
         .Signal { to: _, name, payload, bad } => .Signal { to: who, name: name.clone(), payload: payload.clone(), bad }

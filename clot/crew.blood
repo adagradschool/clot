@@ -67,7 +67,7 @@ struct Tray {
 
 /// The first trays belong to the children, in the same order. The others are for guests.
 /// What every worker of a team has. Teams stay when their workers go: there are only as many as there were kinds of workers.
-struct Team { version: str, kinds: Option<Vec<str>> = .None }
+struct Team { version: str, kinds: Option<Vec<str>> = .None, came: u64 = 0 }
 
 pub linear struct Crew { children: Vec<std.sys.IoChild>, trays: Vec<Tray>, teams: Vec<Team>, options: CrewOptions, pub replaced: u64, no_shows: u64, met: bool, here: u64, rests: bool = false }
 
@@ -97,6 +97,15 @@ fn rooms_here(crew: Crew) -> (Vec<Room>, Vec<u64>) {
 
 /// The workers that are ready, for each version and what they have.
 pub fn workers_here(crew: Crew) -> Vec<Room> { rooms_here(crew).0 }
+
+/// What the last worker with this version has, if one came after `since`.
+pub fn newcomer(crew: Crew, version: str, since: u64) -> Option<Room> {
+    let last: Option<u64> = .None
+    let when = since
+    for t in 0..crew.teams.len() { if crew.teams[t].version == version && crew.teams[t].came > when { when = crew.teams[t].came; last = .Some(t) } }
+    let t = last ?? return .None
+    .Some(Room { version: version.clone(), places: 0, workers: 1, kinds: crew.teams[t].kinds.clone() })
+}
 
 fn team_of(mut crew: Crew, version: str, kinds: Option<Vec<str>>) -> u64 {
     for i in 0..crew.teams.len() { if crew.teams[i].version == version && crew.teams[i].kinds == kinds { return i } }
@@ -141,15 +150,12 @@ fn who_takes(crew: Crew, who: u64, team: u64) -> u64 {
     if knows is .Some(k) && room_in(crew, k) > 0 && burden(crew.trays[k]) <= burden(crew.trays[least]) + crew.options.ahead / 4 { k } else { least }
 }
 
-/// The first thing a worker sends.
+/// The first thing a worker sends: see `read_hello`.
 const HELLO: u64 = 0x4F4C4C45
-/// Or this, and then its version as a text.
-const HELLO_AS: u64 = 0x564C4C45
-/// Or this, then its version, which can be empty here, and then the workflows that it has: how many, and each as a text.
-/// Others have the rest.
-const HELLO_SOME: u64 = 0x4B4C4C45
+/// In place of how many names there are.
+const DOESNT_SAY: u64 = 0xFFFFFFFF
 const LONGEST_VERSION: u64 = 200
-const MOST_WORKFLOWS: u64 = 1000
+const MOST_NAMES: u64 = 10000
 const LONGEST_HELLO: u64 = 1048576
 
 /// Bigger answers than this are refused, so that one can't fill the engine's memory.
@@ -303,9 +309,12 @@ fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.
             match read_hello(got.view_of()[at..got.len()]) {
                 .More => break
                 .Wrong => { wrong = true; break }
-                .Whole { size: n, team } => {
+                .Whole { size: n, team, said } => {
                     version = team.version.clone()
-                    crew.trays[i].team = team_of(mut crew, team.version, team.kinds)
+                    Store.hear_of(said)
+                    let t = team_of(mut crew, team.version, team.kinds)
+                    crew.teams[t].came = std.sys.Clock.now()
+                    crew.trays[i].team = t
                     at += n
                 }
             }
@@ -472,38 +481,48 @@ fn lose_steps(mut crew: Crew, i: u64) needs { Store } {
 /// It never got these.
 fn give_back_held(mut crew: Crew, i: u64) needs { Store } { while crew.trays[i].held.pop_front() is .Some(h) { Store.give_back(h.who) } }
 
-enum Hello { More, Wrong, Whole { size: u64, team: Team } }
+enum Hello { More, Wrong, Whole { size: u64, team: Team, said: Said } }
 
+/// Four bytes, the version, which can be empty, and then the names of its workflows and those of its signals.
 fn read_hello(b: [u8]) -> Hello {
-    let which = size_at(b, 0)
-    if which == HELLO { return .Whole { size: 4, team: Team { version: "" } } }
-    if which != HELLO_AS && which != HELLO_SOME { return .Wrong }
+    if size_at(b, 0) != HELLO { return .Wrong }
     // Until all of it is there. It can't keep us waiting for more than this.
     let more: Hello = if b.len() > LONGEST_HELLO { .Wrong } else { .More }
     if b.len() < 8 { return more }
     let n = size_at(b, 4)
-    if n > LONGEST_VERSION || n == 0 && which == HELLO_AS { return .Wrong }
+    if n > LONGEST_VERSION { return .Wrong }
     if b.len() < 8 + n { return more }
     let .Some(version) = read_version(b[8..8 + n]) else { return .Wrong }
-    if which == HELLO_AS { return .Whole { size: 8 + n, team: Team { version } } }
     let at = 8 + n
-    if b.len() < at + 4 { return more }
+    let kinds = match read_names(b, mut at) { .More => return more, .Wrong => return .Wrong, .Names { names } => names }
+    let signals = match read_names(b, mut at) { .More => return more, .Wrong => return .Wrong, .Names { names } => names }
+    .Whole { size: at, team: Team { version, kinds: kinds.clone() }, said: Said { kinds, signals } }
+}
+
+enum Names { More, Wrong, Names { names: Option<Vec<str>> } }
+
+/// How many, and then each. Or `DOESNT_SAY`.
+fn read_names(b: [u8], mut at: u64) -> Names {
+    if b.len() < at + 4 { return .More }
     let count = size_at(b, at)
-    if count == 0 || count > MOST_WORKFLOWS { return .Wrong }
     at += 4
-    let kinds: Vec<str> = Vec.new()
+    if count == DOESNT_SAY { return .Names { names: .None } }
+    if count > MOST_NAMES { return .Wrong }
+    let names: Vec<str> = Vec.new()
     for _ in 0..count {
-        if b.len() < at + 4 { return more }
+        if b.len() < at + 4 { return .More }
         let long = size_at(b, at)
         if at + 4 + long > LONGEST_HELLO { return .Wrong }
-        if b.len() < at + 4 + long { return more }
-        let kind = try { std.text.from_utf8(std.slice.to_vec(b[at + 4..at + 4 + long]))? } catch { _ => return .Wrong }
-        if !kinds.contains(kind) { kinds.push(kind) }
+        if b.len() < at + 4 + long { return .More }
+        let name = try { std.text.from_utf8(std.slice.to_vec(b[at + 4..at + 4 + long]))? } catch { _ => return .Wrong }
+        names.push(name)
         at += 4 + long
     }
     // So that two workers with the same ones are the same.
-    kinds.sort()
-    .Whole { size: at, team: Team { version, kinds: .Some(move kinds) } }
+    names.sort()
+    let each: Vec<str> = Vec.new()
+    for n in names { if each.len() == 0 || each[each.len() - 1] != n { each.push(n.clone()) } }
+    .Names { names: .Some(move each) }
 }
 
 /// It ends up in addresses and in what people read.
@@ -525,20 +544,24 @@ pub fn work() needs { std.sys.Stdio, Seat, Workflows } fails { std.sys.IoError }
 
 /// The same, and says which version of the workflows this is. Give every version another name, for
 /// example the commit it was made from, without spaces.
-pub fn work_as(version: str) needs { std.sys.Stdio, Seat, Workflows } fails { std.sys.IoError } { work_with_hello(version, [])? }
+pub fn work_as(version: str) needs { std.sys.Stdio, Seat, Workflows } fails { std.sys.IoError } { work_with_hello(version, Said {})? }
 
-/// The same, for a worker that only gets workflows of these kinds, because other workers have the rest. Then all of
-/// them have to say what they have. One that doesn't gets everything. `version` can be empty.
-pub fn work_some(version: str, kinds: [str]) needs { std.sys.Stdio, Seat, Workflows } fails { std.sys.IoError } { work_with_hello(version, kinds)? }
+/// The same, for a worker that says which workflows and signals it has. It only gets those, so others can have the rest, and the engine can
+/// refuse what no worker has. `version` can be empty.
+pub fn work_some(version: str, kinds: [str], signals: [str]) needs { std.sys.Stdio, Seat, Workflows } fails { std.sys.IoError } {
+    work_with_hello(version, Said { kinds: .Some(std.slice.to_vec(kinds)), signals: .Some(std.slice.to_vec(signals)) })?
+}
 
-fn work_with_hello(version: str, kinds: [str]) needs { std.sys.Stdio, Seat, Workflows } fails { std.sys.IoError } {
-    let hello = std.bytes.Bytes.new()
-    hello.push_u32_le((if kinds.len() > 0 { HELLO_SOME } else if version == "" { HELLO } else { HELLO_AS }).to_u32())
-    if version != "" || kinds.len() > 0 { put_text(mut hello, version) }
-    if kinds.len() > 0 {
-        hello.push_u32_le(kinds.len().to_u32())
-        for k in kinds { put_text(mut hello, k) }
-    }
+fn write_hello(version: str, said: Said) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(HELLO.to_u32())
+    put_text(mut b, version)
+    for names in [said.kinds.clone(), said.signals.clone()] { if names is .Some(some) { put_texts(mut b, some) } else { b.push_u32_le(DOESNT_SAY.to_u32()) } }
+    move b
+}
+
+fn work_with_hello(version: str, said: Said) needs { std.sys.Stdio, Seat, Workflows } fails { std.sys.IoError } {
+    let hello = write_hello(version, said)
     std.sys.Stdio.write_out(hello.view_of())?
     let have = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut have)? > 0 {

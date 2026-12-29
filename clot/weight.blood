@@ -7,7 +7,7 @@ const FLOW_BYTES: u64 = 600
 const LANE_BYTES: u64 = 64
 const KEY_BYTES: u64 = 200
 
-fn weigh_entry(e: Entry) -> u64 { 80 + e.what.len() + e.answer.len() }
+fn weigh_entry(e: Entry) -> u64 { 96 + e.what.len() + e.answer.len() + if e.input is .Some(i) { i.len() } else { 0 } }
 fn weigh_letter(m: Letter) -> u64 { 60 + m.name.len() + m.payload.len() }
 fn weigh_value(name: str, value: str) -> u64 { 48 + name.len() + value.len() }
 
@@ -27,7 +27,7 @@ fn weigh_workflow(s: State, who: u64) -> u64 { s.all[who].bytes + if s.all[who].
 /// The slow way, to check the other one.
 fn weigh_again(s: State, who: u64) -> u64 {
     let w = s.all[who]
-    let n = FLOW_BYTES + 2 * w.id.len() + w.kind.len() + w.input.len()
+    let n = FLOW_BYTES + 2 * w.id.len() + w.kind.len() + w.input.len() + w.progress.len()
     for lane in w.lanes { n += LANE_BYTES; for e in lane.history { n += weigh_entry(e) } }
     for m in w.inbox { n += weigh_letter(m) }
     n

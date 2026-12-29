@@ -76,11 +76,12 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
     for op in ops {
         n += 1
         let saw = match op {
-            .Charge => { let _ = DurableShop.charge(trace)?; "charged" }
+            .Charge => { Journal.given(trace)?; let _ = DurableShop.charge(trace)?; "charged" }
             .Email => try { DurableShop.email("$id.$n")?; "emailed" } catch { Interrupted { .. } => "unsure", _ => ? }
             .Sleep { hours } => { Timers.sleep(std.time.seconds(hours * 3600))?; "slept" }
             .Wait { hours } => try { if Signals.wait_for("msg", std.time.seconds(hours * 3600))? is .Some(m) { if m.starts_with("no-") { "mixed up" } else { "got $m" } } else { "nothing" } } catch { Failure { reason } => if reason.starts_with("no-") { "got ${reason[3..reason.len()]}" } else { "mixed up" }, _ => ? }
             .Book { never, attempts } => try {
+                Journal.given("$never $trace")?
                 DurableShop.book("$id.$n", if never { .Never } else { .Safe }, Backoff { first: std.time.seconds(3600), longest: std.time.seconds(5 * 3600), attempts })?
             } catch { Interrupted { .. } => "unsure", Failure { reason } => "gave up: $reason", _ => ? }
             .Send { to } => if Signals.send(program_id(to), "msg", "$id.$n")? { "sent" } else { "gone" }
@@ -113,6 +114,7 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
             .Ask { of } => match Workers.result(program_id(of))? { .Done { result } => told_hash(result), .Failed { .. } => "nobody", _ => "nonsense" }
         }
         trace = "$trace$saw;"
+        Journal.progress("$n of ${ops.len()}")?
     }
     trace
 }

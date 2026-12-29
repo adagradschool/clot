@@ -54,11 +54,17 @@ class Server:
         return r["status"], r.get("result", r.get("reason", ""))
 
 
+def hello_of(version="", kinds=None, signals=None):
+    """What a worker says first. `None` for one that doesn't say what it has."""
+    def names(all): return b"\xff" * 4 if all is None else struct.pack("<I", len(all)) + b"".join(text(x) for x in all)
+    return b"ELLO" + (frame(version) if isinstance(version, bytes) else text(version)) + names(kinds) + names(signals)
+
+
 class Guest:
-    def __init__(self, server, hello=b"ELLO", **headers):
+    def __init__(self, server, hello=None, **headers):
         self.s = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         head = {"Connection": "Upgrade", "Upgrade": "clot-worker-1", "Host": "localhost"} | {k.replace("_", "-"): v for k, v in headers.items()}
-        self.s.sendall(("GET /worker HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in head.items() if v) + "\r\n").encode() + hello)
+        self.s.sendall(("GET /worker HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in head.items() if v) + "\r\n").encode() + (hello_of() if hello is None else hello))
         self.got = b""
         while b"\r\n\r\n" not in self.got: self.got += self.more()
         head, self.got = self.got.split(b"\r\n\r\n", 1)
@@ -128,7 +134,7 @@ with tempfile.TemporaryDirectory() as d:
         g = Guest(s, hello=b"")
         check("limit", "Clot-Limit-Ms: 1000" in g.head)
         check("no hello, no work", g.job(0.3) is None)
-        g.say(b"EL"); time.sleep(0.05); g.say(b"LO")
+        g.say(b"EL"); time.sleep(0.05); g.say(hello_of()[2:])
         j = g.job()
         check("gets the job", j and about(j, "w1"))
         for b in reply(ENDED, 0, "one"): g.say(bytes([b]))
@@ -321,34 +327,34 @@ with tempfile.TemporaryDirectory() as d:
         check("talks, so it stays", not g.hung_up(0.2))
         check("silent, so it's dropped", h.hung_up(0.2))
         # A version that makes no sense, or one that comes in pieces. Then it only gets what's for that version.
-        for bad in (b"", b"v" * 201, b"a b", b"a\n", b"\xff\xfe"):
-            check(f"version {bad[:9]}", refused(s, b"ELLV" + frame(bad)))
-        check("version without an end", refused(s, b"ELLV\xff\xff\xff\xffabc"))
+        for bad in (b"v" * 201, b"a b", b"a\n", b"\xff\xfe"):
+            check(f"version {bad[:9]}", refused(s, hello_of(bad)))
+        check("version without an end", refused(s, b"ELLO\xff\xff\xff\xffabc"))
         g.s.close()
         g = Guest(s, hello=b"")
-        for b in b"ELLV" + text("é" * 100): g.say(bytes([b])); time.sleep(0.001)
+        for b in hello_of("é" * 100): g.say(bytes([b])); time.sleep(0.001)
         s.begin("versioned")
         check("work for its version", about(g.job() or b"", "versioned"))
-        other = Guest(s, hello=b"ELLV" + text("v2"))
+        other = Guest(s, hello=hello_of("v2"))
         plain = Guest(s)
         s.begin("versioned2")
         check("nothing for others", other.job(0.4) is None and plain.job(0.1) is None)
         # Those that only have some of the workflows only get these, however the greeting arrives.
-        def some(*kinds, version="v2"): return b"ELLK" + text(version) + struct.pack("<I", len(kinds)) + b"".join(text(k) for k in kinds)
-        for what, bad in {"none": some(), "too many": some(*map(str, range(1001))), "bad text": some("ab").replace(b"ab", b"\xff\xfe"), "bad version": some("a", version="a b"), "endless": b"ELLK" + text("") + b"\1\0\0\0\xff\xff\xff\x7f"}.items():
+        def some(*kinds, version="v2"): return hello_of(version, kinds)
+        for what, bad in {"too many": some(*map(str, range(10001))), "bad text": some("ab").replace(b"ab", b"\xff\xfe"), "bad version": some("a", version="a b"), "endless": b"ELLO" + text("") + b"\1\0\0\0\xff\xff\xff\x7f"}.items():
             check(f"some workflows, {what}", refused(s, bad))
         for x in (g, other, plain): x.s.close()
         time.sleep(0.2)
         g, h = Guest(s, hello=b""), Guest(s, hello=some("b", "c", version="é" * 100))
         for b in some("a", "é" * 50, "a", version="é" * 100): g.say(bytes([b])); time.sleep(0.001)
-        for i in range(12): s.http("PUT", f"/workflows/some{i}?kind={'abcd'[i % 4]}")
+        for i in range(12): said = s.http("PUT", f"/workflows/some{i}?kind={'abcd'[i % 4]}")
+        check("nobody has `d`", said[0] == 400 and all(f'"{k}"' in said[1].replace("\\", "") or k in said[1] for k in "abc"), said)
         got = [[], []]
         for x, mine in ((g, got[0]), (h, got[1])):
             while (j := x.job(0.5)) is not None:
                 mine.append(next(k for k in "abcd" if text(k) in j))
                 x.say(reply(ENDED, 0, "ok"))
         check("each gets what it has", [sorted(x) for x in got] == [["a"] * 3, ["b"] * 3 + ["c"] * 3], got)
-        check("nobody has `d`", s.how("some3") == ("running", ""))
         check("both servers are up", s.p.poll() is None and t.p.poll() is None)
     finally:
         s.p.kill(); t.p.kill()

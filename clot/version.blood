@@ -27,7 +27,7 @@ struct Version {
 /// didn't say that others have the rest: they get everything.
 pub struct Room { pub version: str, pub places: u64, pub workers: u64, pub kinds: Option<Vec<str>> = .None }
 
-fn has_kind(r: Room, kind: str) -> bool { if r.kinds is .Some(some) { some.contains(kind) } else { true } }
+pub fn has_kind(r: Room, kind: str) -> bool { if r.kinds is .Some(some) { some.contains(kind) } else { true } }
 
 /// `unfinished` counts the workflows that began with it, and `ready` those that wait for a worker.
 /// `runs_on` isn't empty if another version runs them. Once nothing is unfinished and it isn't
@@ -82,6 +82,7 @@ fn line_of(s: State, who: u64) -> Option<u64> { if s.all[who].version is .Some(v
 
 fn get_ready(mut s: State, who: u64, first: bool) {
     s.all[who].queued = true
+    s.all[who].woke_ns = s.clock
     let kind = s.all[who].kind.clone()
     match line_of(s, who) {
         .None => if !first && did_nothing(s, who) { line_up_new(mut s.ready, kind, who) } else { line_up(mut s.ready, kind, who, first) }
@@ -155,19 +156,26 @@ fn tell_versions(s: State) -> Vec<Record> {
 fn has_room_for(l: Log, name: str) -> bool { for r in l.rooms { if r.version == name && r.workers > 0 { return true } }; false }
 
 /// How many workflows could go on right now, if there were a worker with this version for them.
-pub struct Need { pub version: str, pub ready: u64 }
+pub struct Need { pub version: str, pub kind: str, pub ready: u64 }
 
 /// Also wakes those that are due, which otherwise only happens when there's a worker.
 fn list_needs(mut l: Log, now: i64, most: u64) -> Vec<Need> needs { Paper } {
     let total = all_ready(l)
     // If nobody takes them, they stay on disk.
     if total < most { wake_all_due(mut l, now, most - total) }
-    let out: Vec<Need> = [Need { version: current(l.state), ready: how_long(l.state.ready, .None) }]
-    for v in l.state.versions {
-        if v.ready.count == 0 { continue }
-        if v.name == out[0].version { out[0].ready += v.ready.count } else { out.push(Need { version: v.name.clone(), ready: v.ready.count }) }
-    }
+    let out: Vec<Need> = Vec.new()
+    let now_is = current(l.state)
+    note_needs(l.state.ready, now_is, mut out)
+    for v in l.state.versions { note_needs(v.ready, v.name, mut out) }
     out
+}
+
+fn note_needs(l: Line, version: str, mut out: Vec<Need>) {
+    if how_long(l, .None) == 0 { return }
+    for q in l.queues {
+        let n = q.waiting.len() + q.behind.len() + q.on_disk + q.moving
+        if n > 0 { out.push(Need { version: version.clone(), kind: q.kind.clone(), ready: n }) }
+    }
 }
 
 /// There are workers with these versions whenever there's something for them to do.

@@ -186,7 +186,7 @@ test "workflows can move to another version, and back" {
         assert move_workflow("a", "good")? is .None && move_workflow("nobody", "good")? is .Some(_)
         let _ = signal("a", "go", "")?
         work_with(["bad", "good"])?
-        assert has_said("a")? == "stuck: the code changed at step 1"
+        assert has_said("a")? == "stuck: ${changed_first("bad begins", "good begins")}"
         assert left_on("bad") == 2 && left_on("good") == 1
         assert move_workflow("a", "bad")? is .None && retry("a")?
         work_with(["bad", "good"])?
@@ -195,7 +195,7 @@ test "workflows can move to another version, and back" {
         let _ = signal("b", "go", "")?
         assert move_versions("bad", "good")? is .None && move_versions("good", "bad")? is .Some(_)
         work_with(["good"])?
-        assert has_said("b")? == "stuck: the code changed at step 1" && left_on("bad") == 2
+        assert (has_said("b")?).starts_with("stuck: the code now begins with ") && left_on("bad") == 2
         assert move_versions("bad", "bad")? is .None && retry("b")?
         let _ = signal("c", "go", "")?
         work_with(["good"])?
@@ -335,7 +335,7 @@ test "without versions, nothing about them is written down" {
         assert promote_version("v1")? is .None
         Calendar.pass(DAY)
         work_with(["v1", ""])?
-        assert has_said("b")? == "stuck: the code changed at step 1"
+        assert has_said("b")? == "stuck: ${changed_first(" begins", "v1 begins")}"
     }
 }
 
@@ -439,7 +439,7 @@ test "two changes in the same place, and one that's gone" {
             with_code(first)?
             let _ = signal(id, "go", "")?
             with_code(then)?
-            assert has_said(id)? == if id == "second is new" { "stuck: the code changed at step 3" } else { says }
+            assert has_said(id)? == if id == "second is new" { "stuck: after \"a\", the code now does \"old b\", but this workflow did signal \"go\". If you added \"old b\", put it in: if patched(\"…\")" } else { says }
             let _ = kill(id)?
         }
     }
@@ -474,6 +474,9 @@ test "a branch that has ended doesn't change its mind once the others know what 
     }
 }
 
+/// What's said about a workflow whose first step was `was` and is `now`.
+fn changed_first(was: str, now: str) -> str { "the code now begins with \"$now\", but this workflow began with \"$was\". If you added \"$now\", put it in: if patched(\"…\")" }
+
 test "what waits for a worker that isn't there" {
     provide { std.sys.MemFs, TestTime, FakeWorld, FileLog("/clot.log", Options {}), Ledger(Options {}) } {
         expect_versions(["v1", "v2"])?
@@ -493,7 +496,7 @@ test "what waits for a worker that isn't there" {
         let rooms: Vec<Room> = [Room { version: "v2", places: 9, workers: 1 }]
         assert Store.take_for(rooms).len() == 0
         Store.save()?
-        assert Store.take_for(rooms).len() == 3 && needs_now()[0].ready == 0
+        assert Store.take_for(rooms).len() == 3 && needs_now().len() == 0
     }
 }
 

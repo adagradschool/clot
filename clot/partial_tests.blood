@@ -126,10 +126,7 @@ test "what no worker has takes no place in a pool" {
 
 fn hello_of(version: str, kinds: [str]) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    b.push_u32_le(HELLO_SOME.to_u32())
-    put_text(mut b, version)
-    b.push_u32_le(kinds.len().to_u32())
-    for k in kinds { put_text(mut b, k) }
+    b.push_bytes(write_hello(version, Said { kinds: .Some(std.slice.to_vec(kinds)), signals: .Some(["yes", "no"].to_vec()) }).view_of())
     b
 }
 
@@ -140,13 +137,17 @@ test "how a worker says what it has" {
         for n in 4..size { assert read_hello(b.view_of()[0..n]) is .More }
         // What comes after isn't part of it.
         b.push_u32_le(9)
-        let .Whole { size: n, team } = read_hello(b.view_of()) else { assert false; return }
-        assert n == size && team.version == version && team.kinds == .Some(["mail", "pay", "é"].to_vec())
+        let .Whole { size: n, team, said } = read_hello(b.view_of()) else { assert false; return }
+        assert n == size && team.version == version && team.kinds == .Some(["mail", "pay", "é"].to_vec()) && said.kinds == team.kinds && said.signals == .Some(["no", "yes"].to_vec())
     }
-    assert read_hello(hello_of("", []).view_of()) is .Wrong
+    let .Whole { said, .. } = read_hello(write_hello("", Said {}).view_of()) else { assert false; return }
+    assert said.kinds is .None && said.signals is .None
+    // One that says it has none has none.
+    let .Whole { team, .. } = read_hello(hello_of("", []).view_of()) else { assert false; return }
+    assert team.kinds == .Some(Vec.new())
     assert read_hello(hello_of("a b", ["x"]).view_of()) is .Wrong
     let many: Vec<str> = Vec.new()
-    for i in 0..MOST_WORKFLOWS { many.push("k$i") }
+    for i in 0..MOST_NAMES { many.push("k$i") }
     assert read_hello(hello_of("", many).view_of()) is .Whole { .. }
     many.push("one more")
     assert read_hello(hello_of("", many).view_of()) is .Wrong
@@ -154,7 +155,7 @@ test "how a worker says what it has" {
     let b = hello_of("", ["x"])
     b.push_u32_le(1)
     let long = std.bytes.Bytes.new()
-    long.push_u32_le(HELLO_SOME.to_u32()); long.push_u32_le(0); long.push_u32_le(1); long.push_u32_le(0x7FFFFFFF)
+    long.push_u32_le(HELLO.to_u32()); long.push_u32_le(0); long.push_u32_le(1); long.push_u32_le(0x7FFFFFFF)
     assert read_hello(long.view_of()) is .Wrong
     let bad = hello_of("", ["xy"])
     bad.truncate(bad.len() - 1)

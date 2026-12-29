@@ -91,6 +91,11 @@ pub service Journal {
     /// something, until `unlock` or its end. There's no lock inside a lock. `Failure` if it's cancelled meanwhile.
     fn lock(name: str) fails { Stop, Failure }
     fn unlock(name: str) fails { Stop, Failure }
+    /// Say this right before `begin`: what goes into that step. It's kept, and if it's something else when the workflow runs again, the run
+    /// ends there.
+    fn given(input: str) fails { Stop }
+    /// How far the workflow is, for people. Only the last one counts, and it doesn't go back while the workflow runs again.
+    fn progress(value: str) fails { Stop }
     /// Say this right before `begin`, for a step that at most `most` workflows do at once. Goes on once there's room.
     fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure }
     /// The id of the workflow that's running.
@@ -114,6 +119,11 @@ struct Run {
     locked: bool = false
     /// It was killed in the middle of this run.
     killed: bool = false
+    /// What goes into the next step, and what went into this one.
+    gives: Option<str> = .None
+    gave: Option<str> = .None
+    /// Why it stopped, if `stop` is that the code changed.
+    why: str = ""
 }
 
 /// Where a workflow split, and what its branches have come to so far.
@@ -162,17 +172,58 @@ fn step_key(l: Log) -> str {
 fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
     if stopped(l) is .Some(s) { fail s }
     l.run.step += 1
+    l.run.gave = std.mem.replace<Option<str>>(mut l.run.gives, .None)
     let who = l.run.who
     let lane = l.run.lane
     // The code doesn't ask for these changes any more, because it no longer has the old way.
     while l.run.step <= l.state.all[who].lanes[lane].history.len() && l.state.all[who].lanes[lane].history[l.run.step - 1].state == .Patched { l.run.step += 1 }
     if l.run.step > l.state.all[who].lanes[lane].history.len() { return false }
-    if l.state.all[who].lanes[lane].history[l.run.step - 1].what != what { halt<()>(mut l, .Diverged { step: l.run.step })? }
+    let was = l.state.all[who].lanes[lane].history[l.run.step - 1].what.clone()
+    if was != what {
+        l.run.why = other_step(step_before(l), was, what)
+        halt<()>(mut l, .Diverged { step: l.run.step })?
+    }
+    if l.state.all[who].lanes[lane].history[l.run.step - 1].input is .Some(before) { if l.run.gave is .Some(now) { if before != now {
+        l.run.why = other_input(what, before, now)
+        halt<()>(mut l, .Diverged { step: l.run.step })?
+    } } }
     if state(l) == .Cancelled {
         l.run.knows = true
         fail Failure { reason: CANCELLED }
     }
     true
+}
+
+/// The one before this in the same lane, or before the split if this is the first in a branch.
+fn step_before(l: Log) -> Option<str> {
+    let lane = l.run.lane
+    let i = l.run.step - 1
+    let up = l.run.splits.len()
+    while true {
+        while i > 0 { i -= 1; let e = l.state.all[l.run.who].lanes[lane].history[i]; if e.state != .Patched { return .Some(e.what.clone()) } }
+        if up == 0 { break }
+        up -= 1
+        lane = l.run.splits[up].lane
+        i = l.run.splits[up].step - 1
+    }
+    .None
+}
+
+fn say_given(mut l: Log, input: str) fails { Stop } {
+    if stopped(l) is .Some(s) { fail s }
+    l.run.gives = .Some(input.clone())
+}
+
+/// Only if the workflow hasn't been past here yet.
+fn say_progress(mut l: Log, value: str) fails { Stop } {
+    if stopped(l) is .Some(s) { fail s }
+    let (who, lane) = (l.run.who, l.run.lane)
+    let at = l.run.step
+    let there = l.state.all[who].lanes[lane].history.len()
+    while at < there && l.state.all[who].lanes[lane].history[at].state == .Patched { at += 1 }
+    if at < there || find_room(l.state, who, lane, at + 1) is .Some(_) { return }
+    for s in l.run.splits { if l.state.all[who].lanes[s.lane].history.len() > s.step { return } }
+    if l.state.all[who].progress != value { commit(mut l, .Progress { who, value: value.clone() }) }
 }
 
 fn is_patched(mut l: Log, name: str) -> bool fails { Stop, Failure } {
@@ -189,6 +240,8 @@ fn is_patched(mut l: Log, name: str) -> bool fails { Stop, Failure } {
     // Or this branch had ended, and what came after it depends on what it said.
     for s in l.run.splits { if l.state.all[l.run.who].lanes[s.lane].history.len() > s.step { return false } }
     l.run.step = at + 1
+    // That was for the step before.
+    l.run.gave = .None
     set(mut l, what, "", .Patched)
     true
 }
@@ -199,6 +252,14 @@ fn state(l: Log) -> Step { l.state.all[l.run.who].lanes[l.run.lane].history[l.ru
 
 fn set(mut l: Log, what: str, answer: str, state: Step) {
     commit(mut l, .Set { who: l.run.who, lane: l.run.lane, step: l.run.step, what: what.clone(), answer: answer.clone(), state })
+    note_input(mut l)
+}
+
+/// Whatever just made this step.
+fn note_input(mut l: Log) {
+    let Some(input) = l.run.gave.clone() else { return }
+    let (who, lane, step) = (l.run.who, l.run.lane, l.run.step)
+    if l.state.all[who].lanes[lane].history[step - 1].input is .None { commit(mut l, .Given { who, lane, step, input }) }
 }
 
 /// Nothing may reach the outside world until everything that led to it is on disk. The log is
@@ -396,6 +457,7 @@ fn result(mut l: Log, id: str) -> Status needs { Paper } fails { Stop, Failure }
             let me = Watcher { who, born: l.state.all[who].born }
             if !l.state.all[other].watchers.contains(me) { l.state.all[other].watchers.push(me) }
             l.state.all[who].watching = true
+            if !l.state.all[who].awaits.contains(id) { l.state.all[who].awaits.push(id.clone()) }
             halt<()>(mut l, .Suspended { until_ns: FOREVER })?
         }
         if state_of_step(l) != .Some(.Posted) {

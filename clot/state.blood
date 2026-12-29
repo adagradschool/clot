@@ -131,10 +131,20 @@ enum Record {
     OutOfLock { name: str, asker: Asker }
     /// A step asks for room, or has it now, or without a ticket has none any more: see `room.blood`.
     Room { who: u64, lane: u64, step: u64, name: str, ticket: u64, inside: bool }
+    /// What went into a step. Comes right after the record that made it.
+    Given { who: u64, lane: u64, step: u64, input: str }
+    /// How far the workflow is, in its own words.
+    Progress { who: u64, value: str }
+    /// Workers have these. See `known.blood`.
+    Known { kinds: Vec<str>, signals: Vec<str> }
+    /// Only in a rewritten log: when workflows of this kind first and last took a patch.
+    PatchUse { kind: str, name: str, first_ns: i64, last_ns: i64 }
 }
 
 struct Entry {
     what: str
+    /// What went into it, if anyone said so.
+    input: Option<str> = .None
     answer: str
     state: Step
     /// Begun by this process and not attempted yet, so it can't have been interrupted.
@@ -237,8 +247,12 @@ struct Workflow {
     bytes: u64 = 0
     /// See `trace.blood`. Empty if it isn't traced.
     trace: str = ""
-    /// When a worker last got it.
+    /// When a worker last got it, when it last had something to do, and since when it's stuck or paused.
     handed_ns: i64 = 0
+    woke_ns: i64 = 0
+    still_ns: i64 = 0
+    /// See `Journal.progress`.
+    progress: str = ""
 }
 
 /// What's left of a workflow that has ended. `mark` stands for what it was started with. `story` is empty, or the
@@ -326,6 +340,9 @@ struct State {
     opened: bool = false
     /// How many steps have room or wait for it.
     roomy: u64 = 0
+    /// See `known.blood`.
+    known: Known = Known {}
+    patches: Vec<PatchUse> = Vec.new()
 }
 
 /// A position that nobody has.
@@ -422,6 +439,7 @@ fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: 
     if step <= s.all[who].lanes[lane].history.len() {
         entry.tries = s.all[who].lanes[lane].history[step - 1].tries
         entry.from_ns = s.all[who].lanes[lane].history[step - 1].from_ns
+        if s.all[who].lanes[lane].history[step - 1].what == what { entry.input = s.all[who].lanes[lane].history[step - 1].input.clone() }
         let old = s.all[who].lanes[lane].history[step - 1]
         if in_lock(old) { s.all[who].locks -= 1 }
         if old.state == .Posted { let _ = s.errands.remove(ticket_of(old)) }
@@ -503,7 +521,7 @@ fn mark_of(key: str, kind: str, input: str) -> u64 { std.hash.xxh64(std.bytes.of
 fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
     drop_rooms(mut s, who, .None)
     // A stuck workflow might run again.
-    if status is .Stuck { .. } { s.all[who].status = status.clone(); return }
+    if status is .Stuck { .. } { s.all[who].status = status.clone(); s.all[who].still_ns = s.clock; return }
     // A finished one never does. So only its result matters, and enough to tell whether someone starts
     // the same one again.
     let id = s.all[who].id.clone()
@@ -580,7 +598,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } | .Given { who, .. } | .Progress { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -602,6 +620,7 @@ fn apply(mut s: State, r: Record) {
         .Limit { pool, most } => set_limit(mut s, pool, most)
         .Pause { who, on } => {
             s.all[who].paused = on
+            if on { s.all[who].still_ns = s.clock }
             if on && !is_about_to(s, who) { step_out(mut s, who); let_go(mut s, who); s.all[who].queued = false }
             // Whatever would have woken it didn't. If it can't begin yet, that's still to come.
             if !on { wake(mut s, who) }
@@ -648,6 +667,7 @@ fn apply(mut s: State, r: Record) {
         .Signal { to, name, payload, bad } => deliver(mut s, to, name, payload, bad)
         .Set { who, lane, step, what, answer, state } => {
             write_entry(mut s, who, lane, step, what, answer, state)
+            if state == .Patched { let kind = s.all[who].kind.clone(); let at = s.clock; note_patch(mut s, kind, what[PATCHED.len()..what.len()].clone(), at, at) }
             if what.starts_with(RACE) { drop_losers(mut s, who, lane, step) }
         }
         .Again { who, lane, step, what, answer, tries } => {
@@ -707,6 +727,19 @@ fn apply(mut s: State, r: Record) {
         .InLock { name, asker, id, most, newest, inside } => get_in_lock(mut s, name, LockSeat { asker, id: id.clone() }, most, newest, inside)
         .Room { who, lane, step, name, ticket, inside } => note_room(mut s, who, StepRoom { lane, step, name: name.clone(), ticket, inside })
         .OutOfLock { name, asker } => get_out_of_lock(mut s, name, asker)
+        .Given { who, lane, step, input } => {
+            let before = weigh_entry(s.all[who].lanes[lane].history[step - 1])
+            s.all[who].lanes[lane].history[step - 1].input = .Some(input.clone())
+            let after = weigh_entry(s.all[who].lanes[lane].history[step - 1])
+            resize(mut s, who, after, before)
+        }
+        .Progress { who, value } => {
+            let before = s.all[who].progress.len()
+            s.all[who].progress = value.clone()
+            resize(mut s, who, value.len(), before)
+        }
+        .Known { kinds, signals } => know(mut s, kinds, signals)
+        .PatchUse { kind, name, first_ns, last_ns } => note_patch(mut s, kind, name, first_ns, last_ns)
     }
 }
 
@@ -768,6 +801,9 @@ fn fits(s: State, r: Record) -> bool {
         .InLock { most, .. } => most > 0
         .Room { who, lane, step, .. } => has_place(s, who, lane, step)
         .OutOfLock { name, .. } => s.by_lock.contains(name)
+        .Given { who, lane, step, .. } => has_place(s, who, lane, step) && step <= s.all[who].lanes[lane].history.len()
+        .Progress { who, .. } => is_there(s, who)
+        .Known { .. } | .PatchUse { .. } => true
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)
         .Park { note } => find_park(s, note.id) is .None && note.count <= MOST_ITEMS
@@ -803,8 +839,14 @@ fn write_lanes(s: State, who: u64, to: u64, clock: Option<i64>, mut out: Vec<Rec
                 let what = s.all[who].lanes[lane].history[i].what.clone()
                 let answer = s.all[who].lanes[lane].history[i].answer.clone()
                 let at_ns = s.all[who].lanes[lane].history[i].at_ns
+                let from_ns = s.all[who].lanes[lane].history[i].from_ns
                 let size = split_size(what)
                 if size is .Some(_) && answer != "$known" { break }
+                if clock is .Some(_) && from_ns != at_ns && size is .None {
+                    out.push(.At { ns: from_ns })
+                    out.push(.Set { who: to, lane, step: i + 1, what: what.clone(), answer: "", state: .Begun })
+                    now = from_ns
+                }
                 if clock is .Some(_) && at_ns != now { now = at_ns; out.push(.At { ns: now }) }
                 if size is .Some(count) {
                     out.push(.Fork { who: to, lane, step: i + 1, what, count })
@@ -813,6 +855,7 @@ fn write_lanes(s: State, who: u64, to: u64, clock: Option<i64>, mut out: Vec<Rec
                     let tries = s.all[who].lanes[lane].history[i].tries
                     if tries > 0 { out.push(.Again { who: to, lane, step: i + 1, what: what.clone(), answer: answer.clone(), tries }) }
                     if s.all[who].lanes[lane].history[i].state != .Waiting { out.push(.Set { who: to, lane, step: i + 1, what, answer, state: s.all[who].lanes[lane].history[i].state }) }
+                    if s.all[who].lanes[lane].history[i].input is .Some(input) { out.push(.Given { who: to, lane, step: i + 1, input: input.clone() }) }
                 }
                 written[lane] = i + 1
                 moved = true

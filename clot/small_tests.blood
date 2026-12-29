@@ -77,7 +77,7 @@ test "a paused workflow does nothing, and then everything it missed" {
             for id in ["a", "b", "never"] { let _ = start(id, "naps", "")? }
             assert pause("never")? && pause("never")?
             run_until_idle()?
-            assert tale("never").steps.len() == 0 && tale("never").doing == .Paused && tale("a").steps.len() == 2
+            assert tale("never").steps.len() == 0 && tale("never").about.now.doing == .Paused && tale("a").steps.len() == 2
             assert pause("a")?
             assert signal("a", "go", "x")? && signal("b", "go", "y")? && signal("never", "go", "z")?
             Calendar.pass(HOUR)
@@ -150,14 +150,14 @@ test "a paused workflow makes room, and whoever is behind it for its key waits" 
         for id in ["1", "2", "3"] { let _ = start_with_key(id, id, "asks", "")? }
         let _ = start_with_key("behind", "2", "other", "")?
         run_until_idle()?
-        assert tale("@2/2").doing == .Limited && pause("@2/2")? && tale("@2/2").doing == .Paused && info_of("asks").waiting == 1
+        assert tale("@2/2").about.now.doing == .Limited && pause("@2/2")? && tale("@2/2").about.now.doing == .Paused && info_of("asks").waiting == 1
         let calls = Store.take_calls(10)?
         assert calls.len() == 1
         answer_all(calls)
         run_until_idle()?
         // The third one goes before the second.
         let calls = Store.take_calls(10)?
-        assert calls.len() == 1 && tale("@3/3").doing == .Waiting && tale("@2/behind").doing == .InLine && tale("@2/behind").behind == "@2/2"
+        assert calls.len() == 1 && tale("@3/3").about.now.doing == .Working && tale("@2/behind").about.now.doing == .InLine && tale("@2/behind").about.now.behind == "@2/2"
         assert resume("@2/2")?
         answer_all(calls)
         run_until_idle()?
@@ -178,7 +178,7 @@ test "a paused workflow can wait on disk" {
             let (here, away) = Store.counts()
             assert here == 0 && away >= 50
             assert Store.list(Filter { status: "paused" }, 0, 1000)?.all.len() == 25
-            assert tale("@k0/w0").doing == .Paused && tale("@k1/w1").doing == .Waiting && tale("@k0/w0").about.paused
+            assert tale("@k0/w0").about.now.doing == .Paused && tale("@k1/w1").about.now.doing == .Waiting && tale("@k0/w0").about.paused
             for i in 0..50u64 { let _ = signal("@k$i/w$i", "go", "$i")? }
             run_until_idle()?
             assert status("@k1/w1")? == .Some(.Done { result: "1" }) && status("@k0/w0")? == .Some(.Running)

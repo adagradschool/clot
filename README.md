@@ -175,7 +175,7 @@ await client.limits();                        // [{ pool: "payment", most: 10, r
 - **A workflow counts while a worker has it or a `fetch` of its own is under way.** While it waits for anything else (a timer, a signal, another workflow, the next try) it makes room, and gets in line again afterwards. So workflows in the same pool can wait for each other without blocking for ever, but there can be more than 10 *unfinished* payments. For one at a time from beginning to end, use a `key`.
 - **Those that have begun go before those that haven't.** Otherwise whoever came first goes first.
 - **Limits are in the log**, so set them once. They can change at any time. Lowering one doesn't stop anyone who's running. `undefined` takes it away, and 0 holds everyone back.
-- **`history` says `doing: "limited"`** and which pool it's `behind`. `clot_limit_waiting` in `/metrics` says how many that are.
+- **`history` says `doing: "waiting"`**, why, and which pool it's `behind`. `clot_limit_waiting` in `/metrics` says how many that are.
 - **With [several engines](#using-more-cores), "first come, first served" is about engines**: a free place goes to the engine that has waited longest, which then chooses. When a machine takes over an engine, it can take up to 3 seconds before that one lends places again, if another engine can't be reached.
 - After a crash or when another machine takes over, workers and calls of the old engine may still be busy for a moment. The new one can't know about them, so there can be more than the limit until they're done. The same goes if an engine starts again and can't reach another one for 3 seconds: then it goes on without knowing what runs there.
 - **Those that wait for room stay in memory.**
@@ -353,22 +353,18 @@ CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878  # no command:
 - **They connect again by themselves**, after the engine or the network was away.
 - **Let something restart them**, like systemd or Kubernetes. If a workflow never pauses for longer than `--limit`, its worker ends itself.
 - **`atOnce` (`at_once`) opens several connections from one process.** You rarely need it: slow steps and `ctx.fetch` don't hold up others anyway. A crash takes down whatever they all were at, and after three in a row the engine may set aside a workflow that did nothing wrong.
-- **Each worker gets every workflow**, unless [it says which ones it has](#workers-that-only-have-some-workflows).
+- **Each worker only gets [the workflows it has](#workers-that-only-have-some-workflows).**
 - **The engine speaks no TLS.** Put a proxy that does in front of it, one that lets `Upgrade` through, or use a private network. The token lets workers and clients in alike.
 
 ### Workers that only have some workflows
 
-One program can handle the payments and another one the mails, in another language if you like. Each says that it's `partial`:
-
-```ts
-await connect({ pay }, url, { token, partial: true });     // clot.connect({"mail": mail}, url, token, partial=True) in Python
-```
+One program can handle the payments and another one the mails, in another language if you like. Every worker says which
+workflows it has when it arrives, and only gets those. There's nothing to set.
 
 - **They still work together.** An order can start a payment and a mail, and wait for both, wherever those run.
-- **All of them have to say it.** A worker that doesn't gets every workflow, and those it doesn't have get [stuck](#workflows-in-typescript-and-python) there.
-- **If nobody has a workflow, it waits** until a worker comes that does, also if its name is only a typo. `GET /workflows?status=running&kind=...` shows those. It doesn't hold up the others.
+- **A name that no worker ever had is refused**, so a typo shows at once: `there's no workflow called "ordr". There's only mail, order and pay`. The engine remembers the names, also after a restart. Before the first worker came, it takes anything. It also does if there are [functions](#functions-that-only-run-when-theres-work): the engine can't tell what a function has before it calls it.
+- **If a workflow's workers are gone, it waits** until one comes that has it. `GET /workflows?doing=no-worker` shows those. They don't hold up the others. It's the same if one workflow starts another one that nobody has.
 - **[Versions](#changing-the-code) work as before.** Each program of a version says what it has. A workflow, and those that it starts, stay on one version, so give all programs the new one before you promote it.
-- **It works with `serve` too**, but not for [functions](#functions-that-only-run-when-theres-work): the engine can't tell what a function has before it calls it.
 
 ## Functions that only run when there's work
 
@@ -458,8 +454,9 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `POST /workflows/ID/pause`, `…/resume` | Have it do nothing [for a while](#pausing) |
 | `POST /workflows/ID/move?to=VERSION` | Run it on another [version](#changing-the-code) of the code |
 | `GET /workflows/ID/history` | What it did, step by step, and what it waits for. See [Looking into it](#looking-into-it) |
+| `GET /workflows/ID/progress` | How far it says it is, if it does |
 | `POST /workflows/ID/restart?as=NEWID&steps=N` | Start one that has ended once more, as `NEWID`. It doesn't do the first `N` steps again |
-| `GET /workflows` | List workflows, a page at a time: `?status=`, `kind=`, `key=`, `version=`, `prefix=`, `limit=` |
+| `GET /workflows` | List workflows, a page at a time: `?status=`, `kind=`, `key=`, `version=`, `prefix=`, `limit=`. `status=unfinished` is everything that hasn't ended. `doing=` takes what's in each one's `doing`: `running`, `retrying`, `waiting`, `no-worker`, `paused` or `stuck`. `why` says why it isn't further. `without_patch=NAME&before=MS`: those that never took that patch and began before then |
 | `GET /metrics` | Numbers for Prometheus and the like |
 | `GET /openapi.json` | All this as an [OpenAPI](https://www.openapis.org) 3.0 description, to make clients in other languages, or for tools like Postman |
 | `GET /versions` | Every version with workers or unfinished workflows, how many of each, and which is current |
@@ -467,6 +464,9 @@ It can be killed at any time. Start it again with the same log, and everything c
 | `POST /versions/VERSION/move?to=OTHER` | Workers with `OTHER` run what began on `VERSION` |
 | `PUT /limits?pool=POOL&most=N` | At most `N` of this [pool](#limiting-how-many-run-at-once) run at once. `DELETE /limits?pool=POOL` takes that away |
 | `GET /limits` | All limits, how many run, and how many wait |
+| `GET /locks/NAME` | Who has a lock, and how many wait for it |
+| `GET /rooms/STEP` | How many are at a step that has a limit, and how many wait |
+| `GET /patches?engine=N` | Which patches workflows took, when first and when last. Each engine only knows its own workflows |
 | `GET /keys/KEY` | `{"values":{…}}`: what the workflows of a [key](#keys) keep |
 | `GET /keys/KEY/NAME` | One of them, as it is |
 | `PUT /keys/KEY/NAME` | Set it to the body. If a workflow has the key, the answer is 202, with its id as `after`: the change waits for it |

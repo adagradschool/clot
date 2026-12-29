@@ -10,7 +10,11 @@
 ///     POST /workflows/ID/move?to=V        run it on another version of the code
 ///     GET  /workflows/ID/history          what it did and what it waits for
 ///     POST /workflows/ID/restart?as=ID    start one that has ended once more, under another id
+///     GET  /workflows/ID/progress         how far it says it is
 ///     GET  /workflows                     all of them, or some. See `list`
+///     GET  /patches?engine=N              when workflows of which kind first and last took which patch. Every engine only knows its own
+///     GET  /locks/NAME                    who has a lock, and how many wait for it
+///     GET  /rooms/STEP                    how many are at a step that has a limit, and how many wait
 ///     GET  /versions                      which versions there are, and how many workflows each still has
 ///     POST /versions/V/promote            new workflows get this version
 ///     POST /versions/V/move?to=W          workers with W run what began on V
@@ -72,12 +76,13 @@ fn engine_for(a: Ask, share: Share) -> u64 {
     if share.of == 1 || a.path.len() == 0 { return share.me }
     match a.path[0] {
         "workflows" if a.path.len() > 1 => clot.home_of(clot.with_key(a.path[1], a.param("key") ?? ""), share.of)
-        "keys" if a.path.len() > 1 => clot.home_of_key(a.path[1], share.of)
+        "keys" | "locks" | "rooms" if a.path.len() > 1 => clot.home_of_key(a.path[1], share.of)
         // These go to all of them, one after the other. Commands about versions and limits start at the first, so all see them in the same order.
         "workflows" => if a.asked > 0 { a.asked } else { std.num.min((count_of(a, "from", 0) ?? 0) / FROM_ENGINE, share.of - 1) }
         "versions" | "limits" => std.num.min(asked_so_far(a), share.of - 1)
         "metrics" => a.asked
         // Whoever wants to know who leads says for which engine.
+        "patches" => std.num.min(count_of(a, "engine", 0) ?? 0, share.of - 1)
         "health" if share.far => std.num.min(count_of(a, "engine", 0) ?? 0, share.of - 1)
         "worker" => std.num.min(std.num.parse_u64(a.param("engine") ?? "0") ?? 0, share.of - 1)
         _ => share.me
@@ -162,6 +167,9 @@ pub layer Api: Front needs { clot.Store, clot.Now, Here } {
             "keys" if (p.len() == 2 || p.len() == 3) && p[1] != "" => values(a)
             "versions" if p.len() == 1 || p.len() == 3 => versions(a)
             "limits" if p.len() == 1 => limits(a)
+            "patches" if p.len() == 1 => patches(a)
+            "locks" if p.len() == 2 => line_at(a, "lock", clot.Store.lock_info(p[1]))
+            "rooms" if p.len() == 2 => line_at(a, "room", clot.Store.room_info(p[1]))
             "metrics" if p.len() == 1 => if a.method == "GET" { .Text { body: clot.Store.metrics() } } else { refuse(405, "only GET works here") }
             "health" if p.len() == 1 => .Json { status: 200, body: "{\"ok\":true}" }
             "openapi.json" if p.len() == 1 => openapi(a)
@@ -214,6 +222,28 @@ fn versions(a: Ask) -> Plan needs { clot.Store, Here } {
     // The answer only comes once all of them know. If one of them can't say so any more, whoever asked has to ask again.
     if wrong is .None && next_engine(a, Here.share()) is .Some(ask) { return .Elsewhere { engine: ask.asked, ask } }
     done(wrong)
+}
+
+fn patches(a: Ask) -> Plan needs { clot.Store, Here } {
+    if a.method != "GET" { return refuse(405, "only GET works here") }
+    let share = Here.share()
+    let n = count_of(a, "engine", 0) ?? return refuse(400, "engine has to be a number")
+    if n >= share.of { return refuse(400, "there are only ${share.of} engines, and the first one is 0") }
+    let all = ""
+    for p in clot.Store.patches() { all = "$all${if all == "" { "" } else { "," }}{\"kind\":${quoted(p.kind)},\"patch\":${quoted(p.name)},\"first\":${p.first_ns / 1000000},\"last\":${p.last_ns / 1000000}}" }
+    .Json { status: 200, body: "{\"engines\":${share.of},\"patches\":[$all]}" }
+}
+
+/// Nobody there isn't a mistake: that's how it is most of the time.
+fn line_at(a: Ask, what: str, found: Option<clot.LineInfo>) -> Plan {
+    if a.method != "GET" { return refuse(405, "only GET works here") }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"$what\":${quoted(a.path[1])}")
+    let (inside, waiting) = if found is .Some(x) { (x.inside, x.waiting) } else { (0u64, 0u64) }
+    if found is .Some(x) { if what == "lock" { write_text(mut b, "holder", x.holder) } else { b.push_str(",\"most\":${x.most}") } }
+    if what == "room" { b.push_str(",\"running\":$inside") }
+    b.push_str(",\"waiting\":$waiting}")
+    .Json { status: 200, body: b.to_str() ?? "" }
 }
 
 fn values(a: Ask) -> Plan needs { clot.Store } {
@@ -344,18 +374,27 @@ fn count_of(a: Ask, name: str, missing: u64) -> Option<u64> {
 
 const MOST_LISTED: u64 = 1000
 
-/// `status`, `kind`, `key`, `version` and `prefix` say which ones, and `limit` about how many. If the answer has a
+const STATUSES: str = "running, stuck, done, failed, paused or unfinished"
+const DOINGS: str = "running, retrying, waiting, no worker, paused or stuck"
+
+fn is_one_of(all: str, name: str) -> bool { for part in all.replace(" or ", ", ").split(", ") { if part == name { return true } }; false }
+
+/// `status`, `doing`, `kind`, `key`, `version` and `prefix` say which ones, or `without_patch` and `before`, and `limit` about how many. If the answer has a
 /// `next`, there may be more: ask again with `from` that. There may be, even if this page is empty.
 fn list(a: Ask) -> Plan needs { clot.Store, Here } {
     if a.method != "GET" { return refuse(405, "only GET works here. To start one, PUT /workflows/ID") }
     let status = a.param("status") ?? ""
-    if status != "" && status != "running" && status != "stuck" && status != "done" && status != "failed" && status != "paused" { return refuse(400, "status has to be running, stuck, done, failed or paused") }
+    if status != "" && !is_one_of(STATUSES, status) { return refuse(400, "status has to be $STATUSES") }
+    let doing = (a.param("doing") ?? "").replace("-", " ")
+    if doing != "" && !is_one_of(DOINGS, doing) { return refuse(400, "doing has to be $DOINGS") }
+    let before = count_of(a, "before", 0) ?? return refuse(400, "before has to be a time in milliseconds")
+    if a.param("without_patch") is .Some(_) && (before == 0 || before > 9000000000000) { return refuse(400, "say before when they began, with ?before= and a time in milliseconds") }
     let most = count_of(a, "limit", 100) ?? 0
     if most == 0 || most > MOST_LISTED { return refuse(400, "limit has to be a number from 1 to $MOST_LISTED") }
     let given = count_of(a, "from", 0) ?? return refuse(400, "from has to be the next of another answer")
     let share = Here.share()
     let from = if a.asked > 0 { 0u64 } else { given % FROM_ENGINE }
-    let f = clot.Filter { status, kind: a.param("kind") ?? "", key: a.param("key") ?? "", version: a.param("version") ?? "", prefix: a.param("prefix") ?? "" }
+    let f = clot.Filter { status, doing, without_patch: a.param("without_patch") ?? "", before_ns: before.to_i64() * 1000000, kind: a.param("kind") ?? "", key: a.param("key") ?? "", version: a.param("version") ?? "", prefix: a.param("prefix") ?? "" }
     let page = match try clot.Store.list(f, from, most - a.listed.len()) {
         .Ok(p) => p
         .Err(clot.LogError.Results { id }) => return refuse(500, "the file $id with results is missing or damaged")
@@ -390,6 +429,16 @@ fn write_listed(mut b: std.bytes.Bytes, w: clot.Listed) {
     write_time(mut b, "ended", w.ended_ns)
     write_time(mut b, "wakes", w.wakes_ns)
     if w.paused { b.push_str(",\"paused\":true") }
+    write_text(mut b, "doing", clot.name_of_doing(w.now.doing))
+    write_text(mut b, "why", w.now.why)
+    write_time(mut b, "since", w.now.since_ns)
+    write_text(mut b, "step", w.now.step)
+    if w.now.tries > 0 { b.push_str(",\"tries\":${w.now.tries}") }
+    write_text(mut b, "error", w.now.error)
+    write_text(mut b, "lock", w.now.lock)
+    write_text(mut b, "room", w.now.room)
+    write_text(mut b, "behind", w.now.behind)
+    if w.now.more > 0 { b.push_str(",\"more\":${w.now.more}") }
 }
 
 fn write_story(t: clot.Story) -> str {
@@ -397,24 +446,14 @@ fn write_story(t: clot.Story) -> str {
     b.push_str("{")
     write_listed(mut b, t.about)
     if !t.told { b.push_str("}"); return b.to_str() ?? "" }
-    match t.doing {
-        .Nothing => ()
-        .Working => write_text(mut b, "doing", "working")
-        .Ready => write_text(mut b, "doing", "ready")
-        .Waiting => write_text(mut b, "doing", "waiting")
-        .Later => write_text(mut b, "doing", "later")
-        .InLine => write_text(mut b, "doing", "in line")
-        .Limited => write_text(mut b, "doing", "limited")
-        .Paused => write_text(mut b, "doing", "paused")
-    }
     write_text(mut b, "pool", t.pool)
-    write_text(mut b, "behind", t.behind)
     if t.waits_for.len() > 0 {
         b.push_str(",\"waits_for\":[")
         for i in 0..t.waits_for.len() { b.push_str("${if i > 0 { "," } else { "" }}${quoted(t.waits_for[i])}") }
         b.push_str("]")
     }
     if t.cancelled { b.push_str(",\"cancelled\":true") }
+    write_text(mut b, "progress", t.progress)
     if t.bytes > 0 { b.push_str(",\"bytes\":${t.bytes}") }
     b.push_str(",\"input\":${quoted(t.input)},\"steps\":[")
     for i in 0..t.steps.len() {
@@ -424,6 +463,8 @@ fn write_story(t: clot.Story) -> str {
         b.push_str(",\"what\":${quoted(s.what)},\"state\":\"${name_of_state(s)}\"")
         if s.answer != "" && !(s.state is .Asked) && s.until_ns == 0 { write_text(mut b, "answer", s.answer) }
         write_text(mut b, "data", s.data)
+        if s.input is .Some(input) { b.push_str(",\"input\":${quoted(input)}") }
+        write_text(mut b, "error", s.error)
         if s.tries > 0 { b.push_str(",\"tries\":${s.tries}") }
         write_time(mut b, "at", s.at_ns)
         write_time(mut b, "until", s.until_ns)
@@ -466,6 +507,7 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
                 let pool = a.param("pool") ?? ""
                 if pool != "" { if clot.bad_pool(pool, false) is .Some(why) { return refuse(400, why) } }
                 let key = a.param("key") ?? ""
+                if clot.Store.no_such_kind(kind) is .Some(why) && clot.Store.status(id) is .None { return refuse(400, why) }
                 if !clot.Store.has_room() && clot.Store.status(id) is .None { return .Json { status: 503, body: TOO_MUCH.clone() } }
                 let new = clot.Store.start_at(a.path[1], key, kind, a.body, if after.ns == 0 { 0 } else { clot.Now.ns() + after.ns }, keep.ns, pool, clot.read_parent(a.header("traceparent") ?? "") ?? "")
                 if !new && !clot.Store.is_same(a.path[1], key, kind, a.body) { return refuse(409, "there's another workflow with this id") }
@@ -476,6 +518,7 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
         4 if a.path[2] == "signals" || a.path[2] == "rejections" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
             if !clot.Store.has_space(id, a.path[3].len() + a.body.len() + 60) { return refuse(413, "it has no memory left for this") }
+            if clot.Store.no_such_signal(a.path[3]) is .Some(why) && clot.Store.status(id) is .Some(_) { return refuse(400, why) }
             if clot.Store.signal(id, a.path[3], a.body, a.path[2] == "rejections") { return .Json { status: 202, body: "{\"ok\":true}" } }
             if clot.Store.status(id) is .None { unknown(a) } else { refuse(409, "it isn't running any more") }
         }
@@ -496,6 +539,10 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
         3 if a.path[2] == "history" => {
             if a.method != "GET" { return refuse(405, "only GET works here") }
             if clot.Store.inspect(id) is .Some(t) { .Json { status: 200, body: write_story(t) } } else { unknown(a) }
+        }
+        3 if a.path[2] == "progress" => {
+            if a.method != "GET" { return refuse(405, "only GET works here") }
+            if clot.Store.inspect(id) is .Some(t) { .Json { status: 200, body: "{\"id\":${quoted(id)}${if t.progress == "" { "" } else { ",\"progress\":${quoted(t.progress)}" }}}" } } else { unknown(a) }
         }
         3 if a.path[2] == "restart" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }
