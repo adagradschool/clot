@@ -432,6 +432,7 @@ In a [cluster](#running-a-cluster) it's all the same. Restate keeps old workers 
 ## Running it as a server
 
 ```sh
+blood pkg fetch    # once, after cloning
 blood build server.main --release -o clot-server
 ./clot-server --log shop.log --workers 4 -- node orders.ts
 ```

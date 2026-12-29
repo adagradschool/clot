@@ -7,7 +7,7 @@ cd "$(dirname "$0")"; mkdir -p .work; W=$PWD/.work
 (cd $W/upstream/loadgen && go build -o $W/loadgen .)
 (cd $W/upstream/restate && npm ci --silent && npx tsc --noEmitOnError)
 mkdir -p $W/server && (cd $W/server && npm init -y >/dev/null && npm i --silent @restatedev/restate-server@${RESTATE_VERSION:-1.8.2})
-(cd .. && blood build bench.main --release -o $W/clot-server)
+(cd .. && blood pkg fetch && blood build bench.main --release -o $W/clot-server)
 
 if [ -n "$TEMPORAL" ]; then
   T=$W/temporal; mkdir -p $T/bin

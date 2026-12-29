@@ -1285,10 +1285,10 @@ class Where {
     return look.gone;
   }
   async #look(at: string, engine: number): Promise<boolean> {
-    const ask = async (url: string) => {
+    const ask = async (url: string): Promise<{ leader?: unknown } | undefined> => {
       try {
         const r = await fetch(`${url}/health${engine ? `?engine=${engine}` : ""}`, { headers: this.#headers, keepalive: false, redirect: "manual", signal: AbortSignal.timeout(2000) });
-        return { leader: undefined, ...(await r.json().catch(() => ({}))) };
+        return ((await r.json().catch(() => undefined)) as { leader?: unknown } | null | undefined) ?? {};
       } catch {}
     };
     if (await ask(at)) return false;
