@@ -1,0 +1,49 @@
+/// What `@derive(clot.Steps)` would write, by hand.
+namespace shop
+
+struct Signal<T> { name: str }
+fn wait_for<T: std.Json>(s: Signal<T>, limit: std.time.Duration) -> Option<T> needs { clot.Signals } fails { clot.Stop, clot.Failure } {
+    match clot.Signals.wait_for(s.name, limit)? {
+        .Some(text) => .Some(std.json.decode<T>(text) ?? fail clot.Failure { reason: "bad signal" })
+        .None => .None
+    }
+}
+
+/// The only thing of the journal that a step may see.
+service Key { fn key() -> str }
+layer Key.Live: Key needs { clot.Journal } { fn key() -> str { clot.Journal.key() } }
+
+service Shop.Steps {
+    fn charge(item: Item) -> Receipt fails { clot.Stop, clot.Failure }
+    fn ship(item: Item) fails { clot.Stop, clot.Failure }
+    fn refund(receipt: Receipt) fails { clot.Stop, clot.Failure }
+    fn text(item: Item) fails { clot.Stop, clot.Failure, clot.Interrupted }
+}
+
+fn again(what: str, attempt: || -> clot.Attempt) -> str needs { clot.Journal } fails { clot.Stop, clot.Failure } {
+    try { clot.run(what, .Safe, clot.Backoff {}, attempt)? } catch { clot.Interrupted { .. } => fail clot.Failure { reason: "can't happen" }, _ => ? }
+}
+
+layer Shop.Durable: Shop.Steps needs { Shop, clot.Journal } {
+    fn charge(item: Item) -> Receipt fails { clot.Stop, clot.Failure } {
+        let text = again("charge ${std.json.encode(item)}") { clot.Attempt.Did { answer: std.json.encode(Shop.charge(item)) } }?
+        std.json.decode<Receipt>(text) ?? fail clot.Failure { reason: "bad answer" }
+    }
+    fn ship(item: Item) fails { clot.Stop, clot.Failure } {
+        let _ = again("ship ${std.json.encode(item)}") { try { Shop.ship(item)?; clot.Attempt.Did { answer: "" } } catch { clot.Failure { reason, data } => clot.Attempt.GiveUp { reason, data } } }?
+    }
+    fn refund(receipt: Receipt) fails { clot.Stop, clot.Failure } {
+        let _ = again("refund ${std.json.encode(receipt)}") { Shop.refund(receipt); clot.Attempt.Did { answer: "" } }?
+    }
+    fn text(item: Item) fails { clot.Stop, clot.Failure, clot.Interrupted } {
+        let _ = clot.run("text ${std.json.encode(item)}", .Never, clot.Backoff {}) { Shop.text(item); clot.Attempt.Did { answer: "" } }?
+    }
+}
+
+layer Orders: clot.Workflows needs { Shop.Steps, clot.Signals } {
+    fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+        order(std.json.decode<Item>(input) ?? fail clot.Failure { reason: "bad input" })?
+    }
+}
+fn start(id: str, item: Item) needs { clot.Store } fails { clot.LogError } { let _ = clot.start(id, "order", std.json.encode(item))? }
+fn send<T: std.Json>(id: str, s: Signal<T>, value: T) needs { clot.Store } fails { clot.LogError } { let _ = clot.signal(id, s.name, std.json.encode(value))? }
