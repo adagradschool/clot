@@ -260,12 +260,11 @@ At most so many of a step are under way at once, in all workflows. This leaves n
 Before a step with a limit begins, that is if it isn't there, is *begun*, or has waited long enough to be tried again, look for a record 61 about it:
 
 - **It has room.** Begin.
-- **It has none yet.** Stop as *suspended* until `FOREVER`, or if the workflow is cancelled, set the step cancelled.
+- **It has none yet.** Stop as *suspended* until `FOREVER`, or if the workflow is cancelled and the step hasn't begun, set it cancelled.
 - **There's no record**, or it's called something other than `room ` and what the step is called: add an ask 11 for that step, whether it's there or not. If
-  the workflow is cancelled, set the step cancelled instead.
+  the workflow is cancelled and the step hasn't begun, set it cancelled instead.
 
-A step that's *begun*, mustn't be repeated and isn't fresh needs no room, because it isn't done again. Nor does one that's *begun* in a workflow that's
-cancelled. Whatever a step becomes other than *begun* gives the room back.
+A step that's *begun*, mustn't be repeated and isn't fresh needs no room, because it isn't done again. Whatever a step becomes other than *begun* gives the room back.
 
 ## From another machine
 

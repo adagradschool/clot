@@ -347,9 +347,9 @@ fn take_part(options: Options, share: Share, door: std.os.Fd, file: str, given: 
                 note("${name_of(share)}leads now, in term $term")
                 // Terms only go up, whichever machine leads.
                 log.part.session = term + 1
-                provide { InSeat(share, term), ClusterClock, ClusterLog(term, file, log), clot.Ledger(log), Api, NoWorkflows } { provide { InCharge } { serve(engine, door)? } }
+                provide { InSeat(share, term), Untouched, ClusterClock, ClusterLog(term, file, log), clot.Ledger(log), Api, NoWorkflows } { provide { InCharge } { serve(engine, door)? } }
             } else {
-                provide { Forwarding(share.me) } { provide { At(share), clot.WallClock, Bystander, clot.Ledger(nothing), Elsewhere, NoWorkflows } { serve(idle, door)? } }
+                provide { Forwarding(share.me) } { provide { At(share), Untouched, clot.WallClock, Bystander, clot.Ledger(nothing), Elsewhere, NoWorkflows } { serve(idle, door)? } }
             }
         } catch {
             clot.LogError.Replaced => ()

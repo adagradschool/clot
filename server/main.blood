@@ -51,7 +51,7 @@ should be random, for example from `openssl rand -hex 32`."
 
 pub struct Usage { pub why: str }
 
-struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, traces: str, first_time: bool, replace: bool, embedded: bool, private: Vec<str>, functions: Vec<Function>, most_calls: u64, engines: u64, command: Vec<str> }
+struct Given { log: str, address: std.sys.SocketAddr, workers: u64, limit: u64, memory: u64, keep: clot.Options, allow_http: bool, allow_private: bool, member: u64, members: Vec<replica.Member>, traces: str, first_time: bool, replace: bool, embedded: bool, stage: bool, private: Vec<str>, functions: Vec<Function>, most_calls: u64, engines: u64, command: Vec<str> }
 
 fn count(name: str, text: str, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? 0
@@ -67,7 +67,7 @@ fn function_of(text: str, others: Vec<Function>) -> Function fails { Usage } {
     Function { version, url: text[start..text.len()].clone() }
 }
 fn understand(args: Vec<str>) -> Given fails { Usage } {
-    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, traces: "", members: Vec.new(), first_time: false, replace: false, embedded: false, private: Vec.new(), functions: Vec.new(), most_calls: 10, engines: 1, command: Vec.new() }
+    let g = Given { log: "clot.log", address: std.sys.SocketAddr.localhost(7878), workers: 4, limit: 10, memory: 512, keep: clot.Options { report: true }, allow_http: false, allow_private: false, member: 0, traces: "", members: Vec.new(), first_time: false, replace: false, embedded: false, stage: false, private: Vec.new(), functions: Vec.new(), most_calls: 10, engines: 1, command: Vec.new() }
     let i = 0u64
     while i < args.len() {
         let name = args[i].clone()
@@ -78,6 +78,7 @@ fn understand(args: Vec<str>) -> Given fails { Usage } {
             "--first-time" => { g.first_time = true; continue }
             "--replace" => { g.replace = true; continue }
             "--embedded" => { g.embedded = true; continue }
+            "--test" => { g.stage = true; continue }
             "--" => {
                 while i < args.len() { g.command.push(args[i].clone()); i += 1 }
                 break
@@ -209,9 +210,21 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     }
     let door = open_door(g.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
+    if g.stage {
+        // Days go by in no time. So nothing is forgotten or put away because of that.
+        let long = std.time.Duration { ns: clot.FOREVER }
+        let keep = g.keep.clone()
+        keep.keep = long
+        keep.park_after = long
+        provide { std.sys.MemFs, server.TestClock, At(Share {}), Alone } { server.Dial.turn_to(std.sys.Clock.wall().ns); provide { clot.FileLog("/log", keep), clot.Ledger(keep), Api, NoWorkflows } {
+            server.say_where(options, door)?
+            serve(options, door)?
+        } }
+        return
+    }
     if g.engines > 1 { provide { NoAccent } { serve_parts(options, g.log, g.keep, door)? }; return }
     if g.embedded { clot.wait_for_log(g.log, server.PARTING) }
-    provide { At(Share {}), Alone, clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } {
+    provide { At(Share {}), Alone, server.Untouched, clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } {
         if g.embedded { server.say_where(options, door)? }
         serve(options, door)?
     }

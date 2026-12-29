@@ -30,6 +30,11 @@ layer Visitors: Workflows needs { Journal, Signals } {
             "twice" => { let a = visit_slowly("v", most)?; let b = visit_slowly("v", most)?; "$a$b" }
             "each" => visit_each(most)?
             "race" => visit_first(most)?
+            "once" => {
+                Journal.room("v", most, .Never)?
+                if Journal.begin("v", .Never)? is .None { Journal.hand_over("v", 7, HOUR, .Never, Backoff {})? }
+                "once"
+            }
             "quick" => { for i in 0..3u64 { Journal.room("v", most, .Safe)?; if Journal.begin("v", .Safe)? is .None { Journal.finish("v", "$i")? } }; "quick" }
             _ => ""
         }
@@ -149,6 +154,76 @@ test "who has room and who waits for it survives a restart and a rewritten log" 
                 for h in last { end_visit(h) }
                 let _ = visits()?
                 assert has_said("c")? == "+" && has_said("d")? == "+" && Store.rooms().len() == 0
+            }
+        }
+    }
+}
+
+/// The new code.
+layer VisitorsNow: Workflows needs { Journal } { fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { visit_slowly("w", 1)? } }
+
+test "if the code changed while a step waited, it gets out of the line" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableSignals } {
+        provide { Visitors } { begin_all(["a", "b", "c"], "visit", "1")?; assert visits()?.len() == 1 && room_for("v") == "1 of 1, 2 wait" }
+        assert signal("b", "wake up", "")?
+        provide { VisitorsNow } { assert visits()?.len() == 1 && room_for("v") == "1 of 1, 1 wait" && room_for("w") == "1 of 1, 0 wait" }
+    }
+}
+
+test "whoever is cancelled before its step begins doesn't do it" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableSignals, Visitors } {
+        begin_all(["a"], "visit", "1")?
+        assert cancel("a")? && visits()?.len() == 0 && has_said("a")? == "failed: cancelled" && Store.rooms().len() == 0
+    }
+}
+
+test "a restart in the middle: nobody keeps room that they left, or loses it" {
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", parks()), Ledger(parks()), DurableSignals, Visitors } {
+            begin_all(["a", "b", "c"], "visit", "3")?
+            let first = visits()?
+            begin_all(["d", "e"], "visit", "1")?
+            assert first.len() == 3 && visits()?.len() == 0 && room_for("v") == "3 of 1, 2 wait"
+            // Nothing is saved after this, and it doesn't wait for the disk.
+            end_visit(first[0])
+            let _ = Store.save_later()?
+        }
+        for _ in 0..2u64 { provide { FileLog("/l", parks()), Ledger(parks()), DurableSignals, Visitors } {
+            assert room_for("v") == "2 of 1, 2 wait"
+            // The log is written anew.
+            for _ in 0..20u64 { Calendar.pass(HOUR); Store.save()? }
+            assert room_for("v") == "2 of 1, 2 wait"
+        } }
+    }
+}
+
+test "a step that began before a restart, and then its workflow is paused and cancelled" {
+    for once in [false, true] {
+        provide { std.sys.MemFs, TestTime } {
+            provide { FileLog("/l", Options {}), Ledger(Options {}), DurableSignals, Visitors } {
+                begin_all(["a"], if once { "once" } else { "visit" }, "1")?
+                begin_all(["b"], "visit", "1")?
+                assert visits()?.len() == 1 && room_for("v") == "1 of 1, 1 wait"
+            }
+            provide { FileLog("/l", Options {}), Ledger(Options {}), DurableSignals, Visitors } {
+                assert pause("a")?
+                let b = visits()?
+                assert b.len() == 1 && room_for("v") == "1 of 1, 0 wait" && resume("a")?
+                if !once { assert cancel("a")? }
+                assert visits()?.len() == 0
+                if once {
+                    // It isn't done again, so it needs no room to say so.
+                    assert has_said("a")? != "running" && room_for("v") == "1 of 1, 0 wait"
+                } else {
+                    // It may have happened. So it can't be cancelled, and has to wait.
+                    assert has_said("a")? == "running" && room_for("v") == "1 of 1, 1 wait" && visits()?.len() == 0
+                    end_visit(b[0])
+                    let a = visits()?
+                    assert a.len() == 1
+                    end_visit(a[0])
+                    let _ = visits()?
+                    assert has_said("a")? == "+"
+                }
             }
         }
     }

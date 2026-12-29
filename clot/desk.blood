@@ -471,7 +471,6 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
             if step != next { let e = l.state.all[who].lanes[lane].history[step - 1]; if e.what != what || e.out || (e.state != .Begun && e.state != .Waiting) { fail Unreadable {} } }
             if most == 0 || most > MOST_LIMIT { fail Unreadable {} }
             ask_for_room(mut l, who, lane, step, what, most)
-            if find_room(l.state, who, lane, step) is .Some(i) { if l.state.all[who].rooms[i].inside { stop = worse(stop, .Some(.Saving)) } }
             continue
         }
         l.run = Run { who, lane, step: step - 1, knows: !(a is .Result { cancelled: true, .. }) }

@@ -1,0 +1,50 @@
+/// The clock of an engine that's there for a test. It stands still until the test says that it has nothing else to do, and until
+/// nothing is going on in the engine either. Then it jumps to whatever comes next.
+namespace server
+
+pub shareable service Dial {
+    fn turns() -> bool
+    fn at() -> i64
+    fn turn_to(ns: i64)
+}
+
+/// Everywhere else, time does what it wants.
+pub layer Untouched: Dial {
+    fn turns() -> bool { false }
+    fn at() -> i64 { 0 }
+    fn turn_to(_ns: i64) { }
+}
+
+pub layer TestClock: clot.Now, Dial {
+    let hand: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0)
+    fn ns() -> i64 { std.sync.Shared.with_mutex(hand) { mut n => n } }
+    fn turns() -> bool { true }
+    fn at() -> i64 { std.sync.Shared.with_mutex(hand) { mut n => n } }
+    fn turn_to(ns: i64) { std.sync.Shared.with_mutex(hand) { mut n => n = std.num.max(n, ns) } }
+}
+
+/// Someone who waits for the clock to move, but no further than `most`.
+struct Turner { who: Asker, most: i64 }
+
+/// `POST /clock?to=NS`. The answer comes once nothing is going on. It says what time it is then, and whether anything can still happen.
+fn ask_to_turn(mut s: Server, slot: u64, a: Ask) {
+    let most = std.num.parse_i64(a.param("to") ?? "") ?? clot.FOREVER
+    s.turners.push(Turner { who: Asker { slot, turn: s.conns[slot].turn }, most })
+    s.conns[slot].wait = .Some(Wait { id: "", until: std.u64.MAX, status: 200, plain: false })
+    s.waiting += 1
+}
+
+fn turn_the_clock(mut s: Server, crew: clot.Crew, busy: bool) needs { Dial, clot.Store } {
+    if s.turners.len() == 0 || busy || clot.jobs_given(crew) > 0 || s.workers.len() == 0 || clot.Store.ready() > 0 || clot.Store.has_more() { return }
+    let now = Dial.at()
+    let all = std.mem.replace<Vec<Turner>>(mut s.turners, Vec.new())
+    let next = clot.next_event() ?? clot.FOREVER
+    let least = next
+    for t in all { least = std.num.min(least, t.most) }
+    if least < clot.FOREVER { Dial.turn_to(least) }
+    for t in all {
+        if !s.conns[t.who.slot].open || s.conns[t.who.slot].turn != t.who.turn { continue }
+        forget_wait(mut s, t.who.slot)
+        answer(mut s, t.who.slot, 200, "application/json", "{\"now\":${std.num.max(now, if least < clot.FOREVER { least } else { now })},\"more\":${next < clot.FOREVER}}")
+    }
+}

@@ -228,7 +228,7 @@ test "whoever can't stay hears that it's saved, and when to come back" {
 
 test "a connection that only just fits gets one answer, and nobody waits in it" {
     let o = clot.Options {}
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, clot.WallClock, clot.FileLog("/clot.log", o), clot.Ledger(o), At(Share {}), SharedHall(1) } { provide { Api } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, clot.WallClock, clot.FileLog("/clot.log", o), clot.Ledger(o), At(Share {}), SharedHall(1), Untouched } { provide { Api } {
         assert clot.start("a", "x", "")?
         let s = some_server(80)
         assert usual_most(s.options) == 70

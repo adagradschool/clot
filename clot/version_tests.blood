@@ -535,3 +535,55 @@ test "the latest version says how much room there is, and room that no worker ca
         assert room_for("v") == "1 of 2, 0 wait"
     }
 }
+
+/// A worker's answer with one of its bytes changed: the first of these after `text`.
+fn bent(reply: std.bytes.Bytes, from: [u8], to: u8, at: u64) -> std.bytes.Bytes {
+    let (all, out) = (reply.view_of(), std.bytes.Bytes.new())
+    let found = all.len()
+    for i in 0..all.len() - from.len() + 1 { if found == all.len() && all[i..i + from.len()] == from { found = i + at } }
+    assert found < all.len()
+    for i in 0..all.len() { out.push_byte(if i == found { to } else { all[i] }) }
+    out
+}
+
+test "a pause while a worker has it, and workers that ask for nonsense" {
+    // The step is called `v`, and there's room for two.
+    let asks: Vec<u8> = [118u8, 2, 0, 0, 0, 0, 0, 0, 0]
+    provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/l", Options {}), Ledger(Options {}), Remembered } {
+            Store.meet("v2", false)
+            are_here(["v2"])
+            begin_all(["a", "b", "c", "p", "z"], "visits", "")?
+            let first: Option<u64> = .None
+            for _ in 0..4u64 {
+                for j in Store.take_for(rooms_of(["v2"])) {
+                    let reply = run_as(j.who, "v2")
+                    // Numbers are in the order in which they began.
+                    let n = j.who - (first ?? j.who)
+                    if first is .None { first = .Some(j.who) }
+                    if n == 2 { assert pause("c")? }
+                    if n == 4 { reply = bent(reply, asks, 0, 1) }
+                    Store.hand_in(j.who, reply.view_of())
+                }
+            }
+            Store.save()?
+            assert has_said("z")? == "stuck: its worker sent something that makes no sense" && room_for("v") == "2 of 2, 1 wait"
+            assert Store.take_handed().len() == 2 && signal("p", "wake up", "")?
+            // This time it's paused while it's in line and a worker has it, and then everything stops.
+            for j in Store.take_for(rooms_of(["v2"])) { let _ = run_as(j.who, "v2") }
+            assert pause("p")?
+            Store.save()?
+        }
+        provide { FileLog("/l", Options {}), Ledger(Options {}), Remembered } {
+            Store.meet("v2", false)
+            are_here(["v2"])
+            assert room_for("v") == "2 of 2, 1 wait" && kill("a")?
+            Store.save()?
+            assert room_for("v") == "1 of 2, 0 wait"
+            // `b` began, and asks for something that isn't that step.
+            assert kill("p")? && pause("b")? && resume("b")? && room_for("v") == "nobody"
+            for j in Store.take_for(rooms_of(["v2"])) { Store.hand_in(j.who, bent(run_as(j.who, "v2"), asks, 119, 0).view_of()) }
+            assert has_said("b")? == "stuck: its worker sent something that makes no sense" && Store.rooms().len() == 0
+        }
+    }
+}

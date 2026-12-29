@@ -128,7 +128,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     if options.engines > 1 { provide { std.tasks.PoolTasks, LoadgenAccent } { server.serve_parts(options, path, log, door)? }; return }
     provide {
-        server.At(server.Share {}), server.Alone, clot.WallClock, clot.FileLog(path, log), clot.Ledger(log)
+        server.At(server.Share {}), server.Alone, server.Untouched, clot.WallClock, clot.FileLog(path, log), clot.Ledger(log)
         clot.DurableWorkers, clot.DurableValues, Workloads, LoadgenApi
     } { server.serve(options, door)? }
 }

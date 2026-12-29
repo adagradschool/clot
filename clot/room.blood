@@ -124,13 +124,14 @@ fn needs_room(mut l: Log, what: str, retry: Retry, now: i64) -> bool fails { Sto
     let at = l.run.step + 1
     let there = l.state.all[who].lanes[lane].history.len()
     while at <= there && l.state.all[who].lanes[lane].history[at - 1].state == .Patched { at += 1 }
+    // Then it can't be cancelled any more, because it may have happened.
+    let began = false
     if at <= there {
         let e = l.state.all[who].lanes[lane].history[at - 1]
         if e.what != what { return false }
         match e.state {
             .Waiting => if now < due_again(e.answer) { return false }
-            // It isn't done again, or it can't be cancelled, because it may have happened.
-            .Begun => if (retry == .Never && !e.fresh) || is_cancelled(l) { return false }
+            .Begun => { if retry == .Never && !e.fresh { return false }; began = true }
             _ => return false
         }
     }
@@ -138,10 +139,11 @@ fn needs_room(mut l: Log, what: str, retry: Retry, now: i64) -> bool fails { Sto
     if mine is .Some(i) { if l.state.all[who].rooms[i].name == "$ROOM_LINE$what" {
         if l.state.all[who].rooms[i].inside { return false }
         l.run.step = at
+        if began { halt<()>(mut l, .Suspended { until_ns: FOREVER })? }
         rest_until<()>(mut l, what, FOREVER)?
     } }
     l.run.step = at
-    if is_cancelled(l) { give_in<()>(mut l, what)? }
+    if is_cancelled(l) && !began { give_in<()>(mut l, what)? }
     true
 }
 

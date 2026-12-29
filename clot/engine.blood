@@ -210,6 +210,8 @@ pub service Store {
     /// Whether the workflow called `id` was started with exactly this.
     fn is_same(id: str, key: str, kind: str, input: str) -> bool
     fn next_wake() -> Option<i64>
+    /// When a workflow goes on by itself, without what only the engine itself has to do.
+    fn next_event() -> Option<i64>
     fn is_tidying() -> bool
     /// How many could go on if they had a worker.
     fn ready() -> u64
@@ -424,6 +426,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn ready() -> u64 { std.sync.Shared.with_mutex(log) { mut l => all_ready(l) } }
     fn has_room() -> bool { std.sync.Shared.with_mutex(log) { mut l => all_ready(l) < options.most_ready } }
     fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l) } }
+    fn next_event() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => first_alarm(mut l.state) } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
         std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_ready(mut l, now, std.num.min(most, options.round)) } }
@@ -1093,6 +1096,7 @@ pub fn expect_versions(versions: Vec<str>) needs { Store } fails { LogError } { 
 /// Whether calling `save` soon is useful, even if nothing else happens.
 pub fn is_tidying() -> bool needs { Store } { Store.is_tidying() }
 pub fn next_wake() -> Option<i64> needs { Store } { Store.next_wake() }
+pub fn next_event() -> Option<i64> needs { Store } { Store.next_event() }
 
 /// Sleeps until the next workflow is due. `false`, at once, if only a signal can wake one. To run
 /// until there's nothing left to wait for:

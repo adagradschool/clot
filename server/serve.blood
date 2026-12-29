@@ -77,6 +77,7 @@ struct Gate { number: u64, outs: Vec<(Asker, u64)> }
 struct Leaving { slot: u64, to: u64, ask: Ask }
 
 struct Server {
+    turners: Vec<Turner> = Vec.new()
     options: Options
     functions: Vec<Calling> = Vec.new()
     post: Post = Post {}
@@ -255,7 +256,7 @@ fn take_in(mut s: Server, slot: u64, a: Ask, engines: u64) {
 }
 
 /// Handles the next request, if it's all there and the one before it is answered.
-fn handle(mut s: Server, slot: u64) needs { Front, Here, Hall, clot.Store } {
+fn handle(mut s: Server, slot: u64) needs { Dial, Front, Here, Hall, clot.Store } {
     if s.conns[slot].tray is .Some(_) || s.conns[slot].leaves || s.guests.contains(slot) { return }
     if !s.conns[slot].open || s.conns[slot].wait is .Some(_) || s.conns[slot].held is .Some(_) || s.conns[slot].tx.len() > 0 || s.conns[slot].held_back.len() > 0 || s.conns[slot].rx.len() == 0 { return }
     match hear(s.conns[slot].rx.view_of(), s.options.biggest_body) {
@@ -283,6 +284,7 @@ fn handle(mut s: Server, slot: u64) needs { Front, Here, Hall, clot.Store } {
                 s.conns[slot].held = .Some(ask)
                 return
             }
+            if no is .None && Dial.turns() && ask.path.len() == 1 && ask.path[0] == "clock" { ask_to_turn(mut s, slot, ask); return }
             carry_out(mut s, slot, ask, no ?? Front.plan(ask))
         }
     }
@@ -315,7 +317,7 @@ fn is_for_metrics(a: Ask) -> bool { a.path.len() == 1 && a.path[0] == "metrics" 
 
 /// Answers one of those requests, and then none for 9 times as long as that took. So however many people look,
 /// at least nine tenths of the time are left for the workflows.
-fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Front, Here, clot.Store, std.sys.Clock } {
+fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Dial, Front, Here, clot.Store, std.sys.Clock } {
     if s.now < s.rested { return }
     while s.patient.len() > 0 {
         let next = try { s.patient.remove(0)? } catch { _ => return }
@@ -337,7 +339,7 @@ fn look_around(mut s: Server, crew: clot.Crew, calls: u64) needs { Front, Here, 
     }
 }
 
-fn receive(mut s: Server, mut crew: clot.Crew, slot: u64) needs { std.sys.Net, Front, Here, Hall, clot.Store } {
+fn receive(mut s: Server, mut crew: clot.Crew, slot: u64) needs { Dial, std.sys.Net, Front, Here, Hall, clot.Store } {
     let fd = std.os.from_raw(s.conns[slot].fd)
     let gone = false
     let more = true
@@ -361,7 +363,7 @@ fn receive(mut s: Server, mut crew: clot.Crew, slot: u64) needs { std.sys.Net, F
     handle(mut s, slot)
 }
 
-fn transmit(mut s: Server, mut poll: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+fn transmit(mut s: Server, mut poll: std.sys.Poller, slot: u64) needs { Dial, std.sys.Net, std.sys.Poll } {
     if !s.conns[slot].open || s.conns[slot].tx.len() == 0 { return }
     let fd = std.os.from_raw(s.conns[slot].fd)
     let got = try std.sys.Net.send_from(fd, s.conns[slot].tx, s.conns[slot].sent)
@@ -406,7 +408,7 @@ fn close_gate(mut s: Server) needs { clot.Store } fails { clot.LogError } {
 }
 
 /// Sends what's safe by now.
-fn open_gates(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Front, Here, Hall, clot.Store } fails { clot.LogError } {
+fn open_gates(mut s: Server, mut poll: std.sys.Poller) needs { Dial, std.sys.Net, std.sys.Poll, Front, Here, Hall, clot.Store } fails { clot.LogError } {
     if s.gates.len() == 0 { return }
     let landed = clot.Store.landed(s.gates.len() > MOST_GATES)?
     while s.gates.pop_front() is .Some(g) {
@@ -497,7 +499,7 @@ fn place(mut s: Server, fd: i32) -> u64 {
 }
 
 /// Hands on the connections that belong to other engines. From then on, this one doesn't touch them.
-fn see_off(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, Hall } {
+fn see_off(mut s: Server, mut poll: std.sys.Poller) needs { Dial, std.sys.Net, std.sys.Poll, Hall } {
     for l in std.mem.replace<Vec<Leaving>>(mut s.leaving, Vec.new()) {
         if !s.conns[l.slot].open || !s.conns[l.slot].leaves { continue }
         let fd = s.conns[l.slot].fd
@@ -512,7 +514,7 @@ fn see_off(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys
 }
 
 /// Takes over connections from other engines, and answers what they came for.
-fn take_over(mut s: Server, mut poll: std.sys.Poller, me: u64) needs { std.sys.Net, std.sys.Poll, Front, Here, Hall, clot.Store } {
+fn take_over(mut s: Server, mut poll: std.sys.Poller, me: u64) needs { Dial, std.sys.Net, std.sys.Poll, Front, Here, Hall, clot.Store } {
     for c in Hall.collect(me) {
         // It was let in already, so it stays, even if this engine has enough of them.
         let slot = place(mut s, c.fd)
@@ -686,7 +688,7 @@ pub fn most_connections(wanted: u64, workers: u64) -> u64 needs { std.sys.Fs } {
 }
 
 /// Whoever started this is gone, and its workers with it. What they said before that still counts.
-fn part(mut s: Server, mut crew: clot.Crew) needs { std.sys.Net, std.sys.Process, std.sys.Clock, Front, Here, Hall, clot.Store } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
+fn part(mut s: Server, mut crew: clot.Crew) needs { Dial, std.sys.Net, std.sys.Process, std.sys.Clock, Front, Here, Hall, clot.Store } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart } {
     seat_guests(mut s, mut crew)
     for w in s.workers { if s.conns[w.slot].turn == w.turn && s.conns[w.slot].open { receive(mut s, mut crew, w.slot); close(mut s, w.slot) } }
     seat_guests(mut s, mut crew)
@@ -704,7 +706,7 @@ pub fn open_door(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net }
 
 /// Serves until something goes wrong that only a restart can fix. Being killed is fine at any time.
 /// Needs a log that was opened with `report`.
-pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Front, Here, Hall, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart } {
+pub fn serve(options: Options, listener: std.os.Fd) needs { Dial, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, Front, Here, Hall, clot.Store, clot.Workflows } fails { std.sys.IoError, clot.LogError, clot.WorkersWontStart, clot.CourierWontStart } {
     let how = options.crew.clone()
     // `transmit` comes after the save.
     how.saves_later = Hall.has_bells()
@@ -772,6 +774,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { std.sys.Stdio, std.s
         if options.traces is .Some(t) { send_spans(mut s, mut postmen[0], t, false); let _ = clot.exchange(mut postmen[0], 0)? }
         brief(mut s, mut crew)
         deliver(mut s)
+        if Dial.turns() { turn_the_clock(mut s, crew, ran > 0 || calls > 0) }
         if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew); remind(mut s, share) }
         close_gate(mut s)?
         open_gates(mut s, mut poll)?
