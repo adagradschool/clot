@@ -54,7 +54,7 @@ fn trip(guest: str) -> str needs { clot.Steps, clot.Timers } fails { clot.Stop, 
     let room = clot.lock("room 12") { Hotel.Steps.book(guest)? }?
     let both = clot.all<str>(2) { i => try { Hotel.Steps.extra(i)? } }?         // [.Some("..."), .None]: .None is one that failed
     let first = clot.race<str>(2) { i => try { if i == 0 { Hotel.Steps.confirm(guest)? } else { clot.Timers.sleep(std.time.seconds(60))?; "nobody" } } }?
-    "$room, ${first.answer ?? "failed"}, see /trips/${clot.id()}, asked at ${today.ns}"
+    "$room, ${both[0] ?? "nothing extra"}, ${first.answer ?? "failed"}, see /trips/${clot.id()}, asked at ${today.ns}"
 }
 ```
 

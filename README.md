@@ -54,25 +54,35 @@ clot.serve([order])
 
 The three days can go by with nothing running. A crash, a deploy or a reboot in between changes nothing.
 
-**This is a prototype**, on a pre-alpha language: the engine is written in [Blood](https://github.com/anomalyco/blood). Don't trust it with anything real.
+- **One program and one file.** No database and no broker. It can also [be part of your program](#clot-inside-your-program), like SQLite, or run on [three machines](docs/run.md#running-a-cluster) and go on when one dies.
+- **Mistakes show early.** Code that would do something else on the next run is stopped, and [says why](#what-gets-caught). It goes on after the fix.
+- **[Tests](#testing) that crash after every step**, against the real engine, with days that pass in milliseconds.
+- **You can see what's going on:** a dashboard, `clot list` and `clot show`, metrics and traces.
+
+> **This is a prototype**, on a pre-alpha language: the engine is written in [Blood](https://github.com/anomalyco/blood). Nobody has used it for real yet, and the format of its files can still change. Don't trust it with anything that matters.
 
 | | |
 |---|---|
 | This page | Writing workflows in TypeScript and Python |
+| [examples/](examples) | A small shop in TypeScript, Python and Blood, to run and change |
 | [docs/run.md](docs/run.md) | Running it: servers, workers, versions, metrics, traces, clusters |
 | [docs/http.md](docs/http.md) | The HTTP API, for every other language |
 | [docs/blood.md](docs/blood.md) | Workflows in Blood |
-| [docs/develop.md](docs/develop.md) | How clot works, its tests and its benchmarks |
+| [docs/develop.md](docs/develop.md) | How clot works, and its tests |
+| [bench/](bench/README.md) | How fast it is, next to Restate and Temporal, and what those numbers don't show |
+| [skills/clot](skills/clot/SKILL.md) | The same for a coding agent. [How to give it to yours](#with-a-coding-agent) |
 
 ## The first five minutes
 
-You need Node 22.18 or later, Bun, or Python 3.10 or later. It isn't on npm or PyPI yet, so build the engine, and import [clot.ts](sdk/typescript/clot.ts) or [clot.py](sdk/python/clot.py) by its path. Each SDK is one file without dependencies. Or [make the packages](docs/develop.md#packages) and install those: they have the engine inside.
+Clot isn't on npm or PyPI yet, so build it. That takes [Blood](https://github.com/anomalyco/blood#readme) 0.0.23 and clang 16 or later, on Linux. It has never been tried on a Mac. The workflows need Node 22.18 or later, Bun, or Python 3.10 or later.
 
 ```sh
-blood pkg fetch                                 # once, after cloning
+git clone https://github.com/adagradschool/clot && cd clot
+blood pkg fetch
 mkdir -p bin && blood build server.main --release -o bin/clot
 export PATH=$PWD/bin:$PATH
-clot dev orders.ts                              # or orders.py
+
+clot dev examples/orders.ts                     # or examples/orders.py, with PYTHONPATH=sdk/python
 ```
 
 That runs your workflows, prints what they do, and starts your program again when you change something:
@@ -83,7 +93,11 @@ order-1  charge {"id":"dune"} → {"id":"txn-7"}
 order-1  waits for signal "approval", for 3 days at most
 ```
 
-Any other program can start one. It needs `order` too, so keep `serve` in a file of its own if others import it.
+Order something in another terminal with `node examples/buy.ts`. Then stop `clot dev` with Ctrl-C while an order waits, start it again, and see it go on.
+
+**In a project of your own**, import [clot.ts](sdk/typescript/clot.ts) or [clot.py](sdk/python/clot.py) by its path: each SDK is one file without dependencies. Or [make the packages](docs/develop.md#packages) and install those. They're called `useclot`, as in the examples here, and have the engine inside.
+
+Any other program can start a workflow. It needs `order` too, so keep `serve` in a file of its own if others import it.
 
 ```ts
 import { start } from "useclot";
@@ -365,3 +379,15 @@ The engine is the program `clot`, which `open` starts in the background and talk
 - **Results are kept for 24 hours**, [unless you say otherwise](docs/run.md#how-long-workflows-are-remembered). After that, starting the same id runs it again.
 - **On Node 22, `node --experimental-async-context-frame` takes about 10% off the CPU time of a worker.**
 - An engine is one thread. There can be [several](docs/run.md#using-more-cores).
+
+## With a coding agent
+
+[skills/clot](skills/clot/SKILL.md) teaches an agent to write, test, change and repair workflows. For Claude Code, copy it to where it looks for skills. For others, tell them to read `SKILL.md` first.
+
+```sh
+mkdir -p ~/.claude/skills && cp -r skills/clot ~/.claude/skills/
+```
+
+## Taking part
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and check it, [SECURITY.md](SECURITY.md) how to report a hole, and [CHANGELOG.md](CHANGELOG.md) what's new.

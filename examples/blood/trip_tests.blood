@@ -16,7 +16,7 @@ test "a trip, whatever crashes" {
             FakeHotel, clot.NoWork, Hotel.Work, clot.SimulatedSteps, Trips,
         } {
             let _ = trips.start("t1", "Ada")?
-            assert trips.result("t1")?.starts_with("room 12 for Ada, yes, see /trips/t1, asked at ")
+            assert trips.result("t1")?.starts_with("room 12 for Ada, a towel, yes, see /trips/t1, asked at ")
         }
     }
 }

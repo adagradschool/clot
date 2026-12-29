@@ -20,6 +20,8 @@ SYSTEMS = {
     "darwin-arm64": "macosx_15_0_arm64",
 }
 STARTS = {"linux-x64": (b"\x7fELF", 62), "linux-arm64": (b"\x7fELF", 183), "darwin-arm64": (b"\xcf\xfa\xed\xfe", None)}
+HOME = "https://github.com/adagradschool/clot"
+WORDS = ["durable execution", "workflow", "workflows", "saga", "retry", "queue"]
 SAYS = "Durable workflows: ordinary functions that go on where they were after a crash"
 NAMES = {"linux-x64": "Linux on x64", "linux-arm64": "Linux on ARM", "darwin-arm64": "Macs with Apple silicon"}
 read = lambda *path: open(os.path.join(ROOT, *path), encoding="utf8").read()
@@ -79,6 +81,15 @@ def engines(given):
     return out
 
 
+def licence():
+    """Its name and text, once there is one."""
+    if not os.path.exists(os.path.join(ROOT, "LICENSE")): return "", {}
+    text = read("LICENSE")
+    names = {"MIT License": "MIT", "Apache License": "Apache-2.0", "Mozilla Public License": "MPL-2.0"}
+    name = next((short for long, short in names.items() if long in text[:200]), None) or sys.exit("make.py doesn't know the name of this LICENSE")
+    return name, {"LICENSE": text}
+
+
 def about_it(name, built):
     names = [NAMES[n] for n in SYSTEMS if n in built]
     return read("packages", name).replace("SYSTEMS", " and ".join([", ".join(names[:-1])] * (len(names) > 1) + names[-1:]))
@@ -92,13 +103,13 @@ def npm(out, tsc, built, v):
     if built_ts["clot.js"].count('const PACKED_AT = "";') != 1: sys.exit("clot.ts has no place for where it is")
     built_ts["clot.js"] = built_ts["clot.js"].replace('const PACKED_AT = "";', "const PACKED_AT = import.meta.url;")
     about = {
-        "name": "useclot", "version": v, "description": SAYS, "type": "module",
+        "name": "useclot", "version": v, "description": SAYS, "keywords": WORDS, "homepage": HOME, "repository": {"type": "git", "url": f"git+{HOME}.git"}, **({"license": licence()[0]} if licence()[0] else {}), "type": "module",
         "exports": {".": {"types": "./clot.d.ts", "default": "./clot.js"}, "./package.json": "./package.json"}, "types": "./clot.d.ts",
         "bin": {"clot": "bin/clot"}, "engines": {"node": ">=22"},
         # Yarn would leave it packed otherwise, and nothing can start a program in there.
         "preferUnplugged": True,
     }
-    files = {"package.json": json.dumps(about, indent=2) + "\n", "README.md": about_it("README.npm.md", built), "NOTICES": notices(), **built_ts, "bin/clot": BIN, **{f"engine/{n}/clot": data for n, data in built.items()}}
+    files = {"package.json": json.dumps(about, indent=2) + "\n", "README.md": about_it("README.npm.md", built), "NOTICES": notices(), **licence()[1], **built_ts, "bin/clot": BIN, **{f"engine/{n}/clot": data for n, data in built.items()}}
     path = os.path.join(out, f"useclot-{v}.tgz")
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as t:
@@ -116,10 +127,10 @@ def wheel(out, tag, engine, v, built):
     files = {
         "clot/__init__.py": read("sdk", "python", "clot.py"), "clot/__main__.py": "from _useclot import main\n\nmain()\n", "clot/py.typed": "", "_useclot.py": LAUNCHER,
         **({"clot/_engine": engine} if engine else {}),
-        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: useclot\nVersion: {v}\nSummary: {SAYS}\nRequires-Python: >=3.10\nDescription-Content-Type: text/markdown\n\n" + about_it("README.pypi.md", built),
+        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: useclot\nVersion: {v}\nSummary: {SAYS}\nRequires-Python: >=3.10\nKeywords: {",".join(WORDS)}\nProject-URL: Source, {HOME}\n" + (f"License: {licence()[0]}\n" if licence()[0] else "") + "Description-Content-Type: text/markdown\n\n" + about_it("README.pypi.md", built),
         f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: clot\nRoot-Is-Purelib: " + ("false" if engine else "true") + "\n" + "".join(f"Tag: py3-none-{t}\n" for t in tag.split(".")),
         f"{info}/entry_points.txt": "[console_scripts]\nclot = _useclot:main\n",
-        f"{info}/NOTICES": notices(),
+        f"{info}/NOTICES": notices(), **{f"{info}/{n}": text for n, text in licence()[1].items()},
     }
     files = {n: d if isinstance(d, bytes) else d.encode() for n, d in files.items()}
     digest = lambda d: base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b"=").decode()

@@ -41,47 +41,54 @@ The second is a deterministic simulation. Each seed makes up random workflow pro
 
 `clot/restate_tests.blood` has tests ported from Restate's own suites. [design/restate-tests.md](design/restate-tests.md) lists all of them and what the missing ones wait for.
 
-The SDKs run random programs side by side with Blood, and have to send the same bytes:
+From outside, with real servers, workers and clients:
 
 ```sh
-blood build conformance.main --release -o clot-conformance
-python3 conformance/check.py clot-conformance same python       # or typescript, or bun
-python3 conformance/check.py clot-conformance kill typescript   # the same, with `kill -9`
-python3 conformance/sdk_check.py python                         # mistakes in workflows, and speed
-python3 conformance/api_check.py bin/clot bun python              # clients and workflows over HTTP, with `kill -9`
+conformance/all.sh quick     # what every change should pass, a few minutes. GitHub runs it too
+conformance/all.sh           # everything that ends by itself in a minute or two
+```
+
+These are the checks, to run one alone or for longer. Some take more machines, time or tools, so `all.sh` leaves them out: `network_check`, `peer_check`, `openapi_check`, `dashboard_check` and the clusters that lose disks. `check.py` runs random programs in an SDK and in Blood, which have to send the same bytes:
+
+```sh
+python3 conformance/check.py bin/conformance same python   # or typescript, or bun
+python3 conformance/check.py bin/conformance kill typescript   # the same, with `kill -9`
+python3 conformance/sdk_check.py python   # mistakes in workflows, and speed
+python3 conformance/api_check.py bin/clot bun python   # clients and workflows over HTTP, with `kill -9`
 python3 conformance/cluster_check.py bin/clot typescript python 5000 60   # three machines: kills, freezes and cut links
-python3 conformance/forget_check.py bin/clot                      # results kept for 3 seconds, with `kill -9`
+python3 conformance/forget_check.py bin/clot   # results kept for 3 seconds, with `kill -9`
 REPLACE=1 python3 conformance/cluster_check.py bin/clot python python 9000 75   # and lost disks, with new machines for old ones
-python3 conformance/network_check.py bin/clot                     # three network stacks with a slow, lossy, broken network in between. Needs root
-python3 conformance/child_check.py bin/clot python 3            # what becomes of the workflows that one started, when it is cancelled, killed or slow. Also typescript and bun
-python3 conformance/peer_check.py bin/clot                        # strangers, recordings and nonsense between machines. Needs `pip install noiseprotocol`
-CLUSTER=3 python3 conformance/forget_check.py bin/clot            # and with machines that are away for long
-python3 conformance/results_check.py bin/clot                     # results on disk, with `kill -9`. With CLUSTER=3, disks damage files too
-python3 conformance/queue_check.py bin/clot                       # a queue that's too long for memory, with `kill -9`. Also with CLUSTER=3 and ENGINES=3
-python3 conformance/park_check.py bin/clot                        # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
-python3 conformance/rolling_check.py bin/clot                     # one new version after the other, with `kill -9`. Also with CLUSTER=3
-python3 conformance/move_check.py bin/clot python                 # moving workflows between versions, and commands with one. Or typescript
-python3 conformance/function_check.py bin/clot                    # functions on a pretend platform: how many get called, with `kill -9` for all
-python3 conformance/open_check.py bin/clot                        # programs with clot inside, with `kill -9` for them and for the engine
+python3 conformance/network_check.py bin/clot   # three network stacks with a slow, lossy, broken network in between. Needs root
+python3 conformance/child_check.py bin/clot python 3   # what becomes of the workflows that one started, when it is cancelled, killed or slow. Also typescript and bun
+python3 conformance/peer_check.py bin/clot   # strangers, recordings and nonsense between machines. Needs `pip install noiseprotocol`
+CLUSTER=3 python3 conformance/forget_check.py bin/clot   # and with machines that are away for long
+python3 conformance/results_check.py bin/clot   # results on disk, with `kill -9`. With CLUSTER=3, disks damage files too
+python3 conformance/queue_check.py bin/clot   # a queue that's too long for memory, with `kill -9`. Also with CLUSTER=3 and ENGINES=3
+python3 conformance/park_check.py bin/clot   # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
+python3 conformance/rolling_check.py bin/clot   # one new version after the other, with `kill -9`. Also with CLUSTER=3
+python3 conformance/move_check.py bin/clot python   # moving workflows between versions, and commands with one. Or typescript
+python3 conformance/function_check.py bin/clot   # functions on a pretend platform: how many get called, with `kill -9` for all
+python3 conformance/open_check.py bin/clot   # programs with clot inside, with `kill -9` for them and for the engine
 python3 conformance/partial_check.py bin/clot python,typescript,bun   # workers that each only have one workflow, with `kill -9`. Also with ENGINES=3 and CLUSTER=3
-python3 conformance/engines_check.py bin/clot 3 typescript        # three engines that need each other, with `kill -9`. Or python, or bun
-python3 conformance/busy_check.py bin/clot                        # more work and more clients than there's room for, with both SDKs. Also with ENGINES=3
-python3 conformance/slow_check.py bin/clot python                 # slow steps, with `kill -9`. Or typescript, or bun. Also with CLUSTER=3, ENGINES=3 and POLITE=1
-python3 conformance/crowd_check.py bin/clot                       # more connections than it may open files. Also with ENGINES=3 and 2000 files
-python3 conformance/limit_check.py bin/clot                       # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
-python3 conformance/look_check.py bin/clot                        # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
-python3 conformance/pause_check.py bin/clot                       # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3
-python3 conformance/upgrade_check.py OLD_SERVER bin/clot 6000 OLD_SDK   # going on where an older version of clot stopped
-python3 conformance/parts_check.py bin/clot                       # a cluster with several engines, started the wrong way
-python3 conformance/trace_check.py bin/clot python                # every span that a pretend collector gets. Or node, or bun. Also with ENGINES=3
-python3 conformance/openapi_check.py bin/clot                     # everything in the OpenAPI description, on a real server. Needs `pip install openapi-spec-validator jsonschema`
-python3 conformance/readme_check.py bin/clot                      # every example of the README, and all links. With the path of `tsc`, their types too
-python3 conformance/tool_check.py bin/clot                         # `clot list`, `show`, `retry` and `patches`, with workflows in every state. With a 3 at the end, for three engines
-CLOT_ENGINE=bin/clot node --test conformance/simulate_check.ts      # `simulate`, the helper for tests of workflows. Also `bun test ./conformance/simulate_check.ts`
-(cd conformance && CLOT_ENGINE=../bin/clot PYTHONPATH=../sdk/python python3 -m unittest simulate_check)      # the same in Python
-node conformance/dashboard_check.mjs bin/clot                       # the dashboard in a real browser, and other web pages that attack it. With a 3 at the end, for three engines. Needs `playwright`
-python3 conformance/dev_check.py bin/clot python                   # `clot dev`, with someone who changes, breaks and fixes the code. Or node, or bun
-python3 conformance/http_check.py bin/clot                        # rude clients, and answers only after the flush. With a 3 at the end, for three engines
+python3 conformance/engines_check.py bin/clot 3 typescript   # three engines that need each other, with `kill -9`. Or python, or bun
+python3 conformance/busy_check.py bin/clot   # more work and more clients than there's room for, with both SDKs. Also with ENGINES=3
+python3 conformance/slow_check.py bin/clot python   # slow steps, with `kill -9`. Or typescript, or bun. Also with CLUSTER=3, ENGINES=3 and POLITE=1
+python3 conformance/crowd_check.py bin/clot   # more connections than it may open files. Also with ENGINES=3 and 2000 files
+python3 conformance/limit_check.py bin/clot   # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
+python3 conformance/look_check.py bin/clot   # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3
+python3 conformance/pause_check.py bin/clot   # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3
+python3 conformance/parts_check.py bin/clot   # a cluster with several engines, started the wrong way
+python3 conformance/trace_check.py bin/clot python   # every span that a pretend collector gets. Or node, or bun. Also with ENGINES=3
+python3 conformance/openapi_check.py bin/clot   # everything in the OpenAPI description, on a real server. Needs `pip install openapi-spec-validator jsonschema`
+python3 conformance/readme_check.py bin/clot   # every example of the README, and all links. With the path of `tsc`, their types too
+python3 conformance/tool_check.py bin/clot   # `clot list`, `show`, `retry` and `patches`, with workflows in every state. With a 3 at the end, for three engines
+CLOT_ENGINE=bin/clot node --test conformance/simulate_check.ts   # `simulate`, the helper for tests of workflows. Also `bun test ./conformance/simulate_check.ts`
+(cd conformance && CLOT_ENGINE=../bin/clot PYTHONPATH=../sdk/python python3 -m unittest simulate_check)   # the same in Python
+node conformance/dashboard_check.mjs bin/clot   # the dashboard in a real browser, and other web pages that attack it. With a 3 at the end, for three engines. Needs `playwright`
+python3 conformance/dev_check.py bin/clot python   # `clot dev`, with someone who changes, breaks and fixes the code. Or node, or bun
+python3 conformance/http_check.py bin/clot   # rude clients, and answers only after the flush. With a 3 at the end, for three engines
+python3 conformance/skill_check.py bin/clot   # the examples of the skill for coding agents, and those in docs/blood.md
+python3 conformance/examples_check.py bin/clot bin/shop   # examples/, as someone would who just cloned this
 ```
 
 ## Packages
@@ -100,7 +107,6 @@ The first two need musl for that system: `BLOOD_MUSL_SYSROOT` is where Debian's 
 ## Benchmark
 
 ```sh
-blood build demo.main --release -o clot-demo && ./clot-demo bench.log 10000
 blood build bench.main --release -o clot-bench && ./clot-bench check
 ```
 

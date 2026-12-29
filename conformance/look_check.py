@@ -102,7 +102,14 @@ def as_it_is():
     ids = [w["id"] for w in all]
     if len(ids) != len(set(ids)): wrong.append("someone is in the list twice")
     return {w["id"]: w for w in all}
-first = as_it_is()
+# After a start, those that wait run once more, and say so. An engine may also move once more by itself. So it's a picture that holds still.
+def at_rest(ws): return all(w["status"] != "running" or w["doing"] == "waiting" for w in ws.values())
+first, end = as_it_is(), time.time() + 40
+while True:
+    time.sleep(1)
+    last, first = first, as_it_is()
+    if first == last and at_rest(first): break
+    if time.time() > end: sys.exit("it never comes to rest after a kill")
 if set(first) != {full(f"w{i}", i) for i in range(total)}: wrong.append(f"{len(first)} in the list, not {total}")
 for i in range(total):
     w = first.get(full(f"w{i}", i), {})
