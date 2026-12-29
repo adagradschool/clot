@@ -14,7 +14,7 @@ fn torn(fails_first: bool) -> str needs { Journal, Signals } fails { Stop, Inter
 }
 
 fn tell_of_parts() needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
-    let _ = all<str>(2) { i => try { Journal.progress("part $i")?; Signals.wait("$i")? } }?
+    let _ = all<str>(2) { i => try { Journal.progress("part $i")?; let a = Signals.wait("$i")?; Journal.progress("part $i is over")?; a } }?
 }
 
 fn both_torn(bad: str) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {

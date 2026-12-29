@@ -139,3 +139,31 @@ test "after a restart, it only prints what is new, and the time stays the same" 
         }
     }
 }
+
+/// Stops in places where nothing is in its history yet.
+fn halts() -> str needs { Steps, Signals } fails { Stop, Interrupted, Failure } {
+    log("begins")
+    if Journal.begin("first", .Never)? is .None { Journal.finish("first", "")? }
+    // The next one has to wait until the first one is saved, so the run ends in between.
+    log("did the first")
+    if Journal.begin("second", .Safe)? is .None { Journal.finish("second", "")? }
+    try { let _ = nod.wait()? } catch { e => { log("gave up"); fail e } }
+    log("ends")
+    "over"
+}
+const halting: Flow<u64, str> = Flow<u64, str> { name: "halting" }
+layer Halting: Workflows needs { Steps, Signals } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { halting.write(halts()?) }
+}
+
+test "a line is printed once, also when the run ends right after it, and not at all once the run has ended" {
+    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, Paperroll, NotedSteps, DurableSignals, Halting } {
+        assert halting.start("a", 7)?
+        run_until_idle()?
+        assert Printed.lines() == "[a] begins; [a] did the first; "
+        assert nod.send("a", true)?
+        run_until_idle()?
+        assert if halting.look("a")? is .Gave { it } { it == "over" } else { false }
+        assert Printed.lines() == "[a] begins; [a] did the first; [a] ends; "
+    }
+}

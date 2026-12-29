@@ -35,7 +35,7 @@ if shutil.which("bun"): run("bun", "bun", "test", "orders.test.ts")
 run("python", sys.executable, "-c", "import test_orders as t\nits = [f for n, f in vars(t).items() if n.startswith('test_')]\nassert len(its) == 2\nfor f in its: f()")
 run("python's others", sys.executable, "-c", "import clot, runpy\nclot.serve = lambda its: print(its)\nrunpy.run_path('worker.py')\ncompile(open('buy.py').read(), 'buy.py', 'exec')")
 if tsc: run("types", tsc, "--noEmit", "--strict", "--target", "esnext", "--module", "nodenext", "--moduleResolution", "nodenext", "--allowImportingTsExtensions", "--skipLibCheck", "--types", "node",
-            "--typeRoots", os.path.join(os.path.dirname(tsc), "..", "@types"), "orders.ts", "worker.ts", "buy.ts", "orders.test.ts")
+            "--typeRoots", os.path.join(os.path.dirname(os.path.realpath(tsc)), "..", "..", "@types"), "orders.ts", "worker.ts", "buy.ts", "orders.test.ts")
 
 blood = "\n".join(read(p) for p in glob.glob(os.path.join(root, "examples/blood/*.blood")))
 for page in ("skills/clot/references/blood.md", "docs/blood.md"):

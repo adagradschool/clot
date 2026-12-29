@@ -179,7 +179,7 @@ with open(os.path.join(folder, "run.ts"), "w") as f:
 if tsc:
     ran += 1
     out = subprocess.run([tsc, "--noEmit", "--strict", "--target", "esnext", "--module", "nodenext", "--moduleResolution", "nodenext", "--allowImportingTsExtensions", "--skipLibCheck", "--types", "node",
-                          "--typeRoots", os.path.join(os.path.dirname(tsc), "..", "@types"), *glob.glob(folder + "/*.ts")], capture_output=True, text=True, cwd=folder)
+                          "--typeRoots", os.path.join(os.path.dirname(os.path.realpath(tsc)), "..", "..", "@types"), *glob.glob(folder + "/*.ts")], capture_output=True, text=True, cwd=folder)
     if out.returncode: wrong.append("types: " + out.stdout[:3000])
 
 # Links, also those to a heading.
