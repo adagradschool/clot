@@ -1,7 +1,7 @@
 # Restate's tests, and where clot stands
 
 Restate has two public suites in [restatedev/e2e](https://github.com/restatedev/e2e) (MIT): 59 tests
-of what workflows can do, and 47 of running the server. They drive a server in Docker through
+of what workflows can do, and 46 of running the server. They drive a server in Docker through
 Restate's own SDKs and API, which clot doesn't have, so they can't run against clot unchanged.
 `clot/restate_tests.blood` says the same things in Blood, on a simulated disk and clock.
 
@@ -30,7 +30,7 @@ Counted per test in the original (`@Test`, not per parameter).
 | GetStateWithProjection, Custom, ProxyRequestSigning | 4 | 0 | about Restate's SDKs and HTTP protocol, so not planned |
 | Ingress | 2 | 0 | an HTTP API (raw bodies, headers) |
 
-## Running the server (47)
+## Running the server (46)
 
 | Suite | Tests | Ported | Waiting for |
 |---|---|---|---|
@@ -42,6 +42,8 @@ Counted per test in the original (`@Test`, not per parameter).
 | UpgradeTest | 2 | 2 | clot has to be told which version is current. Restate takes the latest |
 | BackwardCompatibilityTest, ForwardCompatibilityTest | 16 | 0 | a log format that has shipped |
 | ConcurrencyLimitTest, PreemptionTest, ScopeIsolationTest | 3 | 2 | doesn't apply: in Restate the same id can be used once in every scope. In clot an id is one workflow, whatever its pool |
-| AwakeableLeaderTransferTest | 1 | 0 | replication |
+| AwakeableLeaderTransferTest | 1 | 0 | only needs porting |
 | InvokerMemoryTest | 4 | 4 | clot has a limit for each workflow, but none for all of them together: those that wait go to disk instead |
-| KafkaTest, OpenAPITest, TracingTest | 7 | 0 | Kafka, OpenAPI, tracing |
+| OpenAPITest | 1 | 1 | in `conformance/openapi_check.py`, with the same generator. Clot describes its own API, and not what each workflow takes, which it doesn't know |
+| TracingTest | 1 | 1 | clot has one span for a workflow, and one for each step |
+| KafkaTest | 5 | 0 | Kafka |

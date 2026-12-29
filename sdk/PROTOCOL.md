@@ -35,7 +35,7 @@ as `u32`s for each.
 |---|---|
 | `u64` | a number for the workflow |
 | `u32` | where to keep it, or `0xFFFFFFFF` to not keep it |
-| `u64` | the time now. Use this, and not your own clock |
+| `u64` | the time when it was sent. See [What time it is](#what-time-it-is) |
 | `u8` | 1: carry on with what you kept there. Everything is saved, also the lanes that the job before said weren't, and there's nothing more in this job. 0: here's all of it |
 | places | steps that are begun but surely not attempted: *fresh* |
 | places | lanes that did something that isn't saved yet. The step is 0 |
@@ -59,6 +59,8 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 10 | set a value | entry, name, value: texts | | yes |
 | 45 | remove a value | entry, name: text | | yes |
 | 46 | remove all values | entry | | yes |
+| 57 | what the workflow is part of | `u64`, a W3C `traceparent`: text | yes | |
+| 58 | how long a step took | lane, step: `u32`, from, to: `u64` | | yes |
 
 States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched, 8 another engine was asked.
 
@@ -71,6 +73,26 @@ Applying a record, for both sides:
 - **4** takes the signal out and makes the step done. The answer is `+` or, if it was rejected, `!`, and the payload.
 - **10** makes the step done with an empty answer. Without a key, the value goes nowhere.
 - **45** and **46** make the step done with an empty answer, and remove that value, or all of them.
+
+## What time it is
+
+Every time in here is the engine's, and its clock may differ from yours. A job says when it was sent, but it may have waited behind others, and
+steps take time too. So with a clock of your own that never jumps, keep how far the engine is *ahead*: when a job is read, that's when it was sent, less
+your clock. Of all jobs, the largest is the best, because that one waited least. Now is your clock plus that. Let it shrink by 1/4096 of the time that
+passes, because clocks drift, and begin anew if a job was sent earlier than the one before it. Then the engine's clock was set back.
+
+If you use the time in the job instead, sleeps after a slow step end too soon.
+
+## Traces
+
+Only needed for OpenTelemetry. If a job has a record 57, the workflow is part of that trace, and it's sampled if the last digit is odd. Spans have
+these ids, as 16 hex digits, and 1 instead of 0:
+
+- the workflow: `xxh64("TRACE ID")`, with the 32 digits of the trace, and the workflow's id
+- a step: `xxh64("TRACE ID LANE STEP")`
+
+So a step can tell others what they're part of: `00-TRACE-SPAN-FLAGS`. If it's sampled, send a record 58 right before the record 3 that ends an effect, with when it
+began and ended. The engine makes the spans, and doesn't keep the record.
 
 ## A run
 

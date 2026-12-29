@@ -238,9 +238,14 @@ A worker runs one workflow at a time and answers before it starts the next. So:
 | crashes, or overflows the stack | It's tried again in a new process. After 3 in a row it's set aside as `Stuck` |
 | runs for ever | The same, after `limit` (10 s) |
 | uses too much memory | The same, at `megabytes` (512) |
+| gets too big for the engine | It's set aside at once. See below |
 | answers nonsense | It's set aside. The engine checks every record: a worker can only add to the history of the workflow it was given |
 
 The others lose nothing and repeat nothing. If it died in the middle of an effect that mustn't be repeated, the workflow is told so.
+
+**How big a workflow may get:** the engine keeps its input, its steps with their answers, its unread signals and the values of its key. If that's more than
+`--workflow-memory` (64 MB), it's set aside as `stuck`, and says so. Nothing it did is lost: start the engine with a higher limit and `retry` it, and it goes on. A signal or a value from a client
+that doesn't fit gets a `413` instead, and changes nothing. `history` says how many `bytes` a workflow has. There's no limit for all of them together, but those that wait go to disk.
 
 **Compared with Restate's Node.js processes:** one Node process runs many workflows at once, so a crash or an endless loop there stops all of them. Here it stops one. Both can run several code versions side by side, and both can be serverless.
 
@@ -311,6 +316,17 @@ It gives you everything the client has. The engine is `clot-server`, which `open
 - **One program for each file.** A second one gets an error. If you need more, run a server and use `connect`: the workflows stay the same.
 - **Nothing is isolated.** Workflows run in your program, so one that crashes takes it down, and will again after the next start. An endless loop in TypeScript stops everything.
 - **The disk has to stay**, so it's not for serverless functions, or containers without a volume.
+- **Any option of `clot-server` works**, as `args`: `open("app.log", { order }, { args: ["--history", "all"] })`.
+- **With `engines: 4`**, four threads share the work, each with a file of its own. See [below](#using-more-cores). The number can't change later.
+
+**Several programs can be a [cluster](#running-a-cluster)**, so that a workflow goes on elsewhere when a machine dies:
+
+```ts
+const members = ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map((ip) => ({ peer: `${ip}:7979`, url: `http://${ip}:7878` }));
+const clot = await open("app.log", { order }, { cluster: { members, me: 1, firstTime: true } });    // cluster=clot.Cluster(...) in Python
+```
+
+All of them need the same `CLOT_TOKEN` and `CLOT_SECRET`, and each runs workflows of all. `close` only takes this machine out: the others go on as long as most of them are there.
 
 ## Workers on other machines
 
@@ -375,6 +391,7 @@ The function needs `CLOT_URL`, where it reaches the engine, and the same `CLOT_T
 - **It stops taking work before its time is up** (`most`: 50 s, or on Lambda all but the last 10 s). What's left goes on in the next call. A step that takes longer than the platform allows never ends.
 - **If a call goes wrong, the engine waits longer each time**, from 1 s to 1 minute, and says why on stderr. What crashes a function counts like a crash of any worker.
 - **The function has to be able to reach the engine.** An engine in a private network can't be reached from outside.
+- **With several [engines](#using-more-cores), or in a [cluster](#running-a-cluster), nothing changes**, but each engine calls by itself. So it can be one call for each where a single engine would need one.
 - **For a new version, add another function**: `--function v1=URL --function v2=URL`, each with its `CLOT_VERSION`. Then `client.promote("v2")`. See below.
 - **Only the token protects it.** The engine sends it with every call, so it insists on `https://`.
 - **It hasn't run on a real platform yet**, only on pretend ones on the same machine.
@@ -492,10 +509,36 @@ await client.restart("order-1", "order-1b", { steps: 1 });    // once the bug is
 | `clot_waits_sent_off_total`, `clot_connections_reclaimed_total` | Go up when more clients want to connect than there are places for |
 | `clot_workflow_seconds`, `clot_workflows_ended_total` | How long each kind of workflow takes, and how many fail |
 | `clot_limit`, `clot_limit_running`, `clot_limit_waiting` | For each [limit](#limiting-how-many-run-at-once): how many may run, do, and would like to |
+| `clot_workflows_bytes` | How much memory the workflows take that are in memory |
 | `clot_flush_seconds`, `clot_round_seconds` | A slow disk, or an engine that's too busy |
 | `clot_leader`, `clot_member_behind`, `clot_member_silent_seconds` | In a cluster: whether anyone leads, and whether the others keep up. Ask every machine, because each one answers for itself |
 
 Counters start at 0 again when the engine does, or when another machine leads. At most 100 kinds of workflow get numbers of their own.
+
+### Traces
+
+Clot sends [OpenTelemetry](https://opentelemetry.io) traces to whatever takes OTLP over HTTP: the OpenTelemetry Collector, Jaeger, Grafana Tempo and most services.
+
+```sh
+./clot-server --log shop.log --traces http://localhost:4318/v1/traces -- node orders.ts
+```
+
+Each workflow is a span, and so is each thing it does: steps, sleeps, waits, calls and children, which go on in the same trace.
+
+```ts
+await client.start("order-1", "order", "a book", { traceparent });    // part of your request's trace
+
+await ctx.run("charge", { retry: "safe" }, (key) => pay(key, { headers: { traceparent: ctx.traceparent } }));    // goes on at the other end
+```
+
+- **`ctx.fetch` passes it on by itself**, unless you give it a `traceparent` header.
+- **Without a `traceparent`, a workflow begins a trace of its own.** `--traced 5` only does that for 5% of them. Whoever gives one decides that themselves, with its last digit.
+- **It outlives crashes**, sleeps of months, and moving to another machine. But spans are sent about once a second, and a crash can lose those that weren't.
+- **The span of a workflow is only sent when it ends**, so until then its steps have a parent that isn't there yet.
+- **If nobody takes the spans, workflows don't wait.** Clot keeps the last 20,000, tries again, and counts what it lost in `clot_spans_lost_total`.
+- **Names and errors are in the traces, but no inputs or answers.** Calls are there without what follows the `?` in their URL.
+- `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_SERVICE_NAME` work as usual.
+- Steps of workflows in Blood that run inside the engine only have rough times.
 
 ## Using more cores
 
@@ -657,6 +700,8 @@ python3 conformance/look_check.py ./clot-server                        # lists, 
 python3 conformance/pause_check.py ./clot-server                       # pausing, and changing values from outside, with `kill -9`. Also with CLUSTER=3
 python3 conformance/upgrade_check.py OLD_SERVER ./clot-server 6000 OLD_SDK   # going on where an older version of clot stopped
 python3 conformance/parts_check.py ./clot-server                       # a cluster with several engines, started the wrong way
+python3 conformance/trace_check.py ./clot-server python                # every span that a pretend collector gets. Or node, or bun. Also with ENGINES=3
+python3 conformance/openapi_check.py ./clot-server                     # everything in the OpenAPI description, on a real server. Needs `pip install openapi-spec-validator jsonschema`
 python3 conformance/http_check.py ./clot-server                        # rude clients, and answers only after the flush. With a 3 at the end, for three engines
 ```
 
