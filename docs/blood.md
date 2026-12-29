@@ -45,7 +45,7 @@ layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
 
 ## Running it
 
-A program with workflows in Blood can be a worker of the [server](run.md), like one in TypeScript or Python: `./clot-server --log shop.log -- ./shop`.
+A program with workflows in Blood can be a worker of the [server](run.md), like one in TypeScript or Python: `clot --log shop.log -- ./shop`, or while you write it `clot dev -- ./shop`.
 
 ```blood
 provide {

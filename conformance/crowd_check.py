@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """More connections than the server may have open files: the others have to wait, but it goes on working, and connections that nobody uses make way.
 
-    python3 conformance/crowd_check.py ./clot-server [FILES] [WORKFLOWS]
+    python3 conformance/crowd_check.py bin/clot [FILES] [WORKFLOWS]
 
 With ENGINES=3 and 2000 files, that many share the connections, and more come in than one of them would take.
 """

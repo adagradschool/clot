@@ -1,0 +1,495 @@
+/// The commands for people: what's going on in a clot that runs somewhere, and what to do about it. They ask over
+/// HTTP like everyone else, so they work from anywhere, and know nothing that a program couldn't find out.
+namespace server
+
+pub const TOOLS: str = "And there are commands for a clot that's running. It's at CLOT_URL, or on this machine:
+
+    clot list            what hasn't ended, what it's doing, for how long, and why it isn't further
+        --doing WHAT     only those: stuck, retrying, no-worker, paused, waiting or running
+        --status WHAT    others than those that haven't ended: done or failed
+        --kind NAME      only this workflow
+        --version NAME   only this version
+        --prefix TEXT    only ids that begin like this
+        --most N         how many to show (100)
+    clot show ID         what a workflow did, with what went into each step and what came out
+        --full           without cutting anything short
+    clot retry ID...     let workflows go on that are stuck, after a fix
+    clot dev FILE        runs the workflows in a .ts, .js or .py file, prints what they do, and starts the file again whenever
+                         something changes. After -- can be any other command
+        --fresh          forget what happened before
+        --log FILE       where to keep it (clot-dev.log)
+        --listen HOST:PORT (127.0.0.1:7878)
+    clot patches         which `patched` can go, and what may still need the others
+
+    --json               for programs. For list, show and patches
+"
+
+/// Something to say, and nothing more to do.
+pub struct Cannot { pub why: str }
+
+/// What the engine said.
+struct Reply { status: u16, body: str }
+
+const A_SECOND: i64 = 1000
+const A_MINUTE: i64 = 60000
+const AN_HOUR: i64 = 3600000
+const A_DAY: i64 = 86400000
+
+pub fn is_tool(name: str) -> bool { name == "dev" || name == "list" || name == "show" || name == "retry" || name == "patches" }
+
+// ---------------------------------------------------------------------------------------------
+// Asking.
+
+fn addresses() -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = Vec.new()
+    for part in (std.sys.Env.var("CLOT_URL") ?? "").split(",") {
+        let url = part.trim()
+        while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+        if url != "" { all.push(url) }
+    }
+    if all.len() == 0 { all.push("http://127.0.0.1:7878") }
+    all
+}
+
+fn in_short(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } => "nobody answers"
+            .Dns { host, .. } => "there's no machine called $host"
+            .Timeout { .. } => "it takes too long to answer"
+            .InvalidUrl { .. } => "this isn't an address like http://127.0.0.1:7878"
+            .Tls { detail, .. } => "no secure connection: $detail"
+            .Transport { detail } | .BodyRead { detail } => "the connection broke: $detail"
+            _ => "it can't be reached"
+        }
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => "the answer is too big"
+            _ => "the answer makes no sense. Is it clot?"
+        }
+    }
+}
+
+fn ask_once(method: http.Method, url: str) -> (Reply, str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env } fails { http.ClientError, Cannot } {
+    let req = http.ClientRequest.new(method, url).with_max_response_bytes(268435456)
+    if std.sys.Env.var("CLOT_TOKEN") is .Some(token) && token != "" {
+        req = try { req.with_bearer(token)? } catch { _ => fail Cannot { why: "CLOT_TOKEN has letters that can't be sent" } }
+    }
+    let s = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(268435456) })?
+    defer http.HttpStream.close(move s)
+    let to = if s.status() == 307 { s.header("location") ?? "" } else { "" }
+    let status = s.status()
+    let body = s.read_all_text()?
+    (Reply { status, body }, to)
+}
+
+/// `path` begins with a slash. In a cluster, any machine will do: it says who knows.
+fn say_to(all: Vec<str>, method: http.Method, path: str) -> Reply needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env } fails { Cannot } {
+    let wrong = ""
+    // While a cluster picks a new leader, nobody knows for a moment.
+    for round in 0..20u64 {
+        let busy = false
+        for at in all {
+            let (url, moved) = ("$at$path", false)
+            for _ in 0..5u64 {
+                let (heard, to) = try { ask_once(method, url)? } catch {
+                    Cannot { why } => fail Cannot { why }
+                    http.ClientError.Request { method: m, url: u, kind } => { wrong = "$at: ${in_short(.Request { method: m, url: u, kind })}"; if moved { busy = true }; break }
+                    http.ClientError.Response { method: m, url: u, status, headers, body, kind } => { wrong = "$at: ${in_short(.Response { method: m, url: u, status, headers, body, kind })}"; if moved { busy = true }; break }
+                }
+                // If whoever that is just died, the others find out soon.
+                if to != "" { url = to; moved = true; continue }
+                if heard.status == 503 { busy = true; wrong = "$at: ${reason_in(heard.body)}"; break }
+                if heard.status == 401 { fail Cannot { why: if std.sys.Env.var("CLOT_TOKEN") is .Some(_) { "$at doesn't take this CLOT_TOKEN" } else { "$at wants a token. Set CLOT_TOKEN" } } }
+                return heard
+            }
+        }
+        if !busy { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 250000000 })
+    }
+    fail Cannot { why: if std.sys.Env.var("CLOT_URL") is .Some(_) { wrong } else { "$wrong. If it's somewhere else, set CLOT_URL" } }
+}
+
+@derive(std.Json) struct SaidWrong { @std.Json(default: true) error: str }
+
+fn reason_in(body: str) -> str {
+    let e = try { std.json.decode<SaidWrong>(body)?.error } catch { _ => "" }
+    if e == "" { "the answer makes no sense. Is it clot?" } else { e }
+}
+
+/// What it said, if it's what was asked for.
+fn get(path: str) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env } fails { Cannot } { get_at(addresses(), path)? }
+
+fn get_at(all: Vec<str>, path: str) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env } fails { Cannot } {
+    let heard = say_to(all, .Get, path)?
+    if heard.status != 200 { fail Cannot { why: reason_in(heard.body) } }
+    heard.body
+}
+
+fn read<T: std.Json>(body: str) -> T fails { Cannot } {
+    try { std.json.decode<T>(body)? } catch { _ => fail Cannot { why: "the answer makes no sense. Is it clot, and as new as this one?" } }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What it says.
+
+/// One workflow. Times are milliseconds since 1970, or 0.
+@derive(std.Json) struct Seen {
+    id: str
+    @std.Json(default: true) status: str
+    @std.Json(default: true) reason: str
+    @std.Json(default: true) result: str
+    @std.Json(default: true) kind: str
+    @std.Json(default: true) version: str
+    @std.Json(default: true) began: i64
+    @std.Json(default: true) ended: i64
+    @std.Json(default: true) wakes: i64
+    @std.Json(default: true) doing: str
+    @std.Json(default: true) why: str
+    @std.Json(default: true) since: i64
+    @std.Json(default: true) lock: str
+    @std.Json(default: true) room: str
+    @std.Json(default: true) more: u64
+}
+
+@derive(std.Json) struct SeenPage { workflows: Vec<Seen>, @std.Json(default: true) next: Option<str> }
+
+@derive(std.Json) struct SeenStep {
+    step: u64
+    @std.Json(default: true) branch: u64
+    what: str
+    state: str
+    @std.Json(default: true) answer: Option<str>
+    @std.Json(default: true) data: str
+    @std.Json(default: true) input: Option<str>
+    @std.Json(default: true) error: str
+    @std.Json(default: true) tries: u64
+    @std.Json(default: true) at: i64
+    @std.Json(default: true) until: i64
+}
+
+@derive(std.Json) struct SeenSignal { name: str, @std.Json(default: true) payload: str, @std.Json(default: true) rejected: bool }
+
+/// The rest of a history. What's in `Seen` is there too.
+@derive(std.Json) struct SeenStory {
+    @std.Json(default: true) input: Option<str>
+    @std.Json(default: true) progress: str
+    @std.Json(default: true) cancelled: bool
+    @std.Json(default: true) steps: Vec<SeenStep>
+    @std.Json(default: true) signals: Vec<SeenSignal>
+}
+
+@derive(std.Json) struct SeenLine { @std.Json(default: true) holder: str, @std.Json(default: true) most: u64, @std.Json(default: true) running: u64 }
+
+@derive(std.Json) struct SeenPatch { kind: str, patch: str, first: i64, last: i64 }
+@derive(std.Json) struct SeenPatches { engines: u64, patches: Vec<SeenPatch> }
+
+// ---------------------------------------------------------------------------------------------
+// In words.
+
+/// How long, in the biggest unit that fits.
+fn how_long(ms: i64) -> str {
+    if ms < A_SECOND { return "0s" }
+    if ms < A_MINUTE { return "${ms / A_SECOND}s" }
+    if ms < AN_HOUR { return "${ms / A_MINUTE}m" }
+    if ms < A_DAY { return "${ms / AN_HOUR}h" }
+    "${ms / A_DAY}d"
+}
+
+fn in_days(ms: i64) -> str { if ms < 2 * A_DAY { how_long(ms) } else { "${ms / A_DAY} days" } }
+
+/// Soon, that's how long it still takes. Later, it's the day.
+fn until_when(at: i64, now: i64) -> str {
+    if at <= now { return "" }
+    if at - now < A_DAY { return "for another ${how_long(at - now)}" }
+    "until ${on_day(at, now)}"
+}
+
+fn on_day(at: i64, now: i64) -> str {
+    let then = std.time.utc(std.time.Timestamp { ns: at * 1000000 })
+    let same = std.time.format_civil(then, "%Y") == std.time.format_civil(std.time.utc(std.time.Timestamp { ns: now * 1000000 }), "%Y")
+    std.time.format_civil(then, if same { "%e %b" } else { "%e %b %Y" }).trim()
+}
+
+/// Everything on one line, because it's part of one. A terminal does things when it's told certain letters, and what's in here came from anywhere.
+fn on_one_line(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(s)
+    let gap = false
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        // The second half of those that take two bytes: U+0080 to U+009F.
+        let hidden = c < 32 || c == 127 || c == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] < 0xA0 || i > 0 && bytes[i - 1] == 0xC2 && c < 0xA0
+        if hidden { if !gap { b.push_byte(32) }; gap = true; continue }
+        gap = false
+        b.push_byte(c)
+    }
+    b.to_str() ?? ""
+}
+
+/// How many letters, which isn't how many bytes.
+fn wide(s: str) -> u64 { let n = 0u64; for c in std.bytes.of_str(s) { if c & 0xC0 != 0x80 { n += 1 } }; n }
+
+fn shortened(s: str, most: u64) -> str {
+    let one = on_one_line(s)
+    if most == 0 || wide(one) <= most { return one }
+    let bytes = std.bytes.of_str(one)
+    let (at, n) = (0u64, 0u64)
+    while at < bytes.len() { if bytes[at] & 0xC0 != 0x80 { if n == most - 1 { break }; n += 1 }; at += 1 }
+    "${one[0..at]}…"
+}
+
+fn padded(s: str, to: u64) -> str { let out = s.clone(); for _ in wide(s)..std.num.max(to, wide(s)) { out = "$out " }; out }
+
+/// In columns, with the last one as wide as it is.
+fn in_columns(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = Vec.new()
+    for row in rows { for i in 0..row.len() { if i == widths.len() { widths.push(0) }; if i + 1 < row.len() { widths[i] = std.num.max(widths[i], wide(row[i])) } } }
+    let b = std.bytes.Bytes.new()
+    for row in rows {
+        let line = ""
+        for i in 0..row.len() { line = if i + 1 < row.len() { "$line${padded(row[i], widths[i])}  " } else { "$line${row[i]}" } }
+        b.push_str(line.trim_end())
+        b.push_str("\n")
+    }
+    b.to_str() ?? ""
+}
+
+/// What it's doing, or how it ended.
+fn state_of(w: Seen) -> str { if w.doing != "" { w.doing.clone() } else { w.status.clone() } }
+
+/// Why it isn't further, with when that's over if anyone knows.
+fn why_of(w: Seen, now: i64) -> str {
+    if w.doing == "" { return if w.status == "done" { w.result.clone() } else { w.reason.clone() } }
+    let why = w.why.clone()
+    let till = if w.doing == "waiting" { until_when(w.wakes, now) } else { "" }
+    if till != "" { why = if why == "asleep" || why == "to begin" { "$why $till" } else { "$why, $till" } }
+    if w.doing == "retrying" && w.wakes - now >= A_SECOND { why = "$why (again in ${how_long(w.wakes - now)})" }
+    if w.more > 0 { why = "$why, and ${w.more} more ${if w.more == 1 { "branch" } else { "branches" }}" }
+    why
+}
+
+/// The ones that need someone come first.
+fn how_urgent(w: Seen) -> u64 { match state_of(w) { "stuck" => 0, "retrying" => 1, "no worker" => 2, "paused" => 3, "waiting" => 4, "running" => 5, _ => 6 } }
+
+/// `now` and `rows` say what a list looks like, and `others` how many of each weren't shown.
+fn show_list(rows: Vec<Seen>, now: i64, others: Vec<(str, u64)>) -> str {
+    let table: Vec<Vec<str>> = Vec.new()
+    for w in rows {
+        let since = if w.doing == "" { w.ended } else { w.since }
+        table.push([on_one_line(w.id), state_of(w), if since > 0 { how_long(now - since) } else { "" }, shortened(why_of(w, now), 300)])
+    }
+    let out = in_columns(table)
+    let (n, each) = (0u64, "")
+    for (what, many) in others { n += many; each = "$each${if each == "" { "" } else { ", " }}$many $what" }
+    if n > 0 { out = "$out\nand $n more: $each. --most N shows more of them, and --kind or --doing fewer.\n" }
+    out
+}
+
+fn show_story(w: Seen, t: SeenStory, now: i64, full: bool) -> str {
+    let most = if full { 0u64 } else { 200 }
+    let since = if w.doing == "" { w.ended } else { w.since }
+    let head: Vec<Vec<str>> = Vec.new()
+    head.push(["id", on_one_line(w.id)])
+    head.push(["workflow", "${on_one_line(w.kind)}${if w.version == "" { "" } else { ", version ${on_one_line(w.version)}" }}"])
+    if w.began > 0 { head.push(["began", "${how_long(now - w.began)} ago, ${std.time.format_civil(std.time.utc(std.time.Timestamp { ns: w.began * 1000000 }), "%F %T")} UTC"]) }
+    head.push(["now", "${state_of(w)}${if since > 0 { ", for ${how_long(now - since)}" } else { "" }}${if t.cancelled && w.doing != "" { ", and cancelled" } else { "" }}"])
+    let why = why_of(w, now)
+    if why != "" { head.push([if w.doing == "" && w.status == "done" { "result" } else { "why" }, shortened(why, if w.doing == "stuck" { 0 } else { most })]) }
+    if t.progress != "" { head.push(["progress", shortened(t.progress, most)]) }
+    let Some(input) = t.input else { return "${in_columns(head)}\nIts steps weren't kept. --history says when they are.\n" }
+    head.push(["input", shortened(input, most)])
+    for s in t.signals { head.push(["unread", "signal \"${on_one_line(s.name)}\"${if s.rejected { ", rejected" } else { "" }}: ${shortened(s.payload, most)}"]) }
+    let table: Vec<Vec<str>> = Vec.new()
+    for s in t.steps {
+        let where = if s.branch > 0 { "${s.branch}." } else { "" }
+        let how = s.state.clone()
+        if s.tries > 1 { how = "$how, ${s.tries} tries" }
+        if s.until > now { how = "$how ${until_when(s.until, now)}" }
+        table.push(["$where${s.step}", on_one_line(if s.what.starts_with("wait ") { "signal ${s.what[5..s.what.len()]}" } else { s.what.clone() }), how, if s.at > 0 { "${how_long(now - s.at)} ago" } else { "" }])
+    }
+    let lines = in_columns(table).split("\n")
+    let b = std.bytes.Bytes.new()
+    b.push_str(in_columns(head))
+    if t.steps.len() > 0 { b.push_str("\n") }
+    let gap = 0u64
+    for row in table { gap = std.num.max(gap, wide(row[0]) + 2) }
+    let pad = padded("", gap)
+    for i in 0..t.steps.len() {
+        b.push_str("${lines[i]}\n")
+        let s = t.steps[i]
+        if s.input is .Some(x) { b.push_str("$pad  in   ${shortened(x, most)}\n") }
+        if s.answer is .Some(x) { if x != "" { b.push_str("$pad  ${if s.state == "failed" { "why " } else { "out " }} ${shortened(x, most)}\n") } }
+        if s.data != "" { b.push_str("$pad  data ${shortened(s.data, most)}\n") }
+        if s.error != "" { b.push_str("$pad  why  ${shortened(s.error, most)}\n") }
+    }
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// The commands.
+
+struct Command { ids: Vec<str>, query: str, status: str, most: u64, json: bool, full: bool }
+
+fn wish(name: str, args: Vec<str>) -> Command fails { Cannot } {
+    let w = Command { ids: Vec.new(), query: "", status: "unfinished", most: 100, json: false, full: false }
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--json" && name != "retry" { w.json = true; continue }
+        if a == "--full" && name == "show" { w.full = true; continue }
+        if !a.starts_with("-") && (name == "show" || name == "retry") { w.ids.push(a); continue }
+        let known = name == "list" && is_one_of("--doing, --status, --kind, --version, --prefix, --most", a)
+        if !known { fail Cannot { why: "clot $name doesn't know $a. `clot --help` says what there is" } }
+        if i == args.len() { fail Cannot { why: "$a needs something after it" } }
+        let value = args[i].clone()
+        i += 1
+        match a {
+            "--most" => { w.most = std.num.parse_u64(value) ?? 0; if w.most == 0 { fail Cannot { why: "--most has to be a number from 1" } } }
+            "--status" => w.status = value
+            _ => w.query = "${w.query}&${a[2..a.len()]}=${in_query(value)}"
+        }
+    }
+    if name == "show" && w.ids.len() != 1 { fail Cannot { why: "say which workflow: clot show ID" } }
+    if name == "retry" && w.ids.len() == 0 { fail Cannot { why: "say which workflow: clot retry ID" } }
+    w
+}
+
+/// With several engines, only the one that has the line knows who's in there. `known` is what was asked before.
+fn say_who(mut w: Seen, mut known: std.Map<str, str>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env } fails { Cannot } {
+    let name = if w.lock != "" { w.lock.clone() } else { w.room.clone() }
+    if name == "" || !w.why.ends_with("\"$name\"") { return }
+    let path = "/${if w.lock != "" { "locks" } else { "rooms" }}/${in_query(name)}"
+    if !known.contains(path) {
+        let line = read<SeenLine>(get(path)?)?
+        known.insert(path.clone(), if line.holder != "" { ", held by ${line.holder}" } else if line.most > 0 { ", ${line.running} of ${line.most} running" } else { "" })
+    }
+    w.why = "${w.why}${known.get(path) ?? ""}"
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+pub fn use_tool(args: Vec<str>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio } fails { Cannot, std.sys.IoError } {
+    let w = wish(args[0], args)?
+    match args[0] {
+        "list" => list_all(w)?
+        "show" => {
+            let id = in_query(w.ids[0])
+            let body = get("/workflows/$id/history")?
+            if w.json { std.sys.Stdio.write_out("$body\n")?; return }
+            let seen = read<Seen>(body)?
+            say_who(mut seen, mut std.Map.new())?
+            std.sys.Stdio.write_out(show_story(seen, read<SeenStory>(body)?, now_ms(), w.full))?
+        }
+        "retry" => for id in w.ids { retry_one(id)? }
+        _ => list_patches(w)?
+    }
+}
+
+fn list_all(w: Command) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio } fails { Cannot, std.sys.IoError } {
+    let kept: Vec<Seen> = Vec.new()
+    let others: std.Map<str, u64> = std.Map.new()
+    let from = ""
+    let n = 0u64
+    if w.json { std.sys.Stdio.write_out("{\"workflows\":[")? }
+    while true {
+        let size = if w.json { std.num.min(1000, w.most - n) } else { 1000 }
+        let body = get("/workflows?status=${in_query(w.status)}${w.query}&limit=$size$from")?
+        let page = read<SeenPage>(body)?
+        if w.json && page.workflows.len() > 0 {
+            // As it came. The rest of the answer has no brackets.
+            let (a, b) = (body.find("[") ?? 0, body.rfind("]") ?? 0)
+            std.sys.Stdio.write_out("${if n > 0 { "," } else { "" }}${body[a + 1..b]}")?
+        }
+        n += page.workflows.len()
+        if !w.json { for x in page.workflows { kept.push(x.clone()) }; keep_best(mut kept, w.most, mut others, false) }
+        let Some(next) = page.next else { break }
+        if w.json && n >= w.most { break }
+        from = "&from=$next"
+    }
+    if w.json { std.sys.Stdio.write_out("]}\n")?; return }
+    keep_best(mut kept, w.most, mut others, true)
+    let known: std.Map<str, str> = std.Map.new()
+    for i in 0..kept.len() { say_who(mut kept[i], mut known)? }
+    let rest: Vec<(str, u64)> = Vec.new()
+    for what in ["stuck", "retrying", "no worker", "paused", "waiting", "running", "done", "failed"] { let many = others.get(what) ?? 0; if many > 0 { rest.push((what.clone(), many)) } }
+    std.sys.Stdio.write_out(show_list(kept, now_ms(), rest))?
+}
+
+/// Of all there are, only the most urgent stay, and of those the ones that have been like that for longest. The others are counted.
+fn keep_best(mut all: Vec<Seen>, most: u64, mut others: std.Map<str, u64>, last: bool) {
+    if !last && all.len() < most + 5000 { return }
+    let order: Vec<(u64, i64, u64)> = Vec.new()
+    for i in 0..all.len() { order.push((how_urgent(all[i]), if all[i].doing == "" { -all[i].ended } else { all[i].since }, i)) }
+    order.sort()
+    let best: Vec<Seen> = Vec.new()
+    for k in 0..order.len() {
+        let w = all[order[k].2]
+        if k < most { best.push(w.clone()); continue }
+        let what = state_of(w)
+        let so_far = others.get(what) ?? 0
+        others.insert(what, so_far + 1)
+    }
+    all = best
+}
+
+fn retry_one(id: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio } fails { Cannot, std.sys.IoError } {
+    let at = "/workflows/${in_query(id)}"
+    let was = read<Seen>(get("$at/history")?)?
+    let name = on_one_line(id)
+    if was.status != "stuck" {
+        std.sys.Stdio.write_out(if was.doing == "" { "$name isn't stuck: it's ${was.status}\n" } else { "$name isn't stuck: it's ${was.doing}${if was.why == "" { "" } else { ": ${shortened(was.why, 200)}" }}\n" })?
+        return
+    }
+    let heard = say_to(addresses(), .Post, "$at/retry")?
+    if heard.status != 200 { fail Cannot { why: "$name: ${reason_in(heard.body)}" } }
+    std.sys.Stdio.write_out("$name goes on\n")?
+}
+
+struct Need { count: u64, id: str, began: i64 }
+
+fn list_patches(w: Command) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio } fails { Cannot, std.sys.IoError } {
+    // Each engine knows when it first saw one. The first of all counts.
+    let all: std.Map<(str, str), (i64, i64)> = std.Map.new()
+    let (at, engines) = (0u64, 1u64)
+    while at < engines {
+        let said = read<SeenPatches>(get("/patches?engine=$at")?)?
+        engines = said.engines
+        for p in said.patches {
+            let (first, last) = all.get((p.kind.clone(), p.patch.clone())) ?? (p.first, p.last)
+            all.insert((p.kind.clone(), p.patch.clone()), (std.num.min(first, p.first), std.num.max(last, p.last)))
+        }
+        at += 1
+    }
+    let now = now_ms()
+    let names: Vec<(str, str)> = Vec.new()
+    for (name, _) in all.entries() { names.push(name.clone()) }
+    names.sort()
+    let table: Vec<Vec<str>> = Vec.new()
+    let json = ""
+    for (kind, patch) in names {
+        let (first, last) = all.get((kind.clone(), patch.clone())) ?? (0, 0)
+        let need = who_needs(kind, patch, first + A_DAY)?
+        // Until then, a worker with the old code may still begin one.
+        let safe = first + A_DAY <= now
+        json = "$json${if json == "" { "" } else { "," }}{\"kind\":${quoted(kind)},\"patch\":${quoted(patch)},\"first\":$first,\"last\":$last,\"can_go\":${safe && need.count == 0},\"needed_by\":${need.count}${if need.count == 0 { "" } else { ",\"oldest\":${quoted(need.id)}" }}}"
+        let verdict = if need.count > 0 { "${need.count} may still need it, the oldest is ${on_one_line(need.id)}, ${in_days(now - need.began)}" }
+            else if safe { "can go" }
+            else { "can go in ${how_long(first + A_DAY - now + AN_HOUR - 1)}, if no old workers are left" }
+        table.push([on_one_line(kind), on_one_line(patch), verdict])
+    }
+    std.sys.Stdio.write_out(if w.json { "{\"patches\":[$json]}\n" } else { in_columns(table) })?
+}
+
+/// Those that began before `before` and never got a yes.
+fn who_needs(kind: str, patch: str, before: i64) -> Need needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env } fails { Cannot } {
+    let need = Need { count: 0, id: "", began: std.i64.MAX }
+    let from = ""
+    while true {
+        let page = read<SeenPage>(get("/workflows?status=unfinished&kind=${in_query(kind)}&without_patch=${in_query(patch)}&before=$before&limit=1000$from")?)?
+        for x in page.workflows { need.count += 1; if x.began < need.began { need.began = x.began; need.id = x.id.clone() } }
+        let Some(next) = page.next else { return need }
+        from = "&from=$next"
+    }
+    need
+}

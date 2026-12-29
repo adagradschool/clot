@@ -2,7 +2,7 @@
 """More to do than the engine wants to have in line, and more clients that wait than it has places for: everything still happens once,
 and clients of both SDKs get every result without doing anything special.
 
-    python3 conformance/busy_check.py ./clot-server [WORKFLOWS]
+    python3 conformance/busy_check.py bin/clot [WORKFLOWS]
 
 Also with ENGINES=3.
 """

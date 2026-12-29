@@ -391,7 +391,7 @@ class Handle(_t.Generic[_O]):
         self._flow, self._engine = flow, engine
 
     def send(self, signal: Signal[_I], value: _I | None = None) -> bool:
-        """`False` if it isn't running. From outside, it's never sent twice, so if the connection breaks, this raises `Unsure`."""
+        """`False` if there's no such workflow, or it has ended. One that's stuck reads it once it goes on. From outside, it's never sent twice, so if the connection breaks, this raises `Unsure`."""
         at = self._within()
         if at:
             return at.send(self.id, signal.name, at.sure(lambda: signal._given(value)))
@@ -895,12 +895,13 @@ class _Branch:
         if how == 4:
             raise self.refuse(text)
         if how == 1:
-            self._again(kind, text, type(why).__name__)
+            self._again(kind, text, why)
         d.took(self._lane, self._step, s.began)
         if how == 2:
             self._give_up(name, text)
         if how == 3:
             self._set(name, "", _LOST)
+            _complain(self._key(), name, why, f": {type(why).__name__}: {why}")
             raise Interrupted(f"interrupted at step {self._step}") from why
         self._set(name, text, _DONE)
         return text
@@ -1311,7 +1312,7 @@ class _Branch:
         self._settle()
         return None
 
-    def _again(self, kind, why, raised):
+    def _again(self, kind, why, error):
         d, history = self._desk, self._desk.lanes[self._lane].history
         tries = 1 + (history[self._step - 1].tries if self._step <= len(history) else 0)
         if tries >= kind.attempts:
@@ -1321,7 +1322,7 @@ class _Branch:
         wait = _wait_after(tries, f"{self.id}#{self._lane}.{self._step}")
         due = _FOREVER if wait > _FOREVER - d.now else d.now + wait
         # Or a mistake in the code would be tried for ever, and nobody would know.
-        print(f"clot: {self._key()} {kind.name}, attempt {tries}: {raised}: {why}. Again in {wait / 1e9:.1f} s", file=_sys.stderr)
+        _complain(self._key(), kind.name, error, f", attempt {tries}: {type(error).__name__}: {why}. Again in {wait / 1e9:.1f} s")
         d.change(13, self._lane, self._step, kind.name, f"{due} -{why}", tries)
         d.note(self._lane, self._step, self._gave)
         self._halt(_SUSPENDED, due)
@@ -1674,6 +1675,20 @@ def _nanos(time):
     return int(_millis(time) * 1000 + 0.5) * 1000
 
 
+_shown = {}  # The steps that `clot dev` has shown an error of.
+
+
+def _complain(who, what, error, how):
+    """Says that a step failed. `clot dev` says so itself, so there it's only where, and only the first time."""
+    if not _os.environ.get("CLOT_DEV"):
+        print(f"clot: {who} {what}{how}", file=_sys.stderr)
+    elif error is not None and (who, what) not in _shown:
+        if len(_shown) >= 1000:
+            _shown.clear()
+        _shown[who, what] = True
+        _traceback.print_exception(error)
+
+
 def _wait_after(n, key):
     """How long to wait before a step is tried again: 0.1 s, then twice as long each time, up to a minute. A bit less, so that not all of them come at
     the same moment."""
@@ -2001,7 +2016,7 @@ class _Hands:
             if s.told:
                 self._close(s)
         if how != 0:
-            print(f"clot: {s.key} {s.kind.name}: {type(why).__name__ + ': ' + str(why) if why else 'it took too long'}", file=_sys.stderr)
+            _complain(s.key, s.kind.name, why, f": {type(why).__name__ + ': ' + str(why) if why else 'it took too long'}")
         try:
             _os.write(self.wakes, b".")
         except (BlockingIOError, OSError):
@@ -2698,7 +2713,7 @@ class Clot(Client):
     """What `open` gives: a client for an engine that belongs to this program."""
 
     def __init__(self, path, workflows, engine, at_once, version, args, engines, cluster, token, listen):
-        self._program = engine or _os.environ.get("CLOT_ENGINE") or "clot-server"
+        self._program = engine or _os.environ.get("CLOT_ENGINE") or "clot"
         self._token = token or cluster and _os.environ.get("CLOT_TOKEN") or _secrets.token_hex(24)
         self._env, self._first, where = {}, [], []
         args = ["--engines", str(engines), *args]
@@ -2826,7 +2841,7 @@ def open(path: str | _os.PathLike[str], workflows: _t.Iterable[Workflow[_t.Any, 
     Whatever was going on when the program last ended, however it did, goes on now. Only one program can have the file open. If
     another one has it, this raises `RuntimeError`.
 
-    The workflows run in `at_once` threads. `engine` is the engine's program. Otherwise it's `CLOT_ENGINE`, or `clot-server` from the
+    The workflows run in `at_once` threads. `engine` is the engine's program. Otherwise it's `CLOT_ENGINE`, or `clot` from the
     `PATH`. `args` are more of its own options, like `["--keep", "7d"]`.
 
     With `engines`, so many threads share the workflows, each with a file of its own next to this one. It can't change later, and

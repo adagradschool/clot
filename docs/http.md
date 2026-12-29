@@ -14,7 +14,7 @@ If `CLOT_TOKEN` is set, send it as `Authorization: Bearer TOKEN`. Inputs, signal
 |---|---|
 | `PUT /workflows/ID?kind=KIND&key=KEY&after=SECONDS&keep=SECONDS&pool=POOL` | Start a workflow. The body is its input, as it is. Only `kind` is required |
 | `GET /workflows/ID` | `{"id":…,"status":…}`: `running`, `done` with a `result`, or `failed` or `stuck` with a `reason`, and `data` if the failure came with any |
-| `POST /workflows/ID/signals/NAME` | Send it a signal. The body is what's in it |
+| `POST /workflows/ID/signals/NAME` | Send it a signal. The body is what's in it. One that's stuck or paused gets it too, and reads it once it goes on |
 | `POST /workflows/ID/rejections/NAME` | Tell it that a signal won't come. The body says why |
 | `POST /workflows/ID/cancel` | Ask it to stop. It can undo what it did |
 | `POST /workflows/ID/kill` | End it at once |

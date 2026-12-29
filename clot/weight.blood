@@ -64,7 +64,7 @@ fn without_big(mut l: Log, move jobs: Vec<Job>) -> Vec<Job> {
 
 /// Whether so much more can come in from outside. A workflow that isn't there doesn't mind.
 fn has_space(mut l: Log, id: str, more: u64) -> bool needs { Paper } {
-    let .Some(who) = running(mut l, id) else { return true }
+    let .Some(who) = fetch(mut l, id) else { return true }
     leaves_room(l, weigh_workflow(l.state, who), more)
 }
 

@@ -488,7 +488,7 @@ fn name_of_state(s: clot.Told) -> str {
 
 fn done(wrong: Option<str>) -> Plan { if wrong is .Some(why) { refuse(409, why) } else { .Json { status: 200, body: "{\"ok\":true}" } } }
 
-fn unknown(a: Ask) -> Plan { refuse(404, if a.param("key") is .Some(_) || clot.key_in(a.path[1]) is .Some(_) { "this key has no workflow with this id" } else { "there's no workflow with this id. If it has a key, say which, with ?key=" }) }
+fn unknown(a: Ask) -> Plan { refuse(404, if a.param("key") is .Some(_) || clot.key_in(a.path[1]) is .Some(_) { "this key has no workflow with this id" } else { "there's no workflow with this id. If it has a key, say which, with ?key=…" }) }
 
 fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
     let id = clot.Store.named(a.path[1], a.param("key") ?? "")
@@ -520,7 +520,7 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
             if !clot.Store.has_space(id, a.path[3].len() + a.body.len() + 60) { return refuse(413, "it has no memory left for this") }
             if clot.Store.no_such_signal(a.path[3]) is .Some(why) && clot.Store.status(id) is .Some(_) { return refuse(400, why) }
             if clot.Store.signal(id, a.path[3], a.body, a.path[2] == "rejections") { return .Json { status: 202, body: "{\"ok\":true}" } }
-            if clot.Store.status(id) is .None { unknown(a) } else { refuse(409, "it isn't running any more") }
+            if clot.Store.status(id) is .None { unknown(a) } else { refuse(409, "it has ended") }
         }
         3 if a.path[2] == "cancel" || a.path[2] == "kill" => {
             if a.method != "POST" { return refuse(405, "only POST works here") }

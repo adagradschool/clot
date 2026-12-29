@@ -219,6 +219,29 @@ layer Changed: Workflows needs { Signals } {
     fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { Signals.wait("something else")? }
 }
 
+test "what comes while one is stuck reaches it once it goes on" {
+    for cancels in [false, true] { provide { std.sys.MemFs, TestTime } {
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } { let _ = start("l", "letter", "")?; run_until_idle()? }
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Changed } {
+            assert signal("l", "nobody reads this", "")?
+            run_until_idle()?
+            settle_down()?
+            assert Store.counts() == (0, 1) && status("l")? is .Some(.Stuck { .. })
+            if cancels { assert cancel("l")? } else { assert signal("l", "msg", "hi")? }
+            run_until_idle()?
+            assert status("l")? is .Some(.Stuck { .. })
+            settle_down()?
+        }
+        provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Idlers } {
+            run_until_idle()?
+            assert status("l")? is .Some(.Stuck { .. })
+            assert retry("l")?
+            run_until_idle()?
+            if cancels { assert failure_of("l")? == CANCELLED } else { assert status("l")? == .Some(.Done { result: "got hi" }) }
+        }
+    } }
+}
+
 test "one that's stuck says so from disk, and carries on once its code is back" {
     provide { std.sys.MemFs, TestTime } {
         provide { FileLog("/clot.log", parks()), Ledger(parks()), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Changed } {

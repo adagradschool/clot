@@ -1,0 +1,102 @@
+/// What just happened, one line at a time, for whoever is writing workflows and has them run next to the editor. See `clot dev`.
+namespace clot
+
+/// `what` happened to the workflow `id`, with what went in, if it's a step, and what came of it.
+pub struct Happening { pub id: str, pub what: str, pub input: Option<str> = .None, pub how: str = "", pub bad: bool = false, who: u64 = std.u64.MAX, lane: u64 = 0, step: u64 = 0 }
+
+/// Whether it's about a step, and not about the whole workflow.
+pub fn Happening.is_step(h: Happening) -> bool { h.who != std.u64.MAX }
+
+/// If nobody takes them, only so many are kept.
+const MOST_TOLD: u64 = 10000
+
+/// Call this before `r` changes anything.
+fn tell_of(mut l: Log, r: Record) {
+    if l.told.len() >= MOST_TOLD { return }
+    match r {
+        .Start { id, kind, input, at_ns, .. } => l.told.push(begins(l, id, kind, input, at_ns))
+        .Call { id, kind, input, at_ns, .. } => l.told.push(begins(l, id, kind, input, at_ns))
+        .Set { who, lane, step, what, answer, state } => tell_step(mut l, who, lane, step, what, answer, state)
+        .Again { who, lane, step, what, answer, .. } => {
+            let how = "${read_failure(why_again(answer)).reason}. Again in ${in_time(due_again(answer) - l.now)}"
+            tell_end_of(mut l, who, lane, step, what, how, true)
+        }
+        // What went in comes after what made the step.
+        .Given { who, lane, step, input } => if l.told.len() > 0 {
+            let i = l.told.len() - 1
+            if l.told[i].who == who && l.told[i].lane == lane && l.told[i].step == step && l.told[i].input is .None { l.told[i].input = .Some(input.clone()) }
+        }
+        .Take { who, what, name, .. } => {
+            let bad = false
+            let text = ""
+            if find_letter(l.state, who, name) is .Some(i) { bad = l.state.all[who].inbox[i].bad; text = l.state.all[who].inbox[i].payload.clone() }
+            note(mut l, who, "gets ${in_words(what)}", text, bad)
+        }
+        .Send { who, name, to, .. } => note(mut l, who, "sends signal \"$name\" to ${l.state.all[to].id}", "", false)
+        .Close { who, status, .. } => match status {
+            .Done { result } => note(mut l, who, "is done", result, false)
+            .Failed { reason, .. } => note(mut l, who, "failed", reason, true)
+            .Stuck { reason } => note(mut l, who, "is stuck", reason, true)
+            .Running => ()
+        }
+        .Retry { who } => note(mut l, who, "goes on", "", false)
+        .Cancel { who } => note(mut l, who, "is cancelled", "", false)
+        .Pause { who, on } => note(mut l, who, if on { "is paused" } else { "isn't paused any more" }, "", false)
+        .Progress { who, value } => note(mut l, who, "says", value, false)
+        _ => ()
+    }
+}
+
+fn note(mut l: Log, who: u64, what: str, how: str, bad: bool) { l.told.push(Happening { id: l.state.all[who].id.clone(), what: what.clone(), how: how.clone(), bad }) }
+
+fn begins(l: Log, id: str, kind: str, input: str, at_ns: i64) -> Happening {
+    Happening { id: id.clone(), what: if at_ns > l.now { "will begin $kind in ${in_time(at_ns - l.now)}" } else { "begins $kind" }, how: input.clone() }
+}
+
+fn tell_step(mut l: Log, who: u64, lane: u64, step: u64, what: str, answer: str, state: StepState) {
+    if split_size(what) is .Some(_) || what.starts_with(RACE) || what.starts_with("call ") || what.starts_with("send ") { return }
+    if what.starts_with("wait ") {
+        let until_ns = std.num.parse_i64(answer) ?? FOREVER
+        match state {
+            .Begun => note(mut l, who, "waits for ${in_words(what)}${if until_ns < FOREVER { ", for ${in_time(until_ns - l.now)} at most" } else { "" }}", "", false)
+            .Done => note(mut l, who, "waited long enough for ${in_words(what)}", "", false)
+            _ => ()
+        }
+        return
+    }
+    if what.starts_with("sleep ") { if state == .Done { note(mut l, who, "sleeps for ${in_time((std.num.parse_i64(answer) ?? 0) - l.now)}", "", false) }; return }
+    if what.starts_with(LOCK) {
+        match state {
+            .Posted => note(mut l, who, "wants ${in_words(what)}", "", false)
+            .Held | .Done => note(mut l, who, "has ${in_words(what)}", "", false)
+            _ => ()
+        }
+        return
+    }
+    if what.starts_with(UNLOCK) { note(mut l, who, "gives back lock \"${what[UNLOCK.len()..what.len()]}\"", "", false); return }
+    if what.starts_with("result ") { if state == .Posted { note(mut l, who, "waits for ${in_words(what)}", "", false) }; return }
+    if what.starts_with("cancel ") { if state == .Done || state == .Posted { note(mut l, who, "cancels ${what[7..what.len()]}", "", false) }; return }
+    match state {
+        .Done => tell_end_of(mut l, who, lane, step, what, answer, false)
+        .Failed => tell_end_of(mut l, who, lane, step, what, read_failure(answer).reason, true)
+        .Lost => tell_end_of(mut l, who, lane, step, what, "was interrupted, and nobody knows how far it got", true)
+        .Patched => note(mut l, who, what, "", false)
+        _ => ()
+    }
+}
+
+/// `what` is over, or will be tried again.
+fn tell_end_of(mut l: Log, who: u64, lane: u64, step: u64, what: str, how: str, bad: bool) {
+    let history = l.state.all[who].lanes[lane].history
+    let input: Option<str> = if step <= history.len() { history[step - 1].input.clone() } else { .None }
+    l.told.push(Happening { id: l.state.all[who].id.clone(), what: what.clone(), input, how: how.clone(), bad, who, lane, step })
+}
+
+/// In the biggest unit that fits.
+fn in_time(ns: i64) -> str {
+    let ms = std.num.max(ns, 0) / 1000000
+    // A few milliseconds have passed since someone said "3 days".
+    if ms < 1000 { return "$ms ms" }
+    let s = (ms + 500) / 1000
+    if s < 120 { "$s s" } else if s < 7200 { "${(s + 30) / 60} min" } else if s < 172800 { "${(s + 1800) / 3600} h" } else { "${(s + 43200) / 86400} days" }
+}

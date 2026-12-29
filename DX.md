@@ -199,6 +199,7 @@ order-40  waiting    6d   signal "approval", until 2 Jan
 - **Everything that hasn't ended, and why it isn't moving.** Only `stuck` surely needs a person. For the rest it says how long, because clot can't know what's normal.
 - **It doesn't guess.** Changed code and hidden randomness look the same to clot, so it doesn't say which it was. It doesn't claim that a step ran twice either, because it doesn't know.
 - `clot show order-22` has the steps, with what went in and came out. `clot retry order-17` goes on after a fix.
+- **A stuck workflow still takes signals and cancels.** It acts on them once it goes on.
 - **Every command that shows something has `--json`**, for scripts and coding agents.
 
 **A small dashboard**, built into the engine as one page: the list, and one workflow with its steps over time. It has buttons for what the API does already: retry, cancel, pause and signal. No charts, because `/metrics` is there for that, and no accounts. Away from this machine it needs the token. Today the engine turns web pages away so that no website can start workflows here, so the dashboard needs a safe way in.
@@ -208,7 +209,7 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 ## Running it
 
 - **`npm install useclot` and `pip install useclot` bring the engine along**, ready built. `clot` is taken on both. The command is `clot`, Python has `import clot`, and TypeScript `import { workflow, step } from "useclot"`. Both names were free on 29 December 2026, and have to be registered.
-- **`clot dev orders.ts`** starts everything, restarts on changes and prints each step.
+- **`clot dev orders.ts`** starts everything, restarts on changes and prints each step. After a change, it tries the stuck ones again.
 - **There's one `serve`**, whether the engine started it or it connects by itself. `open` stays for clot inside a program, and so do the functions for serverless.
 - **A worker does many steps at once**, unless told otherwise.
 - **Tracing works by itself.** You only say where traces go (`--traces`), and nothing in a workflow changes. `start` joins the trace that's running in the caller, and inside a step the step is the current trace, so HTTP libraries that use OpenTelemetry show up below it. Bun's own `fetch` doesn't. Without OpenTelemetry in the program nothing happens, and it isn't a dependency. `traceparent` goes from the SDKs.

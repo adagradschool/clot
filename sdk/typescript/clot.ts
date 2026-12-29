@@ -178,7 +178,7 @@ export class Handle<O> {
     [this.id, this.#engine] = [id.toWellFormed(), engine];
   }
 
-  /** `false` if it isn't running. From outside, it's never sent twice, so if the connection breaks, this throws `Unsure`. */
+  /** `false` if there's no such workflow, or it has ended. One that's stuck reads it once it goes on. From outside, it's never sent twice, so if the connection breaks, this throws `Unsure`. */
   async send<T>(signal: Signal<T>, ...value: One<T>): Promise<boolean> {
     const text = given(value[0], `what's sent as "${signal.name}"`);
     const at = this.#within();
@@ -627,9 +627,10 @@ class Branch {
       if (once && !(why instanceof NotDone)) {
         if (d.sampled) d.took(this.#lane, this.#step, from);
         this.#set(name, "", State.Lost);
+        complain(this.#key(), name, why, `: ${nameOf(why)}: ${reason}`);
         throw new Interrupted(`interrupted at step ${this.#step}`, { cause: why });
       }
-      return this.#again(name, reason, kind.backoff, why instanceof Error ? why.name : "threw");
+      return this.#again(name, reason, kind.backoff, why);
     }
     this.#alive();
     if (d.sampled) d.took(this.#lane, this.#step, from);
@@ -650,12 +651,12 @@ class Branch {
       clearTimeout(timer);
       line.ended(ticket, how, text, from);
     };
-    const again = (why: string, kind: string) => {
-      console.error(`clot: ${key} ${name}: ${kind}: ${why}`);
+    const again = (why: string, error?: unknown) => {
+      complain(key, name, error, `: ${error === undefined ? "timeout" : nameOf(error)}: ${why}`);
       end(1, why);
     };
     const ms = Number(limit / 1000000n);
-    const timer = setTimeout(() => (once ? end(3, "") : again(`it took longer than ${ms / 1000} s`, "timeout")), Math.min(Math.max(ms - (performance.now() - from), 0), 2 ** 31 - 1));
+    const timer = setTimeout(() => (once ? end(3, "") : again(`it took longer than ${ms / 1000} s`)), Math.min(Math.max(ms - (performance.now() - from), 0), 2 ** 31 - 1));
     work.then(
       answer => end(0, answer),
       e => {
@@ -669,8 +670,9 @@ class Branch {
             return end(4, reasonOf(bad));
           }
         }
-        if (once && !(why instanceof NotDone)) end(3, "");
-        else again(reason, why instanceof Error ? why.name : "threw");
+        if (!once || why instanceof NotDone) return again(reason, why);
+        complain(key, name, why, `: ${nameOf(why)}: ${reason}`);
+        end(3, "");
       },
     );
     this.#desk.asked++;
@@ -1145,7 +1147,7 @@ class Branch {
     return undefined;
   }
 
-  #again(what: string, why: string, b: Nanos, kind: string): never {
+  #again(what: string, why: string, b: Nanos, error: unknown): never {
     const d = this.#desk;
     const tries = 1n + (this.#entry()?.tries ?? 0n);
     if (tries >= b.attempts) this.#giveUp(what, why);
@@ -1153,7 +1155,7 @@ class Branch {
     const wait = waitAfter(b, tries, `${this.id}#${this.#lane}.${this.#step}`);
     const due = wait > FOREVER - d.now ? FOREVER : d.now + wait;
     // Or a mistake in the code would be tried for ever, and nobody would know.
-    console.error(`clot: ${this.#key()} ${what}, attempt ${tries}: ${kind}: ${why}. Again in ${(Number(wait) / 1e9).toFixed(1)} s`);
+    complain(this.#key(), what, error, `, attempt ${tries}: ${nameOf(error)}: ${why}. Again in ${(Number(wait) / 1e9).toFixed(1)} s`);
     d.change(this.#lane, this.#step, { tag: 13, what, answer: `${due} -${why}`, tries });
     this.#note();
     this.#halt(How.Suspended, due);
@@ -1243,6 +1245,21 @@ function millis(time: Time): number {
 
 function toNanos(ms: number): bigint {
   return BigInt(Math.round(ms * 1000)) * 1000n;
+}
+
+const nameOf = (error: unknown) => (error instanceof Error ? error.name : "threw");
+
+/** Which steps `clot dev` has shown an error of. */
+const shown = new Set<string>();
+
+/** Says that a step failed. `clot dev` says so itself, so there it's only where, and only the first time. */
+function complain(who: string, what: string, error: unknown, how: string) {
+  if (!process.env.CLOT_DEV) return console.error(`clot: ${who} ${what}${how}`);
+  const which = `${who} ${what}`;
+  if (error === undefined || shown.has(which)) return;
+  if (shown.size === 1000) shown.clear();
+  shown.add(which);
+  console.error(error);
 }
 
 /** How long to wait before a step is tried again. */
@@ -2339,7 +2356,7 @@ class Engine {
 export type OpenOptions = {
   /** See `serve`. */
   version?: string;
-  /** The engine's program. Otherwise it's `CLOT_ENGINE`, or `clot-server` from the `PATH`. */
+  /** The engine's program. Otherwise it's `CLOT_ENGINE`, or `clot` from the `PATH`. */
   engine?: string;
   /** How many workflows can be in the middle of a step at once. */
   atOnce?: number;
@@ -2399,7 +2416,7 @@ export async function open(path: string, workflows: readonly Workflow<never, unk
   const { cluster } = options;
   const table = tableOf(workflows);
   const token = options.token ?? ((cluster && process.env.CLOT_TOKEN) || nodeCrypto.randomBytes(24).toString("hex"));
-  const engine = options.engine ?? (process.env.CLOT_ENGINE || "clot-server");
+  const engine = options.engine ?? (process.env.CLOT_ENGINE || "clot");
   const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version, table), client: undefined as never, ahead: 4, engines: 0 };
   const own = cluster?.members[cluster.me - 1];
   if (cluster && !own) throw new TypeError(`me has to say which of the ${cluster.members.length} members this is, from 1`);

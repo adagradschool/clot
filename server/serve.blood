@@ -778,6 +778,7 @@ pub fn serve(options: Options, listener: std.os.Fd) needs { Dial, std.sys.Stdio,
         if s.now - swept > 100000000 { swept = s.now; sweep(mut s, crew); remind(mut s, share) }
         close_gate(mut s)?
         open_gates(mut s, mut poll)?
+        tell_all()?
         thin_out(mut s)
         make_room(mut s)
         listen_again(mut s, mut poll, listener)

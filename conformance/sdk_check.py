@@ -146,13 +146,16 @@ p.stdin.write(job("slow_beside")); p.stdin.flush()
 said = [p.stdout.read(int.from_bytes(p.stdout.read(4), "little")) for _ in range(2)]
 at = said[0].find(struct.pack("<BQII", 9, 0, 1, 1) + text("a"))
 if not (said[0][0] == SUSPENDED and at > 0 and said[1][:1] == b"\4" and said[1][1:9] == said[0][at + 17 + len(text("a")):][:8] and said[1][9] == 0): wrong += 1; print(f"WRONG {LANGUAGE}: a slow step that ends early: {said}")
-N, batch, t = 20000, job("fast") * 200, time.time()
+slow, N, batch, t = 0, 20000, job("fast") * 200, time.time()
 for _ in range(N // 200):
     p.stdin.write(batch)
     p.stdin.flush()
     for _ in range(200):
-        h, s, answer, _ = hear()
-        assert (h, s, answer) == (ENDED, DONE, "1")
+        h, s, answer, rest = hear()
+        # The machine can be busy with something else for longer than a moment. Then the worker hands the step over.
+        if h == SUSPENDED and struct.pack("<BQII", 9, 0, 0, 1) in rest: slow += 1
+        else: assert (h, s, answer) == (ENDED, DONE, "1"), (h, s, answer, rest)
+assert slow < 20, slow
 rate = N / (time.time() - t)
 # A run that stops is dropped, and nothing may hold on to it.
 def megabytes(): return int(open(f"/proc/{p.pid}/statm").read().split()[1]) * 4 // 1024

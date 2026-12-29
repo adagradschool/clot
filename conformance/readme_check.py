@@ -1,6 +1,6 @@
 """Runs the examples of the README and docs/run.md as they are, in TypeScript and Python, and looks for broken links.
 
-    python3 conformance/readme_check.py ./clot-server [TSC]
+    python3 conformance/readme_check.py bin/clot [TSC]
 """
 import glob, os, re, subprocess, sys, tempfile, textwrap
 

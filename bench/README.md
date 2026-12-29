@@ -133,7 +133,7 @@ WARM_RATE=1 IDLE_RATE=1 NODE_PROCESSES=1 bench/run.py max temporal w4 3
 
 ### A million that wait
 
-`bench/waiting.py ./clot-server 1000000` starts orders that charge a card and then wait for a signal for up to 30 days.
+`bench/waiting.py bin/clot 1000000` starts orders that charge a card and then wait for a signal for up to 30 days.
 
 | | 100,000, all in memory | 100,000 | 1,000,000 |
 |---|---|---|---|
@@ -226,7 +226,7 @@ back only what it has to say. In two runs each, one after the other, a cluster o
 
 ## When the leader dies
 
-`bench/failover.py ./clot-server` runs three steps of the same TypeScript in each workflow, on 2 Node.js processes, first with one machine and then with
+`bench/failover.py bin/clot` runs three steps of the same TypeScript in each workflow, on 2 Node.js processes, first with one machine and then with
 a cluster of three. All of it shares this computer's 4 cores, so **there's no network between the machines, and this isn't Restate's failover test.**
 
 | | One machine | Three |

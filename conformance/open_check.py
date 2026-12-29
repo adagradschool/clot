@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Programs with clot inside them, that get killed, and whose engine gets killed.
 
-    python3 conformance/open_check.py ./clot-server [python|node|bun ...]
+    python3 conformance/open_check.py bin/clot [python|node|bun ...]
 
 What has to be true: everything ends, no step that mustn't be repeated runs twice, and hardly any is reported as interrupted that
 never ran. When only the program is killed, that can only be those it was in the middle of.

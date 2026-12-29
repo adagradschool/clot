@@ -69,12 +69,21 @@ The three days can go by with nothing running. A crash, a deploy or a reboot in 
 You need Node 22.18 or later, Bun, or Python 3.10 or later. It isn't on npm or PyPI yet, so build the engine, and import [clot.ts](sdk/typescript/clot.ts) or [clot.py](sdk/python/clot.py) by its path. Each SDK is one file without dependencies.
 
 ```sh
-blood pkg fetch                                     # once, after cloning
-blood build server.main --release -o clot-server
-./clot-server --log shop.log -- node orders.ts      # or -- python3 orders.py
+blood pkg fetch                                 # once, after cloning
+mkdir -p bin && blood build server.main --release -o bin/clot
+export PATH=$PWD/bin:$PATH
+clot dev orders.ts                              # or orders.py
 ```
 
-That runs your workflows. Any other program can start one. It needs `order` too, so keep `serve` in a file of its own if others import it.
+That runs your workflows, prints what they do, and starts your program again when you change something:
+
+```
+order-1  begins order: {"id":"dune"}
+order-1  charge {"id":"dune"} → {"id":"txn-7"}
+order-1  waits for signal "approval", for 3 days at most
+```
+
+Any other program can start one. It needs `order` too, so keep `serve` in a file of its own if others import it.
 
 ```ts
 import { start } from "useclot";
@@ -301,14 +310,14 @@ with clot.open("app.log", [order]) as c:
     print(h.result())
 ```
 
-The engine is `clot-server`, which `open` starts in the background and talks to on this machine only. It looks for it in `engine`, then in `CLOT_ENGINE`, then in the `PATH`.
+The engine is the program `clot`, which `open` starts in the background and talks to on this machine only. It looks for it in `engine`, then in `CLOT_ENGINE`, then in the `PATH`.
 
 - **Whatever was going on goes on**, after the next `open`, however the program ended.
 - **A killed program loses little.** The engine outlives it by a moment, and writes down which `once` steps nobody had started on. So only those it was in the middle of can count as interrupted. If the engine dies too, as in a power cut, more can be.
 - **One program for each file.** A second one gets an error. If you need more, [run a server](docs/run.md). The workflows stay the same.
 - **Nothing is isolated.** Workflows run in your program, so one that crashes takes it down, and will again after the next start.
 - **The disk has to stay**, so it's not for serverless functions, or containers without a volume.
-- **Any option of `clot-server` works**, as `args`: `open("app.log", [order], { args: ["--history", "all"] })`.
+- **Any option of `clot` works**, as `args`: `open("app.log", [order], { args: ["--history", "all"] })`.
 - **Several programs can be a [cluster](docs/run.md#a-cluster-of-programs)**, so that a workflow goes on elsewhere when a machine dies.
 
 ## Limits

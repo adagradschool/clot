@@ -784,6 +784,9 @@ pub struct Log {
     keep_kinds: Vec<(str, std.time.Duration)> = Vec.new()
     most_bytes: u64 = std.u64.MAX
     tracing: Tracing = Tracing {}
+    /// See `tell.blood`. Only if someone wants to know.
+    tells: bool = false
+    told: Vec<Happening> = Vec.new()
     history: History = .Failed
     history_kinds: Vec<(str, History)> = Vec.new()
     /// Positions that can be used again, and those that someone may still have in hand.
@@ -837,6 +840,7 @@ fn commit(mut l: Log, r: Record) {
 fn commit_as_is(mut l: Log, r: Record) {
     take_note(mut l.tally, l.state, r, l.now)
     if l.tracing.how.on { note_spans(mut l, r) }
+    if l.tells { tell_of(mut l, r) }
     commit_quietly(mut l, r)
 }
 
@@ -1076,6 +1080,15 @@ fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } { try { std.sys.Fs.close(
 /// Next to the log.
 pub fn new_cabinet(path: str) -> std.sync.Shared<std.sync.Mutex<Cabinet>> { std.sync.Shared.new_mutex<Cabinet>(Cabinet { folder: "$path.results" }) }
 fn close_cabinet(c: std.sync.Shared<std.sync.Mutex<Cabinet>>) needs { std.sys.Fs } { std.sync.Shared.with_mutex(c) { mut c => put_away(mut c) } }
+
+/// Removes a log and everything that belongs to it, unless someone uses it.
+pub fn forget_log(path: str) needs { std.sys.Fs } fails { LogError } {
+    let lock = lock_log(path)?
+    defer close_file(move lock)
+    // The log goes last. Without it, the rest means nothing to anyone.
+    if io(try { std.sys.Fs.exists("$path.results")? })? { io(try { std.sys.Fs.remove_tree("$path.results")? })? }
+    if io(try { std.sys.Fs.exists(path)? })? { io(try { std.sys.Fs.remove(path)? })? }
+}
 
 /// Waits until no other process has this log, but not for longer than `patience`. After that, opening it still says who has it.
 pub fn wait_for_log(path: str, patience: std.time.Duration) needs { std.sys.Fs, std.sys.Clock } {

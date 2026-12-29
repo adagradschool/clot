@@ -41,7 +41,7 @@ pub service Workers {
     fn start_in(pool: str, wait: std.time.Duration, name: str, key: str, kind: str, input: str) -> str fails { Stop, Failure }
     /// Starts one under exactly this id, which has nothing to do with the id of the one that starts it.
     fn start_as(id: str, kind: str, input: str) fails { Stop, Failure }
-    /// Cancels one. `false` if it isn't running. See `cancel`.
+    /// Cancels one. `false` if there's none, or it has ended. See `cancel`.
     fn cancel(id: str) -> bool fails { Stop, Failure }
     /// Waits for one to end.
     fn result(id: str) -> Status fails { Stop, Failure }
@@ -289,6 +289,8 @@ pub service Store {
     fn unread() -> Vec<(str, str)>
     /// See `trace.blood`.
     fn take_spans(most: u64) -> Vec<Span>
+    /// What happened since the last time, with `Options.tell`.
+    fn take_told() -> Vec<Happening>
     /// How many there are, and how many there was no space for.
     fn span_counts() -> (u64, u64)
     /// Those that finished or got stuck since the last call. Only tell anyone after `save`.
@@ -354,6 +356,8 @@ pub struct Options {
     pub queue_least: u64 = 4096
     /// A workflow that takes more memory than this isn't run any more. See `weight.blood`.
     pub most_bytes: u64 = 67108864
+    /// Whether to keep what happens for `Store.take_told`.
+    pub tell: bool = false
     /// Whether to keep spans for `Store.take_spans`.
     pub trace: TraceOptions = TraceOptions {}
     /// Once this many could go on but have no worker, `has_room` says so.
@@ -511,6 +515,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     }
     fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => { call_lost(mut l, c, began); settle_pool(mut l, c.who) } } }
     fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(mut l) } }
+    fn take_told() -> Vec<Happening> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<Happening>>(mut l.told, Vec.new()) } }
     fn take_spans(most: u64) -> Vec<Span> { std.sync.Shared.with_mutex(log) { mut l => take_spans(mut l, most) } }
     fn span_counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut l => (l.tracing.spans.len(), l.tracing.lost) } }
     fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
@@ -564,6 +569,7 @@ fn open_engine(options: Options) -> Log needs { Paper, Now } fails { LogError } 
     l.keep_kinds = options.keep_kinds.clone()
     l.most_bytes = options.most_bytes
     l.tracing.how = options.trace
+    l.tells = options.tell
     l.history = options.history
     l.history_kinds = options.history_kinds.clone()
     let p = options.part
@@ -793,13 +799,13 @@ fn finish_copy(mut l: Log) -> Option<u64> needs { Paper } fails { LogError } {
 }
 
 fn post(mut l: Log, id: str, name: str, payload: str, bad: bool) -> bool needs { Paper } {
-    let .Some(to) = running(mut l, id) else { return false }
+    let .Some(to) = fetch(mut l, id) else { return false }
     commit(mut l, .Signal { to, name: name.clone(), payload: payload.clone(), bad })
     true
 }
 
 fn cancel_by_id(mut l: Log, id: str) -> bool needs { Paper } {
-    let .Some(who) = running(mut l, id) else { return false }
+    let .Some(who) = fetch(mut l, id) else { return false }
     cancel_one(mut l, who)
     true
 }
@@ -1040,7 +1046,7 @@ pub fn start_kept(keep: std.time.Duration, id: str, key: str, kind: str, input: 
 /// Asks a workflow to stop. The next time it would have to wait, that fails with `CANCELLED`
 /// instead, so it can undo what it did. It's only told once, so while it cleans up it can wait again.
 /// If it was waiting for a workflow that it started, that one is cancelled too. One that's still in
-/// line never begins. `false` if it isn't running.
+/// line never begins, and one that's stuck hears of it once it goes on. `false` if there's none, or it has ended.
 ///
 /// An outside call that's on its way isn't cut off, so the workflow always learns how it went.
 pub fn cancel(id: str) -> bool needs { Store } fails { LogError } {

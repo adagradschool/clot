@@ -1,0 +1,174 @@
+/// `clot dev orders.ts`: an engine, and a program with workflows that starts again whenever one of its files changes. What the
+/// workflows do is printed as it happens. The engine stays, so workflows go on with the new code.
+namespace server
+
+/// How often it looks for changes.
+const LOOK_EVERY: u64 = 200000000
+/// How long the old program may take to finish what it's at.
+const GRACE: u64 = 3000000000
+const MOST_FILES: u64 = 20000
+
+struct Try { command: Vec<str>, folder: str, name: str, log: str, listen: str, fresh: bool }
+
+fn ends_like(name: str, all: str) -> bool { for part in all.split(" ") { if name.ends_with(part) { return true } }; false }
+
+/// Whether there's a program with this name.
+fn in_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") { if folder != "" && (try { std.sys.Fs.exists("$folder/$name")? } catch { _ => false }) { return true } }
+    false
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { _ => false } }
+
+/// What runs a file like this one.
+fn runner(file: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Cannot } {
+    if ends_like(file, ".py") {
+        if in_path("python3") { return "python3" }
+        if in_path("python") { return "python" }
+        fail Cannot { why: "there's no python3 to run $file with" }
+    }
+    if ends_like(file, ".ts .mts .js .mjs") {
+        if in_path("bun") && (there("bun.lock") || there("bun.lockb") || !in_path("node")) { return "bun" }
+        if in_path("node") { return "node" }
+        fail Cannot { why: "there's neither node nor bun to run $file with" }
+    }
+    fail Cannot { why: "clot dev knows how to run .ts, .js and .py files. For anything else, say how: clot dev -- COMMAND" }
+}
+
+fn what_to_try(args: Vec<str>) -> Try needs { std.sys.Fs, std.sys.Env } fails { Cannot } {
+    let t = Try { command: Vec.new(), folder: ".", name: "", log: "clot-dev.log", listen: "127.0.0.1:7878", fresh: false }
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { for k in i..args.len() { t.command.push(args[k].clone()) }; break }
+        if a == "--fresh" { t.fresh = true; continue }
+        if a == "--log" || a == "--listen" {
+            if i == args.len() { fail Cannot { why: "$a needs something after it" } }
+            if a == "--log" { t.log = args[i].clone() } else { t.listen = args[i].clone() }
+            i += 1
+            continue
+        }
+        if a.starts_with("-") || t.name != "" { fail Cannot { why: "clot dev doesn't know $a. `clot --help` says what there is" } }
+        t.name = a
+    }
+    if t.name == "" && t.command.len() == 0 { fail Cannot { why: "say which file has your workflows: clot dev orders.ts" } }
+    if t.name != "" && t.command.len() > 0 { fail Cannot { why: "either a file or a command after --, not both" } }
+    if t.name == "" { t.name = t.command[0].clone(); return t }
+    if !there(t.name) { fail Cannot { why: "there's no file ${t.name}" } }
+    t.command = [runner(t.name)?, t.name.clone()]
+    // What it uses is most likely around here. If not, it's around the file.
+    if t.name.starts_with("/") || t.name.starts_with("..") { let end = t.name.rfind("/") ?? 0; t.folder = if end == 0 { "/" } else { t.name[0..end].clone() } }
+    t
+}
+
+/// Every file with code below `folder`, and when it was changed.
+fn look_at_files(folder: str) -> std.Map<str, (i64, u64)> needs { std.sys.Fs } {
+    let found: std.Map<str, (i64, u64)> = std.Map.new()
+    let folders: Vec<str> = [folder.clone()]
+    while folders.len() > 0 {
+        let at = folders.pop() ?? ""
+        let all = try { std.sys.Fs.list(at)? } catch { _ => continue }
+        for e in all {
+            if e.name.starts_with(".") { continue }
+            let path = if at == "." { e.name.clone() } else { "$at/${e.name}" }
+            if e.kind is .Dir { if !is_one_of("node_modules, __pycache__, venv, site-packages, target", e.name) { folders.push(path) }; continue }
+            if !ends_like(e.name, ".ts .tsx .mts .cts .js .jsx .mjs .cjs .py .json .blood") { continue }
+            let s = try { std.sys.Fs.stat(path)? } catch { _ => continue }
+            found.insert(path, (s.modified.ns, s.len))
+            if found.len() == MOST_FILES { return found }
+        }
+    }
+    found
+}
+
+/// One file that isn't as it was, was added, or is gone.
+fn changed_file(old: std.Map<str, (i64, u64)>, new: std.Map<str, (i64, u64)>) -> Option<str> {
+    for (path, how) in new.entries() { if old.get_cloned(path) != .Some(how) { return .Some(path.clone()) } }
+    for (path, _) in old.entries() { if !new.contains(path) { return .Some(path.clone()) } }
+    .None
+}
+
+const UNTIL_THE_PIPE_BREAKS: str = "exec 3<&0 </dev/null; unset CLOT_STDIO; export CLOT_DEV=1 CLOT_URL=\"$0\" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1; \"$@\" 3<&- & p=$!; (cat <&3 >/dev/null 2>&1; kill $$p 2>/dev/null) & k=$!; wait $$p; s=$?; kill $$k 2>/dev/null; exit $$s"
+
+/// It ends once this program does, however that happens: then the pipe to it breaks. The shell sees that and tells it to finish.
+fn begin_program(t: Try, url: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, UNTIL_THE_PIPE_BREAKS)
+    std.sys.arg(mut cmd, url)
+    for a in t.command { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+fn end_program(move c: std.sys.IoChild) needs { std.sys.Process } {
+    c.close_stdin()
+    let _ = try { c.wait_within(GRACE)? } catch { _ => .None }
+    std.sys.IoChild.abort(move c)
+}
+
+/// Where it listens, once it does. `.None` if it ended instead. It said why.
+fn wait_for_engine(mut c: std.sys.IoChild) -> Option<str> {
+    let said = std.bytes.Bytes.new()
+    while true {
+        let n = try { c.read_stdout_some(mut said)? } catch { _ => 0 }
+        if n == 0 { return .None }
+        let text = said.to_str() ?? ""
+        if text.ends_with("\n") { return .Some(text.trim()) }
+    }
+    .None
+}
+
+pub fn develop(args: Vec<str>, self_path: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Cannot, std.sys.IoError } {
+    let t = what_to_try(args)?
+    if t.fresh { try { clot.forget_log(t.log)? } catch { clot.LogError.InUse => fail Cannot { why: "another clot uses ${t.log}" }, _ => fail Cannot { why: "${t.log} can't be removed" } } }
+    let cmd = std.sys.command(self_path)
+    for a in ["--dev", "--log", t.log.clone(), "--listen", t.listen.clone()] { std.sys.arg(mut cmd, a) }
+    let engine = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    defer end_program(move engine)
+    let Some(at) = wait_for_engine(mut engine) else { fail Cannot { why: "the engine didn't start" } }
+    let url = "http://$at"
+    say("clot is at $url, with ${t.name}. What happened so far is in ${t.log}")?
+    let programs = Vec.new_linear<std.sys.IoChild>()
+    defer { for c in move programs { end_program(move c) } }
+    programs.push(begin_program(t, url)?)
+    let files = look_at_files(t.folder)
+    let ended = false
+    while true {
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() })
+        if try { engine.try_wait()? } catch { _ => .None } is .Some(_) { fail Cannot { why: "the engine ended" } }
+        if !ended && (try { programs[0].try_wait()? } catch { _ => .None }) is .Some(_) { ended = true; say("${t.name} ended. It starts again once a file changes")? }
+        let now = look_at_files(t.folder)
+        let Some(path) = changed_file(files, now) else { continue }
+        // Whoever changes one file may be about to change another.
+        while true {
+            files = now
+            std.sys.Clock.sleep(std.time.Duration { ns: LOOK_EVERY.to_i64() / 2 })
+            now = look_at_files(t.folder)
+            if changed_file(files, now) is .None { break }
+        }
+        say("$path changed, so ${t.name} starts again")?
+        for old in move std.mem.replace<Vec<std.sys.IoChild>>(mut programs, Vec.new_linear<std.sys.IoChild>()) { end_program(move old) }
+        programs.push(begin_program(t, url)?)
+        ended = false
+        // Most likely that's what the change was for.
+        let stuck = try { read<SeenPage>(get_at([url.clone()], "/workflows?status=stuck&limit=1000")?)?.workflows } catch { Cannot { .. } => Vec.new() }
+        for w in stuck { let _ = try { say_to([url.clone()], .Post, "/workflows/${in_query(w.id)}/retry")? } catch { Cannot { why } => { say(why)?; break } } }
+    }
+}
+
+fn say(what: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes("— $what\n")? }
+
+/// What it says while someone watches.
+fn tell_all() needs { clot.Store, std.sys.Stdio } fails { std.sys.IoError } {
+    for h in clot.Store.take_told() { std.sys.Stdio.write_err_bytes("${line_about(h)}\n")? }
+}
+
+fn line_about(h: clot.Happening) -> str {
+    let id = on_one_line(h.id)
+    let what = on_one_line(h.what)
+    let how = shortened(h.how, 200)
+    if !h.is_step() { return "$id  $what${if how == "" { "" } else { ": $how" }}" }
+    let with = if h.input is .Some(x) { " ${shortened(x, 200)}" } else { "" }
+    if h.bad { "$id  $what$with failed: $how" } else { "$id  $what$with → $how" }
+}

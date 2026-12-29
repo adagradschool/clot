@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Programs with clot inside them that are a cluster together, and get killed.
 
-    python3 conformance/members_check.py ./clot-server [python|node|bun ...]
+    python3 conformance/members_check.py bin/clot [python|node|bun ...]
 
 What has to be true: everything ends, no step that mustn't be repeated runs twice, none is lost, and any of them can start a
 workflow and hear how it ended, wherever it ran. ENGINES says how many engines each has.

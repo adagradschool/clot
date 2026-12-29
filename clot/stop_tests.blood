@@ -197,7 +197,7 @@ test "a stuck workflow can be killed, and its answer comes too late if a worker 
         let _ = Store.hand_out(more[0].who, NOWHERE, false)
         Store.lost(more[0].who, "crashed", 1)
         assert status("x")? is .Some(.Stuck { .. })
-        assert !cancel("x")? && kill("x")?
+        assert cancel("x")? && status("x")? is .Some(.Stuck { .. }) && kill("x")?
         assert failure_of("x")? == KILLED
         // Whoever had it dies after that.
         Store.lost(more[0].who, "crashed", 1)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Functions that only run while there's work: called when needed, never too many, and nothing lost when they get killed.
 
-    python3 conformance/function_check.py ./clot-server [python|node|bun ...]
+    python3 conformance/function_check.py bin/clot [python|node|bun ...]
 
 ENGINES says how many engines there are.
 """

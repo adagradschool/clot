@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A cluster with several engines, started the wrong way.
 
-    python3 conformance/parts_check.py ./clot-server
+    python3 conformance/parts_check.py bin/clot
 
 With another number of engines, with one of its logs missing, or with old logs of just one engine, it has to say what's wrong and do
 nothing. After a crash during the very first start, starting again has to work.

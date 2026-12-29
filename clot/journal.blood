@@ -61,11 +61,11 @@ pub service Journal {
     /// The next unread signal called `name`, or `.None` once `timeout_ns` has passed. `Failure` if
     /// it was rejected.
     fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure }
-    /// Signals another workflow, exactly once. `false` if it isn't running.
+    /// Signals another workflow, exactly once. `false` if there's none, or it has ended. One that's stuck gets it once it goes on.
     fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure }
     /// Starts another workflow, exactly once. `key` is `""` for none. `at_ns` is 0 for now.
     fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure }
-    /// Cancels another workflow. `false` if it isn't running.
+    /// Cancels another workflow. `false` if there's none, or it has ended.
     fn cancel(id: str) -> bool fails { Stop, Failure }
     /// Waits until the workflow `id` ends.
     fn result(id: str) -> Status fails { Stop, Failure }
@@ -365,7 +365,7 @@ fn send(mut l: Log, to: str, name: str, payload: str) -> bool needs { Paper } fa
         if elsewhere(l.state, to) is .Some(e) {
             let asker = asker_for(l.state, e)
             ask_there(mut l, what, e, asker, .Signal { asker, id: to.clone(), name: name.clone(), payload: payload.clone(), bad: false })
-        } else if running(mut l, to) is .Some(target) {
+        } else if fetch(mut l, to) is .Some(target) {
             commit(mut l, .Send { who: l.run.who, lane: l.run.lane, step: l.run.step, what, to: target, name: name.clone(), payload: payload.clone() })
         } else {
             set(mut l, what, "gone", .Done)
@@ -381,12 +381,6 @@ fn state_of_step(l: Log) -> Option<StepState> { if l.run.step <= l.state.all[l.r
 /// Waits for what another engine says, if this step asked one. On this engine it would have been told at once. So if it's
 /// cancelled, it isn't told here: it might take that for a no.
 fn hear_first(mut l: Log) fails { Stop } { if state(l) == .Posted { halt<()>(mut l, .Suspended { until_ns: FOREVER })? } }
-
-/// The position of `id`, if it's running.
-fn running(mut l: Log, id: str) -> Option<u64> needs { Paper } {
-    let .Some(who) = fetch(mut l, id) else { return .None }
-    if is_running(l.state, who) { .Some(who) } else { .None }
-}
 
 /// What the child that the next step starts is called.
 fn child_id(l: Log, name: str, key: str, kind: str) -> str {
@@ -436,7 +430,7 @@ fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failur
         if elsewhere(l.state, id) is .Some(e) {
             let asker = asker_for(l.state, e)
             ask_there(mut l, what, e, asker, .Cancel { asker, id: id.clone() })
-        } else if running(mut l, id) is .Some(target) {
+        } else if fetch(mut l, id) is .Some(target) {
             set(mut l, what, "sent", .Done)
             cancel_one(mut l, target)
         } else { set(mut l, what, "gone", .Done) }
@@ -447,10 +441,10 @@ fn cancel_step(mut l: Log, id: str) -> bool needs { Paper } fails { Stop, Failur
 
 /// Its own child has no one to work for any more. Another one's has.
 fn cancel_child(mut l: Log, who: u64, other: u64) {
-    if is_under(l.state.all[other].id, l.state.all[who].id) && is_running(l.state, other) { cancel_one(mut l, other) }
+    if is_under(l.state.all[other].id, l.state.all[who].id) && is_there(l.state, other) { cancel_one(mut l, other) }
 }
 
-/// One that has surely never run just ends. Any other is told.
+/// One that has surely never run just ends. Any other is told, also if it's stuck: then it hears of it once it goes on.
 fn cancel_one(mut l: Log, who: u64) {
     if has_turn(l.state, who) && (l.state.all[who].ran || l.state.all[who].held is .None && !l.state.all[who].paused) { if !l.state.all[who].cancelled { commit(mut l, .Cancel { who }) } }
     else { close(mut l, who, .Failed { reason: CANCELLED }) }

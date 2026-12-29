@@ -4,23 +4,43 @@
 
 ```sh
 blood pkg fetch    # once, after cloning
-blood build server.main --release -o clot-server
-./clot-server --log shop.log --workers 4 -- node orders.ts
+mkdir -p bin && blood build server.main --release -o bin/clot && export PATH=$PWD/bin:$PATH
+clot --log shop.log --workers 4 -- node orders.ts
 ```
 
-That starts your program four times as workers, and an [HTTP API](http.md) on `127.0.0.1:7878`. `./clot-server --help` has the options. It can be killed at any time. Start it again with the same log, and everything carries on.
+That starts your program four times as workers, and an [HTTP API](http.md) on `127.0.0.1:7878`. `clot --help` has the options. It can be killed at any time. Start it again with the same log, and everything carries on.
 
 - **Nothing is answered before it's on disk.**
 - **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
 - **`--private KIND`** keeps clients from starting that kind: only other workflows can. Someone who knows the token can still do everything else with it.
 - **The engine is one thread.** Slow requests don't hold it up, but it can't use more than one core. There can be [several](#using-more-cores), and workers can be [anywhere](#workers-on-other-machines).
 
+### While you write them
+
+`clot dev orders.ts` starts an engine and your program, prints what the workflows do, and starts the program again whenever a file with code changes. The engine stays, so workflows go on with the new code, and stuck ones are tried again.
+
+```
+$ clot dev orders.ts
+— clot is at http://127.0.0.1:7878, with orders.ts. What happened so far is in clot-dev.log
+order-1  begins order: "dune"
+order-1  charge "dune" failed: no answer. Again in 87 ms
+order-1  charge "dune" → "txn-7"
+order-1  waits for signal "approval", for 3 days at most
+— orders.ts changed, so orders.ts starts again
+```
+
+- **The first time a step fails**, it also prints where in your code.
+- **`--fresh`** forgets what happened before. Without it, everything is there again next time.
+- **It runs `.py` files with `python3`, and `.ts` and `.js` files with `node`**, or with `bun` if there's a `bun.lock` or no `node`. For anything else, say how: `clot dev -- uv run orders.py`.
+- **It looks at every code file below this folder**, but not in `node_modules`, `venv` or folders that begin with a dot.
+- **It's not for a server.** There's one worker, and if the program ends, it stays that way until a file changes.
+
 ## Workers on other machines
 
 The same program works anywhere. Start it yourself, and `serve` connects to the engine:
 
 ```sh
-CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878           # no command: it waits for workers
+CLOT_TOKEN=... clot --log shop.log --listen 0.0.0.0:7878           # no command: it waits for workers
 CLOT_TOKEN=... CLOT_URL=https://clot.example.com node orders.ts            # as many as you like, wherever you like
 ```
 
@@ -62,7 +82,7 @@ handler = clot.on_lambda([order])           # app = clot.on_request([order]) for
 ```
 
 ```sh
-CLOT_TOKEN=... ./clot-server --log shop.log --listen 0.0.0.0:7878 --function https://shop.example.com/work
+CLOT_TOKEN=... clot --log shop.log --listen 0.0.0.0:7878 --function https://shop.example.com/work
 ```
 
 The function needs `CLOT_URL`, where it reaches the engine, and the same `CLOT_TOKEN`.
@@ -102,6 +122,21 @@ await serve([order], { version: "2026-05-01" });     // clot.serve([order], vers
 In a [cluster](#running-a-cluster) it's all the same.
 
 ## Looking into it
+
+```
+$ clot list
+order-17  stuck     2h  charge: input was {"id":"0.71"}, now {"id":"0.82"}
+order-3   retrying  4m  charge, 9 tries: no answer (again in 41s)
+order-22  waiting   2d  signal "approval", until 1 Jan
+
+$ clot show order-22      # its steps, with what went in and what came out
+$ clot retry order-17     # it goes on, after a fix
+$ clot patches            # which `patched` can go from the code
+```
+
+These work from anywhere that reaches the engine: `CLOT_URL` says where it is, or where they are if it's a cluster, and `CLOT_TOKEN` is its token. `clot list` puts first what needs someone, and shows 100. `--most`, `--doing`, `--kind`, `--version`, `--prefix` and `--status` choose others, and `--json` is for scripts. `clot --help` has them all.
+
+The same from a program:
 
 ```ts
 const clot = new Client();
@@ -143,7 +178,7 @@ Counters start at 0 again when the engine does, or when another machine leads. A
 Clot sends [OpenTelemetry](https://opentelemetry.io) traces to whatever takes OTLP over HTTP: the OpenTelemetry Collector, Jaeger, Grafana Tempo and most services.
 
 ```sh
-./clot-server --log shop.log --traces http://localhost:4318/v1/traces -- node orders.ts
+clot --log shop.log --traces http://localhost:4318/v1/traces -- node orders.ts
 ```
 
 Each workflow is a span, and so is each thing it does: steps, sleeps, waits and children, which go on in the same trace. Nothing in a workflow has to change for that.
@@ -170,7 +205,7 @@ Each workflow is a span, and so is each thing it does: steps, sleeps, waits and 
 Once a workflow has ended, its history is dropped, and its result is kept for 24 hours. Until then, starting it again does nothing and gives the same result. After that nobody remembers it, and **starting it again runs it again**.
 
 ```sh
-./clot-server --log shop.log --keep 6h --keep payment=30d -- node orders.ts    # by kind
+clot --log shop.log --keep 6h --keep payment=30d -- node orders.ts    # by kind
 ```
 
 Over HTTP, `keep` says it for one workflow.
@@ -225,12 +260,12 @@ What else that worker was at isn't lost: a step that was cut off is done again, 
 An engine is one thread. With `--engines 4`, there are four, each with its own part of the workflows, its own log and its own workers:
 
 ```sh
-./clot-server --log shop.log --engines 4 --workers 4 -- node orders.ts    # shop.log, shop.log.1, shop.log.2, shop.log.3
+clot --log shop.log --engines 4 --workers 4 -- node orders.ts    # shop.log, shop.log.1, shop.log.2, shop.log.3
 ```
 
 Nothing changes for workflows and clients. They reach every workflow, whichever engine has it.
 
-- **When it helps:** when `clot-server` keeps one core busy. With 16 cores, 8 engines did [3.5 times as much](../bench/README.md#several-engines-on-real-servers-28-december-2026) as one. Before that, one engine is quicker, because every engine flushes for itself. [Numbers](../bench/README.md#several-engines-on-one-machine)
+- **When it helps:** when `clot` keeps one core busy. With 16 cores, 8 engines did [3.5 times as much](../bench/README.md#several-engines-on-real-servers-28-december-2026) as one. Before that, one engine is quicker, because every engine flushes for itself. [Numbers](../bench/README.md#several-engines-on-one-machine)
 - **You can't change the number later**, because it decides where everything is. Clot refuses to start with another one. More engines than cores cost little.
 - **Back up and restore all the logs together**, and their folders with results. If one is older than what the others know, Clot says so and stops.
 - **A workflow's id decides which engine has it.** When a workflow starts, signals, cancels or waits for one of another engine, that takes messages between them. They're in the engines' logs, so that a crash loses nothing and nothing happens twice.
@@ -246,7 +281,7 @@ With three machines, clot goes on when one of them dies, and nothing it acknowle
 export CLOT_SECRET=...        # the same on all of them, and random, like from `openssl rand -hex 32`
 export CLOT_TOKEN=...
 M=10.0.0.1:7900=http://10.0.0.1:7878,10.0.0.2:7900=http://10.0.0.2:7878,10.0.0.3:7900=http://10.0.0.3:7878
-./clot-server --log shop.log --listen 0.0.0.0:7878 --members $M --member 1 --first-time    # 2 and 3 on the others
+clot --log shop.log --listen 0.0.0.0:7878 --members $M --member 1 --first-time    # 2 and 3 on the others
 ```
 
 `--members` has the address where the machines talk to each other, and the URL where clients and workers reach it. Workers and clients get all the URLs, in `CLOT_URL` with commas between them, or as a list in `serve` and `Client`.
@@ -279,7 +314,7 @@ With `--engines 3` on every machine, each engine is copied to all of them, and h
 where otherwise two only keep copies:
 
 ```sh
-./clot-server --log shop.log --listen 0.0.0.0:7878 --members $M --member 1 --engines 3 --first-time
+clot --log shop.log --listen 0.0.0.0:7878 --members $M --member 1 --engines 3 --first-time
 ```
 
 - **The leaders spread by themselves.** Engine 0 belongs on machine 1, engine 1 on machine 2, and so on. When a machine dies, the others take over
@@ -296,7 +331,7 @@ where otherwise two only keep copies:
 If a machine is gone for good, or has lost its disk, start an empty one in its place, with `--replace` and the same `--member`:
 
 ```sh
-./clot-server --log shop.log --listen 0.0.0.0:7878 --members $M --member 3 --replace
+clot --log shop.log --listen 0.0.0.0:7878 --members $M --member 3 --replace
 ```
 
 - It gets the place once the old one has been silent for 10 seconds, and counts once it has everything. Work goes on all the time.
