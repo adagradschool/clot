@@ -1,4 +1,8 @@
-# Restate's benchmark, on one machine
+# How fast clot is
+
+Restate's own benchmark, run against clot, Restate and Temporal, on one machine and as clusters, and a few measurements of clot alone. Each part says what
+it doesn't show. Read that before quoting a number. All of it was run by those who wrote clot, on small machines, with the versions from December 2026.
+
 
 [restatedev/durable-execution-benchmark](https://github.com/restatedev/durable-execution-benchmark)
 (Apache 2.0), with its load generator unchanged, against clot, one Restate 1.8.2 server and [Temporal](#temporal-too-27-december-2026).

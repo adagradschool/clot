@@ -85,15 +85,16 @@ export PATH=$PWD/bin:$PATH
 clot dev examples/orders.ts                     # or examples/orders.py, with PYTHONPATH=sdk/python
 ```
 
-That runs your workflows, prints what they do, and starts your program again when you change something:
+That runs the workflows in the file, and starts it again when you change something. Order a book in another terminal, with `node examples/buy.ts 1 later` or `python3 examples/buy.py 1 later`, and it prints what happens:
 
 ```
-order-1  begins order: {"id":"dune"}
-order-1  charge {"id":"dune"} → {"id":"txn-7"}
+order-1  begins order: {"id":"1","book":"Dune"}
+order-1  charge {"id":"1","book":"Dune"} → {"txn":"txn-1-order-1#1"}
+order-1  says: "paid"
 order-1  waits for signal "approval", for 3 days at most
 ```
 
-Order something in another terminal with `node examples/buy.ts`. Then stop `clot dev` with Ctrl-C while an order waits, start it again, and see it go on.
+Now stop `clot dev` with Ctrl-C, or kill it, and start it again. Then approve the order with `node examples/buy.ts 1 yes`. It goes on where it was, and nobody pays twice.
 
 **In a project of your own**, import [clot.ts](sdk/typescript/clot.ts) or [clot.py](sdk/python/clot.py) by its path: each SDK is one file without dependencies. Or [make the packages](docs/develop.md#packages) and install those. They're called `useclot`, as in the examples here, and have the engine inside.
 

@@ -27,7 +27,6 @@ Workers are other processes. They get a workflow's input and history, run it as 
 | `server/` | The program `clot`: the HTTP API, its commands, workers that connect, and [clusters](run.md#running-a-cluster) |
 | `sdk/` | TypeScript and Python |
 
-
 ## Tests
 
 ```sh

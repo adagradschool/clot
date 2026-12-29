@@ -1,6 +1,6 @@
 # How clot should feel to use
 
-The design of the SDKs, the command line and what clot says when something is wrong. This is what we decided. The SDKs and the engine are like this now, and the [README](../../README.md) says how to use them. Breaking changes are fine, because nobody uses clot yet.
+The design of the SDKs, the command line and what clot says when something is wrong. It was written before most of it was built, so "today" in here is the time before. Nearly all of it is built now, apart from what [Later](#later) lists, and the [README](../../README.md) says how to use it.
 
 ## The rules
 
