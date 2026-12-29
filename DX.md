@@ -145,7 +145,7 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 
 - `await charge(item)` doesn't show that it's a step.
 - Changing what a step gets is a change of the code, so running workflows need [versions](README.md#changing-the-code) sooner.
-- Inputs take space, and can be private.
+- Inputs take space, and can be private. Clot does nothing about that for now: the docs say that everything that goes into a step is stored and shown, that passwords and keys are read inside a step, and that an id is better than the data.
 
 ### What the engine and the protocol need
 
@@ -218,7 +218,6 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **How do private inputs stay out of the log and the dashboard?**
 - **The name of the package.**
 - **Limits, tracing, and letting clients see progress.**
 - **How much of this is for Blood too?** Its compiler already refuses hidden side effects.
