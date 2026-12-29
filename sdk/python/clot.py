@@ -185,7 +185,8 @@ def _step_of(act, once, timeout, tries, limit):
         alone = _Doing(kind.name, str(_uuid.uuid4()))
         mark = _place.set(alone)
         try:
-            out = kind.do(given, named)
+            stage = _staged.get()
+            out = kind.do(given, named, stage and stage.instead.get(kind))
         except _Misuse as e:
             raise RuntimeError(str(e)) from None
         finally:
@@ -193,6 +194,7 @@ def _step_of(act, once, timeout, tries, limit):
         if alone.wrong:
             raise RuntimeError(str(alone.wrong))
         return _fit(_to_json(out, f'what "{kind.name}" returned'), kind.gives, f'what "{kind.name}" returned')
+    call._kind = kind
     return call
 
 
@@ -244,8 +246,8 @@ class _Kind:
         what = given[0] if len(given) == 1 and not named else [*given, named] if named else given
         return _to_json(what, f'what goes into "{self.name}"') or "null"
 
-    def do(self, given, named):
-        out = self.act(*given, **named)
+    def do(self, given, named, instead=None):
+        out = (instead or self.act)(*given, **named)
         return _finish(out) if type(out) is _types.CoroutineType else out
 
 
@@ -471,7 +473,7 @@ _EPOCH = _datetime.datetime(1970, 1, 1, tzinfo=_datetime.timezone.utc)
 
 def now() -> _datetime.datetime:
     """The time in UTC, and the same on every run."""
-    at = _place.get()
+    at = _place.get() or _staged.get()
     return _EPOCH + _datetime.timedelta(milliseconds=at.now() if at is not None else _time.time_ns() // 1000000)
 
 
@@ -608,6 +610,8 @@ def _here():
     at = _place.get()
     if type(at) is _Doing and at.client:
         return at.client
+    if stage := _staged.get():
+        return stage.engine
     if len(_opened) > 1:
         raise RuntimeError("there's more than one engine open here, so use the client that open() gave")
     if _opened:
@@ -708,13 +712,13 @@ class _Desk:
     @property
     def now(self):
         """What time it is at the engine, in nanoseconds."""
-        return _time.monotonic_ns() + self.clock.ahead
+        return self.clock.at(_time.monotonic_ns())
 
     def took(self, lane, step, began):
         """From when to when it was busy with a step, on the engine's clock, if anyone wants to know. Belongs right before the
         step itself."""
         if self.trace and int(self.trace[53:], 16) & 1:
-            self.pending += _struct.pack("<BIIQQ", 58, lane, step, began + self.clock.ahead, self.now)
+            self.pending += _struct.pack("<BIIQQ", 58, lane, step, self.clock.at(began), self.now)
 
     def change(self, tag, lane, step, what, *rest):
         """Applies a record, the way the engine will, and sends it along."""
@@ -864,7 +868,8 @@ class _Branch:
             self._room(kind, gave)
         text = self._begin(kind, gave)
         if text is None:
-            text = self._act(kind, gave, lambda: kind.do(given, named))
+            stage = self._desk.hands.client.stage
+            text = self._act(kind, gave, (lambda: stage.play(kind, given, named, self._desk.hands, self.id)) if stage else lambda: kind.do(given, named))
         return self.sure(lambda: _fit(text, kind.gives, f'what "{kind.name}" returned'))
 
     def _act(self, kind, gave, do):
@@ -886,7 +891,7 @@ class _Branch:
         except Exception as e:
             how, text, why = self._went_wrong(kind, doing, e)
         except BaseException as e:
-            if hands.back(s):
+            if hands.back(s) or hands.dropped:
                 raise self.refuse(str(e)) if isinstance(e, _Misuse) else e
             how, text, why = 4, str(e) or type(e).__name__, e
         if not hands.back(s):
@@ -901,7 +906,7 @@ class _Branch:
             self._give_up(name, text)
         if how == 3:
             self._set(name, "", _LOST)
-            _complain(self._key(), name, why, f": {type(why).__name__}: {why}")
+            _complain(d.hands.client.stage, self._key(), name, why, f": {type(why).__name__}: {why}")
             raise Interrupted(f"interrupted at step {self._step}") from why
         self._set(name, text, _DONE)
         return text
@@ -1322,7 +1327,7 @@ class _Branch:
         wait = _wait_after(tries, f"{self.id}#{self._lane}.{self._step}")
         due = _FOREVER if wait > _FOREVER - d.now else d.now + wait
         # Or a mistake in the code would be tried for ever, and nobody would know.
-        _complain(self._key(), kind.name, error, f", attempt {tries}: {type(error).__name__}: {why}. Again in {wait / 1e9:.1f} s")
+        _complain(d.hands.client.stage, self._key(), kind.name, error, f", attempt {tries}: {type(error).__name__}: {why}. Again in {wait / 1e9:.1f} s")
         d.change(13, self._lane, self._step, kind.name, f"{due} -{why}", tries)
         d.note(self._lane, self._step, self._gave)
         self._halt(_SUSPENDED, due)
@@ -1678,9 +1683,13 @@ def _nanos(time):
 _shown = {}  # The steps that `clot dev` has shown an error of.
 
 
-def _complain(who, what, error, how):
-    """Says that a step failed. `clot dev` says so itself, so there it's only where, and only the first time."""
-    if not _os.environ.get("CLOT_DEV"):
+def _complain(stage, who, what, error, how):
+    """Says that a step failed. `clot dev` says so itself, so there it's only where, and only the first time. A test hears of it once, too."""
+    if stage:
+        if (who, what) in stage.shown:
+            return
+        stage.shown.add((who, what))
+    if stage or not _os.environ.get("CLOT_DEV"):
         print(f"clot: {who} {what}{how}", file=_sys.stderr)
     elif error is not None and (who, what) not in _shown:
         if len(_shown) >= 1000:
@@ -1816,6 +1825,7 @@ class _Clock:
 
     def __init__(self):
         self.ahead, self.sent, self.read = None, 0, 0
+        self.still = False  # In `simulate`, it stands still while anyone does something.
 
     def hear(self, sent):
         read = _time.monotonic_ns()
@@ -1824,6 +1834,10 @@ class _Clock:
         # this was sent earlier than the last one, the engine's clock was set back.
         self.ahead = fresh if self.ahead is None or sent < self.sent else max(fresh, self.ahead - (read - self.read) // 4096)
         self.sent, self.read = sent, read
+
+    def at(self, here):
+        """What time it was there when `monotonic_ns` was that here."""
+        return self.sent if self.still else here + self.ahead
 
 
 class _Under:
@@ -1847,12 +1861,13 @@ class _Hands:
         # `client` is for steps that start workflows.
         self.workflows, self.send, self.client, self.tally = workflows, send, client, tally
         self.desks, self.clock, self.desk = {}, _Clock(), None
+        self.clock.still = client.stage is not None
         # When the workflow that's running began, for `_Line.look`.
         self.since = None
         self.lock, self.step = _threading.Lock(), None
         self.away, self.untold, self.news, self.tickets, self.first = {}, [], [], 0, _FOREVER
         self.awake, self.asleep = _threading.Event(), False
-        self.over, self.why = _threading.Event(), None
+        self.over, self.why, self.dropped = _threading.Event(), None, False
         self.context = _contextvars.copy_context()
         self.hears, self.wakes = _os.pipe()
         _os.set_blocking(self.hears, False)
@@ -1877,7 +1892,9 @@ class _Hands:
                 first()
             self.loop()
         except _Gone:
-            return
+            if not self.dropped:
+                return
+            self.why = ConnectionError("a test crashed here")
         except BaseException as e:
             self.why = e
         self.over.set()
@@ -2012,11 +2029,11 @@ class _Hands:
         with self.lock:
             if s.end:
                 return
-            s.end = _struct.pack("<BQB", 4, s.ticket, how) + text + _struct.pack("<QQ", s.began + self.clock.ahead, _time.monotonic_ns() + self.clock.ahead)
+            s.end = _struct.pack("<BQB", 4, s.ticket, how) + text + _struct.pack("<QQ", self.clock.at(s.began), self.clock.at(_time.monotonic_ns()))
             if s.told:
                 self._close(s)
         if how != 0:
-            _complain(s.key, s.kind.name, why, f": {type(why).__name__ + ': ' + str(why) if why else 'it took too long'}")
+            _complain(self.client.stage, s.key, s.kind.name, why, f": {type(why).__name__ + ': ' + str(why) if why else 'it took too long'}")
         try:
             _os.write(self.wakes, b".")
         except (BlockingIOError, OSError):
@@ -2376,12 +2393,14 @@ class _Line:
             except OSError as e:
                 if self.leaving.is_set():
                     return
-                print(f"clot: {self.at.netloc}: {e}. Connecting again", file=_sys.stderr, flush=True)
+                if not self.client.stage:
+                    print(f"clot: {self.at.netloc}: {e}. Connecting again", file=_sys.stderr, flush=True)
                 self.where.next(self.url, self.engine)
             # They shouldn't all come back at the same moment.
             # One that worked for a while says nothing about the next.
             pause = first if self.met and _time.monotonic() - self.met > 1 else min(pause * grows, longest)
-            self.leaving.wait(pause * (0.5 + _random.random() / 2))
+            # In a test, nobody waits for that.
+            self.leaving.wait(0.001 if self.client.stage else pause * (0.5 + _random.random() / 2))
 
     def visit(self):
         secure = self.at.scheme == "https"
@@ -2429,6 +2448,7 @@ class _Line:
         ready.register(s, _selectors.EVENT_READ)
         ready.register(hands.hears, _selectors.EVENT_READ)
         self.hands = hands
+        self.client.stage and self.client.stage.lines.update({hands: s})
         left, heard, spoke = False, _time.monotonic(), _time.monotonic()
 
         def loop():
@@ -2577,6 +2597,7 @@ def _readable(its):
 
 class _Engine:
     """Talks to an engine over HTTP."""
+    stage: _Stage | None = None  # Only in `simulate`.
 
     def __init__(self, url, token=None, patience="30s"):
         self._where, self._patience, self._mine = _Where(url, token), _millis(patience) / 1000, _threading.local()
@@ -2591,17 +2612,16 @@ class _Engine:
 
     def result(self, id, timeout=None):
         """What it returned, as JSON."""
+        # A step that waits is something that goes on, so there the clock can't move.
+        if self.stage and _place.get() is None:
+            return self.stage.result(id, timeout)
         began = _time.monotonic()
         end = float("inf") if timeout is None else began + _millis(timeout) / 1000
         while True:
             left = max(0, min(30, end - _time.monotonic()))
-            s = _json.loads(self.call("GET", ["workflows", id], {"wait": str(-int(-left // 1))}, "")[1])
+            s = self.look(id, -int(-left // 1))
             if s["status"] == "done":
                 return s["result"]
-            if s["status"] == "failed":
-                raise Failure(s["reason"], _from_json(s.get("data", "")))
-            if s["status"] == "stuck":
-                raise Stuck(s["reason"])
             now = _time.monotonic()
             if now >= end:
                 raise TimedOut(f"{id} is still running")
@@ -2609,6 +2629,15 @@ class _Engine:
                 # The server has too few connections to let everyone wait. If it's wrong about when, the result is at most
                 # about a quarter late.
                 _time.sleep(min(max(s["later_ms"] / 1000, (now - began) / 4) * _random.uniform(0.75, 1.25), 12, end - now))
+
+    def look(self, id, wait):
+        """Raises if it can't have a result."""
+        s = _json.loads(self.call("GET", ["workflows", id], {"wait": str(wait)}, "")[1])
+        if s["status"] == "failed":
+            raise Failure(s["reason"], _from_json(s.get("data", "")))
+        if s["status"] == "stuck":
+            raise Stuck(s["reason"])
+        return s
 
     def signal(self, id, name, text):
         """It's never sent twice, so if the connection breaks, this raises `Unsure`."""
@@ -2712,7 +2741,7 @@ class _Engine:
 class Clot(Client):
     """What `open` gives: a client for an engine that belongs to this program."""
 
-    def __init__(self, path, workflows, engine, at_once, version, args, engines, cluster, token, listen):
+    def __init__(self, path, workflows, engine, at_once, version, args, engines, cluster, token, listen, stage=None):
         self._program = engine or _os.environ.get("CLOT_ENGINE") or "clot"
         self._token = token or cluster and _os.environ.get("CLOT_TOKEN") or _secrets.token_hex(24)
         self._env, self._first, where = {}, [], []
@@ -2741,6 +2770,9 @@ class Clot(Client):
         self._first = []
         where = where or f"http://{self._at}"
         super().__init__(where, token=self._token)
+        self._engine.stage = stage
+        if stage:
+            stage.engine = self._engine
         _opened.append(self._engine)
         self._threads, lock = [], _threading.Lock()
 
@@ -2793,6 +2825,17 @@ class Clot(Client):
             self._leaving.set()
         if self._engine in _opened:
             _opened.remove(self._engine)
+        if self._engine.stage:
+            # After a test, nothing matters any more.
+            self._child.kill()
+            self._child.communicate()
+            # That ends their connections. A step that still goes on can't be stopped, and doesn't have to be waited for.
+            for t in self._threads:
+                t.join(0.05)
+            for c in self._engine._mine.__dict__.get("connections", {}).values():
+                c.close()
+            self._keeper.join()
+            return
         for t in self._threads:
             t.join()
         try:
@@ -2977,3 +3020,170 @@ def on_request(workflows: _t.Iterable[Workflow[_t.Any, _t.Any]], **options: _t.A
         start_response(f"{status} {_http.responses[status]}", [("Content-Type", "text/plain; charset=utf-8")])
         return [text.encode()]
     return app
+
+
+# ---- Tests
+
+
+def simulate(workflows: _t.Iterable[Workflow[_t.Any, _t.Any]], *, crashes: bool = False, now: _datetime.datetime | None = None,
+             engine: str | None = None) -> _t.Callable[[_t.Callable[..., None]], _t.Callable[..., None]]:
+    """For a test, with whatever runs your tests. It gets an engine of its own, and `start`, `get` and `now` belong to it:
+
+        @clot.simulate([order], crashes=True)
+        def test_no_answer_is_a_no(t):
+            t.replace(charge, lambda item: Receipt(f"txn for {item.id}"))
+            h = clot.start(order, "order-1", Item("dune"))
+            t.sleep("4d")
+            assert h.result() == "cancelled"
+
+    Days pass in no time: the clock only moves while the test waits in `result` or `t.sleep` and no workflow has anything to do. If nothing can
+    happen any more, `result` raises and says why.
+
+    With `crashes`, the test runs again for each place where the program could crash: before and after each step that a workflow does. That finds
+    steps that do something twice. What the test counts has to begin inside of it.
+
+    `now` is what time it is at first. Without it, it's the real time. `engine` is the engine's program, like in `open`. The test's first argument
+    is `t`, and pytest can still fill the others."""
+    flows = list(workflows)
+
+    def around(test):
+        params = [*_inspect.signature(test).parameters.values()]
+        # In a class, `t` comes after `self`.
+        at = 1 if params and params[0].name == "self" else 0
+        if len(params) <= at:
+            raise TypeError(f"{test.__name__} needs an argument for what `simulate` gives it: def {test.__name__}(t)")
+
+        def run(*given, **named):
+            places = _perform(flows, lambda t: test(*given[:at], t, *given[at:], **named), now, engine, 0)
+            if crashes:
+                for crash in range(1, places + 1):
+                    _perform(flows, lambda t: test(*given[:at], t, *given[at:], **named), now, engine, crash)
+        _functools.update_wrapper(run, test)
+        # Whatever runs the tests looks here for what it has to give.
+        del run.__wrapped__
+        run.__signature__ = _inspect.Signature(params[:at] + params[at + 1:])
+        return run
+    return around
+
+
+def _perform(flows, body, now, engine, crash):
+    """Once from beginning to end, with a crash at place `crash`. Gives how many places there were."""
+    stage = _Stage(crash)
+    clot = Clot("test", flows, engine, 4, None, ["--test"], 1, None, None, None, stage)
+    mark = _staged.set(stage)
+    try:
+        stage.turn(_time.time_ns() if now is None else (now - _EPOCH if now.tzinfo else now.astimezone() - _EPOCH) // _datetime.timedelta(microseconds=1) * 1000)
+        body(Simulation(stage, clot))
+    except Exception as e:
+        if stage.crashed:
+            where = f"if it crashes {stage.crashed}"
+            if hasattr(e, "add_note"):
+                e.add_note(f"This happens {where}")
+            else:
+                print(f"This happens {where}:", file=_sys.stderr)
+        raise
+    finally:
+        _staged.reset(mark)
+        clot.close()
+    return stage.places
+
+
+class Simulation:
+    """What a test in `simulate` gets."""
+
+    def __init__(self, stage, client):
+        self._stage = stage
+        self.client: Client = client
+        """The engine that the test has, for `history`, `list`, `retry` and the rest."""
+
+    def replace(self, step: _t.Callable[_P, _t.Any], act: _t.Callable[_P, _t.Any]) -> None:
+        """From now on in this test, `step` does this instead. It's still remembered, tried again and so on."""
+        kind = getattr(step, "_kind", None)
+        if not kind:
+            raise TypeError(f"{getattr(step, '__name__', step)!r} isn't a step: put @clot.step above it")
+        self._stage.instead[kind] = act
+
+    def sleep(self, time: str) -> None:
+        """Lets this much time pass, with all that happens until then."""
+        self._stage.sleep(_nanos(time))
+
+    def settle(self) -> None:
+        """Waits until no workflow has anything to do. The clock stays where it is."""
+        self._stage.turn(0)
+
+
+class _Stage:
+    """Everything about one run of a test."""
+
+    def __init__(self, crash):
+        self.engine, self.instead, self.crash, self.crashed = None, {}, crash, None
+        self.places, self.lock, self.time, self.lines, self.shown = 0, _threading.Lock(), 0, {}, set()
+
+    def now(self):
+        return self.time // 1000000
+
+    def turn(self, most):
+        """Waits until nothing is going on. Then the clock jumps to whatever comes next, but not past `most`. `False` if nothing does."""
+        said = _json.loads(self.engine.call("POST", ["clock"], {"to": str(most), "wait": "3600"}, "")[1])
+        self.time = said["now"]
+        return said["more"]
+
+    def sleep(self, ns):
+        self.turn(0)
+        end = self.time + ns
+        while self.time < end:
+            self.turn(end)
+        self.turn(0)
+
+    def result(self, id, timeout):
+        more, turns = self.turn(0), 0
+        end = None if timeout is None else self.time + _nanos(timeout)
+        while True:
+            s = self.engine.look(id, 0)
+            if s["status"] == "done":
+                return s["result"]
+            if end is not None and self.time >= end:
+                raise TimedOut(f"{id} is still running")
+            if not more and end is None:
+                raise RuntimeError(f"nothing can happen any more, and {id} hasn't ended:" + "".join(f"\n  {w['id']}  {w['doing']}  {w.get('why', '')}" for w in self.rest()))
+            turns += 1
+            if turns % 50 == 0:
+                # Something that never works would go on for ever, with a clock like this.
+                for w in self.rest():
+                    if w.get("tries", 0) >= 100:
+                        raise RuntimeError(f"{w['id']} fails again and again: {w.get('why')}")
+            self.turn(_FOREVER if end is None else end)
+            more = self.turn(0)
+
+    def rest(self):
+        """Who hasn't ended."""
+        at = ""
+        while at is not None:
+            page = _json.loads(self.engine.call("GET", ["workflows"], {"status": "unfinished", **({"from": at} if at else {})}, "")[1])
+            yield from page["workflows"]
+            at = page.get("next")
+
+    def play(self, kind, given, named, hands, id):
+        """Does a step, and maybe crashes before or after it."""
+        with self.lock:
+            self.places += 2
+            after = self.places
+        does = self.instead.get(kind)
+        if self.crash not in (after - 1, after):
+            return kind.do(given, named, does)
+        if self.crash == after:
+            try:
+                kind.do(given, named, does)
+            except Exception:
+                pass
+        self.crashed = f'right {"after" if self.crash == after else "before"} "{kind.name}" in {id}'
+        # Nothing that the workflow still does counts, like in `finally`.
+        hands.dropped, hands.desk.run = True, hands.desk.run + 1
+        try:
+            self.lines[hands].shutdown(_socket.SHUT_RDWR)
+        except OSError:
+            pass
+        raise _Gone()
+
+
+_staged: _contextvars.ContextVar[_Stage | None] = _contextvars.ContextVar("clot_stage", default=None)

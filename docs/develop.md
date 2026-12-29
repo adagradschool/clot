@@ -76,6 +76,8 @@ python3 conformance/trace_check.py bin/clot python                # every span t
 python3 conformance/openapi_check.py bin/clot                     # everything in the OpenAPI description, on a real server. Needs `pip install openapi-spec-validator jsonschema`
 python3 conformance/readme_check.py bin/clot                      # every example of the README, and all links. With the path of `tsc`, their types too
 python3 conformance/tool_check.py bin/clot                         # `clot list`, `show`, `retry` and `patches`, with workflows in every state. With a 3 at the end, for three engines
+CLOT_ENGINE=bin/clot node --test conformance/simulate_check.ts      # `simulate`, the helper for tests of workflows. Also `bun test ./conformance/simulate_check.ts`
+(cd conformance && CLOT_ENGINE=../bin/clot PYTHONPATH=../sdk/python python3 -m unittest simulate_check)      # the same in Python
 python3 conformance/dev_check.py bin/clot python                   # `clot dev`, with someone who changes, breaks and fixes the code. Or node, or bun
 python3 conformance/http_check.py bin/clot                        # rude clients, and answers only after the flush. With a 3 at the end, for three engines
 ```

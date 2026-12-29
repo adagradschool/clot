@@ -223,6 +223,8 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 - If nothing can happen any more, the test fails and says why.
 - With `crashes: true` the test runs again for each place where it could crash. That finds steps that ignore `key()`.
 
+It's `simulate([order], async t => { … }, { crashes: true })`, in Python the decorator `@clot.simulate([order], crashes=True)`, and in Blood the layers `clot.Simulated` and `clot.SimulatedSteps`.
+
 ## Blood
 
 **Blood has the same words and tools as TypeScript and Python**, and the compiler catches what the other two only notice later. A service says what a workflow does to the outside, and `@derive(clot.Step)` makes a step of each of its functions, as `@derive(http.Api)` makes calls from a service:

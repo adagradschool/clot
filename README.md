@@ -293,6 +293,42 @@ charge(item)
 - **Some things slip through:** a workflow that writes to a database outside of a step, names that were imported before clot in Python (`from random import random`), and in Bun `randomUUID` imported by name.
 - **What goes into a step is stored and shown.** Clot does nothing special for private data. Read passwords and keys inside a step, and pass an id instead of the data.
 
+## Testing
+
+In a test, three days take a few milliseconds, and steps can do something harmless. This works with whatever runs your tests: `node --test`, `bun test`, Vitest, pytest or `unittest`.
+
+```ts
+import { simulate, start } from "useclot";
+
+test("no answer in three days gives the money back", simulate([order], async t => {
+  const paid = new Set<string>(), back = new Set<string>();
+  t.replace(charge, item => { paid.add(key()); return { txn: item.id }; });
+  t.replace(refund, () => void back.add(key()));
+
+  const h = await start(order, "order-1", item);
+  assert.equal(await h.result(), "cancelled");
+  assert.deepEqual([paid.size, back.size], [1, 1]);
+}, { crashes: true }));
+```
+
+```python
+@clot.simulate([order], crashes=True)
+def test_no_answer_in_three_days_gives_the_money_back(t):
+    paid, back = set(), set()
+    t.replace(charge, lambda item: paid.add(clot.key()) or Receipt(item.id))
+    t.replace(refund, lambda receipt: back.add(clot.key()))
+
+    h = clot.start(order, "order-1", item)
+    assert h.result() == "cancelled"
+    assert (len(paid), len(back)) == (1, 1)
+```
+
+- **It's the real engine**, with its files in memory. Each test has its own, so they can run side by side. It needs the program `clot`, [like `open`](#clot-inside-your-program).
+- **Time only moves while the test waits**, in `result` or `t.sleep("2d")`, and only once no workflow has anything to do. Then it jumps to whatever comes next. `now()` follows, but `Date.now()` and Python's `time` don't.
+- **With `crashes`, the test runs again for each place where a crash could hurt:** before and after each step. If you leave out `key()` above, or a bank doesn't look at it, the test says `if it crashes right after "charge" in order-1`. A test with 5 steps runs 11 times, for a few milliseconds each. The workflow starts anew after such a crash, but your program's memory stays, so what the test counts has to begin inside of it.
+- **If nothing can happen any more, the test fails**, with everything that's still waiting and for what. So does a step that has failed 100 times in a row.
+- `t.settle()` waits until no workflow has anything to do, without moving the time. `t.client` has `history`, `list` and the rest, and `now` says what time it is at first.
+
 ## Clot inside your program
 
 With `open` there's no server to set up. It's a file, like SQLite:

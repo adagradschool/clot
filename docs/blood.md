@@ -43,6 +43,32 @@ layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
 - **Don't catch everything.** `Stop` is how clot pauses a workflow, so pass on what you don't know with `_ => ?`. `blood lint` warns about it.
 - **`clot.lock`, `all`, `race`, `progress` and `patched`** need `clot.Journal` in the workflow's `needs` too.
 
+## Testing it
+
+In a test, days pass in no time, and the engine keeps its files in memory:
+
+```blood
+test "no answer in 3 days is a no" {
+    let crashes = clot.Crashes.everywhere()
+    defer crashes.done()
+    while crashes.next() {
+        provide {
+            clot.Simulated, clot.FileLog("/test.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.CrashesAt(crashes),
+            FakeShop, clot.NoWork, Shop.Work, clot.SimulatedSteps, Orders,
+        } {
+            let _ = orders.start("o1", Item { id: "1", book: "Dune" })?
+            assert orders.result("o1")? == "cancelled"
+        }
+    }
+}
+```
+
+- **`crashes`** runs it once without a crash, and then once more for each place where one could hurt: before and after each step. If it fails, the last line above the failure says where the crash was: `it crashes right after "charge" (o1#2)`. With `clot.NoCrashes` instead of `clot.CrashesAt(crashes)` it runs once, without the loop.
+- **Time only moves in `result` and `clot.pass(std.time.seconds(3600))`**, once no workflow has anything to do. `std.sys.Clock` is the same clock, so `FakeShop` can have it too.
+- **`result` fails with `NeverEnds`** if nothing can happen any more, or if a step has failed 100 times in a row. It says who waits for what.
+
+[dx/shop](../dx/shop/shop_tests.blood) has more.
+
 ## Running it
 
 A program with workflows in Blood can be a worker of the [server](run.md), like one in TypeScript or Python: `clot --log shop.log -- ./shop`, or while you write it `clot dev -- ./shop`.
@@ -56,7 +82,7 @@ provide {
 
 The server has to start it. It can't connect from another machine yet.
 
-Or the engine is part of the program, and workflows run inside it. That's what `clot.FileLog`, `clot.Ledger` and `clot.run_until_idle()` do in the tests of [dx/shop](../dx/shop/shop_tests.blood). It's fast, but one that crashes takes everything down with it. A crew runs them in other processes:
+Or the engine is part of the program, and workflows run inside it. That's what `clot.FileLog`, `clot.Ledger` and `clot.run_until_idle()` do. It's fast, but one that crashes takes everything down with it. A crew runs them in other processes:
 
 ```blood
 let crew = assemble(CrewOptions { command: this_program_as_a_worker, workers: 4 })?

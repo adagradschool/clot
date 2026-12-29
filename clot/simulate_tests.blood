@@ -1,0 +1,86 @@
+namespace clot
+
+shareable service BakedGoods { fn put(what: str); fn all() -> str }
+layer PlainCounter: BakedGoods {
+    let log: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn put(what: str) { std.sync.Shared.with_mutex(log) { mut s => s = "$s$what " } }
+    fn all() -> str { std.sync.Shared.with_mutex(log) { mut s => s.clone() } }
+}
+
+@derive(clot.Step)
+shareable service Bakehouse {
+    fn bake(n: u64) -> u64
+    @clot.step(once: true)
+    fn sell(n: u64)
+    fn burn() fails { NotDone }
+}
+layer Oven: Bakehouse needs { BakedGoods } {
+    fn bake(n: u64) -> u64 { BakedGoods.put("bake"); n * 2 }
+    fn sell(_n: u64) { BakedGoods.put("sell") }
+    fn burn() fails { NotDone } { fail NotDone { reason: "too hot" } }
+}
+
+const loaves: Flow<u64, u64> = Flow<u64, u64> { name: "loaves" }
+const idles: Flow<u64, u64> = Flow<u64, u64> { name: "waits" }
+const burns: Flow<u64, u64> = Flow<u64, u64> { name: "burns" }
+const says_go: Signal<u64> = Signal<u64> { name: "go on" }
+
+layer Bakers: Workflows needs { Steps, Signals, Timers } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "loaves" => {
+                let n = Bakehouse.Steps.bake(loaves.read(input)?)?
+                Timers.sleep(std.time.seconds(24 * 30 * 3600))?
+                try { Bakehouse.Steps.sell(n)? } catch { Interrupted { .. } => { return "0" }, _ => ? }
+                loaves.write(n)
+            }
+            "waits" => idles.write(says_go.wait()?)
+            "burns" => { Bakehouse.Steps.burn()?; "1" }
+            _ => unknown(kind)?
+        }
+    }
+}
+
+fn what_comes_of(f: Flow<u64, u64>, id: str) -> str needs { Store, Workflows, Now, std.sys.Clock } {
+    try { "gave ${f.result(id)?}" } catch { NeverEnds { why } => why, Failure { reason, .. } => "failed: $reason", _ => "broken" }
+}
+
+test "a crash before and after each step" {
+    let crashes = Crashes.everywhere()
+    defer crashes.done()
+    let seen = ""
+    while crashes.next() {
+        provide { Simulated, FileLog("/t.log", Options {}), Ledger(Options {}), CrashesAt(crashes), PlainCounter, Oven, NoWork, Bakehouse.Work, SimulatedSteps, Bakers } {
+            let began = Now.ns()
+            let _ = loaves.start("a", 4)?
+            let n = loaves.result("a")?
+            assert Now.ns() - began >= std.time.seconds(24 * 30 * 3600).ns && Now.ns() - began < std.time.seconds(24 * 30 * 3600).ns + 1000000000
+            seen = "$seen$n ${BakedGoods.all()}| "
+        }
+    }
+    assert seen == "8 bake sell | 8 bake sell | 8 bake bake sell | 0 bake | 0 bake sell | "
+}
+
+test "what can't end is found" {
+    provide { Simulated, FileLog("/t.log", Options {}), Ledger(Options {}), NoCrashes, PlainCounter, Oven, NoWork, Bakehouse.Work, SimulatedSteps, Bakers } {
+        let _ = idles.start("w", 0)?
+        pass(std.time.seconds(1000 * 3600))?
+        assert what_comes_of(idles, "w") == "nothing can happen any more, and w hasn't ended:\n  w  waiting  signal \"go on\""
+        assert says_go.send("w", 7)?
+        assert idles.result("w")? == 7
+        let _ = burns.start("b", 0)?
+        assert what_comes_of(burns, "b") == "b fails again and again: burn, 100 tries: too hot"
+        assert what_comes_of(burns, "c") == "there's no workflow c"
+    }
+}
+
+test "time passes with what happens in it" {
+    provide { Simulated, FileLog("/t.log", Options {}), Ledger(Options {}), NoCrashes, PlainCounter, Oven, NoWork, Bakehouse.Work, SimulatedSteps, Bakers } {
+        let began = Now.ns()
+        let _ = loaves.start("a", 1)?
+        pass(std.time.seconds(24 * 29 * 3600))?
+        assert BakedGoods.all() == "bake " && Now.ns() == began + std.time.seconds(24 * 29 * 3600).ns
+        pass(std.time.seconds(25 * 3600))?
+        assert BakedGoods.all() == "bake sell "
+    }
+}

@@ -1,4 +1,4 @@
-/// The clock of an engine that's there for a test. It stands still until the test says that it has nothing else to do, and until
+/// The clock of an engine that's there for a test. It begins at 0, and stands still until the test says that it has nothing else to do, and until
 /// nothing is going on in the engine either. Then it jumps to whatever comes next.
 namespace server
 

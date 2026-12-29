@@ -97,17 +97,22 @@ type Kind = { name: string; once: boolean; timeout: Time; limit: bigint; backoff
  * What goes in and what comes out is kept as JSON. Outside a workflow it just runs. */
 export function step<A extends unknown[], R>(name: string, act: (...input: A) => R | Promise<R>, options: StepOptions = {}): (...input: A) => Promise<Stored<R>> {
   const kind = kindOf(name, options);
-  return async (...input) => {
+  const its = async (...input: A): Promise<Stored<R>> => {
     const at = place.getStore();
     if (at instanceof Branch) return (await at.step(kind, input, act)) as Stored<R>;
     if (at) throw at.misuse(`"${name}" is a step inside the step "${at.name}"`);
     // So that it can be tested like any function.
     const alone = new Doing(name, nodeCrypto.randomUUID());
-    const out = await place.run(alone, () => act(...input));
+    const out = await place.run(alone, () => ((staged.getStore()?.instead.get(kind) ?? act) as typeof act)(...input));
     if (alone.wrong) throw alone.wrong;
     return fromJson(toJson(out, `what "${name}" returned`)) as Stored<R>;
   };
+  kinds.set(its, kind);
+  return its;
 }
+
+/** What `step` made, for `replace`. */
+const kinds = new WeakMap<object, Kind>();
 
 function kindOf(name: string, { once = false, timeout = "1m", tries, limit }: StepOptions): Kind {
   // The engine has steps of its own, and their names have spaces.
@@ -244,7 +249,7 @@ export async function sleep(time: Time): Promise<void> {
 /** The time, and the same on every run. */
 export function now(): Date {
   const at = place.getStore();
-  return new Date(at ? at.now() : Date.now());
+  return new Date(at ? at.now() : (staged.getStore()?.now() ?? Date.now()));
 }
 
 /** The workflow's own id. */
@@ -340,6 +345,8 @@ let usual: Engine | undefined;
 function here(): Engine {
   const at = place.getStore();
   if (at instanceof Doing && at.client) return at.client;
+  const stage = staged.getStore();
+  if (stage) return stage.engine;
   if (opened.size > 1) throw new Error("there's more than one engine open here, so use the client that open() gave");
   const [own] = opened;
   return own ?? (usual ??= new Engine(urlsOf(undefined), { token: process.env.CLOT_TOKEN }));
@@ -592,7 +599,10 @@ class Branch {
       const gave = input.length === 0 || given === "" ? undefined : given;
       if (kind.most !== undefined) this.#room(kind, kind.most, gave);
       const known = this.#begin(kind, gave);
-      return known === undefined ? this.#act(kind, () => (act as (...input: unknown[]) => unknown)(...input)) : fromJson(known);
+      if (known !== undefined) return fromJson(known);
+      const { line } = this.#desk;
+      const { stage } = line.client;
+      return this.#act(kind, () => (stage ? stage.play(kind, act, input, line, this.id) : (act as (...input: unknown[]) => unknown)(...input)));
     });
   }
 
@@ -627,7 +637,7 @@ class Branch {
       if (once && !(why instanceof NotDone)) {
         if (d.sampled) d.took(this.#lane, this.#step, from);
         this.#set(name, "", State.Lost);
-        complain(this.#key(), name, why, `: ${nameOf(why)}: ${reason}`);
+        complain(this.#desk.line.client.stage, this.#key(), name, why, `: ${nameOf(why)}: ${reason}`);
         throw new Interrupted(`interrupted at step ${this.#step}`, { cause: why });
       }
       return this.#again(name, reason, kind.backoff, why);
@@ -652,11 +662,13 @@ class Branch {
       line.ended(ticket, how, text, from);
     };
     const again = (why: string, error?: unknown) => {
-      complain(key, name, error, `: ${error === undefined ? "timeout" : nameOf(error)}: ${why}`);
+      complain(line.client.stage, key, name, error, `: ${error === undefined ? "timeout" : nameOf(error)}: ${why}`);
       end(1, why);
     };
     const ms = Number(limit / 1000000n);
     const timer = setTimeout(() => (once ? end(3, "") : again(`it took longer than ${ms / 1000} s`)), Math.min(Math.max(ms - (performance.now() - from), 0), 2 ** 31 - 1));
+    // It doesn't keep a program from ending: whoever waits for the step does.
+    timer.unref();
     work.then(
       answer => end(0, answer),
       e => {
@@ -671,7 +683,7 @@ class Branch {
           }
         }
         if (!once || why instanceof NotDone) return again(reason, why);
-        complain(key, name, why, `: ${nameOf(why)}: ${reason}`);
+        complain(line.client.stage, key, name, why, `: ${nameOf(why)}: ${reason}`);
         end(3, "");
       },
     );
@@ -1155,7 +1167,7 @@ class Branch {
     const wait = waitAfter(b, tries, `${this.id}#${this.#lane}.${this.#step}`);
     const due = wait > FOREVER - d.now ? FOREVER : d.now + wait;
     // Or a mistake in the code would be tried for ever, and nobody would know.
-    complain(this.#key(), what, error, `, attempt ${tries}: ${nameOf(error)}: ${why}. Again in ${(Number(wait) / 1e9).toFixed(1)} s`);
+    complain(this.#desk.line.client.stage, this.#key(), what, error, `, attempt ${tries}: ${nameOf(error)}: ${why}. Again in ${(Number(wait) / 1e9).toFixed(1)} s`);
     d.change(this.#lane, this.#step, { tag: 13, what, answer: `${due} -${why}`, tries });
     this.#note();
     this.#halt(How.Suspended, due);
@@ -1252,10 +1264,12 @@ const nameOf = (error: unknown) => (error instanceof Error ? error.name : "threw
 /** Which steps `clot dev` has shown an error of. */
 const shown = new Set<string>();
 
-/** Says that a step failed. `clot dev` says so itself, so there it's only where, and only the first time. */
-function complain(who: string, what: string, error: unknown, how: string) {
-  if (!process.env.CLOT_DEV) return console.error(`clot: ${who} ${what}${how}`);
+/** Says that a step failed. `clot dev` says so itself, so there it's only where, and only the first time. A test hears of it once, too. */
+function complain(stage: Stage | undefined, who: string, what: string, error: unknown, how: string) {
   const which = `${who} ${what}`;
+  if (stage?.shown.has(which)) return;
+  stage?.shown.add(which);
+  if (stage || !process.env.CLOT_DEV) return console.error(`clot: ${which}${how}`);
   if (error === undefined || shown.has(which)) return;
   if (shown.size === 1000) shown.clear();
   shown.add(which);
@@ -1449,6 +1463,8 @@ class Line {
   #untold: number[] = [];
   /** Sends something that isn't an answer to a job. */
   say: (data: Uint8Array) => void = () => {};
+  /** Ends the connection, as if this program had. */
+  drop: () => void = () => {};
   /** Called when the number of steps that go on outside of a run has changed. */
   changed: (by: number) => void = () => {};
 
@@ -1505,7 +1521,8 @@ class Line {
 
   /** What time it was at the engine when `performance.now()` was `ms` here. */
   at(ms: number): bigint {
-    return toNanos(ms) + (this.#ahead ?? 0n);
+    // In `simulate`, it stands still while anyone does something.
+    return this.client.stage ? this.#sent : toNanos(ms) + (this.#ahead ?? 0n);
   }
 }
 
@@ -1882,12 +1899,14 @@ async function stay(where: Where, token: string, workflows: Table, life: Life, e
     } catch (e) {
       if (e instanceof Refused) throw e;
       if (life.leaving) return;
-      console.error(`clot: ${at.host}: ${(e as Error).message}. Connecting again`);
+      if (!life.client.stage) console.error(`clot: ${at.host}: ${(e as Error).message}. Connecting again`);
       where.next(url, engine);
     }
     // They shouldn't all come back at the same moment.
     // One that worked for a while says nothing about the next.
     pause = met && Date.now() - met > 1000 ? first : Math.min(pause * grows, longest);
+    // In a test, nobody waits for that.
+    if (life.client.stage) pause = 1;
     await new Promise<void>(done => {
       const over = () => (clearTimeout(timer), life.wake.delete(over), done());
       const timer = setTimeout(over, pause * (0.5 + Math.random() / 2));
@@ -1912,6 +1931,7 @@ function visit(where: Where, token: string, workflows: Table, life: Life, engine
     const end = (why?: Error, to?: string) => {
       clearInterval(beat);
       life.wake.delete(leave);
+      life.client.stage?.lines.delete(end);
       if (life.tally) life.tally.busy -= line.away;
       [line.say, line.changed] = [() => {}, () => {}];
       socket.destroy();
@@ -1931,9 +1951,11 @@ function visit(where: Where, token: string, workflows: Table, life: Life, engine
     const close = () => {
       // The engine hangs up. If we did, it might not get the last answers.
       socket.end();
-      setTimeout(end, 2000);
+      setTimeout(end, 2000).unref();
     };
     line.say = data => void socket.write(data);
+    line.drop = end;
+    life.client.stage?.lines.add(end);
     line.changed = by => {
       if (life.tally) [life.tally.busy, life.tally.last] = [life.tally.busy + by, performance.now()];
       if (left && !line.away) close();
@@ -2146,7 +2168,7 @@ export type History = Listed & {
 export class Client {
   #engine: Engine;
   constructor(url?: string | string[], options: ClientOptions = {}) {
-    this.#engine = new Engine(urlsOf(url), { token: options.token ?? process.env.CLOT_TOKEN, patience: options.patience });
+    this.#engine = (url as unknown) instanceof Engine ? (url as unknown as Engine) : new Engine(urlsOf(url), { token: options.token ?? process.env.CLOT_TOKEN, patience: options.patience });
   }
 
   /** The same as `start` and `get` for this engine. */
@@ -2232,6 +2254,8 @@ function readable<T extends object>(s: T): T {
 
 /** Talks to an engine over HTTP. */
 class Engine {
+  /** Only in `simulate`. */
+  stage?: Stage;
   #where: Where;
   /** How many there are, as far as it knows. */
   #engines = 1;
@@ -2254,19 +2278,27 @@ class Engine {
 
   /** What it returned, as JSON. */
   async result(id: string, timeout?: Time): Promise<string> {
+    // A step that waits is something that goes on, so there the clock can't move.
+    if (this.stage && !place.getStore()) return this.stage.result(id, timeout);
     const began = performance.now();
     const end = began + (timeout === undefined ? Infinity : millis(timeout));
     for (;;) {
       const left = Math.max(0, Math.min(30_000, end - performance.now()));
-      const s: { status: string; result: string; reason: string; data?: string; later_ms?: number } = JSON.parse((await this.call("GET", ["workflows", id], { wait: `${Math.ceil(left / 1000)}` })).text);
+      const s = await this.look(id, Math.ceil(left / 1000));
       if (s.status === "done") return s.result;
-      if (s.status === "failed") throw new Failure(s.reason, fromJson(s.data ?? ""));
-      if (s.status === "stuck") throw new Stuck(s.reason);
       if (performance.now() >= end) throw new TimedOut(`${id} is still running`);
       // The server has too few connections to let everyone wait. If it's wrong about when, the result is at most about a quarter late.
       const later = s.later_ms ?? 0;
       if (later) await new Promise(done => setTimeout(done, Math.min(Math.max(later, (performance.now() - began) / 4) * (0.75 + Math.random() / 2), 12_000, end - performance.now())));
     }
+  }
+
+  /** Throws if it can't have a result. */
+  async look(id: string, wait: number): Promise<{ status: string; result: string; later_ms?: number }> {
+    const s: { status: string; result: string; reason: string; data?: string; later_ms?: number } = JSON.parse((await this.call("GET", ["workflows", id], { wait: `${wait}` })).text);
+    if (s.status === "failed") throw new Failure(s.reason, fromJson(s.data ?? ""));
+    if (s.status === "stuck") throw new Stuck(s.reason);
+    return s;
   }
 
   /** It's never sent twice, so if the connection breaks, this throws `Unsure`. */
@@ -2392,8 +2424,9 @@ export type ClusterOptions = {
 /** What `open` gives: a client for an engine that belongs to this program. */
 export class Clot extends Client {
   #close: () => Promise<void>;
-  constructor(url: string | string[], token: string, close: () => Promise<void>) {
-    super(url, { token });
+  /** @internal */
+  constructor(engine: unknown, close: () => Promise<void>) {
+    super(engine as string);
     this.#close = close;
   }
   /** Finishes the steps that are under way, and stops the engine. Everything else goes on after the next `open`. */
@@ -2412,7 +2445,11 @@ export class Clot extends Client {
  *
  * Whatever was going on when the program last ended, however it did, goes on now. Only one program can have the file open. If another one
  * has it, this throws. The program doesn't end by itself before `close`. */
-export async function open(path: string, workflows: readonly Workflow<never, unknown>[], options: OpenOptions = {}): Promise<Clot> {
+export function open(path: string, workflows: readonly Workflow<never, unknown>[], options: OpenOptions = {}): Promise<Clot> {
+  return launch(path, workflows, options);
+}
+
+async function launch(path: string, workflows: readonly Workflow<never, unknown>[], options: OpenOptions, stage?: Stage): Promise<Clot> {
   const { cluster } = options;
   const table = tableOf(workflows);
   const token = options.token ?? ((cluster && process.env.CLOT_TOKEN) || nodeCrypto.randomBytes(24).toString("hex"));
@@ -2428,7 +2465,7 @@ export async function open(path: string, workflows: readonly Workflow<never, unk
   let child: ChildProcess;
   let gone: Promise<void>;
   // The workflows run in here, so a time limit would only end this program. An hour is for connections that hang.
-  const launch = (address: string) => new Promise<string>((ready, failed) => {
+  const begin = (address: string) => new Promise<string>((ready, failed) => {
     const its = spawn(engine, ["--embedded", "--log", path, "--listen", address, "--limit", "3600", ...args, ...first, ...(options.args ?? [])], {
       stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CLOT_TOKEN: token, ...(cluster?.secret && { CLOT_SECRET: cluster.secret }) },
     });
@@ -2454,13 +2491,13 @@ export async function open(path: string, workflows: readonly Workflow<never, unk
       });
     });
   });
-  const at = await launch(options.listen ?? (own ? new URL(own.url).host.replace(/^localhost(?=:|$)/, "127.0.0.1") : "127.0.0.1:0"));
+  const at = await begin(options.listen ?? (own ? new URL(own.url).host.replace(/^localhost(?=:|$)/, "127.0.0.1") : "127.0.0.1:0"));
   first = [];
   /** It's killed or it broke. Nothing is lost, so start it once more, where the others look for it. */
   const again = async (tries: number) => {
     console.error("clot: the engine ended. Starting it again");
     try {
-      await launch(at);
+      await begin(at);
     } catch (e) {
       console.error((e as Error).message);
       await new Promise(done => setTimeout(done, Math.min(tries * 200, 5000)));
@@ -2472,6 +2509,7 @@ export async function open(path: string, workflows: readonly Workflow<never, unk
   // Any of them can be the leader.
   const url = own ? [own, ...cluster!.members.filter(m => m !== own)].map(m => m.url) : `http://${at}`;
   life.client = new Engine(url, { token });
+  if (stage) [life.client.stage, stage.engine] = [stage, life.client];
   opened.add(life.client);
   const lines: Promise<void>[] = [];
   life.spread = engines => {
@@ -2480,10 +2518,16 @@ export async function open(path: string, workflows: readonly Workflow<never, unk
   };
   life.spread(1);
   let closing: Promise<void> | undefined;
-  return new Clot(url, token, () => (closing ??= (async () => {
+  return new Clot(life.client, () => (closing ??= (async () => {
     opened.delete(life.client);
     life.leaving = true;
     for (const w of life.wake) w();
+    // After a test, nothing matters any more.
+    if (stage) {
+      for (const end of stage.lines) end();
+      child.kill("SIGKILL");
+      return gone;
+    }
     for (const l of lines) await l;
     child.stdin!.end();
     const timer = setTimeout(() => child.kill("SIGKILL"), 10000);
@@ -2600,3 +2644,172 @@ export function onLambda(workflows: readonly Workflow<never, unknown>[], options
     return { statusCode, body };
   };
 }
+
+// ---- Tests
+
+export type SimulateOptions = {
+  /** Runs the test again for each place where the program could crash: before and after each step that a workflow does. That finds steps that
+   * do something twice. */
+  crashes?: boolean;
+  /** What time it is at first. Without this, it's the real time. */
+  now?: Date;
+  /** The engine's program, like in `open`. */
+  engine?: string;
+};
+
+/** For a test, with whatever runs your tests. The body gets an engine of its own, and `start`, `get` and `now` belong to it:
+ *
+ *     test("no answer is a no", simulate([order], async t => {
+ *       t.replace(charge, item => ({ id: `txn for ${item.id}` }));
+ *       const h = await start(order, "order-1", { id: "dune" });
+ *       await t.sleep("4d");
+ *       assert.equal(await h.result(), "cancelled");
+ *     }, { crashes: true }));
+ *
+ * Days pass in no time: the clock only moves while the test waits in `result` or `t.sleep` and no workflow has anything to do. If nothing can happen
+ * any more, `result` throws and says why.
+ *
+ * With `crashes`, the body runs many times, so what it counts has to begin inside of it. */
+export function simulate(workflows: readonly Workflow<never, unknown>[], body: (t: Simulation) => unknown, options: SimulateOptions = {}): () => Promise<void> {
+  return async () => {
+    const places = await perform(workflows, body, options, 0);
+    if (options.crashes) for (let at = 1; at <= places; at++) await perform(workflows, body, options, at);
+  };
+}
+
+/** Once from beginning to end, with a crash at place `crash`. Gives how many places there were. */
+async function perform(workflows: readonly Workflow<never, unknown>[], body: (t: Simulation) => unknown, options: SimulateOptions, crash: number): Promise<number> {
+  const stage = new Stage(crash);
+  const clot = await launch("test", workflows, { engine: options.engine, args: ["--test"], atOnce: 4 }, stage);
+  try {
+    await stage.turn(BigInt((options.now ?? new Date()).getTime()) * 1_000_000n);
+    await staged.run(stage, async () => body(new Simulation(stage, clot)));
+  } catch (e) {
+    if (stage.crashed && e instanceof Error) {
+      const where = `if it crashes ${stage.crashed}:`;
+      const { stack } = e;
+      try {
+        e.message = `${where} ${e.message}`;
+        if (stack) e.stack = `${where} ${stack}`;
+      } catch {}
+    }
+    throw e;
+  } finally {
+    await clot.close();
+  }
+  return stage.places;
+}
+
+/** What a test in `simulate` gets. */
+export class Simulation {
+  #stage: Stage;
+  /** The engine that the test has, for `history`, `list`, `retry` and the rest. */
+  readonly client: Client;
+  /** @internal */
+  constructor(stage: unknown, client: Client) {
+    [this.#stage, this.client] = [stage as Stage, client];
+  }
+
+  /** From now on in this test, `step` does this instead. It's still remembered, tried again and so on. */
+  replace<A extends unknown[], R>(step: (...input: A) => Promise<R>, act: (...input: A) => R | Promise<R>): void {
+    const kind = kinds.get(step);
+    if (!kind) throw new Error(`${step.name || "that"} isn't a step`);
+    this.#stage.instead.set(kind, act as Act);
+  }
+
+  /** Lets this much time pass, with all that happens until then. */
+  sleep(time: Time): Promise<void> {
+    return this.#stage.sleep(millis(time));
+  }
+
+  /** Waits until no workflow has anything to do. The clock stays where it is. */
+  async settle(): Promise<void> {
+    await this.#stage.turn(0n);
+  }
+}
+
+type Act = (...input: never[]) => unknown;
+
+/** Everything about one run of a test. */
+class Stage {
+  engine: Engine = undefined as never;
+  instead = new Map<Kind, Act>();
+  lines = new Set<() => void>();
+  /** The steps that the test has heard an error of. */
+  shown = new Set<string>();
+  places = 0;
+  crash: number;
+  /** Where it did. */
+  crashed?: string;
+  #now = 0n;
+
+  constructor(crash: number) {
+    this.crash = crash;
+  }
+
+  now(): number {
+    return Number(this.#now / 1_000_000n);
+  }
+
+  /** Waits until nothing is going on. Then the clock jumps to whatever comes next, but not past `most`. `false` if nothing does. */
+  async turn(most: bigint): Promise<boolean> {
+    const { text } = await this.engine.call("POST", ["clock"], { to: `${most}`, wait: "3600" });
+    const [, now, more] = /"now":(\d+),"more":(\w+)/.exec(text)!;
+    this.#now = BigInt(now!);
+    return more === "true";
+  }
+
+  async sleep(ms: number): Promise<void> {
+    await this.turn(0n);
+    const end = this.#now + toNanos(ms);
+    while (this.#now < end) await this.turn(end);
+    await this.turn(0n);
+  }
+
+  async result(id: string, timeout?: Time): Promise<string> {
+    let more = await this.turn(0n);
+    const end = timeout === undefined ? undefined : this.#now + toNanos(millis(timeout));
+    for (let turns = 1; ; turns++) {
+      const s = await this.engine.look(id, 0);
+      if (s.status === "done") return s.result;
+      if (end !== undefined && this.#now >= end) throw new TimedOut(`${id} is still running`);
+      if (!more && end === undefined) throw new Error(`nothing can happen any more, and ${id} hasn't ended:${await this.#rest()}`);
+      if (turns % 50 === 0) await this.#hopeless();
+      await this.turn(end ?? FOREVER);
+      more = await this.turn(0n);
+    }
+  }
+
+  /** Who hasn't ended, and why. */
+  async #rest(): Promise<string> {
+    let all = "";
+    for await (const w of new Client(this.engine as never).list({ status: "unfinished" })) all += `\n  ${w.id}  ${w.doing}  ${w.why ?? ""}`;
+    return all;
+  }
+
+  /** Something that never works would go on for ever, with a clock like this. */
+  async #hopeless(): Promise<void> {
+    for await (const w of new Client(this.engine as never).list({ status: "unfinished" })) if ((w.tries ?? 0) >= 100) throw new Error(`${w.id} fails again and again: ${w.why}`);
+  }
+
+  /** Does a step, and maybe crashes before or after it. */
+  play(kind: Kind, act: Act, input: unknown[], line: Line, id: string): unknown {
+    const does = (this.instead.get(kind) ?? act) as (...input: unknown[]) => unknown;
+    const [before, after] = [++this.places, ++this.places];
+    if (this.crash !== before && this.crash !== after) return does(...input);
+    const fall = (where: string) => {
+      this.crashed = `right ${where} "${kind.name}" in ${id}`;
+      line.drop();
+      return never();
+    };
+    if (this.crash === before) return fall("before");
+    return (async () => {
+      try {
+        await does(...input);
+      } catch {}
+      return fall("after");
+    })();
+  }
+}
+
+const staged = new AsyncLocalStorage<Stage>();

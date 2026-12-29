@@ -42,6 +42,8 @@ one, it waits for workers to connect. They can also do that next to those it sta
     --traced PERCENT     how many workflows get a trace if nobody gave them a traceparent (100)
     --embedded           for a program that has clot as a part of itself, like the SDKs' `open`. It says
                          where it listens on stdout, and ends once stdin has. Needs CLOT_TOKEN
+    --test               for tests, like the SDKs' `simulate`: files are in memory, and time stands still until
+                         POST /clock?to=NS says how far it may move. With --embedded
     --allow-http         let `fetch` use http://, which isn't secret
     --allow-private      let `fetch` reach addresses inside your network
 
@@ -228,7 +230,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
         let keep = g.keep.clone()
         keep.keep = long
         keep.park_after = long
-        provide { std.sys.MemFs, server.TestClock, At(Share {}), Alone } { server.Dial.turn_to(std.sys.Clock.wall().ns); provide { clot.FileLog("/log", keep), clot.Ledger(keep), Api, NoWorkflows } {
+        provide { std.sys.MemFs, server.TestClock, At(Share {}), Alone } { provide { clot.FileLog("/log", keep), clot.Ledger(keep), Api, NoWorkflows } {
             server.say_where(options, door)?
             serve(options, door)?
         } }

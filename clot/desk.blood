@@ -234,6 +234,7 @@ pub layer WorkerDesk: Journal, Seat, Now needs { Watch } {
     fn finish(what: str, answer: str) fails { Stop, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); say_took(mut o.desks[o.now_at]); finish(mut o.desks[o.now_at].log, what, answer)? } } }
     fn unsure(what: str) fails { Stop, Interrupted } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); unsure(mut o.desks[o.now_at].log, what)? } } }
     fn stuck(why: str) fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => stuck(mut o.desks[o.now_at].log, why)? } }
+    fn cut_off() fails { Stop } { std.sync.Shared.with_mutex(desk) { mut o => halt<()>(mut o.desks[o.now_at].log, .Saving)? } }
     fn record(what: str, answer: str) -> str fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => record(mut o.desks[o.now_at].log, what, answer)? } }
     fn outside(what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); desk_outside(mut o.desks[o.now_at], what, request, limit_ns, retry, backoff)? } } }
     fn suspend(until_ns: i64) fails { Stop, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); suspend(mut o.desks[o.now_at].log, until_ns)? } } }

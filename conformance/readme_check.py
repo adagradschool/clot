@@ -15,8 +15,8 @@ def blocks(page, language):
     return [m[2] for m in re.finditer(r"```(\w+)\n(.*?)```", open(os.path.join(root, page)).read(), re.S) if m[1] == language]
 
 ts, py, run_ts = blocks("README.md", "ts"), blocks("README.md", "python"), blocks("docs/run.md", "ts")
-if (len(ts), len(py)) != (10, 10): sys.exit(f"the README has {len(ts)} examples in TypeScript and {len(py)} in Python now. Tell this check what they need")
-intro, begin, wait, handle, money, lock, side, child, patch, inside = range(10)
+if (len(ts), len(py)) != (11, 11): sys.exit(f"the README has {len(ts)} examples in TypeScript and {len(py)} in Python now. Tell this check what they need")
+intro, begin, wait, handle, money, lock, side, child, patch, testing, inside = range(11)
 sdk = os.path.join(root, "sdk/typescript/clot.ts")
 ALL = "all, get, id, Interrupted, key, lock, now, open, patched, race, serve, signal, sleep, start, step, workflow, Client, Failure, onLambda, onRequest"
 
@@ -135,6 +135,17 @@ both("inside",
      'const item = { id: "dune" };\n' + flow_ts('return "fine";\n') + ts[inside].replace('"app.log"', "process.env.LOG!"),
      'item = Item("dune")\n' + flow_py("return 'fine'\n") + py[inside].replace('"app.log"', 'os.environ["LOG"]'),
      [], "fine")
+
+# The test runs three days, and a crash at each of 4 places. The first example has the workflow.
+order_ts, order_py = use(ts[intro]).replace("serve([order]);", ""), py[intro].replace("import clot\n", "").replace("clot.serve([order])", "")
+imports = 'import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { simulate } from "%s";\nconst item = { id: "dune" };\n' % sdk
+for bad in (False, True):
+    def put(code, a, b):
+        if a not in code: wrong.append(f"the testing example has no {a}")
+        return code.replace(a, b) if bad else code
+    go(f"testing-{bad}", "node", head + imports + order_ts + put(use(ts[testing]), "paid.add(key())", "paid.add(`${Math.random()}`)"), [], 'if it crashes right after "charge" in order-1' if bad else "pass 1")
+    go(f"testing-{bad}", "python3", PY + 'item = Item("dune")\n' + order_py + put(py[testing], "paid.add(clot.key())", "paid.add(object())") +
+       "\ntry: test_no_answer_in_three_days_gives_the_money_back(); print('fine')\nexcept AssertionError as e: print(*e.__notes__)\n", [], 'This happens if it crashes right after "charge" in order-1' if bad else "fine")
 
 # The first example, with a real server and a program of its own that starts the order.
 def first(language, answer, port):

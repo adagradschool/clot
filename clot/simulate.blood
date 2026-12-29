@@ -1,0 +1,116 @@
+/// For tests of workflows. Each `provide` has an engine of its own, in memory, and days pass in no time:
+///
+///     test "no answer is a no" {
+///         let crashes = clot.Crashes.everywhere()
+///         defer crashes.done()
+///         while crashes.next() {
+///             provide {
+///                 clot.Simulated, clot.FileLog("/test.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.CrashesAt(crashes),
+///                 FakeShop, clot.NoWork, Shop.Work, clot.SimulatedSteps, Orders,
+///             } {
+///                 let _ = orders.start("order-1", dune())?
+///                 clot.pass(std.time.seconds(80 * 3600))?
+///                 assert orders.result("order-1")? == "cancelled"
+///             }
+///         }
+///     }
+///
+/// The clock only moves in `pass` and `result`, once no workflow has anything to do. `std.sys.Clock` is the same clock, also for `FakeShop`.
+///
+/// The body runs once without a crash, and then once more for each place where the program could crash: before and after each step that a workflow does.
+/// That finds steps that do something twice. With `clot.NoCrashes` instead of
+/// `clot.CrashesAt(crashes)`, there's no loop, and nothing to give back.
+namespace clot
+
+struct CrashPlan { at: u64 = 0, begun: bool = false, seen: u64 = 0, most: u64 = 0 }
+
+/// Where the program crashes, one place after the other.
+pub struct Crashes { plan: std.sync.Shared<std.sync.Mutex<CrashPlan>> }
+
+pub fn Crashes.everywhere() -> Crashes { Crashes { plan: std.sync.Shared.new_mutex<CrashPlan>(CrashPlan {}) } }
+pub fn Crashes.done(move c: Crashes) { let Crashes { plan } = move c; hand_back_plan(move plan) }
+fn one_more(c: Crashes) -> std.sync.Shared<std.sync.Mutex<CrashPlan>> { std.sync.Shared.share(c.plan) }
+fn hand_back_plan(move plan: std.sync.Shared<std.sync.Mutex<CrashPlan>>) { std.sync.Shared.release_mutex(move plan) }
+
+/// Goes on to the next place. `false` once there are no more.
+pub fn Crashes.next(c: Crashes) -> bool {
+    std.sync.Shared.with_mutex(c.plan) { mut p =>
+        if !p.begun { p.begun = true; return true }
+        if p.at == 0 { p.most = p.seen }
+        p.at += 1
+        p.seen = 0
+        p.at <= p.most
+    }
+}
+
+pub shareable service CrashTest {
+    /// Whether it crashes here.
+    fn here() -> bool
+}
+pub layer CrashesAt(crashes: Crashes): CrashTest {
+    let plan: std.sync.Shared<std.sync.Mutex<CrashPlan>> = one_more(crashes)
+    defer hand_back_plan(move plan)
+    fn here() -> bool { std.sync.Shared.with_mutex(plan) { mut p => p.seen += 1; p.seen == p.at } }
+}
+pub layer NoCrashes: CrashTest { fn here() -> bool { false } }
+
+/// What the engine has: files in memory, and a clock that only moves when it's told.
+pub bundle Simulated = { std.sys.MemFs, std.sys.Clock.Test, WallClock }
+
+/// What workflows need. It goes after whatever does the steps.
+pub bundle SimulatedSteps = { CrashingSteps, DurableSignals, DurableTimers, DurableWorkers }
+
+pub layer CrashingSteps: Steps needs { Journal, StepWork, CrashTest } {
+    fn stuck(why: str) fails { Stop } { Journal.stuck(why)? }
+    fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure } {
+        if before_step(owner, what, input, rule)? is .Some(known) { return known.clone() }
+        let key = Journal.key()
+        if CrashTest.here() { let _ = dbg("it crashes right before \"$what\" ($key)"); Journal.cut_off()? }
+        let did = StepWork.perform(owner, what, input, key)
+        if CrashTest.here() { let _ = dbg("it crashes right after \"$what\" ($key)"); Journal.cut_off()? }
+        wrap_up(what, did, rule.backoff())?
+    }
+}
+
+/// The workflow can't end any more, or fails again and again.
+@derive(Eq, Show) pub struct NeverEnds { pub why: str }
+
+/// Lets this much time pass, with all that happens until then.
+pub fn pass(d: std.time.Duration) needs { Store, Workflows, Now, std.sys.Clock } fails { LogError } {
+    let end = Now.ns() + d.ns
+    while true {
+        run_until_idle()?
+        let now = Now.ns()
+        if now >= end { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(next_event() ?? end, end) - now })
+    }
+}
+
+/// Lets time pass until the workflow ends, and gives what it gave.
+pub fn Flow.result<I: std.Json, O: std.Json>(f: Flow<I, O>, id: str) -> O needs { Store, Workflows, Now, std.sys.Clock } fails { LogError, Failure, NeverEnds, std.json.Bad } {
+    for turn in 1..std.u64.MAX {
+        run_until_idle()?
+        match f.look(id)? {
+            .Gave { it } => { return move it }
+            .Failed { reason, data } => fail Failure { reason: reason.clone(), data: data.clone() }
+            .Stuck { reason } => fail NeverEnds { why: "$id is stuck: $reason" }
+            .Nowhere => fail NeverEnds { why: "there's no workflow $id" }
+            .NotYet => {}
+        }
+        let .Some(due) = next_event() else { fail NeverEnds { why: "nothing can happen any more, and $id hasn't ended:${who_waits()?}" } }
+        if turn % 50 == 0 { hopeless()? }
+        std.sys.Clock.sleep(std.time.Duration { ns: due - Now.ns() })
+    }
+    fail NeverEnds { why: "$id hasn't ended" }
+}
+
+fn who_waits() -> str needs { Store } fails { LogError } {
+    let all = ""
+    for w in list(Filter { status: "unfinished" }, 0)?.all { all = "$all\n  ${w.id}  ${name_of_doing(w.now.doing)}  ${w.now.why}" }
+    move all
+}
+
+/// Something that never works would go on for ever, with a clock like this.
+fn hopeless() needs { Store } fails { LogError, NeverEnds } {
+    for w in list(Filter { status: "unfinished" }, 0)?.all { if w.now.tries >= 100 { fail NeverEnds { why: "${w.id} fails again and again: ${w.now.why}" } } }
+}

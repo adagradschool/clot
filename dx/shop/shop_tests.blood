@@ -4,7 +4,11 @@ shareable service Seen { fn did() -> str }
 layer FakeShop: Shop, Seen {
     let log: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
     fn did() -> str { std.sync.Shared.with_mutex(log) { mut s => s.clone() } }
-    fn charge(item: Item, key: clot.Key) -> Receipt { std.sync.Shared.with_mutex(log) { mut s => s = "$s charge(${key.text})" }; Receipt { txn: "t-${item.id}" } }
+    // The bank looks at the key, so whoever comes twice pays once.
+    fn charge(item: Item, key: clot.Key) -> Receipt {
+        std.sync.Shared.with_mutex(log) { mut s => if !s.contains(key.text) { s = "$s charge(${key.text})" } }
+        Receipt { txn: "t-${item.id}" }
+    }
     fn ship(item: Item) fails { clot.Failure } {
         if item.book == "gone" { fail clot.Failure { reason: "out of stock" } }
         std.sync.Shared.with_mutex(log) { mut s => s = "$s ship" }
@@ -13,27 +17,43 @@ layer FakeShop: Shop, Seen {
     fn text(_item: Item) { std.sync.Shared.with_mutex(log) { mut s => s = "$s text" } }
 }
 
-fn play(book: str, answer: bool) -> str needs { clot.Store, clot.Workflows, Seen } fails { clot.LogError, std.json.Bad } {
-    let _ = orders.start("o1", Item { id: "1", book: book.clone() })?
-    clot.run_until_idle()?
-    let _ = approval.send("o1", answer)?
-    clot.run_until_idle()?
-    let end = match orders.look("o1")? { .Gave { it } => it.clone(), .Failed { reason, .. } => "failed: $reason", _ => "?" }
-    "$end |${Seen.did()}"
+test "it ships after a yes" {
+    let crashes = clot.Crashes.everywhere()
+    defer crashes.done()
+    while crashes.next() {
+        provide {
+            clot.Simulated, clot.FileLog("/test.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.CrashesAt(crashes),
+            FakeShop, clot.NoWork, Shop.Work, clot.SimulatedSteps, Orders,
+        } {
+            let _ = orders.start("o1", Item { id: "1", book: "Dune" })?
+            clot.pass(std.time.seconds(48 * 3600))?
+            assert approval.send("o1", true)?
+            // A crash can leave it open whether the text went out, and then it isn't sent again.
+            assert orders.result("o1")?.starts_with("shipped")
+            assert Seen.did().starts_with(" charge(o1#2) ship")
+        }
+    }
 }
 
-test "it ships" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoWork, Shop.Work, clot.DurableSteps, clot.DurableSignals, Orders } {
-        assert play("Dune", true)? == "shipped | charge(o1#2) ship text"
-    }
-}
 test "out of stock is paid back" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoWork, Shop.Work, clot.DurableSteps, clot.DurableSignals, Orders } {
-        assert play("gone", true)? == "failed: out of stock | charge(o1#2) refund:t-1"
+    provide {
+        clot.Simulated, clot.FileLog("/test.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoCrashes,
+        FakeShop, clot.NoWork, Shop.Work, clot.SimulatedSteps, Orders,
+    } {
+        let _ = orders.start("o1", Item { id: "1", book: "gone" })?
+        assert approval.send("o1", true)?
+        assert try { orders.result("o1")? } catch { clot.Failure { reason, .. } => reason, _ => ? } == "out of stock"
+        assert Seen.did() == " charge(o1#2) refund:t-1"
     }
 }
-test "no is no" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, clot.WallClock, FakeShop, clot.FileLog("/c.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoWork, Shop.Work, clot.DurableSteps, clot.DurableSignals, Orders } {
-        assert play("Dune", false)? == "cancelled |"
+
+test "no answer in 3 days is a no" {
+    provide {
+        clot.Simulated, clot.FileLog("/test.log", clot.Options {}), clot.Ledger(clot.Options {}), clot.NoCrashes,
+        FakeShop, clot.NoWork, Shop.Work, clot.SimulatedSteps, Orders,
+    } {
+        let _ = orders.start("o1", Item { id: "1", book: "Dune" })?
+        assert orders.result("o1")? == "cancelled"
+        assert Seen.did() == ""
     }
 }
