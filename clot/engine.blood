@@ -296,6 +296,7 @@ pub service Store {
     fn limits() -> Vec<LimitInfo>
     /// The locks that this engine has the line of, and which workflow has each: see `lock.blood`.
     fn locks() -> Vec<LockInfo>
+    fn rooms() -> Vec<RoomInfo>
     /// The next four are for several engines: see `mail.blood`. What each other one has to be told, as far as it's saved here. It's
     /// told again only after `send_again`.
     fn take_mail() -> Vec<(u64, Mail)>
@@ -388,6 +389,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input, at_ns, pool)? } }
     fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => cancel_step(mut l, id)? } }
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
+    fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => room_step(mut l, what, most, retry, now)? } }
     fn lock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => lock_step(mut l, name)? } }
     fn unlock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => if unlock_step(mut l, name)? { let who = l.run.who; let lane = l.run.lane; unlock_here(mut l, who, lane, name) } } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
@@ -501,6 +503,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn swap(move l: Log) -> Log { std.sync.Shared.with_mutex(log) { mut now => std.mem.replace<Log>(mut now, move l) } }
     fn named(id: str, key: str) -> str { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; given(mut l, id, key).0 } } }
     fn locks() -> Vec<LockInfo> { std.sync.Shared.with_mutex(log) { mut l => list_locks(l.state) } }
+    fn rooms() -> Vec<RoomInfo> { std.sync.Shared.with_mutex(log) { mut l => list_rooms(l.state) } }
     fn limits() -> Vec<LimitInfo> { std.sync.Shared.with_mutex(log) { mut l => list_limits(l.state) } }
     fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut l => metrics_of(l) } }
     fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_of(mut l, id) } } }
@@ -542,6 +545,7 @@ fn open_engine(options: Options) -> Log needs { Paper, Now } fails { LogError } 
     if l.state.of == 1 && p.of > 1 && l.state.count == 0 && p.me < p.of && p.of <= MOST_ENGINES { commit_quietly(mut l, .Split { me: p.me, of: p.of }) }
     if l.state.of != p.of || l.state.me != p.me { fail LogError.Engines { of: l.state.of } }
     open_mailroom(mut l)
+    l.state.opened = true
     open_lending(mut l.state, if p.session == 0 { l.now.to_u64() } else { p.session }, l.now)
     settle_in(mut l)
     let ids: Vec<u64> = Vec.new()
@@ -802,6 +806,7 @@ fn pause_by_id(mut l: Log, id: str, on: bool) -> bool needs { Paper } {
     let .Some(who) = fetch(mut l, id) else { return false }
     if l.state.all[who].paused == on { return true }
     commit(mut l, .Pause { who, on })
+    if on { make_room(mut l, who) }
     settle_pool(mut l, who)
     true
 }
@@ -835,6 +840,7 @@ fn next_alarm(mut l: Log) -> Option<i64> {
     let least = first_alarm(mut l.state) ?? FOREVER
     for g in l.garages { least = std.num.min(least, g.soonest) }
     if is_shared(l.state) { least = std.num.min(least, l.state.lend.next_ns) }
+    if l.state.roomy > 0 && l.state.gates.here is .Some(_) { least = std.num.min(least, l.rooms_at) }
     if least < FOREVER { .Some(least) } else { .None }
 }
 
@@ -927,6 +933,7 @@ fn hand_in(mut l: Log, who: u64, reply: [u8]) needs { Paper } {
         l.state.all[who].changed = true
         close(mut l, who, .Stuck { reason: "its worker sent something that makes no sense" })
     } }
+    if is_there(l.state, who) && l.state.all[who].paused { make_room(mut l, who) }
     if missed { wake(mut l.state, who) }
 }
 

@@ -56,6 +56,8 @@ service DurableShop {
     fn email(text: str) fails { Stop, Interrupted, Failure }
     fn pack() fails { Stop, Interrupted, Failure }
     fn book(label: str, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure }
+    /// There's room for two at once. It isn't begun again if it's `once`.
+    fn visit(once: bool) fails { Stop, Interrupted, Failure }
 }
 
 fn book(label: str, retry: Retry, backoff: Backoff) -> str needs { Shop, Journal } fails { Stop, Interrupted, Failure } {
@@ -81,6 +83,12 @@ layer LoggedShop: DurableShop needs { Shop, Journal } {
     }
     fn book(label: str, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } {
         book(label, retry, backoff)?
+    }
+    fn visit(once: bool) fails { Stop, Interrupted, Failure } {
+        let retry: Retry = if once { .Never } else { .Safe }
+        Journal.room("visit", 2, retry)?
+        if Journal.begin("visit", retry)? is .Some(_) { return }
+        Journal.finish("visit", "")?
     }
 }
 

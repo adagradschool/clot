@@ -60,10 +60,11 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 45 | remove a value | entry, name: text | | yes |
 | 46 | remove all values | entry | | yes |
 | 57 | what the workflow is part of | `u64`, a W3C `traceparent`: text | yes | |
+| 61 | room for a step: see *Limits* | entry, a number: `u64`, `u8` 1 if it has it by now | yes | |
 | 58 | how long a step took | lane, step: `u32`, from, to: `u64` | | yes |
 
 States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched, 8 another engine was asked, 9 it goes on
-outside of the run (only in jobs).
+outside of the run (only in jobs), 10 it has a lock (only in jobs), 11 it gave a lock back.
 
 Applying a record, for both sides:
 
@@ -202,6 +203,8 @@ An ask is a tag, an entry and what follows. In the entry, what the step is calle
 | 7 | id | The engine doesn't wait: without a result, the step is cancelled |
 | 4 | what the step is called | request: text, time limit `u64`, `u8` 1 if it may be repeated, then `first`, `factor`, `longest`, `attempts`: `u64`s |
 | 9 | what the step is called | the worker's own number for it: `u64`, time limit `u64`, `u8` 1 if it may be repeated, then `first`, `factor`, `longest`, `attempts`: `u64`s |
+| 10 | what the lock is called | |
+| 11 | what the step is called | how many may do it at once: `u64` |
 
 After an ask, that lane stops as suspended until `FOREVER`. The answer comes with a later job.
 
@@ -236,6 +239,33 @@ The engine sends nothing back. It ignores numbers that it doesn't know, so a ste
   counts as an attempt, but never as the last one.
 - **After a goodbye** the worker still says how its steps end. The engine hangs up once it has heard of all.
 - Code that keeps the whole process busy can't be handed over. It counts as part of the run.
+
+## Locks
+
+A lock is for one workflow at a time. `lock NAME` and `unlock NAME` are steps.
+
+1. If this lane already has a lock, or had one where it split, stop as *ended*, and it's broken: "there's a lock inside a lock at step N".
+2. `lock NAME`. If it's not there, add an ask 10. With the state 8, stop as *suspended* until `FOREVER`, or if the workflow is cancelled, set the step
+   cancelled like a wait. With 10 or 11, go on. With any other state, the code has changed.
+3. `unlock NAME`. If it's not there, set it with an empty answer and the state 11. Say this whichever way the part between them ends, unless the run stops
+   there.
+
+The engine sees to the rest: it hands the lock on, also when the workflow ends or the branch loses a race. It refuses an `unlock` from a lane that doesn't
+have the lock.
+
+## Limits
+
+At most so many of a step are under way at once, in all workflows. This leaves nothing in the history.
+
+Before a step with a limit begins, that is if it isn't there, is *begun*, or has waited long enough to be tried again, look for a record 61 about it:
+
+- **It has room.** Begin.
+- **It has none yet.** Stop as *suspended* until `FOREVER`, or if the workflow is cancelled, set the step cancelled.
+- **There's no record**, or it's called something other than `room ` and what the step is called: add an ask 11 for that step, whether it's there or not. If
+  the workflow is cancelled, set the step cancelled instead.
+
+A step that's *begun*, mustn't be repeated and isn't fresh needs no room, because it isn't done again. Nor does one that's *begun* in a workflow that's
+cancelled. Whatever a step becomes other than *begun* gives the room back.
 
 ## From another machine
 

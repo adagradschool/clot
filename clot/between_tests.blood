@@ -578,3 +578,45 @@ test "a lock that comes just as its workflow gives up goes to the next one" {
         assert has_said(id)? == "failed: cancelled"
     } } }
 }
+
+/// The steps that go on at each engine right now, as far as they're new.
+fn new_visits(mut c: Cast) -> Vec<(u64, Handed)> needs { Store, Turn, WhoRan } fails { LogError } {
+    go_on(mut c, ["v2"])?
+    let out: Vec<(u64, Handed)> = Vec.new()
+    for i in 0..c.of { enter(mut c, i); for h in Store.take_handed() { out.push((i, h)) } }
+    out
+}
+
+test "room for a step that another engine keeps" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(3) } { provide { Drawers(3, Options {}) } { provide { Ledger(Options {}) } {
+        let c = all_there(3, Options {})?
+        let home = home_of_key("v", 3)
+        let ids: Vec<str> = Vec.new()
+        for i in 0..7u64 { ids.push(id_at("w$i", i % 3, 3)) }
+        for i in 0..7u64 { enter(mut c, i % 3); assert start(ids[i], "visits", "")?; go_on(mut c, ["v2"])? }
+        let first = new_visits(mut c)?
+        enter(mut c, home)
+        assert first.len() == 2 && room_for("v") == "2 of 2, 5 wait"
+        // Everyone restarts. Those that had room do their steps again, and nobody else.
+        for i in 0..3u64 { come_back(mut c, i)? }
+        let again = new_visits(mut c)?
+        enter(mut c, home)
+        assert again.len() == 2 && room_for("v") == "2 of 2, 5 wait"
+        enter(mut c, 2)
+        assert kill(ids[2])?
+        enter(mut c, 0)
+        assert cancel(ids[3])?
+        assert new_visits(mut c)?.len() == 0
+        enter(mut c, home)
+        assert room_for("v") == "2 of 2, 3 wait"
+        let done = 0u64
+        let now = again
+        while now.len() > 0 {
+            for (at, h) in now { enter(mut c, at); Store.handed_ended(h, .Did { answer: "" }, 0, 0); done += 1 }
+            now = new_visits(mut c)?
+            assert now.len() <= 2
+        }
+        assert done == 5
+        for i in 0..3u64 { enter(mut c, i); assert Store.rooms().len() == 0 && Store.counts() == (0, 0) }
+    } } }
+}

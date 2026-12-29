@@ -28,6 +28,8 @@ enum Op {
     Calls
     /// How another program ended, once it has. Only one that comes before it, so nobody waits in a circle.
     Ask { of: u64 }
+    /// Three branches of it want to do something that only two in the world may do at once.
+    Visit { once: bool }
     /// Something with a lock, which is for one at a time.
     Guard { hall: u64, hours: i64, how: Guarding }
 }
@@ -48,6 +50,7 @@ enum Guarding {
 
 fn random_op(programs: u64, i: u64, several: bool) -> Op needs { Dice } {
     if several && i > 0 && Dice.roll(8) == 0 { return .Ask { of: Dice.roll(i) } }
+    if Dice.roll(8) == 0 { return .Visit { once: Dice.roll(3) == 0 } }
     if Dice.roll(6) == 0 {
         let how: Guarding = match Dice.roll(6) { 0 => .Racing, 1 => .Sent, 2 | 3 => .Recalled, 4 => .Asking { of: Dice.roll(programs) }, _ => .Itself }
         return .Guard { hall: Dice.roll(HALLS), hours: Dice.roll(4).to_i64(), how }
@@ -96,6 +99,7 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
             .Calls => {
                 three_calls("$id.$n", trace)?
             }
+            .Visit { once } => visit_all(once)?
             .Guard { hall, hours, how } => match how {
                 .Itself => { go_in(hall, "$id.$n", hours)?; "guarded" }
                 .Racing => race_in(hall, "~$id.$n", hours)?
@@ -127,6 +131,11 @@ fn go_in(hall: u64, who: str, hours: i64) needs { DurableShop, Timers, Journal }
     let _ = DurableShop.charge("door out $hall $who")?
     Journal.unlock("hall$hall")?
     if end is .Some(reason) { fail Failure { reason: reason.clone() } }
+}
+
+fn visit_all(once: bool) -> str needs { DurableShop, Journal } fails { Stop, Failure } {
+    let all = all<bool>(3) { i => try { try { DurableShop.visit(once)?; true } catch { Interrupted { .. } => false, _ => ? } } }?
+    "visited ${all.len()}"
 }
 
 fn race_in(hall: u64, who: str, hours: i64) -> str needs { DurableShop, Timers, Journal } fails { Stop, Failure } {
@@ -237,6 +246,8 @@ struct Facts {
     gone: std.Set<str> = std.Set.new()
     comings: u64 = 0
     taken_over: u64 = 0
+    /// How many visits were under way at the same time, at most.
+    most_visits: u64 = 0
     /// See `mail_tests.blood`.
     standing: Option<str> = .None
     left: Vec<(str, str)> = Vec.new()
@@ -273,6 +284,7 @@ shareable service Outside {
     fn saw_result(id: str, result: str)
     fn count(crash: bool)
     fn count_slow(heard: bool)
+    fn count_visits(n: u64)
     fn complain(what: str)
     fn program(i: u64) -> Vec<Op>
     fn facts() -> Facts
@@ -311,6 +323,7 @@ layer Recorder(programs: Vec<Vec<Op>>): Outside {
         }
     }
     fn count(crash: bool) { std.sync.Shared.with_mutex(f) { mut s => if crash { s.crashes += 1 } else { s.errors += 1 } } }
+    fn count_visits(n: u64) { std.sync.Shared.with_mutex(f) { mut s => { s.most_visits = std.num.max(s.most_visits, n); if n > 2 { s.problem = .Some("$n visits at once") } } } }
     fn count_slow(heard: bool) { std.sync.Shared.with_mutex(f) { mut s => if heard { s.slow += 1 } else { s.cut_off += 1 } } }
     fn complain(what: str) { std.sync.Shared.with_mutex(f) { mut s => if s.problem is .None { s.problem = .Some(what.clone()) } } }
     fn program(i: u64) -> Vec<Op> { std.sync.Shared.with_mutex(f) { mut s => s.programs[i].clone() } }
@@ -382,7 +395,7 @@ shareable service Van {
 }
 
 /// What a step does.
-enum Deed { Charge { key: str, note: str }, Email { text: str }, Book { key: str, label: str } }
+enum Deed { Charge { key: str, note: str }, Email { text: str }, Book { key: str, label: str }, Visit }
 
 /// Without `step`, the engine doesn't know about it.
 struct Away { ticket: u64, deed: Deed, step: Option<Handed> = .None, me: u64 }
@@ -445,6 +458,14 @@ layer SlowShop: DurableShop needs { Shop, Journal, Dice, Van } {
             .GiveUp { reason } => fail Failure { reason }
         }
     }
+    fn visit(once: bool) fails { Stop, Interrupted, Failure } {
+        let retry: Retry = if once { .Never } else { .Safe }
+        Journal.room("visit", 2, retry)?
+        if Journal.begin("visit", retry)? is .Some(_) { return }
+        if Dice.roll(4) > 0 { Journal.hand_over("visit", Van.set_out(.Visit), HOUR, retry, Backoff {})? }
+        if Dice.roll(4) == 0 { Journal.failed("visit", "closed", Backoff {})? }
+        Journal.finish("visit", "")?
+    }
 }
 
 /// A step that isn't part of any workflow any more may still happen. A lock can't do anything about that, so the simulation doesn't
@@ -462,6 +483,7 @@ fn do_deed(d: Deed) -> HandedEnd needs { Shop } {
     match d {
         .Charge { key, note } => .Did { answer: Shop.charge(key, note) }
         .Email { text } => { Shop.email(text); .Did { answer: "" } }
+        .Visit => .Did { answer: "" }
         .Book { key, label } => match Shop.book(key, label) { .Did { answer } => .Did { answer }, .Again { reason } => .Again { why: reason }, .GiveUp { reason } => .GiveUp { why: reason } }
     }
 }
@@ -470,6 +492,9 @@ fn do_deed(d: Deed) -> HandedEnd needs { Shop } {
 layer WithSlowSteps: Runs needs { Runs, Store, Shop, Van, Dice, Outside } {
     fn due() -> u64 fails { LogError } {
         let all = Van.take_deeds()
+        let visits = 0u64
+        for d in all { if d.deed is .Visit && d.step is .Some(_) { visits += 1 } }
+        Outside.count_visits(visits)
         let dies = Dice.roll(15) == 0
         for d in all {
             if is_late(d) { continue }
@@ -804,6 +829,7 @@ fn left_over() -> Vec<(str, str)> needs { std.sys.Fs, Now, Outside } fails { Log
             let v = Outside.visit_facts(x)
             if came < v.accepted || came > v.tried { Outside.complain("v$x came $came times, but was let in ${v.accepted} times and tried ${v.tried}") }
         }
+        if Store.rooms().len() + Store.locks().len() > 0 { Outside.complain("someone still has room or a lock") }
         let left = Store.unread()
         for m in Outside.facts().dropped { left.push(("", m.clone())) }
         left
@@ -914,6 +940,7 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
                     .Recalled => { step += 3; slept += HOUR / 2; if what != "guarded" && what != "killed" && what != "cancelled" { return .Some("$id.$n recalled someone who $what") } }
                     .Asking { .. } => { step += 3; slept += HOUR / 2; if what != "asked" && what != "killed" && what != "cancelled" { return .Some("$id.$n recalled someone who $what") } }
                 }
+                .Visit { .. } => { lanes += 3; if what != "visited 3" { return .Some("$id.$n visited and $what") } }
                 .Sleep { hours } => slept += hours * HOUR
                 .Wait { .. } => if what == "mixed up" { return .Some("$id.$n took a rejection for a message, or the other way round") } else if what.starts_with("got ") {
                     let m = what[4..what.len()]
@@ -986,6 +1013,7 @@ test "the simulation is rough enough to mean something" {
         let gave_up = 0u64
         let slow = 0u64
         let cut_off = 0u64
+        let most_visits = 0u64
         let comings = 0u64
         let taken_over = 0u64
         for seed in 1000..1120u64 {
@@ -993,6 +1021,7 @@ test "the simulation is rough enough to mean something" {
             crashes += f.crashes
             slow += f.slow
             comings += f.comings
+            most_visits += if f.most_visits == 2 { 1 } else { 0 }
             taken_over += f.taken_over
             cut_off += f.cut_off
             errors += f.errors
@@ -1008,8 +1037,8 @@ test "the simulation is rough enough to mean something" {
                 counts += r.split("count ").len() - 1
             }
         }
-        let _ = dbg("120 seeds: $comings times in a hall and $taken_over left without a word, $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent, $booked booked, $gave_up gave up, $slow slow steps, $cut_off cut off")
-        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10 && got > 10 && not > 0 && booked > 5 && gave_up > 5 && slow > 50 && cut_off > 5 && comings > 50 && taken_over > 3
+        let _ = dbg("120 seeds: $comings times in a hall and in $most_visits two visits at once and $taken_over left without a word, $crashes power cuts, $errors runs broken off, $charges charges, $messages messages read, $unsure emails in doubt, $splits splits, $counts counts, $got calls answered, $not not sent, $booked booked, $gave_up gave up, $slow slow steps, $cut_off cut off")
+        assert crashes > 40 && errors > 40 && charges > 40 && messages > 20 && unsure > 0 && splits > 5 && counts > 10 && got > 10 && not > 0 && booked > 5 && gave_up > 5 && slow > 50 && cut_off > 5 && comings > 50 && most_visits > 10 && taken_over > 3
     }
 }
 

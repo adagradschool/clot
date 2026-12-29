@@ -26,7 +26,7 @@ layer Guards: Workflows needs { Journal, Timers, Signals, Workers } {
             }
             // This has the name of a lock, and has nothing to do with it.
             "looks like it" => { let _ = Journal.record("lock $input", "1")?; let _ = Signals.wait("end")?; "no" }
-            "changed" => { if input == "old" { let _ = Journal.record("lock a", "1")? } else { Journal.lock("a")? }; "?" }
+            "changed" => { let _ = Journal.record("lock x", "1")?; let _ = Signals.wait("end")?; "?" }
             _ => ""
         }
     }
@@ -47,6 +47,11 @@ fn one_each(name: str) -> str needs { Journal, Timers } fails { Stop, Failure } 
 }
 
 fn who_has(name: str) -> str needs { Store } { for l in Store.locks() { if l.name == name { return "${l.holder}+${l.waiting}" } }; "nobody" }
+
+/// The new code of `changed`. What was one of its steps is a lock now.
+layer LockedNow: Workflows needs { Journal, Signals } {
+    fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { Journal.lock("x")?; let _ = Signals.wait("end")?; "?" }
+}
 
 fn guards_run() needs { Store, Journal, Timers, Signals, Workers } fails { LogError } { provide { Guards, InPlace } { idle()? } }
 
@@ -137,9 +142,11 @@ test "a step that's called like a lock isn't one" {
         begin_all(["b"], "keeps", "x")?
         guards_run()?
         assert who_has("x") == "b+0" && kill("a")? && who_has("x") == "b+0"
-        begin_all(["c"], "changed", "old")?
+        begin_all(["c"], "changed", "")?
         guards_run()?
-        assert has_said("c")? == "?" && who_has("a") == "nobody"
+        assert signal("c", "end", "")? && has_said("c")? == "running"
+        provide { LockedNow, InPlace } { idle()? }
+        assert has_said("c")? == "stuck: the code changed at step 1" && who_has("x") == "b+0"
     }
 }
 
@@ -196,7 +203,39 @@ test "a worker can't take a lock, or give back what it doesn't have" {
         assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "unlock y", answer: "", state: .Freed }) is .None
         assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "lock x", answer: "", state: .Freed }) is .None
         assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "unlock x", answer: "", state: .Freed }) is .Some(_)
+        for state in [Step.Held, .Posted, .Freed] { assert admit(l.state, a, .Set { who: 0, lane: 0, step: 3, what: "lock y", answer: "7", state }) is .None }
         // Nobody has cancelled it.
         assert admit(l.state, b, .Set { who: 0, lane: 0, step: 1, what: "lock x", answer: CANCELLED, state: .Cancelled }) is .None
     }
+}
+
+test "what's given back is nothing that a workflow has" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers } {
+        begin_all(["a"], "keeps", "x")?
+        guards_run()?
+        assert signal("a", "go", "")?
+        guards_run()?
+        let l = Store.swap(empty_log())
+        let a = l.state.by_id.get_cloned("a") ?? 9
+        assert l.state.all[a].locks == 0 && find_held(l.state, a, 0, "x") is .None && l.state.by_lock.len() == 0
+        // So it can't give it back twice.
+        assert admit(l.state, a, .Set { who: 0, lane: 0, step: 5, what: "unlock x", answer: "", state: .Freed }) is .None
+    }
+}
+
+test "the same in a worker" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), FileLog("/l", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, DurableTimers, DurableSignals, DurableWorkers, Guards } {
+        begin_all(["n"], "nested", "x")?
+        begin_all(["m"], "nested deep", "z")?
+        begin_all(["t"], "twice", "w")?
+        begin_all(["a", "b"], "gives up", "y")?
+        begin_all(["r"], "races", "v")?
+        begin_all(["s"], "keeps", "v")?
+        idle_apart()?
+        assert has_said("n")? == "stuck: there's a lock inside a lock at step 2" && has_said("m")? == "stuck: there's a lock inside a lock at step 1"
+        assert who_has("x") == "n+0" && who_has("z") == "m+0" && who_has("other") == "nobody" && has_said("t")? == "twice"
+        assert who_has("y") == "a+1" && who_has("v") == "r+1" && cancel("a")? && signal("r", "go", "")?
+        idle_apart()?
+        assert who_has("y") == "b+0" && who_has("v") == "s+0" && has_said("a")? == "gave it back"
+    } }
 }

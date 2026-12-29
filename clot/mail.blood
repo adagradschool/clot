@@ -14,7 +14,7 @@ namespace clot
 const NOBODY: Asker = Asker { engine: std.u64.MAX, ticket: 0 }
 
 /// The step that waits for an answer.
-@derive(Copy) struct Target { who: u64, lane: u64, step: u64 }
+@derive(Copy) struct Target { who: u64, lane: u64, step: u64, room: bool = false }
 
 /// What this engine has to do with another one: errands up to `last`, of which it has all up to `cleared`, and what came from there.
 struct Route { last: u64 = 0, cleared: u64 = 0, out: std.VecDeque<std.bytes.Bytes> = std.VecDeque.new(), got: u64 = 0 }
@@ -72,7 +72,7 @@ enum Errand {
     Answer { ticket: u64, text: str }
     Kill { id: str }
     /// The workflow `id` wants a lock, and later it doesn't any more. See `lock.blood`.
-    Lock { asker: Asker, name: str, id: str }
+    Lock { asker: Asker, name: str, id: str, most: u64, newest: bool }
     Unlock { asker: Asker, name: str }
 }
 
@@ -88,7 +88,7 @@ fn write_errand(e: Errand) -> std.bytes.Bytes {
         .Watch { asker, id } => { b.push_byte(5); put_asker(mut b, asker); put_text(mut b, id) }
         .Answer { ticket, text } => { b.push_byte(6); b.push_u64_le(ticket); put_text(mut b, text) }
         .Kill { id } => { b.push_byte(7); put_text(mut b, id) }
-        .Lock { asker, name, id } => { b.push_byte(8); put_asker(mut b, asker); put_text(mut b, name); put_text(mut b, id) }
+        .Lock { asker, name, id, most, newest } => { b.push_byte(8); put_asker(mut b, asker); put_text(mut b, name); put_text(mut b, id); b.push_u64_le(most); b.push_byte(if newest { 1 } else { 0 }) }
         .Unlock { asker, name } => { b.push_byte(9); put_asker(mut b, asker); put_text(mut b, name) }
     }
     move b
@@ -114,7 +114,7 @@ fn read_errand(b: std.bytes.Bytes) -> Errand fails { Unreadable } {
         5 => { let asker = get_asker(mut r)?; .Watch { asker, id: get_text(mut r)? } }
         6 => { let ticket = get_u64(mut r)?; .Answer { ticket, text: get_text(mut r)? } }
         7 => .Kill { id: get_text(mut r)? }
-        8 => { let asker = get_asker(mut r)?; let name = get_text(mut r)?; .Lock { asker, name, id: get_text(mut r)? } }
+        8 => { let asker = get_asker(mut r)?; let (name, id, most) = (get_text(mut r)?, get_text(mut r)?, get_u64(mut r)?); .Lock { asker, name, id, most, newest: get_byte(mut r)? == 1 } }
         9 => { let asker = get_asker(mut r)?; .Unlock { asker, name: get_text(mut r)? } }
         _ => fail Unreadable {}
     }
@@ -202,6 +202,7 @@ fn write_ending(s: Status) -> str {
 
 fn hear_answer(mut l: Log, ticket: u64, text: str) {
     let .Some(t) = l.state.errands.get_cloned(ticket) else { return }
+    if t.room { enter_room(mut l, t, ticket); return }
     let what = l.state.all[t.who].lanes[t.lane].history[t.step - 1].what.clone()
     let locks = what.starts_with(LOCK)
     commit(mut l, .Set { who: t.who, lane: t.lane, step: t.step, what, answer: if locks { "$ticket" } else { text.clone() }, state: if locks { .Held } else { .Done } })
@@ -241,7 +242,7 @@ fn run_errand(mut l: Log, move e: Errand) needs { Paper } {
         }
         .Watch { asker, id } => watch_for(mut l, id, asker)
         .Kill { id } => { let _ = kill_by_id(mut l, id) }
-        .Lock { asker, name, id } => get_lock(mut l, name, asker, id)
+        .Lock { asker, name, id, most, newest } => get_lock(mut l, name, asker, id, most, newest)
         .Unlock { asker, name } => let_go_of_lock(mut l, name, asker)
     }
 }

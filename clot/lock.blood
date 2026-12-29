@@ -13,18 +13,25 @@ namespace clot
 /// A step that wants the lock, and the workflow it's in.
 struct LockSeat { asker: Asker, id: str }
 
-/// Without anyone in line, it isn't there.
-struct Lock { name: str, line: std.VecDeque<LockSeat> = std.VecDeque.new() }
+/// A lock, or the room that there is for a step: see `room.blood`. `name` says which, and begins with `lock ` or `room `. Without
+/// anyone there, it isn't there.
+struct Lock {
+    name: str
+    /// How many can have it at once. There can be more, if it was more before.
+    most: u64 = 1
+    has: Vec<LockSeat> = Vec.new()
+    line: std.VecDeque<LockSeat> = std.VecDeque.new()
+}
 
 pub struct LockInfo { pub name: str, pub holder: str, pub waiting: u64 }
 
 const LOCK: str = "lock "
 const UNLOCK: str = "unlock "
+/// As long as `LOCK`, because `bare` relies on it.
+const ROOM_LINE: str = "room "
 
 /// Whether this step is in line, or has the lock.
 fn in_lock(e: Entry) -> bool { e.state == .Held || e.state == .Posted && e.what.starts_with(LOCK) }
-
-fn lock_name(e: Entry) -> str { e.what[LOCK.len()..e.what.len()].clone() }
 
 /// Tickets of other engines have another number there. After a rewritten log, one that nobody uses any more can come again.
 fn own_ticket(s: State) -> u64 { (s.me << 48) | (s.tickets + 1) }
@@ -33,30 +40,43 @@ fn note_ticket(mut s: State, ticket: u64) { if ticket >> 48 == s.me { s.tickets 
 
 // What the log says.
 
-fn get_in_lock(mut s: State, name: str, w: LockSeat) {
+/// The latest version of the code says how many can have it. `inside` is for one that has it already.
+fn get_in_lock(mut s: State, name: str, w: LockSeat, most: u64, newest: bool, inside: bool) {
     let i = if s.by_lock.get_cloned(name) is .Some(i) { i } else {
         let i = s.free_locks.pop() ?? s.locks.len()
-        if i == s.locks.len() { s.locks.push(Lock { name: name.clone() }) } else { s.locks[i] = Lock { name: name.clone() } }
+        if i == s.locks.len() { s.locks.push(Lock { name: name.clone(), most }) } else { s.locks[i] = Lock { name: name.clone(), most } }
         let _ = s.by_lock.insert(name.clone(), i)
         i
     }
-    s.locks[i].line.push_back(w.clone())
+    if newest { s.locks[i].most = most }
+    if inside { s.locks[i].has.push(w.clone()) } else { s.locks[i].line.push_back(w.clone()); let_in(mut s, i) }
+}
+
+/// Those at the front of the line, as many as there's room for. They have to hear of it.
+fn let_in(mut s: State, i: u64) {
+    s.called_in.clear()
+    while s.locks[i].has.len() < s.locks[i].most {
+        let w = s.locks[i].line.pop_front() ?? return
+        s.called_in.push(w.asker)
+        s.locks[i].has.push(move w)
+    }
 }
 
 fn get_out_of_lock(mut s: State, name: str, a: Asker) {
     let i = s.by_lock.get_cloned(name) ?? return
-    if holds(s, i, a) { let _ = s.locks[i].line.pop_front() } else {
+    s.called_in.clear()
+    if holds(s, i, a) { s.locks[i].has.retain({ w => w.asker != a }); let_in(mut s, i) } else {
         let left: std.VecDeque<LockSeat> = std.VecDeque.new()
         while s.locks[i].line.pop_front() is .Some(w) { if w.asker != a { left.push_back(w) } }
         s.locks[i].line = move left
     }
-    if s.locks[i].line.len() > 0 { return }
+    if s.locks[i].has.len() > 0 { return }
     let _ = s.by_lock.remove(name)
     s.locks[i] = Lock { name: "" }
     s.free_locks.push(i)
 }
 
-fn holds(s: State, i: u64, a: Asker) -> bool { s.locks[i].line.get(0) is .Some(w) && w.asker == a }
+fn holds(s: State, i: u64, a: Asker) -> bool { for w in s.locks[i].has { if w.asker == a { return true } }; false }
 
 fn is_in_line(s: State, i: u64, a: Asker) -> bool {
     for k in 0..s.locks[i].line.len() { if s.locks[i].line.get(k) is .Some(w) { if w.asker == a { return true } } }
@@ -66,39 +86,46 @@ fn is_in_line(s: State, i: u64, a: Asker) -> bool {
 /// Among the first records of a log that's rewritten.
 fn tell_locks(s: State) -> Vec<Record> {
     let out: Vec<Record> = Vec.new()
-    for l in s.locks { for k in 0..l.line.len() { if l.line.get(k) is .Some(w) { out.push(.InLock { name: l.name.clone(), asker: w.asker, id: w.id.clone() }) } } }
+    for l in s.locks {
+        for w in l.has { out.push(.InLock { name: l.name.clone(), asker: w.asker, id: w.id.clone(), most: l.most, newest: false, inside: true }) }
+        for k in 0..l.line.len() { if l.line.get(k) is .Some(w) { out.push(.InLock { name: l.name.clone(), asker: w.asker, id: w.id.clone(), most: l.most, newest: false, inside: false }) } }
+    }
     move out
 }
 
 fn list_locks(s: State) -> Vec<LockInfo> {
     let out: Vec<LockInfo> = Vec.new()
-    for l in s.locks { if l.line.get(0) is .Some(w) { out.push(LockInfo { name: l.name.clone(), holder: w.id.clone(), waiting: l.line.len() - 1 }) } }
+    for l in s.locks { if l.name.starts_with(LOCK) && l.has.len() > 0 { out.push(LockInfo { name: bare(l.name), holder: l.has[0].id.clone(), waiting: l.line.len() }) } }
     move out
 }
 
 // At the engine that has the lock.
 
-fn get_lock(mut l: Log, name: str, asker: Asker, id: str) {
-    commit(mut l, .InLock { name: name.clone(), asker, id: id.clone() })
-    if l.state.by_lock.get_cloned(name) is .Some(i) { if holds(l.state, i, asker) { reply_to(mut l, asker, "") } }
+/// Its name without what kind of thing it is.
+fn bare(line: str) -> str { line[LOCK.len()..line.len()].clone() }
+
+fn lock_home(s: State, line: str) -> u64 { home_of_key(bare(line), s.of) }
+
+fn call_from_line(mut l: Log) { for a in std.mem.replace<Vec<Asker>>(mut l.state.called_in, Vec.new()) { reply_to(mut l, a, "") } }
+
+fn get_lock(mut l: Log, name: str, asker: Asker, id: str, most: u64, newest: bool) {
+    commit(mut l, .InLock { name: name.clone(), asker, id: id.clone(), most, newest, inside: false })
+    call_from_line(mut l)
 }
 
 /// It has the lock no more, or doesn't want it any more. The same can come twice.
 fn let_go_of_lock(mut l: Log, name: str, a: Asker) {
     let i = l.state.by_lock.get_cloned(name) ?? return
-    let first = holds(l.state, i, a)
-    if !first && !is_in_line(l.state, i, a) { return }
+    if !holds(l.state, i, a) && !is_in_line(l.state, i, a) { return }
     commit(mut l, .OutOfLock { name: name.clone(), asker: a })
-    if !first || l.state.by_lock.get_cloned(name) != .Some(i) { return }
-    let next: Option<Asker> = if l.state.locks[i].line.get(0) is .Some(w) { .Some(w.asker) } else { .None }
-    if next is .Some(n) { reply_to(mut l, n, "") }
+    call_from_line(mut l)
 }
 
 // At the engine that has the workflow.
 
 fn leave_lock(mut l: Log, name: str, ticket: u64) {
     let a = Asker { engine: l.state.me, ticket }
-    let home = home_of_key(name, l.state.of)
+    let home = lock_home(l.state, name)
     if home == l.state.me { let_go_of_lock(mut l, name, a) } else { send_errand(mut l, home, .Unlock { asker: a, name: name.clone() }) }
 }
 
@@ -124,14 +151,14 @@ fn lock_step(mut l: Log, name: str) fails { Stop, Failure } {
         if home == l.state.me {
             let asker = Asker { engine: home, ticket: own_ticket(l.state) }
             set(mut l, what, "${asker.ticket}", .Posted)
-            get_lock(mut l, name, asker, id)
+            get_lock(mut l, what, asker, id, 1, false)
         } else {
             let asker = asker_for(l.state, home)
-            ask_there(mut l, what, home, asker, .Lock { asker, name: name.clone(), id })
+            ask_there(mut l, what, home, asker, .Lock { asker, name: what.clone(), id, most: 1, newest: false })
         }
     }
     let ticket = ticket_of(l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1])
-    try { has_lock(mut l, what)? } catch { Failure { reason } => { leave_lock(mut l, name, ticket); fail Failure { reason } }, _ => ? }
+    try { has_lock(mut l, what)? } catch { Failure { reason } => { leave_lock(mut l, what, ticket); fail Failure { reason } }, _ => ? }
     l.run.locked = true
 }
 
@@ -151,7 +178,7 @@ fn find_held(s: State, who: u64, lane: u64, name: str) -> Option<u64> {
     while i > 0 {
         i -= 1
         let e = s.all[who].lanes[lane].history[i]
-        if e.state == .Held && lock_name(e) == name { return .Some(i + 1) }
+        if e.state == .Held && e.what == "$LOCK$name" { return .Some(i + 1) }
     }
     .None
 }
@@ -159,7 +186,7 @@ fn find_held(s: State, who: u64, lane: u64, name: str) -> Option<u64> {
 fn free_step(mut l: Log, who: u64, lane: u64, step: u64) {
     let e = l.state.all[who].lanes[lane].history[step - 1].clone()
     commit(mut l, .Set { who, lane, step, what: e.what.clone(), answer: "", state: .Freed })
-    leave_lock(mut l, lock_name(e), ticket_of(e))
+    leave_lock(mut l, e.what, ticket_of(e))
 }
 
 fn unlock_here(mut l: Log, who: u64, lane: u64, name: str) { if find_held(l.state, who, lane, name) is .Some(step) { free_step(mut l, who, lane, step) } }
@@ -177,6 +204,6 @@ fn free_lost(mut l: Log, who: u64) {
 fn free_all(mut l: Log, who: u64) {
     if l.state.all[who].locks == 0 { return }
     let all: Vec<(str, u64)> = Vec.new()
-    for lane in l.state.all[who].lanes { for e in lane.history { if in_lock(e) { all.push((lock_name(e), ticket_of(e))) } } }
+    for lane in l.state.all[who].lanes { for e in lane.history { if in_lock(e) { all.push((e.what.clone(), ticket_of(e))) } } }
     for (name, ticket) in all { leave_lock(mut l, name, ticket) }
 }

@@ -91,6 +91,8 @@ pub service Journal {
     /// something, until `unlock` or its end. There's no lock inside a lock. `Failure` if it's cancelled meanwhile.
     fn lock(name: str) fails { Stop, Failure }
     fn unlock(name: str) fails { Stop, Failure }
+    /// Say this right before `begin`, for a step that at most `most` workflows do at once. Goes on once there's room.
+    fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure }
     /// The id of the workflow that's running.
     fn id() -> str
     /// What the workflow that the next step starts is called.

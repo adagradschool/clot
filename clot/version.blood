@@ -240,6 +240,7 @@ fn take_for(mut l: Log, now: i64, rooms: Vec<Room>, most: u64) -> Vec<Job> needs
     let here: Vec<Room> = Vec.new()
     for r in rooms { if r.workers > 0 { here.push(r.clone()) } }
     l.state.gates.here = .Some(move here)
+    look_after_rooms(mut l, now)
     wake_all_due(mut l, now, most)
     let jobs: Vec<Job> = Vec.new()
     for i in 0..rooms.len() {

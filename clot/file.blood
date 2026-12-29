@@ -392,7 +392,8 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         .Got { from, number } => { b.push_byte(52); b.push_u64_le(from); b.push_u64_le(number) }
         .Cleared { to, number } => { b.push_byte(53); b.push_u64_le(to); b.push_u64_le(number) }
         .Watched { who, asker } => { b.push_byte(56); b.push_u64_le(who); put_asker(mut b, asker) }
-        .InLock { name, asker, id } => { b.push_byte(59); put_text(mut b, name); put_asker(mut b, asker); put_text(mut b, id) }
+        .InLock { name, asker, id, most, newest, inside } => { b.push_byte(59); put_text(mut b, name); put_asker(mut b, asker); put_text(mut b, id); b.push_u64_le(most); b.push_byte(if newest { 1 } else { 0 }); b.push_byte(if inside { 1 } else { 0 }) }
+        .Room { who, lane, step, name, ticket, inside } => { put_entry(mut b, 61, who, lane, step, name); b.push_u64_le(ticket); b.push_byte(if inside { 1 } else { 0 }) }
         .OutOfLock { name, asker } => { b.push_byte(60); put_text(mut b, name); put_asker(mut b, asker) }
         .Recall { id, past } => {
             b.push_byte(41)
@@ -570,7 +571,12 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
         52 => { let from = get_u64(mut r)?; .Got { from, number: get_u64(mut r)? } }
         53 => { let to = get_u64(mut r)?; .Cleared { to, number: get_u64(mut r)? } }
         56 => { let who = get_u64(mut r)?; .Watched { who, asker: get_asker(mut r)? } }
-        59 => { let name = get_text(mut r)?; let asker = get_asker(mut r)?; .InLock { name, asker, id: get_text(mut r)? } }
+        59 => {
+            let name = get_text(mut r)?
+            let asker = get_asker(mut r)?
+            let (id, most) = (get_text(mut r)?, get_u64(mut r)?)
+            .InLock { name, asker, id, most, newest: get_byte(mut r)? == 1, inside: get_byte(mut r)? == 1 }
+        }
         60 => { let name = get_text(mut r)?; .OutOfLock { name, asker: get_asker(mut r)? } }
         27 => .Seal
         28 => .Emptied
@@ -617,6 +623,11 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
             .Again { who, lane, step, what, answer, tries: get_u64(mut r)? }
+        }
+        61 => {
+            let (who, lane, step) = (get_u64(mut r)?, get_u32(mut r)?, get_u32(mut r)?)
+            let (name, ticket) = (get_text(mut r)?, get_u64(mut r)?)
+            .Room { who, lane, step, name, ticket, inside: get_byte(mut r)? == 1 }
         }
         _ => fail Unreadable {}
     }
@@ -739,6 +750,8 @@ pub struct Log {
     /// Who it hands workflows to: whoever asks, or workers that each have a version.
     takes_all: bool = true
     rooms: Vec<Room> = Vec.new()
+    /// When to look at `Workflow.rooms` again.
+    rooms_at: i64 = 0
     /// Versions whose workers come when they're called.
     callable: Vec<str> = Vec.new()
     report: bool = false
@@ -821,6 +834,7 @@ fn commit_quietly(mut l: Log, r: Record) {
 /// Writes everything pending as one frame, and waits until it's safely on disk.
 fn save(mut l: Log) needs { Paper } fails { LogError } {
     check(l)?
+    leave_rooms(mut l)
     clear_routes(mut l)
     if l.pending.len() == 0 { wait_for_all(mut l)?; return }
     // Until this works, assume it didn't. After a failed flush, a second one proves nothing.
@@ -847,6 +861,7 @@ fn count_frame(mut l: Log) {
 /// leave this process, and nothing that was read since then either.
 fn save_later(mut l: Log) -> u64 needs { Paper } fails { LogError } {
     check(l)?
+    leave_rooms(mut l)
     clear_routes(mut l)
     if l.pending.len() == 0 { return l.left }
     l.broken = true

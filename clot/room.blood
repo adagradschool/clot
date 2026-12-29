@@ -1,0 +1,161 @@
+/// Room for a step: at most so many of them at once, whatever workflow they're in and whichever engine has it.
+///
+/// It works like a lock that several can have, and with the same lines: see `lock.blood`. But it isn't part of the workflow's history. A
+/// step asks for room when it's about to begin, and gives it back in the same frame as how it ended. So the history is the same with or
+/// without a limit, and a limit can come, go or change while workflows run. While a step waits to be tried again, others have the room.
+///
+/// The log has all of this, so after a crash whoever had room still has it, and does its step again. There can be more at once only
+/// if a step goes on that nobody counts on any more: it took too long, or the worker that did it isn't connected, or its workflow was
+/// killed.
+///
+/// If a workflow that has room can't go on, because it's paused, stuck, or there's no worker for it, others get the room.
+namespace clot
+
+/// What a step has or waits for. The step may not have begun, and then it's the next one in its lane.
+struct StepRoom { lane: u64, step: u64, name: str, ticket: u64, inside: bool }
+
+pub struct RoomInfo { pub name: str, pub most: u64, pub inside: u64, pub waiting: u64 }
+
+/// How long a workflow keeps its room when there's no worker for it. Workers may only be starting anew.
+const ROOM_WAITS: i64 = 10000000000
+
+fn find_room(s: State, who: u64, lane: u64, step: u64) -> Option<u64> {
+    for i in 0..s.all[who].rooms.len() { if s.all[who].rooms[i].lane == lane && s.all[who].rooms[i].step == step { return .Some(i) } }
+    .None
+}
+
+// What the log says.
+
+/// Without a ticket: it has none any more.
+fn note_room(mut s: State, who: u64, r: StepRoom) {
+    let i = find_room(s, who, r.lane, r.step)
+    if r.ticket == 0 { if i is .Some(at) { drop_room(mut s, who, at) }; return }
+    note_ticket(mut s, r.ticket)
+    if r.inside { let _ = s.errands.remove(r.ticket) } else { expect_answer(mut s, r.ticket, Target { who, lane: r.lane, step: r.step, room: true }) }
+    if i is .Some(at) { s.all[who].rooms[at] = r.clone() } else { s.all[who].rooms.push(r.clone()); s.roomy += 1 }
+}
+
+fn drop_room(mut s: State, who: u64, i: u64) {
+    let r = s.all[who].rooms[i].clone()
+    if !r.inside { let _ = s.errands.remove(r.ticket) }
+    let _ = try s.all[who].rooms.remove(i)
+    s.roomy -= 1
+    // Whoever reads an old log has nobody to tell.
+    if s.opened { s.left_rooms.push((r.name, r.ticket)) }
+}
+
+/// The step ended, or it has to wait before it's tried again.
+fn step_left(mut s: State, who: u64, lane: u64, step: u64) { if s.all[who].rooms.len() > 0 { if find_room(s, who, lane, step) is .Some(i) { drop_room(mut s, who, i) } } }
+
+/// All of them, or those in one lane.
+fn drop_rooms(mut s: State, who: u64, lane: Option<u64>) {
+    let i = s.all[who].rooms.len()
+    while i > 0 { i -= 1; if lane is .None || lane == .Some(s.all[who].rooms[i].lane) { drop_room(mut s, who, i) } }
+}
+
+// At the engine that has the workflow.
+
+/// Right before every save, so it's in the same frame as the reason for it.
+fn leave_rooms(mut l: Log) {
+    // Whoever gets it instead may leave other ones.
+    while l.state.left_rooms.len() > 0 { for (name, ticket) in std.mem.replace<Vec<(str, u64)>>(mut l.state.left_rooms, Vec.new()) { leave_lock(mut l, name, ticket) } }
+}
+
+/// The next step in `lane` needs room.
+fn ask_for_room(mut l: Log, who: u64, lane: u64, step: u64, what: str, most: u64) {
+    let name = "$ROOM_LINE$what"
+    if find_room(l.state, who, lane, step) is .Some(i) {
+        if l.state.all[who].rooms[i].name == name { return }
+        // The code has changed.
+        commit(mut l, .Room { who, lane, step, name: "", ticket: 0, inside: false })
+    }
+    let home = lock_home(l.state, name)
+    let asker = if home == l.state.me { Asker { engine: home, ticket: own_ticket(l.state) } } else { asker_for(l.state, home) }
+    let id = l.state.all[who].id.clone()
+    let newest = if l.state.all[who].version is .Some(v) { l.state.versions[v].name == current(l.state) } else { true }
+    commit(mut l, .Room { who, lane, step, name: name.clone(), ticket: asker.ticket, inside: false })
+    if home == l.state.me { get_lock(mut l, name, asker, id, most, newest) } else { send_errand(mut l, home, .Lock { asker, name, id, most, newest }) }
+}
+
+/// It's its turn.
+fn enter_room(mut l: Log, t: Target, ticket: u64) {
+    let i = find_room(l.state, t.who, t.lane, t.step) ?? return
+    commit(mut l, .Room { who: t.who, lane: t.lane, step: t.step, name: l.state.all[t.who].rooms[i].name.clone(), ticket, inside: true })
+    l.state.all[t.who].changed = true
+    if l.state.all[t.who].paused { make_room(mut l, t.who) }
+    wake(mut l.state, t.who)
+}
+
+/// It can't go on for now. Steps that are under way keep their room until they end. Once it can go on, the others ask again.
+fn make_room(mut l: Log, who: u64) {
+    if l.state.all[who].away { return }
+    let i = l.state.all[who].rooms.len()
+    while i > 0 {
+        i -= 1
+        let (lane, step) = (l.state.all[who].rooms[i].lane, l.state.all[who].rooms[i].step)
+        if step <= l.state.all[who].lanes[lane].history.len() { if l.state.all[who].lanes[lane].history[step - 1].out { continue } }
+        commit(mut l, .Room { who, lane, step, name: "", ticket: 0, inside: false })
+        l.state.all[who].changed = true
+    }
+}
+
+/// Looks for workflows that have room and no worker.
+fn look_after_rooms(mut l: Log, now: i64) {
+    if l.state.roomy == 0 || now < l.rooms_at { return }
+    l.rooms_at = now + ROOM_WAITS / 4
+    for who in 0..l.state.all.len() {
+        if l.state.all[who].rooms.len() == 0 { continue }
+        if l.state.all[who].away || has_runner(l.state, who) || !l.state.all[who].rooms.any({ r => r.inside }) { l.state.all[who].alone_ns = 0; continue }
+        if l.state.all[who].alone_ns == 0 { l.state.all[who].alone_ns = now }
+        if now < l.state.all[who].alone_ns + ROOM_WAITS { continue }
+        l.state.all[who].alone_ns = 0
+        make_room(mut l, who)
+        wake(mut l.state, who)
+    }
+}
+
+// In a run.
+
+/// Whether the next step, `what`, has to ask for room. If so, `Run.step` is that step. It has none if it won't do anything, because it's
+/// done, say, and if something is wrong with it, it finds out when it begins.
+fn needs_room(mut l: Log, what: str, retry: Retry, now: i64) -> bool fails { Stop, Failure } {
+    if stopped(l) is .Some(s) { fail s }
+    let (who, lane) = (l.run.who, l.run.lane)
+    let at = l.run.step + 1
+    let there = l.state.all[who].lanes[lane].history.len()
+    while at <= there && l.state.all[who].lanes[lane].history[at - 1].state == .Patched { at += 1 }
+    if at <= there {
+        let e = l.state.all[who].lanes[lane].history[at - 1]
+        if e.what != what { return false }
+        match e.state {
+            .Waiting => if now < due_again(e.answer) { return false }
+            // It isn't done again, or it can't be cancelled, because it may have happened.
+            .Begun => if (retry == .Never && !e.fresh) || is_cancelled(l) { return false }
+            _ => return false
+        }
+    }
+    let mine = find_room(l.state, who, lane, at)
+    if mine is .Some(i) { if l.state.all[who].rooms[i].name == "$ROOM_LINE$what" {
+        if l.state.all[who].rooms[i].inside { return false }
+        l.run.step = at
+        rest_until<()>(mut l, what, FOREVER)?
+    } }
+    l.run.step = at
+    if is_cancelled(l) { give_in<()>(mut l, what)? }
+    true
+}
+
+fn room_step(mut l: Log, what: str, most: u64, retry: Retry, now: i64) fails { Stop, Failure } {
+    let before = l.run.step
+    if !needs_room(mut l, what, retry, now)? { return }
+    let (who, lane, step) = (l.run.who, l.run.lane, l.run.step)
+    ask_for_room(mut l, who, lane, step, what, most)
+    if find_room(l.state, who, lane, step) is .Some(i) { if l.state.all[who].rooms[i].inside { l.run.step = before; return } }
+    halt<()>(mut l, .Suspended { until_ns: FOREVER })?
+}
+
+fn list_rooms(s: State) -> Vec<RoomInfo> {
+    let out: Vec<RoomInfo> = Vec.new()
+    for l in s.locks { if l.name.starts_with(ROOM_LINE) { out.push(RoomInfo { name: bare(l.name), most: l.most, inside: l.has.len(), waiting: l.line.len() }) } }
+    move out
+}

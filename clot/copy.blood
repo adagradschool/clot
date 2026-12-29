@@ -40,7 +40,7 @@ fn new_copy(s: State, frames: u64) -> Copying {
 /// Call this before `r` changes anything.
 fn before_change(mut c: Copying, s: State, r: Record) {
     match r {
-        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Traced { who, .. } | .Pause { who, .. } => copy_workflow(mut c, s, who)
+        .Start { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Traced { who, .. } | .Pause { who, .. } => copy_workflow(mut c, s, who)
         .Signal { to, .. } => copy_workflow(mut c, s, to)
         .Watched { who, .. } => copy_workflow(mut c, s, who)
         .Send { who, to, .. } | .Call { who, to, .. } => { copy_workflow(mut c, s, who); copy_workflow(mut c, s, to) }
@@ -95,6 +95,7 @@ fn tell_workflow(s: State, who: u64) -> Vec<Record> {
     if in_line { out.push(.Lined { who, turn: w.turn }) }
     if w.keep_ns >= 0 { out.push(.Hold { who, keep_ns: w.keep_ns }) }
     write_lanes(s, who, who, .Some(w.began_ns), mut out)
+    for r in w.rooms { out.push(.Room { who, lane: r.lane, step: r.step, name: r.name.clone(), ticket: r.ticket, inside: r.inside }) }
     for m in w.inbox { out.push(.Signal { to: who, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
     for asker in w.far { out.push(.Watched { who, asker }) }
     if w.cancelled { out.push(.Cancel { who }) }

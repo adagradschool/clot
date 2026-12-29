@@ -127,8 +127,10 @@ enum Record {
     /// Another engine wants to hear how it ends.
     Watched { who: u64, asker: Asker }
     /// These two are about the line for a lock. This one gets in at the end.
-    InLock { name: str, asker: Asker, id: str }
+    InLock { name: str, asker: Asker, id: str, most: u64, newest: bool, inside: bool }
     OutOfLock { name: str, asker: Asker }
+    /// A step asks for room, or has it now, or without a ticket has none any more: see `room.blood`.
+    Room { who: u64, lane: u64, step: u64, name: str, ticket: u64, inside: bool }
 }
 
 struct Entry {
@@ -228,6 +230,9 @@ struct Workflow {
     heard: Vec<Place> = Vec.new()
     /// How many of its steps are in line for a lock, or have it.
     locks: u64 = 0
+    /// See `room.blood`. And since when there's no worker for it although it has room.
+    rooms: Vec<StepRoom> = Vec.new()
+    alone_ns: i64 = 0
     /// See `weight.blood`.
     bytes: u64 = 0
     /// See `trace.blood`. Empty if it isn't traced.
@@ -314,6 +319,13 @@ struct State {
     free_locks: Vec<u64> = Vec.new()
     /// The last ticket that this engine gave to one of its own.
     tickets: u64 = 0
+    /// Who got a lock or room by the last record about one.
+    called_in: Vec<Asker> = Vec.new()
+    /// What steps have left since the last save. Only once the log is `opened`.
+    left_rooms: Vec<(str, u64)> = Vec.new()
+    opened: bool = false
+    /// How many steps have room or wait for it.
+    roomy: u64 = 0
 }
 
 /// A position that nobody has.
@@ -420,6 +432,7 @@ fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: 
         s.all[who].lanes[lane].history.push(move entry)
     }
     s.all[who].lanes[lane].last = s.count
+    if state != .Begun { step_left(mut s, who, lane, step) }
     let e = s.all[who].lanes[lane].history[step - 1]
     if in_lock(e) { s.all[who].locks += 1; note_ticket(mut s, ticket_of(e)) }
     if state == .Posted { expect_answer(mut s, std.num.parse_u64(answer) ?? 0, Target { who, lane, step }) }
@@ -488,6 +501,7 @@ fn begin_workflow(mut s: State, at: u64, id: str, key: str, kind: str, input: st
 fn mark_of(key: str, kind: str, input: str) -> u64 { std.hash.xxh64(std.bytes.of_str("${std.hash.xxh64(std.bytes.of_str("${kind.len()} $kind$input"), 0)} $key"), 0) }
 
 fn end_workflow(mut s: State, who: u64, status: Status, until_ns: i64) {
+    drop_rooms(mut s, who, .None)
     // A stuck workflow might run again.
     if status is .Stuck { .. } { s.all[who].status = status.clone(); return }
     // A finished one never does. So only its result matters, and enough to tell whether someone starts
@@ -566,7 +580,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -690,7 +704,8 @@ fn apply(mut s: State, r: Record) {
         .Got { from, number } => s.routes[from].got = number
         .Cleared { to, number } => while s.routes[to].cleared < number { s.routes[to].cleared += 1; let _ = s.routes[to].out.pop_front() }
         .Watched { who, asker } => s.all[who].far.push(asker)
-        .InLock { name, asker, id } => get_in_lock(mut s, name, LockSeat { asker, id: id.clone() })
+        .InLock { name, asker, id, most, newest, inside } => get_in_lock(mut s, name, LockSeat { asker, id: id.clone() }, most, newest, inside)
+        .Room { who, lane, step, name, ticket, inside } => note_room(mut s, who, StepRoom { lane, step, name: name.clone(), ticket, inside })
         .OutOfLock { name, asker } => get_out_of_lock(mut s, name, asker)
     }
 }
@@ -711,6 +726,7 @@ fn drop_losers(mut s: State, who: u64, lane: u64, step: u64) {
 fn abandon(mut s: State, who: u64, lane: u64) {
     if lane >= s.all[who].lanes.len() { return }
     s.all[who].lanes[lane].lost = true
+    drop_rooms(mut s, who, .Some(lane))
     for i in 0..s.all[who].lanes[lane].history.len() {
         s.all[who].lanes[lane].history[i].out = false
         s.all[who].lanes[lane].history[i].handed = false
@@ -749,7 +765,8 @@ fn fits(s: State, r: Record) -> bool {
         .Got { from, number } => is_other(s, from) && number == s.routes[from].got + 1
         .Cleared { to, number } => is_other(s, to) && number > s.routes[to].cleared && number <= s.routes[to].last
         .Watched { who, .. } => is_there(s, who)
-        .InLock { .. } => true
+        .InLock { most, .. } => most > 0
+        .Room { who, lane, step, .. } => has_place(s, who, lane, step)
         .OutOfLock { name, .. } => s.by_lock.contains(name)
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)

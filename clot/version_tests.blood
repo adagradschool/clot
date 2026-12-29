@@ -22,6 +22,11 @@ layer Walks(version: str): Workflows needs { WhoRan, Journal, Timers, Signals, W
         match kind {
             "waits" => { let _ = Signals.wait("go")? }
             "naps" => Timers.sleep(hours(1))?
+            // The first version only has room for one, and the others for two.
+            "visits" => {
+                Journal.room("v", if version == "v1" { 1 } else { 2 }, .Safe)?
+                if Journal.begin("v", .Safe)? is .None { Journal.hand_over("v", 7, HOUR, .Safe, Backoff { first: std.time.seconds(1) })? }
+            }
             "keeps" => { Journal.lock(input)?; let _ = Signals.wait("go")?; Journal.unlock(input)? }
             "parent" => {
                 let kid = Workers.start("kid", "", "waits", "")?
@@ -489,5 +494,44 @@ test "what waits for a worker that isn't there" {
         assert Store.take_for(rooms).len() == 0
         Store.save()?
         assert Store.take_for(rooms).len() == 3 && needs_now()[0].ready == 0
+    }
+}
+
+test "the latest version says how much room there is, and room that no worker can use goes to others" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), Remembered } {
+        Store.meet("v1", false)
+        begin_all(["a", "b", "c", "e"], "visits", "")?
+        work_with(["v1"])?
+        assert room_for("v") == "1 of 1, 3 wait" && Store.take_handed().len() == 1
+        Store.meet("v2", false)
+        work_with(["v1", "v2"])?
+        assert promote_version("v2")? is .None
+        begin_all(["d"], "visits", "")?
+        work_with(["v1", "v2"])?
+        let b = the_step()
+        assert room_for("v") == "2 of 2, 3 wait"
+        // It asks again, and the older version doesn't change anything.
+        Store.handed_ended(b, .Again { why: "no" }, 0, 0)
+        Calendar.pass(HOUR)
+        work_with(["v1", "v2"])?
+        assert room_for("v") == "2 of 2, 3 wait"
+        // `a` and `c` are under way. Then the older workers leave for good. A short while is no reason.
+        for h in Store.take_handed() { Store.handed_lost(h) }
+        assert room_for("v") == "2 of 2, 3 wait"
+        work_with(["v2"])?
+        for _ in 0..4u64 { Calendar.pass(2000000000); work_with(["v2"])? }
+        assert Store.take_handed().len() == 0 && next_wake() is .Some(_)
+        for _ in 0..12u64 { Calendar.pass(4000000000); work_with(["v2"])? }
+        let d = the_step()
+        assert d.step == 2 && room_for("v") == "2 of 2, 1 wait" && status("d")? == .Some(.Running)
+        Store.handed_ended(d, .Did { answer: "" }, 0, 0)
+        work_with(["v2"])?
+        assert has_said("d")? == "v2"
+        // They're back.
+        for _ in 0..4u64 { Calendar.pass(HOUR); work_with(["v1", "v2"])?; for h in Store.take_handed() { Store.handed_ended(h, .Did { answer: "" }, 0, 0) } }
+        work_with(["v1", "v2"])?
+        for id in ["b", "c", "e"] { assert has_said(id)? == "v1" }
+        // Nobody said how the step of `a` ended.
+        assert room_for("v") == "1 of 2, 0 wait"
     }
 }

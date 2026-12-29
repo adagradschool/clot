@@ -11,6 +11,7 @@ enum Ask {
     Result { lane: u64, step: u64, id: str, cancelled: bool }
     Cancel { lane: u64, step: u64, id: str }
     Lock { lane: u64, step: u64, name: str }
+    Room { lane: u64, step: u64, what: str, most: u64 }
     Outside { lane: u64, step: u64, what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff }
     /// It has begun this step, and goes on with it outside of the run.
     HandOver { lane: u64, step: u64, what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff }
@@ -81,6 +82,7 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
             _ => encode(mut b, r)
         }
     }
+    for r in w.rooms { encode(mut b, .Room { who: 0, lane: r.lane, step: r.step, name: r.name.clone(), ticket: r.ticket, inside: r.inside }) }
     for m in w.inbox { encode(mut b, .Signal { to: 0, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
     if w.cancelled { encode(mut b, .Cancel { who: 0 }) }
     move b
@@ -184,6 +186,9 @@ fn desk_lock(mut d: Desk, name: str) fails { Stop, Failure } {
     has_lock(mut d.log, what)?
     d.log.run.locked = true
 }
+fn desk_room(mut d: Desk, what: str, most: u64, retry: Retry) fails { Stop, Failure } {
+    if needs_room(mut d.log, what, retry, d.now)? { ask(mut d, .Room { lane: d.log.run.lane, step: d.log.run.step, what: what.clone(), most })? }
+}
 fn desk_result(mut d: Desk, id: str) -> Status fails { Stop, Failure } {
     if !advance(mut d.log, "result $id")? { ask(mut d, .Result { lane: d.log.run.lane, step: d.log.run.step, id: id.clone(), cancelled: is_cancelled(d.log) })? }
     if state(d.log) == .Posted { rest_until<()>(mut d.log, "result $id", FOREVER)? }
@@ -236,6 +241,7 @@ pub layer WorkerDesk: Journal, Seat, Now needs { Watch } {
     fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_result(mut o.desks[o.now_at], id)? } }
     fn lock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => desk_lock(mut o.desks[o.now_at], name)? } }
     fn unlock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => { let _ = unlock_step(mut o.desks[o.now_at].log, name)? } } }
+    fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure } { let t = Watch.ns(); std.sync.Shared.with_mutex(desk) { mut o => { tick(mut o, t); desk_room(mut o.desks[o.now_at], what, most, retry)? } } }
     fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => get(mut o.desks[o.now_at].log, name)? } }
     fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => put_value(mut o.desks[o.now_at].log, name, value)? } }
     fn drop(name: Option<str>) fails { Stop, Failure } { std.sync.Shared.with_mutex(desk) { mut o => drop_value(mut o.desks[o.now_at].log, name)? } }
@@ -297,6 +303,7 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
             .Result { lane, step, id, cancelled } => put_entry(mut b, if cancelled { 7 } else { 3 }, 0, lane, step, id)
             .Cancel { lane, step, id } => put_entry(mut b, 6, 0, lane, step, id)
             .Lock { lane, step, name } => put_entry(mut b, 10, 0, lane, step, name)
+            .Room { lane, step, what, most } => { put_entry(mut b, 11, 0, lane, step, what); b.push_u64_le(most) }
             .HandOver { lane, step, what, ticket, limit_ns, retry, backoff } => {
                 put_entry(mut b, 9, 0, lane, step, what)
                 b.push_u64_le(ticket)
@@ -365,7 +372,7 @@ fn ticket_given_up(s: State, r: Record) -> Option<(str, u64)> {
     let .Set { who, lane, step, state: .Cancelled, .. } = r else { return .None }
     if step > s.all[who].lanes[lane].history.len() { return .None }
     let e = s.all[who].lanes[lane].history[step - 1]
-    if in_lock(e) { .Some((lock_name(e), ticket_of(e))) } else { .None }
+    if in_lock(e) { .Some((e.what.clone(), ticket_of(e))) } else { .None }
 }
 
 /// Believes a reply, as far as it's allowed to be true.
@@ -398,6 +405,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
             3 | 7 => asks.push(.Result { lane, step, id, cancelled: tag == 7 })
             6 => asks.push(.Cancel { lane, step, id })
             10 => asks.push(.Lock { lane, step, name: id })
+            11 => asks.push(.Room { lane, step, what: id, most: get_u64(mut r)? })
             4 => {
                 let request = get_text(mut r)?
                 let limit_ns = get_u64(mut r)?.to_i64()
@@ -443,7 +451,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
     }
     if asks.len() > 0 { l.state.all[who].changed = true }
     for a in asks {
-        let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Cancel { lane, step, .. } | .Lock { lane, step, .. } | .Outside { lane, step, .. } | .HandOver { lane, step, .. } => (lane, step) }
+        let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Cancel { lane, step, .. } | .Lock { lane, step, .. } | .Room { lane, step, .. } | .Outside { lane, step, .. } | .HandOver { lane, step, .. } => (lane, step) }
         // Always the next step of a lane: an answer that's there already isn't asked for. Only a call
         // can have been begun before.
         if !has_place(l.state, who, lane, step) { fail Unreadable {} }
@@ -454,9 +462,16 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         }
         if stop is .None { fail Unreadable {} }
         let next = l.state.all[who].lanes[lane].history.len() + 1
-        if step != next && !((a is .Outside { .. } || a is .HandOver { .. }) && step + 1 == next) { fail Unreadable {} }
+        if step != next && !((a is .Outside { .. } || a is .HandOver { .. } || a is .Room { .. }) && step + 1 == next) { fail Unreadable {} }
         if a is .HandOver { what, ticket, limit_ns, retry, backoff, .. } {
             if !take_over_step(mut l, Handed { who, born: l.state.all[who].born, lane, step, ticket, retry, backoff, limit_ns }, what) { fail Unreadable {} }
+            continue
+        }
+        if a is .Room { what, most, .. } {
+            if step != next { let e = l.state.all[who].lanes[lane].history[step - 1]; if e.what != what || e.out || (e.state != .Begun && e.state != .Waiting) { fail Unreadable {} } }
+            if most == 0 || most > MOST_LIMIT { fail Unreadable {} }
+            ask_for_room(mut l, who, lane, step, what, most)
+            if find_room(l.state, who, lane, step) is .Some(i) { if l.state.all[who].rooms[i].inside { stop = worse(stop, .Some(.Saving)) } }
             continue
         }
         l.run = Run { who, lane, step: step - 1, knows: !(a is .Result { cancelled: true, .. }) }
@@ -468,7 +483,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
                 .Result { id, .. } => { let _ = result(mut l, id)? }
                 .Lock { name, .. } => lock_step(mut l, name)?
                 // The worker already saw that it's due.
-                .HandOver { .. } => ()
+                .HandOver { .. } | .Room { .. } => ()
                 .Outside { what, request, limit_ns, retry, backoff, .. } => { let _ = outside(mut l, what, request, limit_ns, retry, backoff, FOREVER)? }
             }
         } catch { _ => () }

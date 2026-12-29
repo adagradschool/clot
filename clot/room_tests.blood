@@ -1,0 +1,155 @@
+/// Limits on steps, one rule at a time. The simulations have them as well.
+namespace clot
+
+/// A step with a limit that goes on outside of the run.
+fn visit_slowly(what: str, most: u64) -> str needs { Journal } fails { Stop, Interrupted, Failure } {
+    if most > 0 { Journal.room(what, most, .Safe)? }
+    if Journal.begin(what, .Safe)? is .Some(a) { return a.clone() }
+    Journal.hand_over(what, 7, HOUR, .Safe, Backoff { first: std.time.seconds(1), attempts: 3 })?
+    ""
+}
+
+fn visit_each(most: u64) -> str needs { Journal } fails { Stop, Interrupted, Failure } {
+    let all = all<str>(4) { i => try { visit_slowly("v", most)? } }?
+    "${all.len()}"
+}
+
+fn visit_first(most: u64) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    let first = race<str>(2) { i => try { if i == 0 { Signals.wait("go")? } else { visit_slowly("v", most)? } } }?
+    let _ = Signals.wait("end")?
+    "${first.which}"
+}
+
+/// `input` is the limit.
+layer Visitors: Workflows needs { Journal, Signals } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } {
+        let most = std.num.parse_u64(input) ?? 0
+        match kind {
+            "visit" => visit_slowly("v", most)?
+            "other" => visit_slowly("w", most)?
+            "twice" => { let a = visit_slowly("v", most)?; let b = visit_slowly("v", most)?; "$a$b" }
+            "each" => visit_each(most)?
+            "race" => visit_first(most)?
+            "quick" => { for i in 0..3u64 { Journal.room("v", most, .Safe)?; if Journal.begin("v", .Safe)? is .None { Journal.finish("v", "$i")? } }; "quick" }
+            _ => ""
+        }
+    }
+}
+
+fn room_for(name: str) -> str needs { Store } { for r in Store.rooms() { if r.name == name { return "${r.inside} of ${r.most}, ${r.waiting} wait" } }; "nobody" }
+
+fn visits() -> Vec<Handed> needs { Store, Workflows } fails { LogError } { run_all_due()?; Store.save()?; run_all_due()?; Store.save()?; Store.take_handed() }
+
+fn end_visit(h: Handed) needs { Store } { Store.handed_ended(h, .Did { answer: "+" }, 0, 0) }
+
+test "a step waits until there's room, and gives it to the next one when it ends" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableSignals, Visitors } {
+        begin_all(["a", "b", "c", "d"], "twice", "2")?
+        begin_all(["x"], "other", "2")?
+        let first = visits()?
+        assert first.len() == 3 && room_for("v") == "2 of 2, 2 wait" && room_for("w") == "1 of 2, 0 wait"
+        end_visit(first[0])
+        let second = visits()?
+        // `c` was here before the second step of `a`.
+        assert second.len() == 1 && second[0].step == 1 && room_for("v") == "2 of 2, 2 wait"
+        // One that fails makes room while it waits to be tried again.
+        Store.handed_ended(first[1], .Again { why: "no" }, 0, 0)
+        let third = visits()?
+        assert third.len() == 1 && third[0].step == 1 && room_for("v") == "2 of 2, 1 wait"
+        Calendar.pass(HOUR)
+        assert visits()?.len() == 0 && room_for("v") == "2 of 2, 2 wait"
+        // The same if its worker is lost.
+        Store.handed_lost(second[0])
+        assert visits()?.len() == 1
+        end_visit(first[2])
+        Store.save()?
+        assert room_for("w") == "nobody"
+    }
+}
+
+test "the history is the same with and without a limit, so it can come, go and change" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableSignals, Visitors } {
+        // The step doesn't know anything about a limit of 0.
+        begin_all(["a"], "visit", "0")?
+        begin_all(["b"], "visit", "1")?
+        begin_all(["c"], "visit", "1")?
+        let first = visits()?
+        assert first.len() == 2 && room_for("v") == "1 of 1, 1 wait"
+        // Whoever comes with the latest version says how many.
+        begin_all(["d"], "visit", "3")?
+        assert visits()?.len() == 2 && room_for("v") == "3 of 3, 0 wait"
+        begin_all(["e"], "visit", "1")?
+        assert visits()?.len() == 0 && room_for("v") == "3 of 1, 1 wait"
+        begin_all(["q"], "quick", "5")?
+        let _ = visits()?
+        assert has_said("q")? == "quick"
+        for h in first { end_visit(h) }
+        let _ = visits()?
+        for id in ["a", "b"] { assert has_said(id)? == "+" }
+    }
+}
+
+test "whoever is cancelled, killed, stuck or paused, or loses a race, leaves the room" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableSignals, Visitors } {
+        begin_all(["a", "b", "c", "d", "e"], "visit", "1")?
+        begin_all(["r"], "race", "1")?
+        begin_all(["f"], "each", "1")?
+        let first = visits()?
+        assert first.len() == 1 && room_for("v") == "1 of 1, 9 wait"
+        // One that waits finds out right away.
+        assert cancel("c")? && kill("d")?
+        assert visits()?.len() == 0 && has_said("c")? == "failed: cancelled" && room_for("v") == "1 of 1, 7 wait"
+        // One that's under way goes on.
+        assert cancel("a")? && pause("a")?
+        assert visits()?.len() == 0 && room_for("v") == "1 of 1, 7 wait"
+        assert pause("b")?
+        assert room_for("v") == "1 of 1, 6 wait" && kill("a")?
+        Store.save()?
+        // That was too late for `a`, whatever its step does now. `b` can't go on.
+        let second = visits()?
+        assert second.len() == 1 && room_for("v") == "1 of 1, 5 wait"
+        Store.handed_ended(second[0], .Broken { why: "nonsense" }, 0, 0)
+        assert has_said("e")? == "stuck: nonsense" && resume("b")?
+        let third = visits()?
+        assert third.len() == 1 && room_for("v") == "1 of 1, 5 wait"
+        assert signal("r", "go", "")?
+        let fourth = visits()?
+        assert fourth.len() == 1 && room_for("v") == "1 of 1, 4 wait"
+        // It asks again if someone gets it going.
+        assert retry("e")?
+        assert visits()?.len() == 0 && room_for("v") == "1 of 1, 5 wait"
+        end_visit(fourth[0])
+        for _ in 0..5u64 { for h in visits()? { end_visit(h) } }
+        assert visits()?.len() == 0
+        assert Store.rooms().len() == 0 && has_said("f")? == "4" && has_said("b")? == "+" && has_said("e")? == "+"
+    }
+}
+
+test "who has room and who waits for it survives a restart and a rewritten log" {
+    for how in 0..2u64 {
+        provide { std.sys.MemFs, TestTime } {
+            let o = if how == 0 { Options {} } else { parks() }
+            provide { FileLog("/l", o), Ledger(o), DurableSignals, Visitors } {
+                begin_all(["a", "b", "c", "d"], "visit", "2")?
+                assert visits()?.len() == 2
+                for _ in 0..20u64 { Calendar.pass(HOUR); Store.save()? }
+            }
+            provide { FileLog("/l", o), Ledger(o), DurableSignals, Visitors } {
+                assert room_for("v") == "2 of 2, 2 wait"
+                let first = visits()?
+                assert first.len() == 2 && status("a")? == .Some(.Running)
+                for h in first { end_visit(h) }
+                Store.save()?
+                for _ in 0..20u64 { Calendar.pass(HOUR); Store.save()? }
+            }
+            provide { FileLog("/l", o), Ledger(o), DurableSignals, Visitors } {
+                assert room_for("v") == "2 of 2, 0 wait"
+                let last = visits()?
+                assert last.len() == 2 && has_said("a")? == "+" && has_said("b")? == "+"
+                for h in last { end_visit(h) }
+                let _ = visits()?
+                assert has_said("c")? == "+" && has_said("d")? == "+" && Store.rooms().len() == 0
+            }
+        }
+    }
+}
