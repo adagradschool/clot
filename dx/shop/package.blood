@@ -1,0 +1,5 @@
+Package {
+    name: "shop"
+    caps: [.Fs, .Clock, .Net, .Process, .Stdio, .Random]
+    deps: [Dep { name: "clot", caps: [.Fs, .Clock, .Process, .Stdio] }]
+}

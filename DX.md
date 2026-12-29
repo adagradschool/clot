@@ -108,7 +108,8 @@ charge(item)
 - Once nobody with a no is left, the `if` can go, also while others that got a yes are running. (Tried on today's engine, with two patches.)
 - Forgetting it can be fixed: the workflow is stuck, and goes on after adding `patched` and `retry`, without doing anything twice. (Tried too.) The message has to help: `the code now begins with "check", but this workflow began with "charge". If you added "check", put it in: if clot.patched("…")`.
 - Keeping old workers for old versions stays in the engine and in the docs about running clot. It needs nothing in a workflow.
-- Later, maybe: clot says which workflows still have a no.
+- **For bigger changes, one `patched` at the top** that picks between the old workflow and the new one, as two ordinary functions. So there's one `if` for each version that still has workflows, instead of many in the middle.
+- **`clot patches` says which ones can go:** `order  check first  can go`, or `3 may still need it, the oldest is order-17, 12 days`. These are the workflows that began before the patch was first used, and have no yes. That can be too careful, but never the other way round.
 
 **The SDKs don't have the values that a key keeps today** (`ctx.get`, `set`, `values`, `remove`, `clear`, and the client's). People have a database, and a step can write there, with `key()` to spot a repeat. The engine keeps them, in case someone asks.
 
@@ -165,6 +166,43 @@ order-40  waiting    6d   signal "approval", until 2 Jan
 **MCP comes later**, if people ask. An agent with a terminal has `--json`. When it's built, it only reads at first, because text in a workflow's input could try to talk an agent into something.
 
 In this order: the API gives all the facts, then `list` and `show`, then the dashboard.
+
+### Blood
+
+**Blood is built along with TypeScript and Python**, with the same words and tools, and the compiler catches what the other two only notice later. A service says what a workflow does to the outside, and `@derive(clot.Steps)` makes the steps from it, as `@derive(http.Api)` does for HTTP:
+
+```blood
+@derive(clot.Steps)
+service Shop {
+    fn charge(item: Item) -> Receipt
+    fn ship(item: Item) fails { clot.Failure }
+    @clot.step(once: true)
+    fn text(item: Item)
+}
+
+fn order(item: Item) -> str needs { Shop.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    if !(wait_for(approval, std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
+    let receipt = Shop.Steps.charge(item)?
+    try { Shop.Steps.ship(item)? } catch {
+        clot.Failure { reason, data } => { Shop.Steps.refund(receipt)?; fail clot.Failure { reason, data } }
+        _ => ?
+    }
+    ...
+}
+```
+
+`dx/shop` is a sketch of it on today's clot. `generated.blood` is what the derive would write, by hand. Its three tests pass (add `dx/shop` to the workspace to run them). Each of these mistakes was tried, and doesn't compile:
+
+| Mistake | |
+|---|---|
+| The clock, random numbers, a file, or `Shop` itself instead of `Shop.Steps`, in a workflow | No authority for it. Writing `std.sys.Clock` into its `needs` doesn't help, because what runs workflows doesn't have it |
+| A `once` step without handling `Interrupted` | Only these steps have it in their `fails`, so the others don't ask for it |
+| A step that can fail, and nobody handles it | `unhandled_failure` |
+| The wrong input, a signal's wrong type, a misspelled step | Said at the call |
+
+A `catch` that takes everything compiles, and only `blood lint` warns. It also catches `Stop`, which is clot's own way to pause a workflow. `std.perf.now_ns()` is still a hole.
+
+The derive itself isn't written, and `lock`, `limit` and `progress` in Blood aren't sketched.
 
 ### The name
 
@@ -249,4 +287,4 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **How much of this is for Blood too?** Its compiler already refuses hidden side effects.
+Nothing, apart from what's under *Proposed*.

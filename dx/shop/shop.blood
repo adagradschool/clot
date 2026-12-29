@@ -1,0 +1,26 @@
+/// What a developer writes.
+namespace shop
+
+@derive(std.Json, Eq, Show) struct Item { id: str, book: str }
+@derive(std.Json, Eq, Show) struct Receipt { txn: str }
+
+/// Everything the workflow does to the outside. `@derive(clot.Steps)` would write generated.blood.
+service Shop {
+    fn charge(item: Item) -> Receipt
+    fn ship(item: Item) fails { clot.Failure }
+    fn refund(receipt: Receipt)
+    /// @clot.step(once: true)
+    fn text(item: Item)
+}
+
+const approval: Signal<bool> = Signal<bool> { name: "approval" }
+
+fn order(item: Item) -> str needs { Shop.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    if !(wait_for(approval, std.time.seconds(3 * 86400))? ?? false) { return "cancelled" }
+    let receipt = Shop.Steps.charge(item)?
+    try { Shop.Steps.ship(item)? } catch {
+        clot.Failure { reason, data } => { Shop.Steps.refund(receipt)?; fail clot.Failure { reason, data } }
+        _ => ?
+    }
+    try { Shop.Steps.text(item)?; "shipped" } catch { clot.Interrupted { .. } => "shipped, text unknown", _ => ? }
+}
