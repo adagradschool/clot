@@ -141,6 +141,10 @@ order-40  waiting    6d   signal "approval", until 2 Jan
 
 In this order: the API gives all the facts, then `list` and `show`, then the dashboard.
 
+### The name
+
+**The package is `useclot`**, on npm and PyPI, because `clot` is taken on both. Both were free on 29 December 2026, and nobody has registered them yet. The command is `clot`, and Python has `import clot`. TypeScript has `import { workflow, step } from "useclot"`.
+
 ### What it costs
 
 - `await charge(item)` doesn't show that it's a step.
@@ -208,7 +212,7 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 **One `serve`**, whether the engine started it or it connects by itself, so `connect` goes. `node orders.ts` alone prints `ELLO` and hangs today. `open` stays, and so do the functions for serverless.
 
-**`npm install` and `pip install` bring the engine along**, ready built. `clot dev orders.ts` restarts on changes and prints each step. `clot` is taken on npm and PyPI.
+**`npm install` and `pip install` bring the engine along**, ready built. `clot dev orders.ts` restarts on changes and prints each step.
 
 **Tests** use the real engine. Time only moves while the test waits, like in Go's `synctest`. If nothing can happen any more, the test fails and says why. Every step makes the workflow run again from the top. Steps can be replaced. With `fuzz: 500` it goes through every place where it could crash, then makes up trouble from a seed, and shows the shortest way to a failure. This is where a step that ignores `key()` is found. It needs an engine whose clock and crashes the test decides, in memory, and that stops quickly: today that takes 200 ms.
 
@@ -218,6 +222,5 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **The name of the package.**
 - **Limits, tracing, and letting clients see progress.**
 - **How much of this is for Blood too?** Its compiler already refuses hidden side effects.
