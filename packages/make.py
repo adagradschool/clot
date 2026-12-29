@@ -89,6 +89,8 @@ def npm(out, tsc, built, v):
         subprocess.run([*tsc.split(), os.path.join(ROOT, "sdk", "typescript", "clot.ts"), "--declaration", "--outDir", d, "--target", "es2024", "--lib", "es2024,esnext.collection",
                         "--module", "esnext", "--moduleResolution", "bundler", "--strict", "--types", "node", *os.environ.get("TSC_FLAGS", "").split()], check=True, stdout=sys.stderr)
         built_ts = {n: open(os.path.join(d, n), encoding="utf8").read() for n in ("clot.js", "clot.d.ts")}
+    if built_ts["clot.js"].count('const PACKED_AT = "";') != 1: sys.exit("clot.ts has no place for where it is")
+    built_ts["clot.js"] = built_ts["clot.js"].replace('const PACKED_AT = "";', "const PACKED_AT = import.meta.url;")
     about = {
         "name": "useclot", "version": v, "description": SAYS, "type": "module",
         "exports": {".": {"types": "./clot.d.ts", "default": "./clot.js"}, "./package.json": "./package.json"}, "types": "./clot.d.ts",

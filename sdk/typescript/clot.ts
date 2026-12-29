@@ -2450,9 +2450,13 @@ export function open(path: string, workflows: readonly Workflow<never, unknown>[
   return launch(path, workflows, options);
 }
 
+/** Where this file is, in the package from npm. `packages/make.py` fills it in: a program that has this file by its path may be CommonJS. */
+const PACKED_AT: string = "";
+
 /** The engine that came with the package from npm, if this is it and it has one for this system. */
 function packaged(): string | undefined {
-  const path = fileURLToPath(new URL(`./engine/${process.platform}-${process.arch}/clot`, import.meta.url));
+  if (!PACKED_AT) return undefined;
+  const path = fileURLToPath(new URL(`./engine/${process.platform}-${process.arch}/clot`, PACKED_AT));
   return existsSync(path) ? path : undefined;
 }
 
