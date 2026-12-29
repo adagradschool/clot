@@ -212,6 +212,7 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
             settle(mut l)?
             .None
         }
+        .Away => halt<Option<str>>(mut l, .Suspended { until_ns: FOREVER })?
         .Asked | .Posted => halt<Option<str>>(mut l, .Diverged { step: l.run.step })?
         .Begun => {
             settle(mut l)?

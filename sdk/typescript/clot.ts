@@ -72,6 +72,9 @@ export interface RunOptions {
   retry: Retry;
   /** Without one, it's tried for ever. */
   backoff?: Backoff;
+  /** How long it may take, in milliseconds. Without it that's a minute. After that it's tried again like after any error, or with `never`
+   * it's `Interrupted`. This program can't stop what the step has begun, so the old try may still end. */
+  timeout?: number;
 }
 
 export interface FetchOptions {
@@ -108,7 +111,7 @@ const CANCELLED = "cancelled";
 const FOREVER = 2n ** 63n - 1n;
 const NOWHERE = 0xffffffff;
 const HAS_DATA = "\u0001";
-const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7, Posted: 8 } as const;
+const Step = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7, Posted: 8, Away: 9 } as const;
 const How = { Suspended: 0, Saving: 1, Diverged: 2, Ended: 3 } as const;
 
 type Stop = { how: number; detail: bigint };
@@ -281,20 +284,25 @@ export class Context {
   run<T>(what: string, options: RunOptions, act: (key: string) => T | Promise<T>): Promise<T> {
     const once = isNever(options.retry);
     const backoff = options.backoff ? nanos(options.backoff) : USUAL;
+    const limit = options.timeout ?? 60_000;
+    if (!(limit > 0)) throw new Misuse("a step's timeout has to be more than 0");
     what = what.toWellFormed();
     return this.#enter(() => {
       const known = this.#begin(what, once);
-      return known === undefined ? this.#act(what, once, backoff, act) : JSON.parse(known);
+      return known === undefined ? this.#act(what, once, backoff, limit, act) : JSON.parse(known);
     });
   }
 
-  async #act<T>(what: string, once: boolean, backoff: Nanos, act: (key: string) => T | Promise<T>): Promise<T> {
+  async #act<T>(what: string, once: boolean, backoff: Nanos, limit: number, act: (key: string) => T | Promise<T>): Promise<T> {
     let answer: string;
     const from = performance.now();
     this.#inside = true;
     try {
-      answer = asJson(await act(this.#key()));
+      const value = act(this.#key());
+      if (value instanceof Promise && !(await isSoon(value, this.#lane === 0))) this.#handOver(what, once, backoff, limit, value, from);
+      answer = asJson(await value);
     } catch (why) {
+      if (why instanceof Halted) throw why;
       this.#inside = false;
       this.#alive();
       if (why instanceof Misuse) throw why;
@@ -316,6 +324,38 @@ export class Context {
     this.#set(what, answer, Step.Done);
     // What a later run gets too.
     return JSON.parse(answer);
+  }
+
+  /** It takes longer than a moment. So the run ends here, and the step goes on without it. The engine hears when it ends, and then the
+   * workflow runs again. So this process can do other things meanwhile, and branches go on side by side. */
+  #handOver(what: string, once: boolean, b: Nanos, limit: number, work: Promise<unknown>, from: number): never {
+    this.#alive();
+    const { line } = this.#desk;
+    if (this.#entry()?.state !== Step.Begun) this.#set(what, "", Step.Begun);
+    const key = this.#key();
+    const ticket = line.leave();
+    const end = (how: number, text: string) => {
+      clearTimeout(timer);
+      line.ended(ticket, how, text, from);
+    };
+    const again = (why: string, kind: string) => {
+      console.error(`clot: ${key} ${what}: ${kind}: ${why}`);
+      end(1, why);
+    };
+    const timer = setTimeout(() => (once ? end(3, "") : again(`it took longer than ${limit / 1000} s`, "timeout")), Math.min(Math.max(limit - (performance.now() - from), 0), 2 ** 31 - 1));
+    work.then(asJson).then(
+      answer => end(0, answer),
+      why => {
+        const reason = (why instanceof Error ? why.message || why.name : String(why)).toWellFormed();
+        if (why instanceof Misuse) end(4, reason);
+        else if (why instanceof Failure) end(2, fromFailure(why, reason));
+        else if (once && !(why instanceof NotDone)) end(3, "");
+        else again(reason, why instanceof Error ? why.name : "threw");
+      },
+    );
+    this.#desk.asked++;
+    line.asks.entry(9, this.#lane, this.#step, what).u64(BigInt(ticket)).u64(toNanos(limit)).u8(once ? 0 : 1).u64(b.first).u64(b.factor).u64(b.longest).u64(b.attempts);
+    this.#halt(How.Suspended, FOREVER);
   }
 
   sleep(ms: number): Promise<void> {
@@ -779,6 +819,7 @@ export class Context {
       const e = this.#entry();
       if (e.state === Step.Done) return e.answer;
       this.#stoppedForGood(e);
+      if (e.state === Step.Away) this.#halt(How.Suspended, FOREVER);
       if (e.state === Step.Asked) this.#halt(How.Diverged, BigInt(this.#step));
       if (e.state === Step.Begun) {
         this.#settle();
@@ -821,6 +862,19 @@ export class Context {
 // ---- Values
 
 type Nanos = { first: bigint; factor: bigint; longest: bigint; attempts: bigint };
+
+/** Longer than this, and a step isn't worth waiting for. In a branch it's not even that, because the others are waiting too. */
+const MOMENT = 5;
+
+/** Whether it settles within a moment. */
+function isSoon(value: Promise<unknown>, patient: boolean): Promise<boolean> {
+  return new Promise(done => {
+    const timer = patient ? setTimeout(done, MOMENT, false) : undefined;
+    const next = patient ? undefined : setImmediate(done, false);
+    const settled = () => (clearTimeout(timer), clearImmediate(next), done(true));
+    value.then(settled, settled);
+  });
+}
 
 function isNever(retry: Retry): boolean {
   if (retry !== "safe" && retry !== "never") throw new Misuse('retry has to be "safe" or "never"');
@@ -1021,6 +1075,51 @@ class Line {
   #ahead: bigint | undefined;
   #sent = 0n;
   #read = 0;
+  #tickets = 0;
+  #away = new Map<number, { told: boolean; end?: Uint8Array }>();
+  #untold: number[] = [];
+  /** Sends something that isn't an answer to a job. */
+  say: (data: Uint8Array) => void = () => {};
+  /** Called when the number of steps that go on outside of a run has changed. */
+  changed: (by: number) => void = () => {};
+
+  /** How many steps go on outside of a run. */
+  get away(): number {
+    return this.#away.size;
+  }
+
+  /** Gives a number to a step that goes on outside of the run. */
+  leave(): number {
+    this.#away.set(++this.#tickets, { told: false });
+    this.#untold.push(this.#tickets);
+    this.changed(1);
+    return this.#tickets;
+  }
+
+  /** The engine has the answer in which these steps were handed over. So now it can hear how they end. */
+  told() {
+    for (const ticket of this.#untold.splice(0)) {
+      const a = this.#away.get(ticket)!;
+      a.told = true;
+      if (a.end) this.#close(ticket, a.end);
+    }
+  }
+
+  /** Only the first one counts: a step can still end after it took too long. */
+  ended(ticket: number, how: number, text: string, from: number) {
+    const a = this.#away.get(ticket);
+    if (!a || a.end) return;
+    const w = new Writer().u32(0).u8(4).u64(BigInt(ticket)).u8(how).text(text).u64(this.at(from)).u64(this.at(performance.now()));
+    w.set32(0, w.at - 4);
+    a.end = Buffer.from(w.done());
+    if (a.told) this.#close(ticket, a.end);
+  }
+
+  #close(ticket: number, end: Uint8Array) {
+    this.#away.delete(ticket);
+    this.say(end);
+    this.changed(-1);
+  }
 
   /** A job says when it was sent, but it may have waited here behind others, and steps take time too. Without counting
    * that, a sleep after them would end too soon. The job that waited least knows best. */
@@ -1200,6 +1299,7 @@ export async function serve(workflows: Record<string, Workflow>, options: Worker
   console.log = console.info = console.debug = console.error;
   say(hello);
   const line = new Line();
+  line.say = say;
   let have: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin) {
     have = have.length ? Buffer.concat([have, chunk]) : chunk;
@@ -1209,6 +1309,7 @@ export async function serve(workflows: Record<string, Workflow>, options: Worker
       if (have.length < end) break;
       // Before the next one starts, because that might be the last thing this process does.
       say(await runJob(new Reader(have, at + 4, end), line, workflows));
+      line.told();
       at = end;
     }
     have = have.subarray(at);
@@ -1419,6 +1520,8 @@ function visit(where: Where, token: string, workflows: Record<string, Workflow>,
     const end = (why?: Error, to?: string) => {
       clearInterval(beat);
       life.wake.delete(leave);
+      if (life.tally) life.tally.busy -= line.away;
+      [line.say, line.changed] = [() => {}, () => {}];
       socket.destroy();
       // Whatever it's still doing can't tell anyone any more.
       for (const d of [line.now, ...line.desks.values()]) if (d) d.run++;
@@ -1428,10 +1531,20 @@ function visit(where: Where, token: string, workflows: Record<string, Workflow>,
     const leave = () => {
       if (busy || left) return;
       if (!open) return end();
-      // The engine hangs up. If we did, it might not get the last answers.
+      // The engine gives the rest to others, but it still wants to hear how the steps end that go on here.
       left = true;
-      socket.end(GOODBYE);
+      socket.write(GOODBYE);
+      if (!line.away) close();
+    };
+    const close = () => {
+      // The engine hangs up. If we did, it might not get the last answers.
+      socket.end();
       setTimeout(end, 2000);
+    };
+    line.say = data => void socket.write(data);
+    line.changed = by => {
+      if (life.tally) [life.tally.busy, life.tally.last] = [life.tally.busy + by, performance.now()];
+      if (left && !line.away) close();
     };
     life.wake.add(leave);
     // In a cluster another machine takes over in less than a second, so then it looks more often.
@@ -1439,7 +1552,7 @@ function visit(where: Where, token: string, workflows: Record<string, Workflow>,
     const beat = setInterval(async () => {
       const silent = Date.now() - heard;
       if (silent > 20000 && !busy) return end(new Error("it's gone silent"));
-      if (open && !left) socket.write(HERE);
+      if (open && (!left || line.away)) socket.write(HERE);
       if (silent > 1.2 * often && !busy && (await where.gone(from, engine)) && Date.now() - heard > silent && !busy) end(new Error("it's gone"));
     }, often);
     const work = async () => {
@@ -1458,6 +1571,7 @@ function visit(where: Where, token: string, workflows: Record<string, Workflow>,
           if (socket.destroyed) return;
           // It keeps what it's given, and the next job writes over this one's.
           socket.write(Buffer.from(out));
+          line.told();
         }
         at = to;
       }

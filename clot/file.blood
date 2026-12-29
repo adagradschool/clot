@@ -198,7 +198,7 @@ fn encode(mut b: std.bytes.Bytes, r: Record) {
         .Set { who, lane, step, what, answer, state } => {
             put_entry(mut b, 3, who, lane, step, what)
             put_text(mut b, answer)
-            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5, .Cancelled => 6, .Patched => 7, .Posted => 8 })
+            b.push_byte(match state { .Begun => 0, .Done => 1, .Lost => 2, .Asked => 3, .Waiting => 4, .Failed => 5, .Cancelled => 6, .Patched => 7, .Posted => 8, .Away => 9 })
         }
         .Again { who, lane, step, what, answer, tries } => {
             put_entry(mut b, 13, who, lane, step, what)
@@ -439,7 +439,7 @@ fn decode(mut r: std.bytes.Reader) -> Record fails { Unreadable } {
             let step = get_u32(mut r)?
             let what = get_text(mut r)?
             let answer = get_text(mut r)?
-            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, 7 => .Patched, 8 => .Posted, _ => fail Unreadable {} }
+            let state: Step = match get_byte(mut r)? { 0 => .Begun, 1 => .Done, 2 => .Lost, 3 => .Asked, 4 => .Waiting, 5 => .Failed, 6 => .Cancelled, 7 => .Patched, 8 => .Posted, 9 => .Away, _ => fail Unreadable {} }
             .Set { who, lane, step, what, answer, state }
         }
         4 => {
@@ -741,6 +741,8 @@ pub struct Log {
     finished: Vec<(str, Status)> = Vec.new()
     /// Calls that nobody has taken yet.
     calls: std.VecDeque<Call> = std.VecDeque.new()
+    /// Steps that were just handed over. The crew takes them.
+    handed: Vec<Handed> = Vec.new()
     /// As of the last time that anyone asked for something.
     now: i64 = 0
     /// A workflow is running in this process: `run`.

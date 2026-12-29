@@ -252,6 +252,10 @@ pub service Store {
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes
     /// A worker's answer. One that no honest worker would send sets the workflow aside.
     fn hand_in(who: u64, reply: [u8])
+    /// The steps that were handed over since the last call: see `hand.blood`. Whoever takes them says how each one ends.
+    fn take_handed() -> Vec<Handed>
+    fn handed_ended(h: Handed, how: HandedEnd, from_ns: i64, to_ns: i64)
+    fn handed_lost(h: Handed)
     /// The worker died, or had to be stopped, while it ran `who`.
     fn lost(who: u64, why: str, most: u64)
     /// A worker had it, but never started on it.
@@ -448,6 +452,17 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
         std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; l.state.all[who].handed_ns = now; pack_job(mut l, who, now, place, has_it) } }
     }
     fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply); settle_pool(mut l, who) } } }
+    fn take_handed() -> Vec<Handed> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<Handed>>(mut l.handed, Vec.new()) } }
+    fn handed_ended(h: Handed, how: HandedEnd, from_ns: i64, to_ns: i64) {
+        let now = Now.ns()
+        std.sync.Shared.with_mutex(log) { mut l => {
+            l.now = now
+            if is_handed(l.state, h) && from_ns > 0 { hear_took(mut l, h.lane, h.step, from_ns.to_u64(), to_ns.to_u64()) }
+            handed_ended(mut l, h, how, now)
+            settle_pool(mut l, h.who)
+        } }
+    }
+    fn handed_lost(h: Handed) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; handed_lost(mut l, h, now); settle_pool(mut l, h.who) } } }
     fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => { lost(mut l, who, why, most); settle_pool(mut l, who) } } }
     fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who); settle_pool(mut l, who) } } }
     fn doubt(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { if is_running(l.state, who) { nothing_fresh(mut l.state, who) }; came_back(mut l.state, who); wake(mut l.state, who); settle_pool(mut l, who) } } }

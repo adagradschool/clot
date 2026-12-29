@@ -411,7 +411,7 @@ fn cannot_keep(s: State, id: str, steps: u64) -> Option<str> {
             let e = s.all[0].lanes[lane].history[i]
             let where_ = if lane == 0 { "step ${i + 1}" } else { "step ${i + 1} of branch $lane" }
             match e.state {
-                .Begun | .Asked | .Waiting | .Posted => return .Some("$where_ hadn't ended")
+                .Begun | .Asked | .Waiting | .Posted | .Away => return .Some("$where_ hadn't ended")
                 .Cancelled => return .Some("it was cancelled at $where_")
                 _ => ()
             }

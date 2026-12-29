@@ -11,6 +11,8 @@ enum Ask {
     Result { lane: u64, step: u64, id: str, cancelled: bool }
     Cancel { lane: u64, step: u64, id: str }
     Outside { lane: u64, step: u64, what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff }
+    /// It has begun this step, and goes on with it outside of the run.
+    HandOver { lane: u64, step: u64, what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff }
 }
 
 /// A step that was begun but certainly not attempted.
@@ -72,7 +74,12 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     if w.key is .Some(k) { for (name, value) in l.state.keys[k].values { encode(mut b, .Keep { key: key.clone(), name: name.clone(), value: value.clone() }) } }
     let steps: Vec<Record> = Vec.new()
     write_lanes(l.state, who, 0, .None, mut steps)
-    for r in steps { encode(mut b, r) }
+    for r in steps {
+        match r {
+            .Set { who: to, lane, step, what, answer, state: .Begun } if w.lanes[lane].history[step - 1].handed => encode(mut b, .Set { who: to, lane, step, what: what.clone(), answer: answer.clone(), state: .Away })
+            _ => encode(mut b, r)
+        }
+    }
     for m in w.inbox { encode(mut b, .Signal { to: 0, name: m.name.clone(), payload: m.payload.clone(), bad: m.bad }) }
     if w.cancelled { encode(mut b, .Cancel { who: 0 }) }
     move b
@@ -190,7 +197,7 @@ fn desk_outside(mut d: Desk, what: str, request: str, limit_ns: i64, retry: Retr
             }
             // The engine knows whether it's on its way.
             .Asked | .Begun => ()
-            .Posted => halt<()>(mut d.log, .Diverged { step: d.log.run.step })?
+            .Posted | .Away => halt<()>(mut d.log, .Diverged { step: d.log.run.step })?
         }
     }
     ask(mut d, .Outside { lane: d.log.run.lane, step: d.log.run.step, what: what.clone(), request: request.clone(), limit_ns, retry, backoff })?
@@ -275,6 +282,13 @@ fn pack_reply(mut d: Desk, ended: Status) -> std.bytes.Bytes {
             }
             .Result { lane, step, id, cancelled } => put_entry(mut b, if cancelled { 7 } else { 3 }, 0, lane, step, id)
             .Cancel { lane, step, id } => put_entry(mut b, 6, 0, lane, step, id)
+            .HandOver { lane, step, what, ticket, limit_ns, retry, backoff } => {
+                put_entry(mut b, 9, 0, lane, step, what)
+                b.push_u64_le(ticket)
+                b.push_u64_le(limit_ns.to_u64())
+                b.push_byte(if retry == .Safe { 1 } else { 0 })
+                for n in [backoff.first.ns.to_u64(), backoff.factor, backoff.longest.ns.to_u64(), backoff.attempts] { b.push_u64_le(n) }
+            }
             .Outside { lane, step, what, request, limit_ns, retry, backoff } => {
                 put_entry(mut b, 4, 0, lane, step, what)
                 put_text(mut b, request)
@@ -314,8 +328,10 @@ fn admit(s: State, who: u64, r: Record) -> Option<Record> {
     let gives_in = real is .Set { state: .Cancelled, .. }
     if gives_in && !s.all[who].cancelled { return .None }
     // Only the engine asks others.
-    if real is .Set { state: .Posted, .. } { return .None }
+    if real is .Set { state: .Posted, .. } || real is .Set { state: .Away, .. } { return .None }
     if step <= s.all[who].lanes[lane].history.len() {
+        // Whoever has it says how it ends.
+        if s.all[who].lanes[lane].history[step - 1].handed { return .None }
         let before = s.all[who].lanes[lane].history[step - 1].state
         // A sleep is written down as done when it begins.
         let woken = gives_in && before == .Done && what.starts_with("sleep ")
@@ -364,6 +380,15 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
                 let longest = std.time.Duration { ns: get_u64(mut r)?.to_i64() }
                 asks.push(.Outside { lane, step, what: id, request, limit_ns, retry, backoff: Backoff { first, factor, longest, attempts: get_u64(mut r)? } })
             }
+            9 => {
+                let ticket = get_u64(mut r)?
+                let limit_ns = get_u64(mut r)?.to_i64()
+                let retry: Retry = if get_byte(mut r)? == 1 { .Safe } else { .Never }
+                let first = std.time.Duration { ns: get_u64(mut r)?.to_i64() }
+                let factor = get_u64(mut r)?
+                let longest = std.time.Duration { ns: get_u64(mut r)?.to_i64() }
+                asks.push(.HandOver { lane, step, what: id, ticket, limit_ns, retry, backoff: Backoff { first, factor, longest, attempts: get_u64(mut r)? } })
+            }
             _ => fail Unreadable {}
         }
     }
@@ -387,7 +412,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
     }
     if asks.len() > 0 { l.state.all[who].changed = true }
     for a in asks {
-        let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Cancel { lane, step, .. } | .Outside { lane, step, .. } => (lane, step) }
+        let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Cancel { lane, step, .. } | .Outside { lane, step, .. } | .HandOver { lane, step, .. } => (lane, step) }
         // Always the next step of a lane: an answer that's there already isn't asked for. Only a call
         // can have been begun before.
         if !has_place(l.state, who, lane, step) { fail Unreadable {} }
@@ -398,7 +423,11 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         }
         if stop is .None { fail Unreadable {} }
         let next = l.state.all[who].lanes[lane].history.len() + 1
-        if step != next && !(a is .Outside { .. } && step + 1 == next) { fail Unreadable {} }
+        if step != next && !((a is .Outside { .. } || a is .HandOver { .. }) && step + 1 == next) { fail Unreadable {} }
+        if a is .HandOver { what, ticket, limit_ns, retry, backoff, .. } {
+            if !take_over_step(mut l, Handed { who, born: l.state.all[who].born, lane, step, ticket, retry, backoff, limit_ns }, what) { fail Unreadable {} }
+            continue
+        }
         l.run = Run { who, lane, step: step - 1, knows: !(a is .Result { cancelled: true, .. }) }
         try {
             match a {
@@ -407,6 +436,7 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
                 .Cancel { id, .. } => { let _ = cancel_step(mut l, id)? }
                 .Result { id, .. } => { let _ = result(mut l, id)? }
                 // The worker already saw that it's due.
+                .HandOver { .. } => ()
                 .Outside { what, request, limit_ns, retry, backoff, .. } => { let _ = outside(mut l, what, request, limit_ns, retry, backoff, FOREVER)? }
             }
         } catch { _ => () }

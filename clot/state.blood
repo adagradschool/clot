@@ -21,6 +21,8 @@ pub enum Step {
     Patched
     /// Another engine was asked. The answer is the errand's ticket: see `mail.blood`.
     Posted
+    /// A worker is doing it outside of a run: see `hand.blood`. Only a job says so, never the log.
+    Away
 }
 
 /// Every way the state can change. `who` and `to` are positions in `State.all`. A position is used
@@ -130,6 +132,8 @@ struct Entry {
     fresh: bool = false
     /// A call that this process has sent, or is about to.
     out: bool = false
+    /// That one is a step which a worker was handed over.
+    handed: bool = false
     /// How many attempts have failed.
     tries: u64 = 0
     /// When it got to be like this, or 0 if that's from before the log said so.
@@ -687,6 +691,7 @@ fn abandon(mut s: State, who: u64, lane: u64) {
     s.all[who].lanes[lane].lost = true
     for i in 0..s.all[who].lanes[lane].history.len() {
         s.all[who].lanes[lane].history[i].out = false
+        s.all[who].lanes[lane].history[i].handed = false
         if split_size(s.all[who].lanes[lane].history[i].what) is .Some(count) {
             // Its branches always come after it, so this ends.
             let first = std.num.parse_u64(s.all[who].lanes[lane].history[i].answer) ?? 0

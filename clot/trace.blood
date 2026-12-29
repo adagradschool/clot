@@ -103,7 +103,7 @@ fn note_spans(mut l: Log, r: Record) {
     match r {
         .Set { who, lane, step, what, answer, state } => {
             step_over(mut l, who, lane, step)
-            if state == .Begun || state == .Asked || state == .Posted || state == .Patched { return }
+            if state == .Begun || state == .Asked || state == .Posted || state == .Away || state == .Patched { return }
             // Only which branch won.
             if what.starts_with(RACE) && step > 1 && split_size(l.state.all[who].lanes[lane].history[step - 2].what) is .Some(_) { return }
             // Its span comes when it's over.

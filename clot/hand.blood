@@ -1,0 +1,124 @@
+/// Steps that take a while.
+///
+/// A worker does a quick step right away, in the middle of a run. If one takes longer, the worker hands it over: it says that
+/// the step is under way and for how long at most, and the run ends there. So `CrewOptions.limit` is only for the workflow's own
+/// code, the worker can do other things meanwhile, and branches really go on side by side. When the step ends, the worker says
+/// how, and the workflow runs again.
+///
+/// None of this is in the log, apart from the step having begun. If the worker goes away, or the engine does, the step is as
+/// if it had been interrupted in the middle of a run: it's done again, or with `.Never`, nobody knows whether it happened.
+namespace clot
+
+/// A step that a worker is doing outside of a run.
+@derive(Copy)
+struct Handed {
+    who: u64
+    born: u64
+    lane: u64
+    step: u64
+    /// The worker's own number for it. One place can have several of them, one after the other.
+    ticket: u64
+    retry: Retry
+    backoff: Backoff
+    /// How long it may take.
+    limit_ns: i64
+}
+
+/// How it ended.
+enum HandedEnd {
+    Did { answer: str }
+    /// It's tried again, if it has tries left. What failed is written as in `write_failure`.
+    Again { why: str }
+    GiveUp { why: str }
+    /// It mustn't be repeated, and nobody knows whether it happened.
+    Unsure
+    /// What it returned makes no sense. The code has to be fixed.
+    Broken { why: str }
+}
+
+/// A worker says when it's over. This is only for one that can't even do that any more.
+const HANDED_GRACE: u64 = 5000000000
+
+/// Instead of how a run stopped, at the beginning of what a worker sends. That isn't an answer to a job.
+const STEP_ENDED: u8 = 4
+
+/// The worker has begun this step and goes on with it. `false` if that can't be.
+fn take_over_step(mut l: Log, h: Handed, what: str) -> bool {
+    let its = l.state.all[h.who].lanes[h.lane].history
+    if h.step != its.len() || its[h.step - 1].what != what || its[h.step - 1].state != .Begun || its[h.step - 1].out || h.limit_ns <= 0 { return false }
+    l.state.all[h.who].lanes[h.lane].history[h.step - 1].out = true
+    l.state.all[h.who].lanes[h.lane].history[h.step - 1].handed = true
+    l.handed.push(h)
+    true
+}
+
+/// Whether the workflow still waits for it. Another one may have its position by now.
+fn is_handed(s: State, h: Handed) -> bool {
+    if h.who >= s.all.len() || s.all[h.who].born != h.born || !is_running(s, h.who) || h.lane >= s.all[h.who].lanes.len() || h.step > s.all[h.who].lanes[h.lane].history.len() { return false }
+    s.all[h.who].lanes[h.lane].history[h.step - 1].handed && !s.all[h.who].lanes[h.lane].lost
+}
+
+fn handed_ended(mut l: Log, h: Handed, how: HandedEnd, now: i64) {
+    if !is_handed(l.state, h) { return }
+    let what = l.state.all[h.who].lanes[h.lane].history[h.step - 1].what.clone()
+    let (answer, state): (str, Step) = match how {
+        .Did { answer } => (answer.clone(), .Done)
+        .GiveUp { why } => (why.clone(), .Failed)
+        .Unsure => ("", .Lost)
+        .Broken { why } => {
+            handed_back(mut l, h)
+            close(mut l, h.who, .Stuck { reason: why.clone() })
+            return
+        }
+        .Again { why } => {
+            if put_off(mut l, h.who, h.lane, h.step, what, why, false, h.backoff, now) { ("", .Waiting) }
+            else { (why.clone(), .Failed) }
+        }
+    }
+    if state != .Waiting { commit(mut l, .Set { who: h.who, lane: h.lane, step: h.step, what, answer, state }) }
+    handed_back(mut l, h)
+}
+
+/// Its worker is gone. That doesn't count as a try, because it may have been about another step. But there's a pause, or a step
+/// that crashes its worker would do so all the time.
+fn handed_lost(mut l: Log, h: Handed, now: i64) {
+    if !is_handed(l.state, h) { return }
+    if h.retry == .Never { handed_ended(mut l, h, .Unsure, now); return }
+    let b = Backoff { first: h.backoff.first, factor: h.backoff.factor, longest: h.backoff.longest }
+    let what = l.state.all[h.who].lanes[h.lane].history[h.step - 1].what.clone()
+    let tries = std.num.min(1 + tries_of(l, h.who, h.lane, h.step), h.backoff.attempts - std.num.min(h.backoff.attempts, 1))
+    let wait = wait_after(b, std.num.max(tries, 1), "${l.state.all[h.who].id}#${h.lane}.${h.step}")
+    let due = if wait > FOREVER - now { FOREVER } else { now + wait }
+    commit(mut l, .Again { who: h.who, lane: h.lane, step: h.step, what, answer: "$due -$LEFT", tries })
+    handed_back(mut l, h)
+}
+
+fn handed_back(mut l: Log, h: Handed) {
+    l.state.all[h.who].lanes[h.lane].history[h.step - 1].out = false
+    l.state.all[h.who].lanes[h.lane].history[h.step - 1].handed = false
+    l.state.all[h.who].changed = true
+    wake(mut l.state, h.who)
+}
+
+/// What a worker says about a step that it handed over: how it ended, and when it began and ended.
+struct HandedNews { ticket: u64, end: HandedEnd, from_ns: i64, to_ns: i64 }
+
+fn read_news(bytes: [u8]) -> HandedNews fails { Unreadable } {
+    let r = std.bytes.Reader.new(bytes)
+    let _ = get_byte(mut r)?
+    let ticket = get_u64(mut r)?
+    let how = get_byte(mut r)?
+    let text = get_text(mut r)?
+    let end: HandedEnd = match how {
+        0 => .Did { answer: text }
+        1 => .Again { why: text }
+        2 => .GiveUp { why: text }
+        3 => .Unsure
+        4 => .Broken { why: text }
+        _ => fail Unreadable {}
+    }
+    let from_ns = get_u64(mut r)?.to_i64()
+    let to_ns = get_u64(mut r)?.to_i64()
+    if !r.is_empty() { fail Unreadable {} }
+    HandedNews { ticket, end, from_ns, to_ns }
+}
