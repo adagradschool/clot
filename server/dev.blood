@@ -185,7 +185,8 @@ fn develop_over_pipe(t: Try, self_path: str) needs { http.Tls, std.sys.Net, std.
 
 pub fn develop(args: Vec<str>, self_path: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Cannot, std.sys.IoError } {
     let t = what_to_try(args)?
-    if t.fresh { try { clot.forget_log(t.log)? } catch { clot.LogError.InUse => fail Cannot { why: "another clot uses ${t.log}" }, _ => fail Cannot { why: "${t.log} can't be removed" } } }
+    // The engine of the last one may still be on its way out.
+    if t.fresh { clot.wait_for_log(t.log, PARTING); try { clot.forget_log(t.log)? } catch { clot.LogError.InUse => fail Cannot { why: "another clot uses ${t.log}" }, _ => fail Cannot { why: "${t.log} can't be removed" } } }
     if t.pipe { return develop_over_pipe(t, self_path)? }
     let engine = begin_engine(t, self_path)?
     defer end_program(move engine)

@@ -2,7 +2,7 @@
 
     python3 conformance/dev_check.py bin/clot python|node|bun
 """
-import os, re, signal, subprocess, sys, tempfile, threading, time
+import fcntl, os, re, signal, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from raw import Raw
@@ -188,7 +188,14 @@ for how, sig in (("Ctrl-C", signal.SIGINT), ("a kill", signal.SIGKILL), ("a requ
     check(f"{how}: o4 still waits", raw("GET", "workflows", "o4")["status"] == "running")
 raw("POST", "workflows", "o4", "signals", "approval", body="false")
 d.sees("a failure", r"^o4  failed: not approved$", at)
+# Its engine may take a while to go. Here it's this that still has the log, for a second.
 d.p.terminate(); d.p.wait(10)
+held = open(os.path.join(folder, "clot-dev.log.lock"), "w")
+until = time.time() + 10
+while True:
+    try: fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+    except OSError: time.sleep(0.02) if time.time() < until else sys.exit("the engine stays")
+threading.Timer(1, held.close).start()
 d = Dev("--fresh")
 d.sees("starts afresh", r"^program \d+ $")
 raw = Raw([re.search(r"http://[0-9.:]+", d.said).group(0)])
