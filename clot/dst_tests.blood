@@ -460,7 +460,8 @@ layer SlowShop: DurableShop needs { Shop, Journal, Dice, Van } {
     }
     fn visit(once: bool) fails { Stop, Interrupted, Failure } {
         let retry: Retry = if once { .Never } else { .Safe }
-        Journal.room("visit", 2, retry)?
+        // The code doesn't always say the same, but never more than two.
+        Journal.room("visit", 1 + Dice.roll(2), retry)?
         if Journal.begin("visit", retry)? is .Some(_) { return }
         if Dice.roll(4) > 0 { Journal.hand_over("visit", Van.set_out(.Visit), HOUR, retry, Backoff {})? }
         if Dice.roll(4) == 0 { Journal.failed("visit", "closed", Backoff {})? }

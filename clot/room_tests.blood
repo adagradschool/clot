@@ -179,7 +179,7 @@ test "whoever is cancelled before its step begins doesn't do it" {
 
 test "a restart in the middle: nobody keeps room that they left, or loses it" {
     provide { std.sys.MemFs, TestTime } {
-        provide { FileLog("/l", parks()), Ledger(parks()), DurableSignals, Visitors } {
+        provide { FileLog("/l", rewrites()), Ledger(rewrites()), DurableSignals, Visitors } {
             begin_all(["a", "b", "c"], "visit", "3")?
             let first = visits()?
             begin_all(["d", "e"], "visit", "1")?
@@ -188,10 +188,9 @@ test "a restart in the middle: nobody keeps room that they left, or loses it" {
             end_visit(first[0])
             let _ = Store.save_later()?
         }
-        for _ in 0..2u64 { provide { FileLog("/l", parks()), Ledger(parks()), DurableSignals, Visitors } {
+        for _ in 0..2u64 { provide { FileLog("/l", rewrites()), Ledger(rewrites()), DurableSignals, Visitors } {
             assert room_for("v") == "2 of 1, 2 wait"
-            // The log is written anew.
-            for _ in 0..20u64 { Calendar.pass(HOUR); Store.save()? }
+            for _ in 0..20u64 { Calendar.pass(HOUR); assert signal("b", "x", "")?; Store.save()? }
             assert room_for("v") == "2 of 1, 2 wait"
         } }
     }

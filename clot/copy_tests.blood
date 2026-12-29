@@ -51,10 +51,26 @@ fn describe(s: State, who: u64) -> str {
         out = "$out |"
         for e in lane.history { out = "$out ${e.what}=${e.answer}:${e.state}:${e.tries}@${e.at_ns}" }
     }
+    for r in w.rooms { out = "$out [${r.lane}.${r.step} ${r.name} ${r.ticket} ${r.inside}]" }
+    out = "$out ${w.locks}"
     for m in w.inbox { out = "$out <${m.name} ${m.payload} ${m.bad}>" }
     out
 }
 
+/// Who has each lock and each room, and who waits for it, in order.
+fn describe_lines(s: State) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for l in s.locks {
+        if l.name == "" { continue }
+        let one = "${l.name} ${l.most}:"
+        for w in l.has { one = "$one ${w.id} ${w.asker.engine} ${w.asker.ticket}" }
+        one = "$one |"
+        for k in 0..l.line.len() { if l.line.get(k) is .Some(w) { one = "$one ${w.id} ${w.asker.engine} ${w.asker.ticket}" } }
+        out.push(one)
+    }
+    out.sort()
+    out
+}
 fn difference(a: State, b: State, now: i64) -> Option<str> {
     for who in 0..std.num.max(a.all.len(), b.all.len()) {
         if is_there(a, who) != is_there(b, who) { return .Some("only one of them has $who") }
@@ -79,6 +95,7 @@ fn difference(a: State, b: State, now: i64) -> Option<str> {
     for i in 0..b.sealed.len() { let id = std.Map.keys_view(b.sealed)[i]; if !a.sealed.contains(id) { return .Some("$id was never sealed") } }
     assert has_places(a) && has_places(b)
     if a.clock != b.clock { return .Some("it's ${a.clock} and ${b.clock}") }
+    if describe_lines(a) != describe_lines(b) { return .Some("lines: ${describe_lines(a)} is ${describe_lines(b)}") }
     if a.boxes != b.boxes { return .Some("they don't have the same boxes") }
     for i in 0..b.past.len() { let id = std.Map.keys_view(b.past)[i]; if !a.past.contains(id) { return .Some("$id was never there") } }
     .None
