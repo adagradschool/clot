@@ -166,10 +166,11 @@ def first(language, answer, port):
     engine = subprocess.Popen([server, "--log", about + ".log", "--listen", f"127.0.0.1:{port}", "--workers", "1", "--", language, program], env=env, stderr=open(about + ".err", "w"))
     try: out = subprocess.run([language, other], env=env, capture_output=True, text=True, timeout=40)
     finally: engine.terminate(); engine.wait()
-    was = open(about + ".did").read().split("\n")[:-1]
+    was = open(about + ".did").read().split("\n")[:-1] if os.path.exists(about + ".did") else []
     should = ["pay dune", "ship dune"] if answer == "yes" else ["pay dune", "refund t-dune"]
-    if was != should or out.stdout.strip() != ("shipped" if answer == "yes" else "cancelled"): wrong.append(f"{name}: did {was}, said {out.stdout!r} {out.stderr[-600:]}")
-port = 20000 + os.getpid() % 20000
+    if was != should or out.stdout.strip() != ("shipped" if answer == "yes" else "cancelled"): wrong.append(f"{name}: did {was}, said {out.stdout!r} {out.stderr[-600:]} and the engine {open(about + '.err').read()[-600:]!r}")
+# Below those that the system gives to others.
+port = 20000 + os.getpid() % 12000
 for i, (language, answer) in enumerate([(l, a) for l in ("node", "bun", "python3") for a in ("yes", "no")]): first(language, answer, port + i)
 
 # Those of docs/run.md have to fit the types at least.
