@@ -303,6 +303,7 @@ layer Forwarding(me: u64): Hall needs { Hall, replica.Office, replica.Porch } {
     fn crowded() -> u64 { Hall.crowded() }
     fn close_up() { Hall.close_up() }
     fn closes() -> bool { Hall.closes() }
+    fn has_log() -> u64 { Hall.has_log() }
     fn has_bells() -> bool { Hall.has_bells() }
     fn doze(who: u64) -> bool { Hall.doze(who) }
 }
@@ -411,6 +412,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
     let made = has_log(member.file)
     if made { count_logs(member.file, engines, member.replace)? }
     let shelves: Vec<(replica.KeeperOptions, i32)> = Vec.new()
+    let until = std.sys.Clock.now() + if options.embedded { PARTING.ns.to_u64() } else { 0 }
     for i in 0..engines {
         let me = engines - 1 - i
         let its = member.clone()
@@ -418,7 +420,7 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
         its.group = me
         its.groups = engines
         if made { its.first_time = false }
-        shelves.push((its.clone(), std.os.into_raw(replica.open_shelf(its, replica.new_who()?)?)))
+        shelves.push((its.clone(), std.os.into_raw(open_when_free(its, until)?)))
     }
     let front = open_door(options.address)?
     defer { try { std.sys.Net.close(move front)? } catch { _ => () } }
@@ -445,6 +447,15 @@ pub fn join_cluster(member: replica.KeeperOptions, options: Options, log: clot.O
             parent.join_ok()
         }
     } }
+}
+
+/// The program before this one may still be ending.
+fn open_when_free(its: replica.KeeperOptions, until: u64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { replica.KeeperError, std.sys.IoError } {
+    let who = replica.new_who()?
+    while std.sys.Clock.now() < until {
+        try { return replica.open_shelf(its, who)? } catch { replica.KeeperError.InUse => std.sys.Clock.sleep(std.time.millis(20)), _ => break }
+    }
+    replica.open_shelf(its, who)?
 }
 
 /// Whoever started this is gone. The other machines go on without it, as if it had crashed.

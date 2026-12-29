@@ -16,11 +16,13 @@ answered from its history. So all it does to the outside, and all it learns from
 through `ctx`. The engine starts this program and talks to it as PROTOCOL.md says. With `connect` instead of
 `serve`, you start it yourself, on any machine that can reach the engine.
 """
+import dataclasses as _dataclasses
 import hmac as _hmac
 import http.client as _http
 import json as _json
 import os as _os
 import random as _random
+import re as _re
 import signal as _signal
 import secrets as _secrets
 import selectors as _selectors
@@ -34,7 +36,7 @@ import time as _time
 import traceback as _traceback
 import urllib.parse as _urls
 
-__all__ = ["serve", "connect", "lend", "on_lambda", "on_request", "Failure", "Cancelled", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
+__all__ = ["serve", "connect", "lend", "on_lambda", "on_request", "Cluster", "Failure", "Cancelled", "Interrupted", "NotDone", "Backoff", "Response", "Result", "Context", "Client", "Stuck", "Refused", "Unsure"]
 
 FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
@@ -1500,25 +1502,53 @@ class Client:
 class Clot(Client):
     """What `open` gives: a client for an engine that belongs to this program."""
 
-    def __init__(self, path, workflows, engine, at_once, version, args):
+    def __init__(self, path, workflows, engine, at_once, version, args, engines, cluster, token, listen):
         self._engine = engine or _os.environ.get("CLOT_ENGINE") or "clot-server"
-        self._token = _secrets.token_hex(24)
+        self._token = token or cluster and _os.environ.get("CLOT_TOKEN") or _secrets.token_hex(24)
+        self._env, self._first, where = {}, [], []
+        args = ["--engines", str(engines), *args]
+        if cluster:
+            if not 1 <= cluster.me <= len(cluster.members):
+                raise ValueError(f"me has to say which of the {len(cluster.members)} members this is, from 1")
+            # The others send clients and workers here, and this sends its own to them.
+            if not (token or _os.environ.get("CLOT_TOKEN")):
+                raise ValueError("the machines of a cluster need the same token, in CLOT_TOKEN or as token=")
+            own = cluster.members[cluster.me - 1][1]
+            listen = listen or _re.sub(r"^localhost(?=:|$)", "127.0.0.1", _urls.urlsplit(own).netloc)
+            args += ["--member", str(cluster.me), "--members", ",".join(f"{peer}={url}" for peer, url in cluster.members)]
+            if cluster.secret:
+                self._env["CLOT_SECRET"] = cluster.secret
+            self._first = ["--first-time"] * cluster.first_time + ["--replace"] * cluster.replace
+            # Any of them can be the leader.
+            where = [own, *(url for _, url in cluster.members if url != own)]
         # The workflows run in here, so a time limit would only end this program. An hour is for connections that hang.
         self._args = ["--embedded", "--log", _os.fspath(path), "--limit", "3600", *args]
         self._leaving, self._closing = _threading.Event(), _threading.Lock()
         hello = _hello(version)
-        self._launch("127.0.0.1:0")
-        super().__init__(f"http://{self._at}", self._token)
-        lines = [_Line(_Where(f"http://{self._at}"), self._token, workflows, self._leaving, hello, 4) for _ in range(at_once)]
-        self._threads = [_threading.Thread(target=line.stay, daemon=True) for line in lines]
+        self._launch(listen or "127.0.0.1:0")
+        # Only this once. If it has to start again, it has a file.
+        self._first = []
+        where = where or f"http://{self._at}"
+        super().__init__(where, self._token)
+        self._threads, lock = [], _threading.Lock()
+
+        def spread(engines):
+            with lock:
+                for engine in range(len(self._threads) // at_once, engines):
+                    for _ in range(at_once):
+                        line = _Line(_Where(where, self._token), self._token, workflows, self._leaving, hello, 4, engine, spread)
+                        t = _threading.Thread(target=line.stay, daemon=True)
+                        t.start()
+                        self._threads.append(t)
+
+        spread(1)
         self._keeper = _threading.Thread(target=self._keep, daemon=True)
-        for t in (*self._threads, self._keeper):
-            t.start()
+        self._keeper.start()
 
     def _launch(self, at):
         try:
-            self._child = _subprocess.Popen([self._engine, "--listen", at, *self._args], stdin=_subprocess.PIPE, stdout=_subprocess.PIPE,
-                                            stderr=_subprocess.PIPE, env={**_os.environ, "CLOT_TOKEN": self._token})
+            self._child = _subprocess.Popen([self._engine, "--listen", at, *self._args, *self._first], stdin=_subprocess.PIPE, stdout=_subprocess.PIPE,
+                                            stderr=_subprocess.PIPE, env={**_os.environ, "CLOT_TOKEN": self._token, **self._env})
         except OSError as e:
             raise RuntimeError(f"can't start {self._engine}: {e.strerror}") from None
         said = self._child.stdout.readline().decode().strip()
@@ -1568,7 +1598,25 @@ class Clot(Client):
         self.close()
 
 
-def open(path, workflows, *, engine=None, at_once=8, version=None, args=()):
+@_dataclasses.dataclass
+class Cluster:
+    """The machines that keep a file together, each with a copy. It works as long as more than half of them do. For `open`.
+
+        clot.Cluster(me=1, members=[("10.0.0.1:7979", "http://10.0.0.1:7878"), ("10.0.0.2:7979", "http://10.0.0.2:7878"), ...])
+
+    `members` are all of them, the same everywhere: where the others reach each one, and where clients and workers do. `me` says
+    which one this is, from 1. They need the same `secret`, or `CLOT_SECRET`, of at least 16 random characters.
+
+    `first_time` lets it start without a file. That's only for the first machines of a new cluster. `replace` is for one that comes
+    for a machine that's gone for good, or that has lost its file."""
+    me: int
+    members: list
+    secret: str = None
+    first_time: bool = False
+    replace: bool = False
+
+
+def open(path, workflows, *, engine=None, at_once=8, version=None, args=(), engines=1, cluster=None, token=None, listen=None):
     """Runs workflows in this very program, and keeps them in a file. There's no server to set up.
 
         with clot.open("app.log", {"order": order}) as c:
@@ -1579,8 +1627,14 @@ def open(path, workflows, *, engine=None, at_once=8, version=None, args=()):
     another one has it, this raises `RuntimeError`.
 
     The workflows run in `at_once` threads. `engine` is the engine's program. Otherwise it's `CLOT_ENGINE`, or `clot-server` from the
-    `PATH`. `args` are more of its own options, like `["--keep", "7d"]`."""
-    return Clot(path, workflows, engine, at_once, version, args)
+    `PATH`. `args` are more of its own options, like `["--keep", "7d"]`.
+
+    With `engines`, so many threads share the workflows, each with a file of its own next to this one. It can't change later, and
+    each has `at_once` threads here.
+
+    With a `Cluster`, this program is one of its machines. Workflows run on all of them, so they all need the same workflows. All need
+    the same `token`, or `CLOT_TOKEN`. It listens where its URL says, or at `listen`."""
+    return Clot(path, workflows, engine, at_once, version, args, engines, cluster, token, listen)
 
 
 class _Tally:
@@ -1598,44 +1652,59 @@ class _Tally:
             self.busy, self.jobs, self.last, self.met = self.busy - n, self.jobs + n, _time.monotonic(), True
 
 
-def lend(workflows, url=None, token=None, version=None, at_once=8, idle=0.3, most=50):
+def lend(workflows, url=None, token=None, version=None, at_once=8, idle=0.3, most=50, engine=0):
     """Is a worker for as long as there's something to do, and then returns how much it did. For functions that run
     somewhere they're paid for by the second. `on_lambda` and `on_request` do this when the engine calls them.
 
     `url` is where the engine is: `CLOT_URL`, unless you say so. For a cluster, all its machines, in `CLOT_URL` with commas between them.
     After `idle` seconds without work it ends. You pay for those, but starting anew takes time too. After `most` seconds it starts on
-    nothing new, even if there's more to do. Leave enough of what the platform allows for the longest step."""
+    nothing new, even if there's more to do. Leave enough of what the platform allows for the longest step.
+
+    `engine` is which engine to work for, if there are several. A call says which one made it. The others get one connection each."""
     url = url or [u.strip() for u in _os.environ.get("CLOT_URL", "").split(",") if u.strip()]
     if not url:
         raise ValueError("set CLOT_URL to where the engine is")
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, tally, hello, why = _threading.Event(), _Tally(), _hello(version), []
 
-    def stay():
-        line = _Line(_Where(url, token), token, workflows, leaving, hello, 4)
+    def stay(engine):
+        line = _Line(_Where(url, token), token, workflows, leaving, hello, 4, engine, spread)
         line.tally, line.nap = tally, 0.02
         for _ in range(2 * len(line.where.all) + 1):
             if leaving.is_set():
                 return
-            line.url = line.where.at()
+            line.url = line.where.at(engine)
             line.at = _urls.urlsplit(line.url)
             try:
                 return line.visit()
             except _Moved as e:
-                if not line.where.follow(line.url, e.args[0], "/worker", 0):
-                    line.where.next(line.url, 0)
+                if not line.where.follow(line.url, e.args[0], "/worker", engine):
+                    line.where.next(line.url, engine)
             except Exception as e:
                 why.append(e)
                 # The engine calls again if it needs to.
                 if isinstance(e, Refused) or tally.met:
                     return
-                line.where.next(line.url, 0)
+                line.where.next(line.url, engine)
+
+    threads, lock, known = [], _threading.Lock(), {engine}
+
+    def go(to):
+        t = _threading.Thread(target=stay, args=(to,), daemon=True)
+        t.start()
+        threads.append(t)
+
+    def spread(engines):
+        """What it does for the first one may give the others something to do, and then they needn't call as well."""
+        with lock:
+            for other in set(range(engines)) - known:
+                known.add(other)
+                go(other)
 
     began = _time.monotonic()
-    threads = [_threading.Thread(target=stay, daemon=True) for _ in range(at_once)]
-    for t in threads:
-        t.start()
-    while any(t.is_alive() for t in threads):
+    for _ in range(at_once):
+        go(engine)
+    while any(t.is_alive() for t in list(threads)):
         now = _time.monotonic()
         if now - began > most or (not tally.busy and now - tally.last > idle if tally.met else now - began > 10):
             leaving.set()
@@ -1645,7 +1714,7 @@ def lend(workflows, url=None, token=None, version=None, at_once=8, idle=0.3, mos
     return tally.jobs
 
 
-def _answer_call(method, auth, workflows, options):
+def _answer_call(method, auth, caller, workflows, options):
     """What a call from the engine gets. Whoever doesn't know the token can't make this run."""
     token = options.get("token") or _os.environ.get("CLOT_TOKEN", "")
     if not token:
@@ -1655,7 +1724,8 @@ def _answer_call(method, auth, workflows, options):
     if method != "POST":
         return 405, "only POST"
     try:
-        return 200, f"did {lend(workflows, **options)}"
+        caller = (caller or "").split("/")[0]
+        return 200, f"did {lend(workflows, **{'engine': int(caller) if caller.isdecimal() else 0, **options})}"
     except Exception as e:
         _traceback.print_exc()
         return 502, f"{options.get('url') or _os.environ.get('CLOT_URL', 'no CLOT_URL')}: {e}"
@@ -1668,14 +1738,14 @@ def on_lambda(workflows, **options):
 
     Give its URL to the engine with `--function`. The options are those of `lend`."""
     def handler(event, context=None):
-        auth = next((v for k, v in (event.get("headers") or {}).items() if k.lower() == "authorization"), "")
+        said = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
         mine = dict(options)
         if "most" not in mine and hasattr(context, "get_remaining_time_in_millis"):
             # Half of its time, or all but 10 s of it, so that a step that's under way can end.
             left = context.get_remaining_time_in_millis() / 1000
             mine["most"] = max(left / 2, left - 10)
         method = ((event.get("requestContext") or {}).get("http") or {}).get("method", "POST")
-        status, text = _answer_call(method, auth, workflows, mine)
+        status, text = _answer_call(method, said.get("authorization", ""), said.get("clot-engine"), workflows, mine)
         return {"statusCode": status, "body": text}
     return handler
 
@@ -1683,7 +1753,7 @@ def on_lambda(workflows, **options):
 def on_request(workflows, **options):
     """The same for platforms that take a WSGI app: `app = clot.on_request({"order": order})`."""
     def app(environ, start_response):
-        status, text = _answer_call(environ["REQUEST_METHOD"], environ.get("HTTP_AUTHORIZATION"), workflows, options)
+        status, text = _answer_call(environ["REQUEST_METHOD"], environ.get("HTTP_AUTHORIZATION"), environ.get("HTTP_CLOT_ENGINE"), workflows, options)
         start_response(f"{status} {_http.responses[status]}", [("Content-Type", "text/plain; charset=utf-8")])
         return [text.encode()]
     return app

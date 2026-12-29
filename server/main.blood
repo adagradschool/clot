@@ -180,7 +180,7 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     let door = open_door(g.address)?
     defer { try { std.sys.Net.close(move door)? } catch { _ => () } }
     if g.engines > 1 { provide { NoAccent } { serve_parts(options, g.log, g.keep, door)? }; return }
-    if g.embedded { clot.wait_for_log(g.log, std.time.seconds(5)) }
+    if g.embedded { clot.wait_for_log(g.log, server.PARTING) }
     provide { At(Share {}), Alone, clot.WallClock, clot.FileLog(g.log, g.keep), clot.Ledger(g.keep), Api, NoWorkflows } {
         if g.embedded { server.say_where(options, door)? }
         serve(options, door)?

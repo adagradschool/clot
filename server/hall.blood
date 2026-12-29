@@ -50,6 +50,8 @@ pub shareable service Hall {
     fn crowd(now: u64)
     /// When that was last.
     fn crowded() -> u64
+    /// One more engine has its log. Says how many do now.
+    fn has_log() -> u64
     /// The program that this is a part of is gone, so all of them have to end. Wakes them up.
     fn close_up()
     fn closes() -> bool
@@ -63,6 +65,7 @@ pub shareable service Hall {
 pub layer Alone: Hall {
     let inside: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     let full: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let open: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     let over: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
     fn sit(_me: u64, _bell: i32) { }
     fn pass(_to: u64, _c: Caller) { }
@@ -79,6 +82,7 @@ pub layer Alone: Hall {
     fn crowded() -> u64 { std.sync.Shared.with_mutex(full) { mut t => t } }
     fn close_up() { std.sync.Shared.with_mutex(over) { mut o => o = true } }
     fn closes() -> bool { std.sync.Shared.with_mutex(over) { mut o => o } }
+    fn has_log() -> u64 { std.sync.Shared.with_mutex(open) { mut n => { n += 1; n } } }
     fn has_bells() -> bool { false }
     fn doze(_me: u64) -> bool { true }
 }
@@ -95,6 +99,7 @@ pub layer SharedHall(engines: u64): Hall needs { std.sys.Net } {
     let all: std.sync.Shared<std.sync.Mutex<Vec<Pigeonhole>>> = holes(engines)
     let inside: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     let full: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let open: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     let over: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
     fn sit(me: u64, bell: i32) { std.sync.Shared.with_mutex(all) { mut h => h[me].bell = bell } }
     fn pass(to: u64, c: Caller) {
@@ -142,6 +147,7 @@ pub layer SharedHall(engines: u64): Hall needs { std.sys.Net } {
         for bell in wake_all(all) { if bell >= 0 { ring(bell) } }
     }
     fn closes() -> bool { std.sync.Shared.with_mutex(over) { mut o => o } }
+    fn has_log() -> u64 { std.sync.Shared.with_mutex(open) { mut n => { n += 1; n } } }
     fn has_bells() -> bool { true }
     fn collect(me: u64) -> Vec<Caller> { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = false; h[me].nudged = false; std.mem.replace<Vec<Caller>>(mut h[me].callers, Vec.new()) } } }
     fn doze(me: u64) -> bool { std.sync.Shared.with_mutex(all) { mut h => { h[me].dozes = h[me].callers.len() == 0 && h[me].letters.len() == 0 && !h[me].nudged; h[me].dozes } } }

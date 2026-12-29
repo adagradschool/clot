@@ -1216,7 +1216,8 @@ class Where {
     if (this.all.length < 2) return Promise.resolve(false);
     let look = this.#looks.get(`${engine} ${at}`);
     if (!look || performance.now() - look.when > 1000) {
-      const now: typeof look = { when: performance.now(), gone: this.#look(at, engine).then(gone => (now.was = gone)), was: look?.was };
+      const now = { when: performance.now(), gone: this.#look(at, engine), was: look?.was };
+      now.gone = now.gone.then(gone => (now.was = gone));
       this.#looks.set(`${engine} ${at}`, (look = now));
     }
     return look.gone;
@@ -1608,7 +1609,8 @@ export class Client {
       if (s.status === "stuck") throw new Stuck(s.reason);
       if (performance.now() >= end) throw new TimedOut(`${id} is still running`);
       // The server has too few connections to let everyone wait. If it's wrong about when, the result is at most about a quarter late.
-      if (s.later_ms) await new Promise(done => setTimeout(done, Math.min(Math.max(s.later_ms, (performance.now() - began) / 4) * (0.75 + Math.random() / 2), 12_000, end - performance.now())));
+      const later = s.status === "running" ? (s.later_ms ?? 0) : 0;
+      if (later) await new Promise(done => setTimeout(done, Math.min(Math.max(later, (performance.now() - began) / 4) * (0.75 + Math.random() / 2), 12_000, end - performance.now())));
     }
   }
 
@@ -1800,12 +1802,37 @@ export type OpenOptions = ServeOptions & {
   atOnce?: number;
   /** More of the engine's own options, like `["--keep", "7d"]`. */
   args?: string[];
+  /** How many threads share the workflows, each with a file of its own next to this one, and each with `atOnce` workflows here. It can't
+   * change later. */
+  engines?: number;
+  /** Makes this program one of the machines of a cluster. */
+  cluster?: ClusterOptions;
+  /** The machines of a cluster need the same one, here or in `CLOT_TOKEN`. */
+  token?: string;
+  /** Where the engine listens, like `10.0.0.1:7878`. In a cluster that's where its `url` says, unless you say so. */
+  listen?: string;
+};
+
+/** The machines that keep a file together, each with a copy. It works as long as more than half of them do. Workflows run on
+ * all of them, so they all need the same workflows. */
+export type ClusterOptions = {
+  /** All of them, the same everywhere: where the others reach each one, like `10.0.0.1:7979`, and where clients and workers do, like
+   * `http://10.0.0.1:7878`. */
+  members: { peer: string; url: string }[];
+  /** Which one this is, from 1. */
+  me: number;
+  /** At least 16 random characters, the same on all of them. Otherwise it's `CLOT_SECRET`. */
+  secret?: string;
+  /** Lets it start without a file. Only for the first machines of a new cluster. */
+  firstTime?: boolean;
+  /** The same, for one that comes for a machine that's gone for good, or that has lost its file. */
+  replace?: boolean;
 };
 
 /** What `open` gives: a client for an engine that belongs to this program. */
 export class Clot extends Client {
   #close: () => Promise<void>;
-  constructor(url: string, token: string, close: () => Promise<void>) {
+  constructor(url: string | string[], token: string, close: () => Promise<void>) {
     super(url, { token });
     this.#close = close;
   }
@@ -1826,15 +1853,23 @@ export class Clot extends Client {
  * Whatever was going on when the program last ended, however it did, goes on now. Only one program can have the file open. If another one
  * has it, this throws. The program doesn't end by itself before `close`. */
 export async function open(path: string, workflows: Record<string, Workflow>, options: OpenOptions = {}): Promise<Clot> {
-  const token = randomBytes(24).toString("hex");
+  const { cluster } = options;
+  const token = options.token ?? ((cluster && process.env.CLOT_TOKEN) || randomBytes(24).toString("hex"));
   const engine = options.engine ?? (process.env.CLOT_ENGINE || "clot-server");
-  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version), ahead: 4 };
+  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version), ahead: 4, engines: 0 };
+  const own = cluster?.members[cluster.me - 1];
+  if (cluster && !own) throw new TypeError(`me has to say which of the ${cluster.members.length} members this is, from 1`);
+  // The others send clients and workers here, and this sends its own to them.
+  if (cluster && !options.token && !process.env.CLOT_TOKEN) throw new TypeError("the machines of a cluster need the same token, in CLOT_TOKEN or in the options");
+  const args = ["--engines", `${options.engines ?? 1}`, ...(cluster ? ["--member", `${cluster.me}`, "--members", cluster.members.map(m => `${m.peer}=${m.url}`).join(",")] : [])];
+  // Only this once. If it has to start again, it has a file.
+  let first = [...(cluster?.firstTime ? ["--first-time"] : []), ...(cluster?.replace ? ["--replace"] : [])];
   let child: ChildProcess;
   let gone: Promise<void>;
   // The workflows run in here, so a time limit would only end this program. An hour is for connections that hang.
   const launch = (address: string) => new Promise<string>((ready, failed) => {
-    const its = spawn(engine, ["--embedded", "--log", path, "--listen", address, "--limit", "3600", ...(options.args ?? [])], {
-      stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CLOT_TOKEN: token },
+    const its = spawn(engine, ["--embedded", "--log", path, "--listen", address, "--limit", "3600", ...args, ...first, ...(options.args ?? [])], {
+      stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, CLOT_TOKEN: token, ...(cluster?.secret && { CLOT_SECRET: cluster.secret }) },
     });
     child = its;
     let [said, complained, there] = ["", "", false];
@@ -1858,7 +1893,8 @@ export async function open(path: string, workflows: Record<string, Workflow>, op
       });
     });
   });
-  const at = await launch("127.0.0.1:0");
+  const at = await launch(options.listen ?? (own ? new URL(own.url).host.replace(/^localhost(?=:|$)/, "127.0.0.1") : "127.0.0.1:0"));
+  first = [];
   /** It's killed or it broke. Nothing is lost, so start it once more, where the others look for it. */
   const again = async (tries: number) => {
     console.error("clot: the engine ended. Starting it again");
@@ -1872,14 +1908,19 @@ export async function open(path: string, workflows: Record<string, Workflow>, op
     }
     if (life.leaving) child.stdin!.end();
   };
-  const url = `http://${at}`;
-  const lines = Array.from({ length: options.atOnce ?? 16 }, () => stay(new Where(url, token), token, workflows, life));
-  for (const l of lines) l.catch(e => console.error(e));
+  // Any of them can be the leader.
+  const url = own ? [own, ...cluster!.members.filter(m => m !== own)].map(m => m.url) : `http://${at}`;
+  const lines: Promise<void>[] = [];
+  life.spread = engines => {
+    for (; life.engines < engines; life.engines++)
+      for (let i = 0; i < (options.atOnce ?? 16); i++) lines.push(stay(new Where(url, token), token, workflows, life, life.engines).catch(e => console.error(e)));
+  };
+  life.spread(1);
   let closing: Promise<void> | undefined;
   return new Clot(url, token, () => (closing ??= (async () => {
     life.leaving = true;
     for (const w of life.wake) w();
-    await Promise.allSettled(lines);
+    for (const l of lines) await l;
     child.stdin!.end();
     const timer = setTimeout(() => child.kill("SIGKILL"), 10000);
     await gone;
@@ -1899,6 +1940,8 @@ export type LendOptions = {
   /** After how many milliseconds it starts on nothing new, even if there's more to do. Leave enough of what the platform
    * allows for the longest step. */
   most?: number;
+  /** Which engine to work for, if there are several. A call says which one made it. The others get one connection each. */
+  engine?: number;
 };
 
 /** Is a worker for as long as there's something to do, and then returns how much it did. For functions that run somewhere
@@ -1910,7 +1953,7 @@ export async function lend(workflows: Record<string, Workflow>, options: LendOpt
   const { idle = 300, most = 50_000 } = options;
   const [began, tally] = [performance.now(), { busy: 0, jobs: 0, last: 0, met: false }];
   // The platform stops a function that never ends.
-  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version), ahead: 4, tally };
+  const life: Life = { leaving: false, watched: true, wake: new Set(), hello: helloOf(options.version), ahead: 4, tally, engines: 0 };
   const leave = () => {
     life.leaving = true;
     for (const w of life.wake) w();
@@ -1920,24 +1963,31 @@ export async function lend(workflows: Record<string, Workflow>, options: LendOpt
     if (now - began > most || (tally.met ? !tally.busy && now - tally.last > idle : now - began > 10_000)) leave();
   }, 20);
   let why: unknown;
-  const line = async () => {
+  const line = async (engine: number) => {
     const where = new Where(url, token);
     for (let tries = 0; tries < 2 * where.all.length + 1 && !life.leaving; tries++) {
       try {
-        const at = where.at();
-        const to = await visit(where, token, workflows, life);
+        const at = where.at(engine);
+        const to = await visit(where, token, workflows, life, engine);
         if (!to) return;
-        if (!where.follow(at, to, "/worker", 0)) where.next(at, 0);
+        if (!where.follow(at, to, "/worker", engine)) where.next(at, engine);
       } catch (e) {
         why = e;
         // The engine calls again if it needs to.
         if (e instanceof Refused || tally.met) return;
-        where.next(where.at(), 0);
+        where.next(where.at(engine), engine);
       }
     }
   };
+  const first = options.engine ?? 0;
+  const lines = Array.from({ length: options.atOnce ?? 8 }, () => line(first));
+  // What it does for the first one may give the others something to do, and then they needn't call as well.
+  life.spread = engines => {
+    for (; life.engines < engines; life.engines++) if (life.engines !== first) lines.push(line(life.engines));
+  };
   try {
-    await Promise.all(Array.from({ length: options.atOnce ?? 8 }, line));
+    // There may be more of them by the time that it gets there.
+    for (const l of lines) await l;
   } finally {
     clearInterval(timer);
   }
@@ -1946,14 +1996,14 @@ export async function lend(workflows: Record<string, Workflow>, options: LendOpt
 }
 
 /** What a call from the engine gets. Whoever doesn't know the token can't make this run. */
-async function answerCall(method: string, auth: string | null | undefined, workflows: Record<string, Workflow>, options: LendOptions): Promise<[number, string]> {
+async function answerCall(method: string, auth: string | null | undefined, caller: string | null | undefined, workflows: Record<string, Workflow>, options: LendOptions): Promise<[number, string]> {
   const token = options.token ?? process.env.CLOT_TOKEN ?? "";
   if (!token) return [500, "set CLOT_TOKEN to what the engine has"];
   const hash = (text: string) => createHash("sha256").update(text).digest();
   if (!timingSafeEqual(hash(auth ?? ""), hash(`Bearer ${token}`))) return [401, "that isn't the token"];
   if (method !== "POST") return [405, "only POST"];
   try {
-    return [200, `did ${await lend(workflows, options)}`];
+    return [200, `did ${await lend(workflows, { engine: Number.parseInt(caller ?? "") || 0, ...options })}`];
   } catch (e) {
     console.error(e);
     return [502, `${options.url ?? process.env.CLOT_URL ?? "no CLOT_URL"}: ${(e as Error).message}`];
@@ -1967,7 +2017,7 @@ async function answerCall(method: string, auth: string | null | undefined, workf
  * Give its URL to the engine with `--function`. */
 export function onRequest(workflows: Record<string, Workflow>, options: LendOptions = {}): (request: Request) => Promise<globalThis.Response> {
   return async request => {
-    const [status, text] = await answerCall(request.method, request.headers.get("authorization"), workflows, options);
+    const [status, text] = await answerCall(request.method, request.headers.get("authorization"), request.headers.get("clot-engine"), workflows, options);
     return new Response(text, { status });
   };
 }
@@ -1978,11 +2028,11 @@ export function onRequest(workflows: Record<string, Workflow>, options: LendOpti
  */
 export function onLambda(workflows: Record<string, Workflow>, options: LendOptions = {}) {
   return async (event: { headers?: Record<string, string | undefined>; requestContext?: { http?: { method?: string } } }, context?: { getRemainingTimeInMillis?: () => number }) => {
-    const auth = Object.entries(event.headers ?? {}).find(([name]) => name.toLowerCase() === "authorization")?.[1];
+    const said = (header: string) => Object.entries(event.headers ?? {}).find(([name]) => name.toLowerCase() === header)?.[1];
     // Half of its time, or all but 10 s of it, so that a step that's under way can end.
     const left = context?.getRemainingTimeInMillis?.();
     const most = options.most ?? (left === undefined ? undefined : Math.max(left / 2, left - 10_000));
-    const [statusCode, body] = await answerCall(event.requestContext?.http?.method ?? "POST", auth, workflows, { ...options, most });
+    const [statusCode, body] = await answerCall(event.requestContext?.http?.method ?? "POST", said("authorization"), said("clot-engine"), workflows, { ...options, most });
     return { statusCode, body };
   };
 }

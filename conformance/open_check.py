@@ -5,12 +5,14 @@
 
 What has to be true: everything ends, no step that mustn't be repeated runs twice, and hardly any is reported as interrupted that
 never ran. When only the program is killed, that can only be those it was in the middle of.
+ENGINES says how many engines they have.
 """
 import collections, os, random, signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SDK = os.path.join(os.path.dirname(HERE), "sdk")
 COUNT, STEPS, AT_ONCE = 300, 5, 8
+ENGINES = int(os.environ.get("ENGINES", "1"))
 
 PYTHON = f"""
 import os, sys, time
@@ -27,7 +29,7 @@ def flow(ctx, _):
         try: ctx.run(f"step {{i}}", do, retry="never")
         except clot.Interrupted: ctx.run(f"tell {{i}}", lambda key: note("told", f"{{ctx.id}}.{{i}}"), retry="safe")
     return "done"
-with clot.open("app.log", {{"flow": flow}}, at_once={AT_ONCE}) as c:
+with clot.open("app.log", {{"flow": flow}}, at_once={AT_ONCE}, engines={ENGINES}) as c:
     print("open", c._child.pid, flush=True)
     for i in range({COUNT}): c.start(f"w{{i}}", "flow")
     if len(sys.argv) > 1: time.sleep(float(sys.argv[1]))
@@ -48,7 +50,7 @@ const clot = await open("app.log", {{ async flow(ctx) {{
     }}
   }}
   return "done";
-}} }}, {{ atOnce: {AT_ONCE} }});
+}} }}, {{ atOnce: {AT_ONCE}, engines: {ENGINES} }});
 console.log("open");
 for (let i = 0; i < {COUNT}; i++) await clot.start(`w${{i}}`, "flow");
 if (process.argv[2]) await new Promise(d => setTimeout(d, 1000 * Number(process.argv[2])));
@@ -126,8 +128,8 @@ def check(clot, name, seed):
         if lost := COUNT * STEPS - len(set(began) | told): wrong.append(f"{lost} steps neither ran nor were reported")
 
         # Only the program is killed, and nothing else: then the engine can say which ones had begun.
-        for f in ("began", "told", "app.log"): os.path.exists(f"{d}/{f}") and os.remove(f"{d}/{f}")
-        subprocess.run(["rm", "-rf", d + "/app.log.results"])
+        for f in os.listdir(d):
+            if f in ("began", "told") or f.startswith("app.log"): subprocess.run(["rm", "-rf", f"{d}/{f}"])
         for _ in range(5):
             p = run(); p.stdout.readline(); time.sleep(rnd.uniform(0.05, 0.25)); p.kill(); p.wait(); p.stdout.close()
         if run().wait(60) != 0: wrong.append("the second run failed")
@@ -135,11 +137,11 @@ def check(clot, name, seed):
         if any(n > 1 for n in began.values()): wrong.append("ran twice")
         if len(set(began) | again) != COUNT * STEPS: wrong.append("some were lost")
         # Each connection has at most four that it could have begun.
-        if len(again) > 5 * AT_ONCE * 4: wrong.append(f"{len(again)} reported as interrupted, for {5 * AT_ONCE * 4} at most")
+        if len(again) > 5 * AT_ONCE * 4 * ENGINES: wrong.append(f"{len(again)} reported as interrupted, for {5 * AT_ONCE * 4 * ENGINES} at most")
         # And one whose engine isn't there says so.
         q = subprocess.run([*cmd, "0"], cwd=d, env={**env, "CLOT_ENGINE": "/no/engine"}, capture_output=True, text=True, timeout=30)
         if q.returncode == 0 or "can't start /no/engine" not in q.stderr: wrong.append(f"without an engine: {q.stderr[-200:]}")
-    print(f"{name}: {len(kinds) + 6} ends, {len(told)} then {len(again)} interrupted, {len(again - set(began))} of those never ran:", "ok" if not wrong else f"WRONG {wrong}", flush=True)
+    print(f"{name} with {ENGINES} engines: {len(kinds) + 6} ends, {len(told)} then {len(again)} interrupted, {len(again - set(began))} of those never ran:", "ok" if not wrong else f"WRONG {wrong}", flush=True)
     return not wrong
 
 

@@ -2,14 +2,16 @@
 """Functions that only run while there's work: called when needed, never too many, and nothing lost when they get killed.
 
     python3 conformance/function_check.py ./clot-server [python|node|bun ...]
+
+ENGINES says how many engines there are.
 """
-import collections, http.client, os, random, signal, socket, struct, subprocess, sys, tempfile, time
+import collections, http.client, os, random, re, signal, socket, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../sdk/python"))
 import clot
 
-ENGINE, MOST = os.path.abspath(sys.argv[1]), 5
+ENGINE, MOST, ENGINES = os.path.abspath(sys.argv[1]), 5, int(os.environ.get("ENGINES", "1"))
 SEED = int(os.environ.get("SEED", random.randrange(10**6)))
 
 
@@ -37,7 +39,7 @@ class World:
 
     def engine(self):
         f = [x for v, (at, _) in self.functions.items() for x in ("--function", (v and v + "=") + f"http://127.0.0.1:{at}{self.path}")]
-        self.p = subprocess.Popen([ENGINE, "--log", f"{self.d}/log", "--listen", f"127.0.0.1:{self.at}", "--allow-http", "--allow-private", "--function-calls", str(MOST), *f],
+        self.p = subprocess.Popen([ENGINE, "--log", f"{self.d}/log", "--listen", f"127.0.0.1:{self.at}", "--allow-http", "--allow-private", "--function-calls", str(MOST), "--engines", str(ENGINES), *f],
                                   env=self.env, stdout=self.log, stderr=self.log)
 
     def lines(self, name):
@@ -195,7 +197,7 @@ def cluster(name):
         members = ",".join(f"127.0.0.1:{p}=http://127.0.0.1:{a}" for p, a in zip(peers, at))
         def machine(i, *more):
             return subprocess.Popen([ENGINE, "--log", f"{d}/log{i}", "--listen", f"127.0.0.1:{at[i]}", "--member", str(i + 1), "--members", members, "--allow-http", "--allow-private",
-                                     "--function-calls", str(MOST), "--function", f"http://127.0.0.1:{w.functions[''][0]}/web", *more], env=w.env, stdout=w.log, stderr=w.log)
+                                     "--function-calls", str(MOST), "--engines", str(ENGINES), "--function", f"http://127.0.0.1:{w.functions[''][0]}/web", *more], env=w.env, stdout=w.log, stderr=w.log)
         machines = [machine(i, "--first-time") for i in range(3)]
         w.p = machines[0]
         c = clot.Client([f"http://127.0.0.1:{p}" for p in at], token="secret")
@@ -215,7 +217,7 @@ def cluster(name):
                     try:
                         h = http.client.HTTPConnection("127.0.0.1", p, timeout=2)
                         h.request("GET", "/metrics", headers={"Authorization": "Bearer secret"})
-                        return "\nclot_leader 1" in h.getresponse().read().decode()
+                        return re.search("\nclot_leader [1-9]", h.getresponse().read().decode())
                     except OSError: return False
                 for i in range(3):
                     if leads(at[i]):
@@ -234,7 +236,7 @@ def cluster(name):
 
 
 if __name__ == "__main__":
-    print("SEED", SEED)
+    print("SEED", SEED, "with", ENGINES, "engines")
     only = os.environ.get("ONLY")
     ok = [f(n, *more) for n in sys.argv[2:] or ["python", "node", "bun"] for f, *more in ((orderly, "/web"), (orderly, "/lambda"), (limited, "/web"), (limited, "/lambda"), (killed,), (versions,), (cluster,)) if not only or f.__name__ == only]
     sys.exit(not all(ok))

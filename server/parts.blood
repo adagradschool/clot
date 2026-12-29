@@ -63,6 +63,9 @@ fn in_other_words(a: Ask) -> Option<Plan> needs { Accent, Here, clot.Store } {
 
 pub layer Fluent: Front needs { Front, Accent, Here, clot.Store } { fn plan(a: Ask) -> Plan { in_other_words(a) ?? Front.plan(a) } }
 
+/// How long the program before this one may take to end.
+pub const PARTING: std.time.Duration = std.time.seconds(5)
+
 /// For whoever started this as a part of itself.
 pub fn say_where(options: Options, door: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${options.address.ip()}:${std.sys.Net.local_port(door)?}\n")?
@@ -71,9 +74,11 @@ pub fn say_where(options: Options, door: std.os.Fd) needs { std.sys.Net, std.sys
 /// Serves with `options.engines` of them until one of them can't go on. Then this program ends, because the others can't either.
 pub fn serve_parts(options: Options, path: str, log: clot.Options, door: std.os.Fd) needs { Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { clot.LogError, std.sys.IoError } {
     let engines = options.engines
-    if options.embedded { for i in 0..engines { clot.wait_for_log(log_of(path, i), std.time.seconds(5)) } }
+    if options.embedded {
+        let until = std.sys.Clock.now() + PARTING.ns.to_u64()
+        for i in 0..engines { clot.wait_for_log(log_of(path, i), std.time.nanos(until - std.num.min(std.sys.Clock.now(), until))) }
+    }
     make_logs(path, engines, log)?
-    if options.embedded { say_where(options, door)? }
     let mine = options.clone()
     // Each has its own workers, at least one.
     mine.crew.workers = (options.crew.workers + engines - 1) / engines
@@ -105,5 +110,9 @@ pub fn serve_parts(options: Options, path: str, log: clot.Options, door: std.os.
 }
 
 fn take_share(options: Options, share: Share, door: std.os.Fd, path: str, log: clot.Options) needs { Hall, Accent, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
-    provide { At(share), clot.WallClock, clot.FileLog(path, log), clot.Ledger(log), Api, NoWorkflows } { provide { Fluent } { serve(options, door)? } }
+    provide { At(share), clot.WallClock, clot.FileLog(path, log), clot.Ledger(log), Api, NoWorkflows } { provide { Fluent } {
+        // Another program may have the logs. So only the last one to have its own says that this one is there.
+        if Hall.has_log() == share.of && options.embedded { say_where(options, door)? }
+        serve(options, door)?
+    } }
 }
