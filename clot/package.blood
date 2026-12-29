@@ -1,4 +1,4 @@
 Package {
     name: "clot"
-    caps: [.Fs, .Clock, .Process, .Stdio]
+    caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler]
 }

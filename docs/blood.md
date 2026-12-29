@@ -60,7 +60,7 @@ fn trip(guest: str) -> str needs { clot.Steps, clot.Timers } fails { clot.Stop, 
 }
 ```
 
-To use it in a program of your own: `blood pkg add github:adagradschool/clot@TAG --path clot`, with a tag or a commit of this repository.
+To use it in a program of your own: `blood pkg add github:adagradschool/clot@TAG --path clot --caps Fs,Clock,Process,Stdio,Scheduler`, with a tag or a commit of this repository.
 
 ## Testing it
 

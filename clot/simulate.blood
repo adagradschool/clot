@@ -54,21 +54,21 @@ pub layer CrashesAt(crashes: Crashes): CrashTest {
 }
 pub layer NoCrashes: CrashTest { fn here() -> bool { false } }
 
-/// What the engine has: files in memory, and a clock that only moves when it's told.
-pub bundle Simulated = { std.sys.MemFs, std.sys.Clock.Test, WallClock }
+/// What the engine has: files in memory, and a clock that only moves when it's told. Only what's printed is real.
+pub bundle Simulated = { std.sys.MemFs, std.sys.Clock.Test, WallClock, std.sys.SystemStdio }
 
 /// What workflows need. It goes after whatever does the steps.
 pub bundle SimulatedSteps = { CrashingSteps, DurableSignals, DurableTimers, DurableWorkers }
 
-pub layer CrashingSteps: StepTaker needs { Journal, StepWork, CrashTest } {
-    fn print(line: str) { let _ = dbg(line.clone()) }
+pub layer CrashingSteps: StepTaker needs { Journal, StepWork, CrashTest, std.sys.Stdio } {
+    fn print(line: str) { std.sys.Stdio.eprintln(line) }
     fn stuck(why: str) fails { Stop } { Journal.stuck(why)? }
     fn take(owner: str, what: str, input: Option<str>, rule: StepRule) -> str fails { Stop, Interrupted, Failure } {
         if before_step(owner, what, input, rule)? is .Some(known) { return known.clone() }
         let key = Journal.key()
-        if CrashTest.here() { let _ = dbg("it crashes right before \"$what\" ($key)"); Journal.cut_off()? }
+        if CrashTest.here() { std.sys.Stdio.eprintln("it crashes right before \"$what\" ($key)"); Journal.cut_off()? }
         let did = StepWork.perform(owner, what, input, key)
-        if CrashTest.here() { let _ = dbg("it crashes right after \"$what\" ($key)"); Journal.cut_off()? }
+        if CrashTest.here() { std.sys.Stdio.eprintln("it crashes right after \"$what\" ($key)"); Journal.cut_off()? }
         wrap_up(what, did, rule.backoff())?
     }
 }

@@ -1,7 +1,7 @@
 /// The shop as a worker of clot. It only pretends to have a bank and a van.
 ///
 ///     blood build shop.main --release -o bin/shop
-///     clot dev -- bin/shop
+///     clot dev --pipe -- bin/shop
 ///     node examples/buy.ts          # in another terminal
 namespace shop
 

@@ -2,6 +2,8 @@
 
 The words are those of TypeScript and Python. What a workflow does to the outside is a service, and `@derive(clot.Step)` makes a step of each of its functions. Blood is pre-alpha, so when the compiler and this page disagree, the compiler is right.
 
+Add clot to a project with `blood pkg add github:adagradschool/clot@TAG --path clot --caps Fs,Clock,Process,Stdio,Scheduler`. TAG is a tag or a full commit of that repository. Only Blood 0.0.23 is known to work.
+
 ## A workflow
 
 ```blood

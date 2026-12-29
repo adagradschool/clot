@@ -24,6 +24,7 @@ export -f one
 quick="readme python3 conformance/readme_check.py $C $TSC
 skill python3 conformance/skill_check.py $C $TSC
 examples python3 conformance/examples_check.py $C bin/shop
+apart python3 conformance/apart_check.py $C
 sdk-python python3 conformance/sdk_check.py python
 sdk-node python3 conformance/sdk_check.py typescript
 sdk-bun python3 conformance/sdk_check.py bun

@@ -88,6 +88,7 @@ python3 conformance/dev_check.py bin/clot python   # `clot dev`, with someone wh
 python3 conformance/http_check.py bin/clot   # rude clients, and answers only after the flush. With a 3 at the end, for three engines
 python3 conformance/skill_check.py bin/clot   # the examples of the skill for coding agents, and those in docs/blood.md
 python3 conformance/examples_check.py bin/clot bin/shop   # examples/, as someone would who just cloned this
+python3 conformance/apart_check.py bin/clot   # clot as a package in a Blood project of its own
 ```
 
 ## Packages

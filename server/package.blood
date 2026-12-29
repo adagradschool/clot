@@ -4,7 +4,7 @@ Package {
     entry: "server.main"
     caps: [.Fs, .Clock, .Process, .Env, .Stdio, .Net, .Random, .Scheduler]
     deps: [
-        Dep { name: "clot", caps: [.Fs, .Clock, .Process, .Stdio] }
+        Dep { name: "clot", caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler] }
         Dep { name: "courier", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "replica", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
