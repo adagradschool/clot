@@ -7,8 +7,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import clot
 
 ADDRESS = ("127.0.0.1", int(os.environ.get("PORT", "7992")))
+@clot.workflow
+def order(x: str) -> str: return "ok"
 if sys.argv[1] == "work":
-    clot.connect({"order": lambda ctx, x: "ok"}, f"http://{ADDRESS[0]}:{ADDRESS[1]}")
+    clot.serve([order], url=f"http://{ADDRESS[0]}:{ADDRESS[1]}")
     sys.exit()
 
 server, n, engines = sys.argv[1], int((sys.argv[2:] + ["1000000"])[0]), (sys.argv[3:] + ["1"])[0]
@@ -61,6 +63,6 @@ if __name__ == "__main__":
     for x in them: x.kill()
     c = clot.Client("http://%s:%d" % ADDRESS)
     time.sleep(1)
-    print("all there:", all(str(c.result(f"order-{i}", timeout=5)) == "ok" for i in range(0, n, max(n // 200, 1))) if left == 0 else "not yet")
+    print("all there:", all(c.get(order, f"order-{i}").result("5s") == "ok" for i in range(0, n, max(n // 200, 1))) if left == 0 else "not yet")
     p.kill(); p.wait()
     shutil.rmtree(folder)

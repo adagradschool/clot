@@ -7,13 +7,13 @@ token, lock, run = os.environ["CLOT_TOKEN"], threading.Lock(), os.environ.get("R
 if how == "put":
     end, out, times = time.time() + float(sys.argv[4]), open(file, "a", 1), [time.time()]
     def work(k):
-        c, n = clot.Client(urls, token=token, patience=1), 0
+        c, n = clot.Client(urls, token=token, patience="1s"), 0
         while time.time() < end:
             n += 1
-            try: c.start(f"{run}acked-{k}-{n}", "nobody-runs-this", "x")
+            try: c._engine.call("PUT", ["workflows", f"{run}acked-{k}-{n}"], {"kind": "seq", "after": "2592000"}, "1")
             except Exception: time.sleep(0.05); continue      # not acknowledged, so nothing is promised
             with lock: times.append(time.time()); out.write(f"{run}acked-{k}-{n}\n")           # only after the answer
-            time.sleep(0.05)                                   # they never end, so not too many
+            time.sleep(0.05)                                   # they begin in a month, so not too many
     ts = [threading.Thread(target=work, args=(k,)) for k in range(16)]
     [t.start() for t in ts]; [t.join() for t in ts]
     at, longest = max(((a, b - a) for a, b in zip(times, times[1:])), key=lambda x: x[1], default=(0, 0))
@@ -21,7 +21,7 @@ if how == "put":
 else:
     ids, lost = open(file).read().split(), []
     def look(k):
-        mine = clot.Client(urls, token=token, patience=300)
+        mine = clot.Client(urls, token=token, patience="300s")
         for i in ids[k::32]:
             if mine.status(i) is None: lost.append(i)          # None means: no such workflow
         ends.append(k)

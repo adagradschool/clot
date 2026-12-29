@@ -6,12 +6,16 @@ import os, random, shutil, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sdk", "python"))
 import clot
 
+go = clot.signal("go", str)
+@clot.step
+def charge(who: str) -> str: return "txn-" + who
+@clot.workflow
+def order(x: str) -> str:
+    charge(x)
+    go.wait("30d")
+    return "ok"
 if sys.argv[1] == "work":
-    def order(ctx, x):
-        ctx.run("charge", lambda key: "txn-" + key, retry="safe")
-        ctx.wait("go", 86400 * 30)
-        return "ok"
-    clot.serve({"order": order})
+    clot.serve([order])
     sys.exit()
 
 server, n, idle = sys.argv[1], *(sys.argv[2:] + ["100000", "1s"][len(sys.argv) - 2:])
@@ -24,7 +28,7 @@ def memory(): return int(open(f"/proc/{p.pid}/statm").read().split()[1]) >> 8
 def disk(): return sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(folder) for f in fs) >> 20
 def begin(k):
     c = clot.Client("http://" + address)
-    for i in range(k, n, 8): c.start(f"order-{i}", "order", f"customer {i}, 3 books, 12 Long Street")
+    for i in range(k, n, 8): c.start(order, f"order-{i}", f"customer {i}, 3 books, 12 Long Street")
 
 p = boot()
 time.sleep(1)
@@ -49,8 +53,8 @@ print(f"{memory()} MB of memory")
 took = []
 for i in random.sample(range(n), min(n, 300)):
     t = time.time()
-    c.signal(f"order-{i}", "go", "yes")
-    assert c.result(f"order-{i}", timeout=10) == "ok"
+    c.get(order, f"order-{i}").send(go, "yes")
+    assert c.get(order, f"order-{i}").result("10s") == "ok"
     took.append(time.time() - t)
 took.sort()
 print(f"woken by a signal, run and answered: p50 {took[len(took) // 2] * 1000:.2f} ms, p99 {took[len(took) * 99 // 100] * 1000:.2f} ms")

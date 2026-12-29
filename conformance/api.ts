@@ -1,6 +1,6 @@
 /** The same as `api.py`. */
 import { appendFileSync } from "node:fs";
-import { Client, Failure, Interrupted, serve, signal, start, step, Unsure, workflow } from "../sdk/typescript/clot.ts";
+import { Client, Failure, id, Interrupted, serve, signal, start, step, Unsure, workflow } from "../sdk/typescript/clot.ts";
 
 const rest = (ms: number) => new Promise(done => setTimeout(done, ms));
 const effect = async (name: string) => {
@@ -9,6 +9,11 @@ const effect = async (name: string) => {
 };
 
 const m = signal<string>("m");
+const napping = step("nap", async who => {
+  await rest(500);
+  appendFileSync(process.env.EFFECTS!, `nap ${who}\n`);
+  return "ok";
+});
 const once = step("once", effect, { once: true });
 const noted = step("noted", effect);
 
@@ -65,7 +70,7 @@ async function one(c: Client, n: number) {
 /** For other checks. */
 const others = [
   workflow("spin", () => { for (;;); }),
-  workflow("nap", step("nap", async () => (await rest(500), "ok"))),
+  workflow("nap", () => napping(id())),
   workflow("once", step("once", async () => (await rest(300), "ok"), { once: true })),
   workflow("big", (two: string) => two.repeat(150000)),
 ];

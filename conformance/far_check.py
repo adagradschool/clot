@@ -72,8 +72,8 @@ with tempfile.TemporaryDirectory() as d:
         # Answers that don't fit in the connection all at once.
         many = [str(i) for i in range(10, 90)]
         http("PUT", "/workflows/third?kind=nap")
-        for x in many: http("PUT", f"/workflows/big-{x}?kind=big", x)
-        check("big answers", all(http("GET", f"/workflows/big-{x}?wait=20").get("result") == x * 150000 for x in many))
+        for x in many: http("PUT", f"/workflows/big-{x}?kind=big", json.dumps(x))
+        check("big answers", all(http("GET", f"/workflows/big-{x}?wait=20").get("result") == json.dumps(x * 150000) for x in many))
         p.kill()
         p.wait()
         time.sleep(0.2)

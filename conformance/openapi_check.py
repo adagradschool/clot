@@ -3,7 +3,7 @@
     python3 openapi_check.py CLOT_SERVER [OPENAPI_GENERATOR_JAR]
 
 Needs `openapi-spec-validator` and `jsonschema`. With the jar, it also makes a client and uses that, like Restate's OpenAPITest."""
-import copy, faulthandler, json, os, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import copy, faulthandler, json, os, re, socket, subprocess, sys, tempfile, time, typing, urllib.error, urllib.parse, urllib.request
 import jsonschema, openapi_spec_validator
 here, folder, wrong = os.path.dirname(os.path.abspath(__file__)), tempfile.mkdtemp(), []
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
@@ -11,22 +11,46 @@ import clot
 faulthandler.dump_traceback_later(80, exit=True)
 
 if sys.argv[1] == "work":
-    def waits(ctx, x):
-        ctx.set("name", "value")
-        ctx.run("step", lambda key: 1, retry="safe")
-        return ctx.wait("go")
-    def fails(ctx, x): raise clot.Failure("no", {"a": 1})
-    def stuck(ctx, x): raise ValueError("a mistake")
+    go, a, _, _, _ = (clot.signal(n, str) for n in ("go", "a", "other", "big", "x"))
     tried = []
-    def rich(ctx, x):
-        def tries(key):
-            if len(tried) < 2: tried.append(1); raise OSError("not yet")
-        ctx.run("tries", tries, retry="safe", backoff=clot.Backoff(first=0.05, attempts=9))
-        def bad(key): raise clot.Failure("bad", {"a": 1})
-        try: ctx.run("bad", bad, retry="safe")
+    @clot.step
+    def one() -> int: return 1
+    @clot.step
+    def tries():
+        if len(tried) < 2: tried.append(1); raise OSError("not yet")
+    @clot.step
+    def bad(): raise clot.Failure("bad", {"a": 1})
+    @clot.workflow
+    def waits(x: str) -> str:
+        one()
+        return go.wait()
+    @clot.workflow
+    def fails(): raise clot.Failure("no", {"a": 1})
+    @clot.workflow
+    def stuck(): raise ValueError("a mistake")
+    @clot.workflow
+    def rich():
+        tries()
+        try: bad()
         except clot.Failure: pass
-        ctx.all([lambda c: c.wait("a"), lambda c: c.sleep(3600)])
-    clot.serve({"rich": rich, "waits": waits, "fails": fails, "stuck": stuck, "echo": lambda ctx, x: x})
+        clot.all(a.wait, lambda: clot.sleep("1h"))
+    @clot.step(limit=1, timeout="20s")
+    def slow(which: str): time.sleep(3)
+    @clot.step(tries=100)
+    def never(): raise OSError("the shop is closed")
+    @clot.workflow
+    def fancy(what: str):
+        clot.patched("new way")
+        clot.progress({"at": what})
+        if what == "slow": slow(what)
+        if what == "never": never()
+        if what == "both": clot.all(a.wait, a.wait)
+        with clot.lock("desk"):
+            try: go.wait()
+            except clot.Cancelled: clot.sleep("1h")
+    @clot.workflow
+    def echo(x: typing.Any) -> typing.Any: return x
+    clot.serve([rich, fancy, waits, fails, stuck, echo])
     sys.exit()
 
 with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
@@ -38,7 +62,9 @@ while server.poll() is None:
     try: socket.create_connection(("127.0.0.1", port)).close(); break
     except OSError: time.sleep(0.05)
 else: sys.exit(open(f"{folder}/said").read())
-clot.Client(url, token="t").start("first", "echo", "x")
+@clot.workflow
+def echo(x: str) -> str: ...
+clot.Client(url, token="t").start(echo, "first", "x")
 
 def ask(method, target, body=None, headers={}):
     r = urllib.request.Request(url + target, method=method, data=body.encode() if body is not None else None, headers={"Authorization": "Bearer t", **headers})
@@ -91,6 +117,7 @@ try:
             if "$ref" in inner.get("items", {}):
                 for x in v: note(inner["items"]["$ref"].split("/")[-1], x)
 
+    call("setValue", 200, "value", key="a/b", name="name")
     call("startWorkflow", 201, "tea", id="w", kind="waits", key="a/b", traceparent="00-" + "ab" * 16 + "-" + "cd" * 8 + "-01")
     call("startWorkflow", 200, "tea", id="w", kind="waits", key="a/b"); call("startWorkflow", 409, "coffee", id="w", kind="waits", key="a/b")
     call("startWorkflow", 201, "", id="later", kind="echo", after=3000, keep=50, pool="slow"); call("startWorkflow", 201, "", id="behind", kind="waits", key="a/b")
@@ -120,6 +147,19 @@ try:
     for o in ("pauseWorkflow", "resumeWorkflow", "retryWorkflow", "cancelWorkflow", "killWorkflow"): call(o, 404, id="nobody")
     call("signalWorkflow", 202, "yes", id="w", key="a/b", name="go"); call("signalWorkflow", 404, "", id="nobody", name="go")
     call("getWorkflow", 200, id="w", key="a/b", wait=20); call("signalWorkflow", 409, "", id="w", key="a/b", name="go")
+    # Locks, limits, progress and patches: one has the lock, one waits for it, one has the only room, and one waits for that.
+    def until(id, yes):
+        end = time.time() + 15
+        while not yes(h := call("getHistory", 200, id=id)):
+            if time.time() > end: sys.exit(f"{id} is {h}")
+            time.sleep(0.05)
+    call("startWorkflow", 201, '"1"', id="has", kind="fancy"); until("has", lambda h: h.get("doing") == "waiting")
+    call("startWorkflow", 201, '"2"', id="wants", kind="fancy"); until("wants", lambda h: h.get("lock") == "desk")
+    call("startWorkflow", 201, '"slow"', id="slow1", kind="fancy"); call("startWorkflow", 201, '"slow"', id="slow2", kind="fancy"); until("slow2", lambda h: h.get("room") == "slow")
+    call("startWorkflow", 201, '"never"', id="never", kind="fancy"); until("never", lambda h: h.get("tries", 0) > 1); call("startWorkflow", 201, '"both"', id="both", kind="fancy"); until("both", lambda h: "more" in h)
+    call("listWorkflows", 200, status="unfinished"); call("getLock", 200, name="desk"); call("getRoom", 200, step="slow"); call("listPatches", 200); call("getProgress", 200, id="has"); call("getHistory", 200, id="slow1")
+    call("cancelWorkflow", 200, id="has"); until("has", lambda h: h.get("cancelled"))
+    call("signalWorkflow", 400, "", id="has", name="typo"); call("rejectSignal", 400, "", id="has", name="typo")
     call("startWorkflow", 201, "", id="rich", kind="rich")
     while len((h := call("getHistory", 200, id="rich")).get("waits_for", [])) < 2:
         if h["status"] != "running": sys.exit(f"rich is {h}")
@@ -139,7 +179,7 @@ try:
         with made.ApiClient(made.Configuration(host=url, access_token="t")) as a:
             w = made.WorkflowsApi(a)
             got = w.start_workflow("made/it", "echo", wait=20, key="k", body="hello")
-            if (got.status, got.result, got.id) != ("done", "hello", "@k/made/it"): wrong.append(f"the client got {got}")
+            if (got.status, got.result, got.id) != ("done", '"hello"', "@k/made/it"): wrong.append(f"the client got {got}")
             h = w.get_history(got.id)
             if h.kind != "echo" or h.input != "hello": wrong.append(f"the client got {h}")
             try: w.get_workflow("nobody"); wrong.append("the client found nobody")
@@ -147,7 +187,7 @@ try:
             if made.LimitsApi(a).get_limits().limits != []: wrong.append("the client got limits")
 
     # With workers that have versions.
-    workers = [subprocess.Popen([sys.executable, "-c", f"import sys; sys.path.insert(0, {os.path.join(here, '..', 'sdk', 'python')!r}); import clot; clot.connect({{'versioned': lambda ctx, x: ctx.wait('go')}}, {url!r}, token='t', version={v!r})"], env=env) for v in ("v1", "v2")]
+    workers = [subprocess.Popen([sys.executable, "-c", f"import sys; sys.path.insert(0, {os.path.join(here, '..', 'sdk', 'python')!r}); import clot; versioned = lambda: clot.signal('go').wait(); versioned.__name__ = 'versioned'; clot.serve([clot.workflow(versioned)], url={url!r}, token='t', version={v!r})"], env=env) for v in ("v1", "v2")]
     try:
         while not {x["version"] for x in call("listVersions", 200)["versions"]} >= {"v1", "v2"}: time.sleep(0.1)
         call("promoteVersion", 200, version="v1"); call("startWorkflow", 201, "", id="v", kind="versioned"); time.sleep(0.5)

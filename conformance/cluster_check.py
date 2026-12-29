@@ -248,7 +248,7 @@ async def main(d):
         links, n = {i: [] for i in ALL}, 0
         while True:
             n += 1
-            while not any([await ask(links[i], i, "PUT", f"/workflows/told{n}?kind=nothing") in (200, 201) for i in ALL if i not in busy]): await asyncio.sleep(0.02)
+            while not any([await ask(links[i], i, "PUT", f"/workflows/told{n}?kind=nap&after=2592000") in (200, 201) for i in ALL if i not in busy]): await asyncio.sleep(0.02)
             newest = n
             await asyncio.sleep(0.02)
 
@@ -270,7 +270,7 @@ async def main(d):
     open(f"{d}/client.err", "w").close()
     says = lambda: "\n".join(f"-- {x}: {open(f'{d}/{x}').read()[-700:]}" for x in ("1.out", "2.out", "3.out", "helpers", "client.err"))
 
-    async def put(i, name): return await ask([], i, "PUT", f"/workflows/{name}?kind=nothing") in (200, 201)
+    async def put(i, name): return await ask([], i, "PUT", f"/workflows/{name}?kind=nap&after=2592000") in (200, 201)
 
     async def scene():
         """Under load, a leader that was replaced gets stuck at its next save. One with nothing to do could still give old answers."""

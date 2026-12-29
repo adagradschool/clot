@@ -348,7 +348,8 @@ with tempfile.TemporaryDirectory() as d:
         g, h = Guest(s, hello=b""), Guest(s, hello=some("b", "c", version="é" * 100))
         for b in some("a", "é" * 50, "a", version="é" * 100): g.say(bytes([b])); time.sleep(0.001)
         for i in range(12): said = s.http("PUT", f"/workflows/some{i}?kind={'abcd'[i % 4]}")
-        check("nobody has `d`", said[0] == 400 and all(f'"{k}"' in said[1].replace("\\", "") or k in said[1] for k in "abc"), said)
+        # The first ones here didn't say what they have, so there might be someone with a `d`.
+        check("`d` may come", said[0] == 201, said)
         got = [[], []]
         for x, mine in ((g, got[0]), (h, got[1])):
             while (j := x.job(0.5)) is not None:

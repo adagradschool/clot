@@ -100,7 +100,7 @@ def put(i, wait=2.0, engine=0):
     name = next(x for x in (f"told{n}" for n in names) if _home_of(["workflows", x], None, ENGINES) == engine)
     try:
         c = http.client.HTTPConnection(at(i), 7878, timeout=wait)
-        c.request("PUT", f"/workflows/{name}?kind=nothing", headers={"Authorization": f"Bearer {env['CLOT_TOKEN']}"})
+        c.request("PUT", f"/workflows/{name}?kind=nap&after=2592000", headers={"Authorization": f"Bearer {env['CLOT_TOKEN']}"})
         return c.getresponse().status in (200, 201)
     except OSError: return False
     except http.client.HTTPException: return False

@@ -116,7 +116,7 @@ def ask(i, method, path, wait=1.0, why=None):
 def put(i, wait=0.5, why=None, engine=0):
     names = (f"probe-{SEED}-{next(serial)}" for _ in range(1000))
     name = next(n for n in names if ENGINES == 1 or _home_of(["workflows", n], None, ENGINES) == engine)
-    code = ask(i, "PUT", f"/workflows/{name}?kind=nothing", wait, why)[0]
+    code = ask(i, "PUT", f"/workflows/{name}?kind=seq&after=2592000", wait, why)[0]
     if code and code not in (200, 201) and why is not None: why.append(f"says {code}")
     return code in (200, 201)
 
