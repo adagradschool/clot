@@ -169,6 +169,24 @@ layer Mumbles(key: str): Accent {
     fn show(_values: Vec<(str, str)>) -> str { "" }
 }
 
+test "limits are for all engines, and so are the numbers" {
+    let a = [clot.LimitInfo { pool: "a", most: 3, running: 2, waiting: 0 }, clot.LimitInfo { pool: "b", most: 1, running: 0, waiting: 0 }].to_vec()
+    let b = [clot.LimitInfo { pool: "c", most: 9, running: 1, waiting: 1 }, clot.LimitInfo { pool: "a", most: 3, running: 1, waiting: 5 }].to_vec()
+    assert add_limits(a, b) == [clot.LimitInfo { pool: "a", most: 3, running: 3, waiting: 5 }, clot.LimitInfo { pool: "b", most: 1, running: 0, waiting: 0 }, clot.LimitInfo { pool: "c", most: 9, running: 1, waiting: 1 }].to_vec()
+    provide { std.sys.MemFs, Noon } { provide { clot.FileLog("/l", clot.Options {}), clot.Ledger(clot.Options {}), At(Share { me: 1, of: 3 }) } { provide { Api } {
+        assert goes_to(Front.plan(ask_of("PUT /limits?pool=a&most=3"))) == "engine 0"
+        let a = ask_of("PUT /limits?pool=a&most=3")
+        a.asked = 1
+        assert goes_to(Front.plan(a)) == "engine 2" && clot.limits() == [clot.LimitInfo { pool: "a", most: 3, running: 0, waiting: 0 }].to_vec()
+        let b = ask_of("PUT /limits?pool=a//b&most=3")
+        b.asked = 1
+        assert goes_to(Front.plan(b)).starts_with("400")
+        let c = ask_of("GET /limits")
+        c.asked = 1
+        match Front.plan(c) { .Elsewhere { engine, ask } => { assert engine == 2 && ask.asked == 2 && ask.limits.len() == 1 }, _ => assert false }
+    } } }
+}
+
 test "with several engines, a request goes to the one that has the key" {
     let here = Share { me: 0, of: 3 }
     let o = clot.Options { part: clot.Part { me: 0, of: 3 } }

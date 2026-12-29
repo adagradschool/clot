@@ -153,8 +153,9 @@ fn metrics_of(l: Log) -> str {
     gauge(mut b, "clot_calls_waiting", "Slow calls that wait for their turn.", l.calls.len())
     let limits = list_limits(l.state)
     if limits.len() > 0 {
-        head(mut b, "clot_limit", "gauge", "How many workflows of a pool may run at once.")
-        for x in limits { line(mut b, "clot_limit", label("pool", x.pool), "${x.most}") }
+        // The numbers of all engines are added up, and this is the same for all of them.
+        if l.state.me == 0 { head(mut b, "clot_limit", "gauge", "How many workflows of a pool may run at once.") }
+        if l.state.me == 0 { for x in limits { line(mut b, "clot_limit", label("pool", x.pool), "${x.most}") } }
         head(mut b, "clot_limit_running", "gauge", "How many do.")
         for x in limits { line(mut b, "clot_limit_running", label("pool", x.pool), "${x.running}") }
         head(mut b, "clot_limit_waiting", "gauge", "How many could go on, but for the limit.")

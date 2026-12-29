@@ -284,6 +284,26 @@ fn tell_limits(s: State) -> Vec<Record> {
 @derive(Eq, Show)
 pub struct LimitInfo { pub pool: str, pub most: u64, pub running: u64, pub waiting: u64 }
 
+/// As bytes, for another machine.
+pub fn write_limits(all: Vec<LimitInfo>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for x in all { put_text(mut b, x.pool); for n in [x.most, x.running, x.waiting] { b.push_u64_le(n) } }
+    move b
+}
+
+pub fn read_limits(bytes: [u8]) -> Option<Vec<LimitInfo>> {
+    let r = std.bytes.Reader.new(bytes)
+    let all: Vec<LimitInfo> = Vec.new()
+    try {
+        while !r.is_empty() {
+            let (pool, most) = (get_text(mut r)?, get_u64(mut r)?)
+            let (running, waiting) = (get_u64(mut r)?, get_u64(mut r)?)
+            all.push(LimitInfo { pool, most, running, waiting })
+        }
+        Option<Vec<LimitInfo>>.Some(all)
+    } catch { _ => .None }
+}
+
 fn list_limits(s: State) -> Vec<LimitInfo> {
     let out: Vec<LimitInfo> = Vec.new()
     for i in 0..s.gates.limits.len() {

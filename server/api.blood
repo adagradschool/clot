@@ -72,9 +72,9 @@ fn engine_for(a: Ask, share: Share) -> u64 {
     match a.path[0] {
         "workflows" if a.path.len() > 1 => clot.home_of(clot.with_key(a.path[1], a.param("key") ?? ""), share.of)
         "keys" if a.path.len() > 1 => clot.home_of_key(a.path[1], share.of)
-        // These go to all of them, one after the other. Commands about versions start at the first, so all see them in the same order.
+        // These go to all of them, one after the other. Commands about versions and limits start at the first, so all see them in the same order.
         "workflows" => if a.asked > 0 { a.asked } else { std.num.min((count_of(a, "from", 0) ?? 0) / FROM_ENGINE, share.of - 1) }
-        "versions" => std.num.min(asked_so_far(a), share.of - 1)
+        "versions" | "limits" => std.num.min(asked_so_far(a), share.of - 1)
         "metrics" => a.asked
         // Whoever wants to know who leads says for which engine.
         "health" if share.far => std.num.min(count_of(a, "engine", 0) ?? 0, share.of - 1)
@@ -86,18 +86,22 @@ fn engine_for(a: Ask, share: Share) -> u64 {
 /// How many engines have had their say. If the next one is on another machine, whoever asked is sent there, and brings that along.
 fn asked_so_far(a: Ask) -> u64 { if a.asked > 0 { a.asked } else { count_of(a, "asked", 0) ?? 0 } }
 
+/// What another machine found out. Only the first engine here reads it, and the next ones hear it from that one.
+fn brought_along(a: Ask) -> Option<str> { if a.asked > 0 { .None } else { a.param("known") } }
+
 /// More than this doesn't fit in an address.
 const MOST_BROUGHT: u64 = 12000
 
 /// What to ask for at another machine, so that it goes on from here. `.None` if that's too much.
 fn onward(a: Ask) -> Option<str> {
-    if a.asked == 0 || a.path.len() == 0 || a.path[0] != "versions" { return .Some(a.target.clone()) }
+    if a.asked == 0 || a.path.len() == 0 || a.path[0] != "versions" && a.path[0] != "limits" { return .Some(a.target.clone()) }
     let b = std.bytes.Bytes.new()
     b.push_str("${a.target.split("?")[0]}?")
     // Without what it brought here.
     for (name, value) in a.query { if name != "asked" && name != "known" { b.push_str("${in_query(name)}=${in_query(value)}&") } }
     b.push_str("asked=${a.asked}")
     if a.versions.len() > 0 { b.push_str("&known=${hex_of(clot.write_versions(a.versions).view_of())}") }
+    if a.limits.len() > 0 { b.push_str("&known=${hex_of(clot.write_limits(a.limits).view_of())}") }
     if b.len() > MOST_BROUGHT { .None } else { .Some(b.to_str() ?? "") }
 }
 
@@ -180,12 +184,13 @@ fn length_of(a: Ask, name: str, missing: i64) -> Option<std.time.Duration> {
     if seconds > 3155760000 { .None } else { .Some(std.time.seconds(seconds.to_i64())) }
 }
 
+fn read_limits_brought(text: str) -> Option<Vec<clot.LimitInfo>> { let b = from_hex(text) ?? return .None; clot.read_limits(b.view_of()) }
 fn read_brought(text: str) -> Option<Vec<clot.VersionInfo>> { let b = from_hex(text) ?? return .None; clot.read_versions(b.view_of()) }
 
 fn versions(a: Ask) -> Plan needs { clot.Store, Here } {
     if a.path.len() == 1 {
         if a.method != "GET" { return refuse(405, "only GET works here") }
-        let brought = if a.param("known") is .Some(text) { read_brought(text) ?? return refuse(400, "known isn't what another machine said") } else { a.versions.clone() }
+        let brought = if brought_along(a) is .Some(text) { read_brought(text) ?? return refuse(400, "known isn't what another machine said") } else { a.versions.clone() }
         let known = add_versions(brought, clot.Store.versions())
         if next_engine(a, Here.share()) is .Some(ask) { ask.versions = known; return .Elsewhere { engine: ask.asked, ask } }
         let all = ""
@@ -290,22 +295,43 @@ fn halves(line: str) -> (str, str) {
 }
 
 fn limits(a: Ask) -> Plan needs { clot.Store, Here } {
-    if Here.share().of > 1 { return refuse(409, "limits don't work with --engines yet") }
     let pool = a.param("pool") ?? ""
     match a.method {
         "GET" => {
+            let brought = if brought_along(a) is .Some(text) { read_limits_brought(text) ?? return refuse(400, "known isn't what another machine said") } else { a.limits.clone() }
+            let known = add_limits(brought, clot.Store.limits())
+            if next_engine(a, Here.share()) is .Some(ask) { ask.limits = known; return .Elsewhere { engine: ask.asked, ask } }
             let all = ""
-            for x in clot.Store.limits() { all = "$all${if all == "" { "" } else { "," }}{\"pool\":${quoted(x.pool)},\"most\":${x.most},\"running\":${x.running},\"waiting\":${x.waiting}}" }
+            for x in known { all = "$all${if all == "" { "" } else { "," }}{\"pool\":${quoted(x.pool)},\"most\":${x.most},\"running\":${x.running},\"waiting\":${x.waiting}}" }
             .Json { status: 200, body: "{\"limits\":[$all]}" }
         }
         "PUT" => {
             let most = count_of(a, "most", clot.MOST_LIMIT + 1) ?? return refuse(400, "most has to be a number")
             if most > clot.MOST_LIMIT { return refuse(400, "say how many may run at once, with ?most=, up to ${clot.MOST_LIMIT}") }
-            if clot.Store.limit(pool, .Some(most)) is .Some(why) { refuse(400, why) } else { done(.None) }
+            limited(a, clot.Store.limit(pool, .Some(most)))
         }
-        "DELETE" => if clot.Store.limit(pool, .None) is .Some(why) { refuse(400, why) } else { done(.None) }
+        "DELETE" => limited(a, clot.Store.limit(pool, .None))
         _ => refuse(405, "only GET, PUT and DELETE work here")
     }
+}
+
+/// Every engine has to know. The answer only comes once they do.
+fn limited(a: Ask, wrong: Option<str>) -> Plan needs { Here } {
+    if wrong is .Some(why) { return refuse(400, why) }
+    if next_engine(a, Here.share()) is .Some(ask) { .Elsewhere { engine: ask.asked, ask } } else { done(.None) }
+}
+
+/// Each engine only counts its own workflows.
+fn add_limits(a: Vec<clot.LimitInfo>, b: Vec<clot.LimitInfo>) -> Vec<clot.LimitInfo> {
+    let all = a.clone()
+    for x in b {
+        let i = 0u64
+        while i < all.len() && all[i].pool != x.pool { i += 1 }
+        if i == all.len() { all.push(x.clone()); continue }
+        all[i].running += x.running
+        all[i].waiting += x.waiting
+    }
+    all
 }
 
 fn count_of(a: Ask, name: str, missing: u64) -> Option<u64> {

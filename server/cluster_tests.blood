@@ -348,6 +348,16 @@ test "what the engines said so far goes along to another machine" {
     let d = ask_of("GET ${onward(c) ?? ""}")
     assert read_brought(d.param("known") ?? "") == .Some(c.versions.clone())
     assert read_brought("0") is .None && read_brought("0g") is .None && read_brought("0000") is .None
+    // The first engine at the next machine reads that, and the one after it hears more from that one.
+    assert brought_along(d) == d.param("known")
+    d.asked = 2
+    assert brought_along(d) is .None
+    let e = ask_of("GET /limits")
+    e.asked = 1
+    e.limits = [clot.LimitInfo { pool: "a/*", most: 3, running: 2, waiting: 1 }].to_vec()
+    let f = ask_of("GET ${onward(e) ?? ""}")
+    assert read_limits_brought(f.param("known") ?? "") == .Some(e.limits.clone()) && asked_so_far(f) == 1
+    assert read_limits_brought("00") is .None
     for i in 0..300u64 { c.versions.push(clot.VersionInfo { name: "version $i", current: false, unfinished: 0, ready: 0, workers: 0, runs_on: "" }) }
     assert onward(c) is .None
 }

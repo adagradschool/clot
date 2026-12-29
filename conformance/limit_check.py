@@ -3,7 +3,8 @@
     python3 limit_check.py CLOT_SERVER [python|typescript] [WORKFLOWS] [KILLS] [SEED]
 
 Workflows call a small web server of ours, which counts how many of each pool are there at once. The limits
-change meanwhile. With CLUSTER=3, that's three machines."""
+change meanwhile. With CLUSTER=3, that's three machines, and ENGINES says
+how many engines there are."""
 import collections, http.server, os, random, socket, subprocess, sys, tempfile, threading, time
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
@@ -78,7 +79,7 @@ open(os.path.join(folder, "work.ts"), "w").write(script)
 command = [sys.executable, os.path.abspath(__file__), "work", counter] if language == "python" else ["node", os.path.join(folder, "work.ts")]
 said = open(os.path.join(folder, "said"), "w")
 def boot(i, first=False):
-    return subprocess.Popen([server, "--log", os.path.join(folder, f"{i}.log"), "--listen", f"127.0.0.1:{ports[i]}", "--workers", "4", "--allow-http", "--allow-private",
+    return subprocess.Popen([server, "--log", os.path.join(folder, f"{i}.log"), "--listen", f"127.0.0.1:{ports[i]}", "--workers", "4", "--allow-http", "--allow-private", "--engines", os.environ.get("ENGINES", "1"),
                              *(["--members", members, "--member", str(i + 1)] if size > 1 else []), *(["--first-time"] if first and size > 1 else []), "--", *command], stderr=said, env=env)
 children = [boot(i, True) for i in range(size)]
 c = clot.Client(urls)
@@ -130,6 +131,6 @@ if "pay" in {x["pool"] for x in ask(c.limits)}: wrong.append("a limit is still t
 for p in children: p.kill()
 said.close()
 bad = [l for l in open(said.name) if "clot:" in l and "damag" in l]
-print(f"{total} workflows in {language} on {size}, {kills} kills, at most {dict(seen)} at once")
+print(f"{total} workflows in {language} on {size} with {os.environ.get("ENGINES", "1")} engines, {kills} kills, at most {dict(seen)} at once")
 print("fine" if not wrong and not bad else f"{len(wrong)} wrong: {wrong[:6]} {bad[:3]}")
 sys.exit(bool(wrong or bad))

@@ -19,6 +19,7 @@ pub struct Ask {
     pub asked: u64 = 0
     pub listed: Vec<clot.Listed> = Vec.new()
     pub versions: Vec<clot.VersionInfo> = Vec.new()
+    pub limits: Vec<clot.LimitInfo> = Vec.new()
     pub metrics: str = ""
 }
 
