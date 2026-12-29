@@ -1,82 +1,234 @@
 """Workflows with mistakes in them, for `sdk_check.py`."""
-import os, sys, time
+import dataclasses, os, random as chance, sys, threading, time, uuid as uuids
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../sdk/python"))
 import clot
 
+never = clot.signal("never")
+flows = []
 
-def swallow(ctx, _):
+
+def flow(act):
+    flows.append(clot.workflow(act))
+
+
+def a(**options):
+    """A step called `a`."""
+    def named(act):
+        act.__name__ = "a"
+        return clot.step(**options)(act)
+    return named
+
+
+one = a()(lambda: 1)
+
+
+@clot.step
+def more():
+    return 1
+
+
+@flow
+def swallow():
     try:
-        ctx.wait("never comes")
+        never.wait()
     except Exception:
         pass
-    ctx.run("more", lambda key: 1, retry="safe")
+    more()
     return "carried on"
 
 
-def swallow_all(ctx, _):
+@flow
+def swallow_all():
     try:
-        ctx.wait("never comes")
-    except BaseException:
+        never.wait()
+    except:  # noqa: E722
         return "carried on"
 
 
-def nested(ctx, _):
-    ctx.run("a", lambda key: ctx.run("b", lambda key: 1, retry="safe"), retry="safe")
+@flow
+def nested():
+    a()(lambda: more())()
 
 
-def outer(ctx, _):
-    ctx.all([lambda own: ctx.now()])
+@flow
+def json():
+    return a()(lambda: {"b": (1, None), "é": "☃"})()
 
 
-def json(ctx, _):
-    return ctx.run("a", lambda key: {"b": (1, None), "é": "☃"}, retry="safe")
+@flow
+def bug():
+    return {}["missing"]
 
 
-def late_nap(ctx, _):
+@flow
+def step_bug():
+    a()(lambda: {}["missing"])()
+
+
+@flow
+def unsure():
+    a(once=True)(lambda: 1 / 0)()
+
+
+@flow
+def branches():
+    clot.all(*[lambda: (one(), never.wait())] * 8)
+
+
+@flow
+def nothing():
+    pass
+
+
+@flow
+def nap():
+    clot.sleep("1s")
+
+
+@flow
+def late_nap():
     time.sleep(0.1)
-    ctx.sleep(1)
+    clot.sleep("1s")
 
 
-def slow(ctx, _):
-    def do(key):
-        time.sleep(0.2)
-        return "done"
-    return ctx.run("a", do, retry="safe")
+@flow
+def slow():
+    return a()(lambda: time.sleep(0.2) or "done")()
 
 
-def slow_beside(ctx, _):
-    """The slow step ends while the other branch still keeps the run going."""
-    def do(key):
-        time.sleep(0.03)
-        return "done"
-
-    def busy(own):
-        own.run("b", lambda key: 1, retry="safe")
-        time.sleep(0.1)
-        own.wait("never comes")
-    ctx.all([lambda own: own.run("a", do, retry="safe"), busy])
-
-
-def slow_bad(ctx, _):
-    def do(key):
+@flow
+def slow_bad():
+    def do():
         time.sleep(0.2)
         raise ValueError("who knows")
-    return ctx.run("a", do, retry="never", timeout=2)
+    return a(once=True, timeout="2s")(do)()
 
 
-clot.serve({
-    "swallow": swallow, "swallow all": swallow_all, "nested": nested, "outer": outer, "json": json,
-    "bug": lambda ctx, _: {}["missing"],
-    "step bug": lambda ctx, _: ctx.run("a", lambda key: {}["missing"], retry="safe"),
-    "no retry": lambda ctx, _: ctx.run("a", lambda key: 1, retry="perhaps"),
-    "unsure": lambda ctx, _: ctx.run("a", lambda key: 1 / 0, retry="never"),
-    "branches": lambda ctx, _: ctx.all([lambda own: (own.run("a", lambda key: 1, retry="safe"), own.wait("never comes"))] * 8),
-    "nothing": lambda ctx, _: None,
-    "nap": lambda ctx, _: ctx.sleep(1),
-    "late nap": late_nap,
-    "slow": slow,
-    "slow bad": slow_bad,
-    "slow beside": slow_beside,
-    "fast": lambda ctx, _: ctx.run("a", lambda key: 1, retry="safe"),
-})
+@flow
+def slow_beside():
+    """The slow step ends while the other branch still keeps the run going."""
+    def busy():
+        more()
+        time.sleep(0.1)
+        never.wait()
+    clot.all(a()(lambda: time.sleep(0.03) or "done"), busy)
+
+
+@flow
+def fast():
+    return one()
+
+
+# Catching these doesn't help, and no step runs after them.
+@flow
+def random():
+    try:
+        return chance.random()
+    except:  # noqa: E722
+        return more()
+
+
+@flow
+def uuid():
+    try:
+        return uuids.uuid4()
+    finally:
+        more()
+
+
+@flow
+def key():
+    return clot.key()
+
+
+@flow
+def wait_in_step():
+    def do():
+        try:
+            clot.sleep("1s")
+        except:  # noqa: E722
+            pass
+        return 1
+    a()(do)()
+
+
+@flow
+def time_():
+    clot.sleep("3 days")
+
+
+flows[-1].name = "time"
+
+
+@flow
+def not_json():
+    a()(lambda: {1, 2})()
+
+
+@flow
+def id():
+    return f"{clot.id()} {'true' if clot.now().tzinfo else 'false'}"
+
+
+# Only here:
+@flow
+def loop():
+    try:
+        clot.all(*[lambda: a()(lambda n: n)(n) for n in range(3)])
+    except Exception:
+        return "caught"
+
+
+@flow
+def loop_well():
+    return clot.all(*[lambda n=n: a()(lambda n: n)(n) for n in range(3)])
+
+
+@flow
+def on_purpose():
+    return clot.all(*[lambda: one()] * 3)
+
+
+@flow
+def thread():
+    t = threading.Thread(target=more)
+    t.start()
+    t.join()
+    return "done"
+
+
+@dataclasses.dataclass
+class Item:
+    name: str
+    count: int = 1
+
+
+@flow
+def typed(it: Item) -> str:
+    return f"{it.name} {it.count}"
+
+
+@flow
+def wrong_answer():
+    def do() -> Item:
+        return {"name": "tea", "count": "two"}
+    return a()(do)()
+
+
+for bad, why in ((lambda: clot.step(limit=0), "whole number"), (lambda: clot.step(timeout="soon"), "isn't a time"), (lambda: clot.step(lambda: 1), "name")):
+    def anything(): pass
+    try:
+        out = bad()
+        out(anything)
+        raise SystemExit(f"{why}: nobody minded")
+    except ValueError as e:
+        assert why in str(e), e
+try:
+    @clot.workflow
+    async def waits(): pass
+    raise SystemExit("nobody minded an async workflow")
+except TypeError as e:
+    assert "plain `def`" in str(e)
+
+clot.serve(flows)

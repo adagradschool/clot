@@ -1,60 +1,82 @@
 /** Workflows with mistakes in them, for `sdk_check.py`. */
-import { serve, type Context } from "../sdk/typescript/clot.ts";
+import { randomUUID } from "node:crypto";
+import { all, id, key, now, serve, signal, sleep, step, workflow } from "../sdk/typescript/clot.ts";
 
-const safe = { retry: "safe" } as const;
+const rest = (ms: number) => new Promise(done => setTimeout(done, ms));
+const never = signal("never");
+const named = <A extends unknown[], R>(act: (...a: A) => R, options = {}) => step("a", act, options);
 
-serve({
-  async swallow(ctx) {
+const one = named(() => 1);
+const more = step("more", () => 1);
+const late = named(async () => (await rest(30), "done"));
+const quick = step("b", () => new Promise(done => setImmediate(done, 1)));
+
+await serve([
+  workflow("swallow", async () => {
     try {
-      await ctx.wait("never comes");
+      await never.wait();
     } catch {}
-    await ctx.run("more", safe, () => 1);
+    await more();
     return "carried on";
-  },
-  async "swallow all"(ctx) {
+  }),
+  workflow("swallow_all", async () => {
     try {
-      await ctx.wait("never comes");
+      await never.wait();
     } finally {
       return "carried on";
     }
-  },
-  nested: ctx => ctx.run("a", safe, () => ctx.run("b", safe, () => 1)),
-  outer: ctx => ctx.all([() => ctx.now()]),
-  json: ctx => ctx.run("a", safe, () => ({ b: [1, null], é: "☃", gone: undefined })),
-  bug: () => (undefined as unknown as string[]).length,
-  "step bug": ctx => ctx.run("a", safe, () => (undefined as unknown as string[]).length),
-  "no retry": ctx => ctx.run("a", { retry: "perhaps" as "safe" }, () => 1),
-  unsure: ctx => ctx.run("a", { retry: "never" }, () => Promise.reject(new Error("oops"))),
-  branches: ctx =>
-    ctx.all(
-      Array.from({ length: 8 }, () => async own => {
-        await own.run("a", safe, () => 1);
-        await own.wait("never comes");
-      }),
-    ),
-  nothing: () => {},
-  nap: ctx => ctx.sleep(1000),
-  "late nap": async ctx => {
-    await new Promise(done => setTimeout(done, 101));
-    await ctx.sleep(1000);
-  },
-  slow: ctx => ctx.run("a", safe, () => new Promise(done => setTimeout(done, 201, "done"))),
-  "slow bad": ctx => ctx.run("a", { retry: "never", timeout: 2000 }, () => new Promise((_, fail) => setTimeout(fail, 201, new Error("who knows")))),
+  }),
+  workflow("nested", named(() => more())),
+  workflow("json", named(() => ({ b: [1, null], é: "☃", gone: undefined }))),
+  workflow("bug", () => (undefined as unknown as string[]).length),
+  workflow("step_bug", named(() => (undefined as unknown as string[]).length)),
+  workflow("unsure", named(() => Promise.reject(new Error("oops")), { once: true })),
+  workflow("branches", async () => {
+    await all(Array.from({ length: 8 }, () => async () => (await one(), await never.wait())));
+  }),
+  workflow("nothing", () => {}),
+  workflow("nap", () => sleep("1s")),
+  workflow("late_nap", async () => (await rest(101), await sleep("1s"))),
+  workflow("slow", named(async () => (await rest(201), "done"))),
+  workflow("slow_bad", named(async () => { await rest(201); throw new Error("who knows"); }, { once: true, timeout: "2s" })),
   // The slow step ends while the other branches still keep the run going.
-  "slow beside": ctx =>
-    ctx.all([
-      own => own.run("a", safe, () => new Promise(done => setTimeout(done, 30, "done"))),
-      ...Array.from({ length: 10 }, () => async (own: Context) => {
-        await own.run("b", safe, () => new Promise(done => setImmediate(done, 1)));
+  workflow("slow_beside", async () => {
+    await all([
+      () => late(),
+      ...Array.from({ length: 10 }, () => async () => {
+        await quick();
         for (const until = performance.now() + 10; performance.now() < until; );
-        await own.wait("never comes");
+        await never.wait();
       }),
-    ]),
-  fast: ctx => ctx.run("a", safe, () => 1),
+    ]);
+  }),
+  workflow("fast", one),
+  // Catching these doesn't help, and no step runs after them.
+  workflow("random", async () => {
+    try {
+      return Math.random();
+    } catch {
+      return await more();
+    }
+  }),
+  workflow("uuid", async () => {
+    try {
+      return crypto.randomUUID();
+    } finally {
+      await more();
+    }
+  }),
+  // Bun can't notice this one.
+  workflow("uuid_by_name", () => randomUUID()),
+  workflow("key", () => key()),
+  workflow("wait_in_step", named(async () => { try { await sleep("1s"); } catch {} return now(); })),
+  workflow("time", () => sleep("3 days" as "3d")),
+  workflow("not_json", named(() => new Map([[1, 2]]))),
+  workflow("id", () => `${id()} ${now() instanceof Date}`),
   // Only here:
-  "no await": async ctx => {
-    ctx.run("a", safe, () => new Promise(done => setTimeout(done, 5, 1)));
+  workflow("no_await", async () => {
+    void late();
     return "done";
-  },
-  "two at once": ctx => Promise.all([ctx.run("a", safe, async () => 1), ctx.run("b", safe, async () => 2)]),
-});
+  }),
+  workflow("two_at_once", () => Promise.all([one(), more()])),
+]);
