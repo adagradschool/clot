@@ -157,7 +157,7 @@ try:
     call("startWorkflow", 201, '"2"', id="wants", kind="fancy"); until("wants", lambda h: h.get("lock") == "desk")
     call("startWorkflow", 201, '"slow"', id="slow1", kind="fancy"); call("startWorkflow", 201, '"slow"', id="slow2", kind="fancy"); until("slow2", lambda h: h.get("room") == "slow")
     call("startWorkflow", 201, '"never"', id="never", kind="fancy"); until("never", lambda h: h.get("tries", 0) > 1); call("startWorkflow", 201, '"both"', id="both", kind="fancy"); until("both", lambda h: "more" in h)
-    call("listWorkflows", 200, status="unfinished"); call("getLock", 200, name="desk"); call("getRoom", 200, step="slow"); call("listPatches", 200); call("getProgress", 200, id="has"); call("getHistory", 200, id="slow1")
+    call("listWorkflows", 200, status="unfinished"); call("getLock", 200, name="desk"); call("getRoom", 200, step="slow"); [call("listPatches", 200, engine=n) for n in range(int(os.environ.get("ENGINES", "1")))]; call("getProgress", 200, id="has"); call("getHistory", 200, id="slow1")
     call("cancelWorkflow", 200, id="has"); until("has", lambda h: h.get("cancelled"))
     call("signalWorkflow", 400, "", id="has", name="typo"); call("rejectSignal", 400, "", id="has", name="typo")
     call("startWorkflow", 201, "", id="rich", kind="rich")

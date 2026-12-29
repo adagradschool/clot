@@ -402,6 +402,9 @@ class Halted extends Error {
   name = "Halted";
   message = "this run is over, and the workflow goes on in another one. Let this through";
 }
+/** Always the same one, because finding out where it was made takes longer than all the rest of a run. */
+const halted = new Halted();
+halted.stack = `${halted}`;
 
 /** A mistake that trying again won't fix. */
 class Misuse extends Error {}
@@ -611,7 +614,7 @@ class Branch {
         answer = await work;
       } else answer = finish(value);
     } catch (e) {
-      if (e instanceof Halted) throw e;
+      if (e === halted) throw e;
       this.#alive();
       const why = doing.wrong ?? e;
       if (why instanceof Misuse) throw why;
@@ -951,37 +954,50 @@ class Branch {
 
   // ---- Inside
 
-  /** Every step goes through here. If it has to stop, it never settles. */
-  async #enter<T>(step: () => T | Promise<T>): Promise<Awaited<T>> {
+  /** Every step goes through here. If it has to stop, it never settles. Most of the time the answer is known already, so that has to be quick. */
+  #enter<T>(step: () => T | Promise<T>): Promise<Awaited<T>> {
     if (!this.alive) return never();
-    if (this.#busy) throw this.refuse("two steps at once: put `await` before each one, or use all([() => a(), () => b()])");
+    if (this.#busy) return Promise.reject(this.refuse("two steps at once: put `await` before each one, or use all([() => a(), () => b()])"));
     this.#busy = true;
+    let out: T | Promise<T>;
     try {
       if (this.#owed) this.#unlock(this.#owed), (this.#owed = "");
-      return await step();
+      out = step();
     } catch (e) {
-      if (e instanceof Misuse) throw this.refuse(e.message);
-      if (!(e instanceof Halted)) throw e;
-      if (this.alive) {
-        this.#over = true;
-        this.#stopped();
-      }
-      return never();
-    } finally {
-      this.#busy = false;
+      return this.#leave(e);
     }
+    if (out instanceof Promise) {
+      return out.then(
+        value => ((this.#busy = false), value),
+        e => this.#leave(e),
+      ) as Promise<Awaited<T>>;
+    }
+    this.#busy = false;
+    return Promise.resolve(out);
+  }
+
+  /** A step threw this. */
+  #leave(e: unknown): Promise<never> {
+    this.#busy = false;
+    if (e instanceof Misuse) return Promise.reject(this.refuse(e.message));
+    if (e !== halted) return Promise.reject(e);
+    if (this.alive) {
+      this.#over = true;
+      this.#stopped();
+    }
+    return never();
   }
 
   /** The same for what gives its answer at once. If it has to stop, it throws something, and nothing that the workflow does then counts. */
   #quick<T>(what: string, act: () => T): T {
-    if (!this.alive) throw new Halted();
+    if (!this.alive) throw halted;
     if (this.#busy) throw this.refuse(`${what} while a step was still going: put \`await\` before every step`);
     try {
       if (this.#owed) this.#unlock(this.#owed), (this.#owed = "");
       return act();
     } catch (e) {
       if (e instanceof Misuse) throw this.refuse(e.message);
-      if (e instanceof Halted && this.alive) {
+      if (e === halted && this.alive) {
         this.#over = true;
         this.#stopped();
       }
@@ -991,12 +1007,12 @@ class Branch {
 
   /** After waiting for someone else's code: the run may be over. */
   #alive() {
-    if (!this.alive) throw new Halted();
+    if (!this.alive) throw halted;
   }
 
   #halt(how: number, detail = 0n, why?: string): never {
     this.#desk.stop = { how, detail, why };
-    throw new Halted();
+    throw halted;
   }
 
   #cancelled(): boolean {
@@ -1393,7 +1409,6 @@ class Writer {
   }
 }
 
-/** What one connection to the engine needs. It has one job at a time, so each can have one of these. */
 /** What one connection to the engine needs. It has one job at a time, so each can have one of these. */
 class Line {
   /** The records since the last reply. */

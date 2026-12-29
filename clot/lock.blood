@@ -10,6 +10,20 @@
 /// that a worker was in the middle of may still go on for a while.
 namespace clot
 
+/// Only one workflow at a time is in the part that has this lock. The others wait in line for it. It's given back however the part ends.
+///
+///     clot.lock("room 12") { book(guest)? }?
+pub fn lock<T>(name: str, part: || -> T fails E) -> T needs { Journal } fails { Stop, Failure, E } {
+    Journal.lock(name)?
+    errdefer give_back(name)
+    let out = part()?
+    Journal.unlock(name)?
+    move out
+}
+
+/// If the part only stopped to go on later, it still has the lock, because after a `Stop` nothing is recorded any more.
+fn give_back(name: str) needs { Journal } { try { Journal.unlock(name)? } catch { _ => () } }
+
 /// A step that wants the lock, and the workflow it's in.
 struct LockSeat { asker: Asker, id: str }
 

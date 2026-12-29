@@ -67,7 +67,8 @@ __all__ = ["step", "workflow", "signal", "start", "get", "sleep", "now", "key", 
            "on_lambda", "on_request", "Client", "Clot", "Cluster", "Handle", "Workflow", "Signal", "Failure", "Cancelled", "Interrupted", "NotDone",
            "Stuck", "Refused", "Unsure", "TimedOut"]
 
-_I, _O = _t.TypeVar("_I"), _t.TypeVar("_O")
+_I = _t.TypeVar("_I")
+_O = _t.TypeVar("_O")
 _A = _t.TypeVar("_A")
 _B = _t.TypeVar("_B")
 _C = _t.TypeVar("_C")
@@ -2503,10 +2504,12 @@ class Client:
         milliseconds since 1970. `status` is `running`, `stuck`, `done`, `failed`, `paused` or `unfinished`, `doing` is what they're doing now, and
         `prefix` is what the id begins with. They come in no useful order, and one that ends meanwhile can come twice."""
         query = {k: v for k, v in dict(status=status, doing=doing, kind=kind, version=version, prefix=prefix).items() if v}
-        while query is not None:
+        while True:
             page = _json.loads(self._engine.call("GET", ["workflows"], query, "")[1])
             yield from map(_readable, page["workflows"])
-            query = {**query, "from": page["next"]} if "next" in page else None
+            if "next" not in page:
+                return
+            query["from"] = page["next"]
 
     def history(self, id: str) -> dict[str, _t.Any] | None:
         """What a workflow did and what it waits for, or `None` if there's no such workflow. Once it has ended, it only

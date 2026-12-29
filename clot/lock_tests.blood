@@ -13,6 +13,12 @@ layer Guards: Workflows needs { Journal, Timers, Signals, Workers } {
                 Journal.unlock(input)?
                 "gave it back"
             }
+            // The lock is for a part here. However that ends, it's given back, and pausing in there isn't an end.
+            "part" => {
+                let how = try { with_part(input)? } catch { Interrupted { .. } => "interrupted", Failure { reason, .. } => "failed: $reason", _ => ? }
+                let _ = Signals.wait("end")?
+                how
+            }
             "nested" => { Journal.lock(input)?; Journal.lock("other")?; "both" }
             "nested deep" => { Journal.lock(input)?; branch_with_lock()?; "both" }
             // One after the other is no trouble, and nor are branches that have one each.
@@ -29,6 +35,16 @@ layer Guards: Workflows needs { Journal, Timers, Signals, Workers } {
             "changed" => { let _ = Journal.record("lock x", "1")?; let _ = Signals.wait("end")?; "?" }
             _ => ""
         }
+    }
+}
+
+fn with_part(name: str) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } { lock<str>(name) { how_it_ends()? }? }
+
+fn how_it_ends() -> str needs { Signals } fails { Stop, Interrupted, Failure } {
+    match Signals.wait("go")? {
+        "interrupt" => fail Interrupted { step: 1 }
+        "fail" => fail Failure { reason: "no" }
+        other => other
     }
 }
 
@@ -238,4 +254,24 @@ test "the same in a worker" {
         idle_apart()?
         assert who_has("y") == "b+0" && who_has("v") == "s+0" && has_said("a")? == "gave it back"
     } }
+}
+
+test "a lock for a part is given back however the part ends, and kept while it waits" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}), DurableTimers, DurableSignals, DurableWorkers } {
+        begin_all(["a", "b", "c"], "part", "x")?
+        guards_run()?
+        assert who_has("x") == "a+2"
+        assert signal("a", "go", "interrupt")?
+        guards_run()?
+        assert who_has("x") == "b+1"
+        assert signal("b", "go", "fail")?
+        guards_run()?
+        assert who_has("x") == "c+0"
+        assert signal("c", "go", "well")?
+        guards_run()?
+        assert who_has("x") == "nobody"
+        for id in ["a", "b", "c"] { assert signal(id, "end", "")? }
+        guards_run()?
+        assert has_said("a")? == "interrupted" && has_said("b")? == "failed: no" && has_said("c")? == "well"
+    }
 }

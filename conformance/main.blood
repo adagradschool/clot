@@ -60,10 +60,7 @@ fn sorry(data: str) -> str needs { clot.Journal } fails { clot.Stop, clot.Interr
 fn caught(how: str, reason: str, data: str) -> str { if data == "" { "$how $reason" } else { "$how $reason (${bare(data)})" } }
 
 fn locked(name: str, program: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {
-    clot.Journal.lock(name)?
-    let out = try { steps(program, ",")? } catch { clot.Failure { reason, data } => { clot.Journal.unlock(name)?; fail clot.Failure { reason, data } }, _ => ? }
-    clot.Journal.unlock(name)?
-    out
+    clot.lock<str>(name) { steps(program, ",")? }?
 }
 
 fn side_by_side(branches: Vec<str>) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {

@@ -172,8 +172,9 @@ for id, t in given.items():
     sides = [s for s in own if s["name"] == "side"]
     check({s["spanId"] for s in sides} == {x[36:52] for x in a["both"]}, f"{id} got other spans for its sides")
     check(by["look"]["spanId"] == a["seen"][36:52], f"{id} passed on another span")
-    check(59 <= ms(by["charge"]) < 100, f"charge took {ms(by['charge'])} ms"); check(130 <= ms(by["sleep"]) < 160, f"it slept {ms(by['sleep'])} ms")
-    check(all(19 <= ms(s) < 60 for s in sides), f"the sides took {[ms(s) for s in sides]} ms")
+    # Each engine has four workers, which all start at once.
+    check(59 <= ms(by["charge"]) < 60 + 40 * int(engines), f"charge took {ms(by['charge'])} ms"); check(130 <= ms(by["sleep"]) < 130 + 30 * int(engines), f"it slept {ms(by['sleep'])} ms")
+    check(all(19 <= ms(s) < 20 + 40 * int(engines) for s in sides), f"the sides took {[ms(s) for s in sides]} ms")
     check(ms(by["wait go"]) > 100, f"it waited {ms(by['wait go'])} ms")
     kid = [s for s in spans.values() if s.get("parentSpanId") == by["start ship"]["spanId"]]
     check(len(kid) == 1 and kid[0]["name"] == "ship" and kid[0]["traceId"] == root["traceId"], f"{id} has the children {kid}")
