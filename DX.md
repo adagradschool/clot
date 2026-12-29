@@ -116,7 +116,7 @@ This is only about what clot refuses. A bug in the workflow's own code, like a `
 
 Refusing is better than quietly making these repeatable: in Python that can't be done for all of them, and then nobody would know which calls are safe.
 
-**The clock isn't refused**, because loggers read it all the time.
+**The clock isn't refused**, because loggers read it all the time, and Python's `datetime.now` can't be replaced safely. So the right way has to be the easy one: `clot.now()` is the same on every run. It gives a `datetime` in UTC, or a `Date` in TypeScript, and in tests it follows their clock. There's nothing like it for random numbers: those come from a step.
 
 **It isn't caught** when a workflow writes to a database outside a step, or when the first step that gets a wrong value has already run.
 
@@ -218,7 +218,6 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **What reads the time in a workflow?** `now()`, or a step.
 - **How do private inputs stay out of the log and the dashboard?**
 - **The name of the package.**
 - **Limits, tracing, and letting clients see progress.**
