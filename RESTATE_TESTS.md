@@ -42,7 +42,7 @@ Counted per test in the original (`@Test`, not per parameter).
 | UpgradeTest | 2 | 2 | clot has to be told which version is current. Restate takes the latest |
 | BackwardCompatibilityTest, ForwardCompatibilityTest | 16 | 0 | a log format that has shipped |
 | ConcurrencyLimitTest, PreemptionTest, ScopeIsolationTest | 3 | 2 | doesn't apply: in Restate the same id can be used once in every scope. In clot an id is one workflow, whatever its pool |
-| AwakeableLeaderTransferTest | 1 | 0 | only needs porting |
+| AwakeableLeaderTransferTest | 1 | 1 | in `server/cluster_tests.blood`, where the leader also changes in the middle of a save |
 | InvokerMemoryTest | 4 | 4 | clot has a limit for each workflow, but none for all of them together: those that wait go to disk instead |
 | OpenAPITest | 1 | 1 | in `conformance/openapi_check.py`, with the same generator. Clot describes its own API, and not what each workflow takes, which it doesn't know |
 | TracingTest | 1 | 1 | clot has one span for a workflow, and one for each step |

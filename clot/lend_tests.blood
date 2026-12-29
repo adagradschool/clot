@@ -250,3 +250,55 @@ test "engines share limits, whatever gets lost between them" (seed: u64) {
         }
     }
 }
+
+/// A pool that engine 0 keeps the places of.
+fn at_home(of: u64) -> str { for i in 0..100u64 { if home_of_key("p$i", of) == 0 { return "p$i" } }; "" }
+
+test "an engine that says nothing doesn't hold the others up for long" {
+    provide { Seeded(1) } {
+        let c = new_scene(3)
+        let pool = at_home(3)
+        set_bounds(mut c, pool, 1)
+        arrive(mut c, 0, pool, "k")
+        // Nobody ever hears from the third.
+        for i in 0..35u64 {
+            for e in 0..2u64 { send_slips(mut c, e) }
+            let slips = std.mem.replace<Vec<Slip>>(mut c.slips, Vec.new())
+            for s in slips { if s.to != 2 { receive_slip(mut c, s) } }
+            begin_some(mut c, 0, 1, .None)
+            // It may still have places, so not at once either.
+            if i < 29 { assert c.busy[0].len() == 0 }
+            c.now += 100000000
+        }
+        assert c.busy[0].len() == 1
+    }
+}
+
+test "a slip that comes late changes nothing" {
+    provide { Seeded(1) } {
+        let c = new_scene(2)
+        let pool = at_home(2)
+        set_bounds(mut c, pool, 1)
+        for _ in 0..3u64 { calm_down(mut c); c.now += 1000000 }
+        // One runs here, so the other engine has to wait.
+        arrive(mut c, 0, pool, "k")
+        begin_some(mut c, 0, 1, .None)
+        assert c.busy[0].len() == 1
+        arrive(mut c, 1, pool, "k")
+        begin_some(mut c, 1, 1, .None)
+        send_slips(mut c, 1)
+        let late = std.mem.replace<Vec<Slip>>(mut c.slips, Vec.new())
+        assert late.len() == 1
+        // Meanwhile it's cancelled, and doesn't want a place any more.
+        c.engines[1].lend.now = c.now
+        apply(mut c.engines[1], .Close { who: 0, status: .Done { result: "" }, until_ns: 0 })
+        begin_some(mut c, 1, 1, .None)
+        c.now += 2000000000
+        for _ in 0..3u64 { calm_down(mut c); c.now += 1000000 }
+        let d = c.engines[0].lend.desk_by_name.get_cloned(pool) ?? 99
+        assert d == 99 || c.engines[0].lend.desks[d].loans[1].waiting == 0
+        for s in late { receive_slip(mut c, s) }
+        let after = c.engines[0].lend.desk_by_name.get_cloned(pool) ?? 99
+        assert after == 99 || c.engines[0].lend.desks[after].loans[1].waiting == 0
+    }
+}

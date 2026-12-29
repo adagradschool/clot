@@ -182,6 +182,50 @@ test "the next leader has everything the last one saved, and the last one can't 
     }
 }
 
+layer Holders: clot.Workflows needs { clot.Signals, clot.Values } {
+    fn run(_kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+        clot.Values.set("waits for", input)?
+        clot.Signals.wait("done")?
+    }
+}
+
+/// Restate's test moves the leader every few moments while 30 calls get their answers. This one can also do it in the middle of a save.
+test "AwakeableLeaderTransferTest: awakeableCompletionsAreNotLostDuringLeaderTransfer" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
+        let g = std.rand.seeded(seed)
+        let options = clot.Options { compact_over: 0, compact_bytes: 2000 }
+        provide { ClusterClock, ClusterLog(1, "/c.log", options), clot.Ledger(options), clot.DurableSignals, clot.DurableValues, Holders } {
+            for i in 0..30u64 { assert clot.start_with_key("w", "k$i", "holder", "$i")? }
+            clot.run_until_idle()?
+            for i in 0..30u64 { assert clot.Store.value("k$i", "waits for") == .Some("$i") }
+        }
+        let accepted: Vec<u64> = Vec.new()
+        let next = 0u64
+        let term = 1u64
+        while next < 30 {
+            term += 1
+            Puppet.elect(.Some(term))
+            let _ = try { provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options), clot.DurableSignals, clot.DurableValues, Holders } {
+                for _ in 0..g.below(6) {
+                    if next == 30 { break }
+                    let i = next
+                    next += 1
+                    if g.below(4) == 0 { Puppet.elect_quietly(.None) }
+                    // If it's refused, whoever sent it knows that it may be lost.
+                    if try { clot.signal(clot.with_key("w", "k$i"), "done", "resolved-$i")? } is .Ok(true) { accepted.push(i) } else { break }
+                    if g.below(2) == 0 { clot.run_until_idle()? }
+                }
+            } }
+        }
+        assert accepted.len() > 0
+        Puppet.elect(.Some(term + 1))
+        provide { ClusterClock, ClusterLog(term + 1, "/c.log", options), clot.Ledger(options), clot.DurableSignals, clot.DurableValues, Holders } {
+            clot.run_until_idle()?
+            for i in accepted { assert clot.status(clot.with_key("w", "k$i"))? == .Some(clot.Status.Done { result: "resolved-$i" }) }
+        }
+    }
+}
+
 test "a machine that leads again starts with its own answers, not those that it still had coming" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
         provide { ClusterClock, ClusterLog(1, "/c.log", clot.Options {}) } {
