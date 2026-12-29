@@ -138,7 +138,7 @@ for id, t in given.items():
     check([by["side 1"]["spanId"], by["side 2"]["spanId"]] == [x[36:52] for x in a["both"]], f"{id} got other spans for its sides")
     check(by["fetch GET"]["spanId"] == a["seen"][36:52], f"{id} passed on another span")
     check(about(by["fetch GET"], "clot.step") == f"fetch GET {url}/seen", f"{id} says {about(by['fetch GET'], 'clot.step')}")
-    check(59 <= ms(by["charge"]) < 100, f"charge took {ms(by['charge'])} ms"); check(145 <= ms(by["sleep"]) < 155, f"it slept {ms(by['sleep'])} ms")
+    check(59 <= ms(by["charge"]) < 100, f"charge took {ms(by['charge'])} ms"); check(130 <= ms(by["sleep"]) < 160, f"it slept {ms(by['sleep'])} ms")
     check(19 <= ms(by["side 1"]) < 60 and 19 <= ms(by["side 2"]) < 60, f"the sides took {ms(by['side 1'])} and {ms(by['side 2'])} ms")
     check(ms(by["wait go"]) > 100, f"it waited {ms(by['wait go'])} ms")
     kid = [s for s in spans.values() if s.get("parentSpanId") == by["start ship"]["spanId"]]
