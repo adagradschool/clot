@@ -136,7 +136,8 @@ fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.s
         clot.Store.save()?
         let c = clot.call_courier(clot.CourierOptions { command: courier_command() })?
         defer clot.dismiss_courier(move c)
-        let crew = clot.assemble(clot.CrewOptions { command: command.clone(), workers, megabytes: 4000, ahead: 16 })?
+        // `check.py` kills workers at random. That can hit the same program three times in a row, which isn't the program's fault.
+        let crew = clot.assemble(clot.CrewOptions { command: command.clone(), workers, megabytes: 4000, ahead: 16, most_crashes: 100 })?
         defer clot.dismiss(move crew)
         while true { clot.run_until_idle_apart_with(mut crew, mut c)?; if !clot.rest() { break } }
         let out = std.bytes.Bytes.new()
