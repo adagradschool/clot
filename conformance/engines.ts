@@ -1,25 +1,30 @@
 // The same workflows as in `engines_check.py`.
 import { appendFileSync } from "node:fs";
-import { connect, Interrupted, serve } from "../sdk/typescript/clot.ts";
+import { get, Interrupted, key, lock, serve, signal, sleep, start, step, workflow } from "../sdk/typescript/clot.ts";
 
-const where = process.argv[2];
-const workflows = {
-  async pay(ctx: any) {
-    const n = Number((await ctx.get("n")) ?? "0") + 1;
-    await ctx.set("n", String(n));
+const [where, url] = process.argv.slice(2);
+const note = (file: string, line: string) => appendFileSync(`${where}/${file}`, `${line}\n`);
+
+const enter = step("enter", (k: string, who: string) => note("locks", `in ${k} ${who}`));
+const leave = step("leave", (k: string, who: string) => note("locks", `out ${k} ${who}`));
+const charge = step("charge", () => note("charges", key()), { once: true });
+const from = signal<string>("from");
+
+const pay = workflow("pay", async ([k, who]: string[]) => {
+  await lock(k, async () => {
+    await enter(k, who);
     // If a crash leaves it unsure, it goes on. What matters is that nothing is charged twice.
-    try { await ctx.run("charge", { retry: "never" }, (key: string) => appendFileSync(`${where}/charges`, `${key}\n`)); } catch (e) { if (!(e instanceof Interrupted)) throw e; }
-    return `${n}`;
-  },
-  async order(ctx: any, input: string) {
-    const [a, b, partner, watched, key, other] = input.split(" ").map(w => w.replace(/^-/, ""));
-    const first = await ctx.start("a", "pay", input, { key: a });
-    const second = await ctx.start("b", "pay", input, { key: b });
-    const told = await ctx.send(partner, "from", input, { key });
-    const r = await ctx.result(watched, { key: other });
-    return `${await ctx.answer(first)} ${await ctx.answer(second)} ${told} ${r.text}`;
-  },
-  async partner(ctx: any) { return await ctx.wait("from"); },
-  async watched(ctx: any) { await ctx.sleep(300); return "seen"; },
-};
-if (process.argv[3]) await connect(workflows, process.argv[3], { atOnce: 2 }); else await serve(workflows);
+    try { await charge(); } catch (e) { if (!(e instanceof Interrupted)) throw e; }
+    await leave(k, who);
+  });
+  return who;
+});
+const partner = workflow("partner", () => from.wait());
+const watched = workflow("watched", async () => { await sleep("300ms"); return "seen"; });
+const order = workflow("order", async ([me, a, b, other, seen]: string[]) => {
+  const first = await start(pay, `${me}/a`, [a, `${me}/a`]);
+  const second = await start(pay, `${me}/b`, [b, `${me}/b`]);
+  const told = await get(partner, other).send(from, me);
+  return [told, await get(watched, seen).result(), await first.result(), await second.result()];
+});
+await serve([pay, order, partner, watched], url ? { url: url.split(","), atOnce: 2 } : {});

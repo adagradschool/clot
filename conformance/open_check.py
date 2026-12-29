@@ -20,41 +20,46 @@ sys.path.insert(0, {SDK!r} + "/python")
 import clot
 def note(to, what):
     with open(to, "ab", 0) as f: f.write(what.encode() + b"\\n")
-def flow(ctx, _):
+@clot.step(once=True)
+def do(i: int):
+    note("began", f"{{clot.key().split('#')[0]}}.{{i}}")
+    time.sleep(0.003)
+@clot.step
+def tell(i: int): note("told", f"{{clot.key().split('#')[0]}}.{{i}}")
+@clot.workflow
+def flow() -> str:
     for i in range({STEPS}):
-        def do(key):
-            note("began", f"{{ctx.id}}.{{i}}")
-            time.sleep(0.003)
-            return "ok"
-        try: ctx.run(f"step {{i}}", do, retry="never")
-        except clot.Interrupted: ctx.run(f"tell {{i}}", lambda key: note("told", f"{{ctx.id}}.{{i}}"), retry="safe")
+        try: do(i)
+        except clot.Interrupted: tell(i)
     return "done"
-with clot.open("app.log", {{"flow": flow}}, at_once={AT_ONCE}, engines={ENGINES}) as c:
+with clot.open("app.log", [flow], at_once={AT_ONCE}, engines={ENGINES}) as c:
     print("open", c._child.pid, flush=True)
-    for i in range({COUNT}): c.start(f"w{{i}}", "flow")
+    for i in range({COUNT}): clot.start(flow, f"w{{i}}")
     if len(sys.argv) > 1: time.sleep(float(sys.argv[1]))
     else:
-        for i in range({COUNT}): assert c.result(f"w{{i}}") == "done"
+        for i in range({COUNT}): assert clot.get(flow, f"w{{i}}").result() == "done"
 print("closed", flush=True)
 """
 SCRIPT = f"""
 import {{ appendFileSync }} from "node:fs";
-import {{ open, Interrupted }} from {SDK + "/typescript/clot.ts"!r};
-const clot = await open("app.log", {{ async flow(ctx) {{
+import {{ get, Interrupted, key, open, start, step, workflow }} from {SDK + "/typescript/clot.ts"!r};
+const its = () => key().split("#")[0];
+const act = step("do", async (i) => {{ appendFileSync("began", `${{its()}}.${{i}}\\n`); await new Promise(d => setTimeout(d, 3)); }}, {{ once: true }});
+const tell = step("tell", i => appendFileSync("told", `${{its()}}.${{i}}\\n`));
+const flow = workflow("flow", async () => {{
   for (let i = 0; i < {STEPS}; i++) {{
-    try {{
-      await ctx.run(`step ${{i}}`, {{ retry: "never" }}, async () => {{ appendFileSync("began", `${{ctx.id}}.${{i}}\\n`); await new Promise(d => setTimeout(d, 3)); return "ok"; }});
-    }} catch (e) {{
+    try {{ await act(i); }} catch (e) {{
       if (!(e instanceof Interrupted)) throw e;
-      await ctx.run(`tell ${{i}}`, {{ retry: "safe" }}, () => appendFileSync("told", `${{ctx.id}}.${{i}}\\n`));
+      await tell(i);
     }}
   }}
   return "done";
-}} }}, {{ atOnce: {AT_ONCE}, engines: {ENGINES} }});
+}});
+const clot = await open("app.log", [flow], {{ atOnce: {AT_ONCE}, engines: {ENGINES} }});
 console.log("open");
-for (let i = 0; i < {COUNT}; i++) await clot.start(`w${{i}}`, "flow");
+for (let i = 0; i < {COUNT}; i++) await start(flow, `w${{i}}`);
 if (process.argv[2]) await new Promise(d => setTimeout(d, 1000 * Number(process.argv[2])));
-else for (let i = 0; i < {COUNT}; i++) if (await clot.result(`w${{i}}`) !== "done") throw new Error("not done");
+else for (let i = 0; i < {COUNT}; i++) if (await get(flow, `w${{i}}`).result() !== "done") throw new Error("not done");
 await clot.close();
 console.log("closed");
 """

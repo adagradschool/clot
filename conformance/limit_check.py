@@ -5,24 +5,32 @@
 Workflows call a small web server of ours, which counts how many of each pool are there at once. The limits
 change meanwhile. With CLUSTER=3, that's three machines, and ENGINES says
 how many engines there are."""
-import collections, http.server, os, random, socket, subprocess, sys, tempfile, threading, time
+import collections, http.server, os, random, socket, subprocess, sys, tempfile, threading, time, urllib.request
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
 import clot
+from raw import Raw
 
 if len(sys.argv) > 1 and sys.argv[1] == "work":
     url = sys.argv[2]
-    def twice(ctx, x):
-        for i in "12":
-            ctx.fetch(f"{url}/{ctx.id}", retry="safe")
-            ctx.run(f"step {i}", lambda key: i, retry="safe")
-        ctx.sleep(0.05)
-        return ctx.fetch(f"{url}/{ctx.id}", retry="safe").body
-    def fan(ctx, x):
-        kids = [ctx.start(f"{i}.{p}", "pay", pool=p.replace("-", "/")) for i in range(4) for p in ("pay-a", "pay-b")]
-        return str(sum(not ctx.result(k).failed for k in kids))
-    clot.serve({"pay": twice, "job": twice, "fan": fan})
+    def ask_for(path): return urllib.request.urlopen(f"{url}/{path}").read().decode()
+    @clot.step
+    def call(id: str) -> str: return ask_for(id)
+    # Together at most two, whoever they belong to.
+    @clot.step(limit=2)
+    def few(id: str) -> str: return ask_for(f"{id}.few")
+    def twice() -> str:
+        call(clot.id())
+        few(clot.id())
+        clot.sleep("50ms")
+        return call(clot.id())
+    pay, job = clot.workflow(twice), clot.workflow(twice)
+    pay.name, job.name = "pay", "job"
+    clot.serve([pay, job])
     sys.exit()
+
+@clot.workflow
+def twice() -> str: ...
 
 server, language, total, kills, seed = sys.argv[1], (sys.argv[2:] + ["python"])[0], *(int(a) for a in (sys.argv[3:] + ["400", "6", "1"][max(len(sys.argv) - 3, 0):]))
 rng, folder, size = random.Random(seed), tempfile.mkdtemp(), int(os.environ.get("CLUSTER", "1"))
@@ -62,19 +70,11 @@ ports = [port() for _ in range(size)]
 urls = [f"http://127.0.0.1:{p}" for p in ports]
 members = ",".join(f"127.0.0.1:{port()}={u}" for u in urls)
 env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()} | {"CLOT_SECRET": "a secret for the test"}
-script = f"""import {{ serve }} from "{here}/../sdk/typescript/clot.ts";
-async function twice(ctx) {{
-  for (const i of "12") {{ await ctx.fetch("{counter}/" + ctx.id, {{ retry: "safe" }}); await ctx.run("step " + i, {{ retry: "safe" }}, () => i); }}
-  await ctx.sleep(50);
-  return (await ctx.fetch("{counter}/" + ctx.id, {{ retry: "safe" }})).body;
-}}
-serve({{ pay: twice, job: twice, async fan(ctx) {{
-  const kids = [];
-  for (let i = 0; i < 4; i++) for (const p of ["pay-a", "pay-b"]) kids.push(await ctx.start(`${{i}}.${{p}}`, "pay", "", {{ pool: p.replace("-", "/") }}));
-  let n = 0;
-  for (const k of kids) {{ await ctx.result(k); n++; }}
-  return `${{n}}`;
-}} }});"""
+script = f"""import {{ id, serve, sleep, step, workflow }} from "{here}/../sdk/typescript/clot.ts";
+const ask = async path => await (await fetch("{counter}/" + path)).text();
+const call = step("call", ask), few = step("few", who => ask(who + ".few"), {{ limit: 2 }});
+const twice = async () => {{ await call(id()); await few(id()); await sleep("50ms"); return await call(id()); }};
+await serve([workflow("pay", twice), workflow("job", twice)]);"""
 open(os.path.join(folder, "work.ts"), "w").write(script)
 command = [sys.executable, os.path.abspath(__file__), "work", counter] if language == "python" else ["node", os.path.join(folder, "work.ts")]
 said = open(os.path.join(folder, "said"), "w")
@@ -82,7 +82,8 @@ def boot(i, first=False):
     return subprocess.Popen([server, "--log", os.path.join(folder, f"{i}.log"), "--listen", f"127.0.0.1:{ports[i]}", "--workers", "4", "--allow-http", "--allow-private", "--engines", os.environ.get("ENGINES", "1"),
                              *(["--members", members, "--member", str(i + 1)] if size > 1 else []), *(["--first-time"] if first and size > 1 else []), "--", *command], stderr=said, env=env)
 children = [boot(i, True) for i in range(size)]
-c = clot.Client(urls)
+c, raw = clot.Client(urls), Raw(urls)
+def all_limits(): return ask(lambda: raw("GET", "limits"))["limits"]
 def ask(what):
     while True:
         try: return what()
@@ -93,10 +94,10 @@ def limit(pool, most):
     with lock:
         before = limits.get(pool, 10**9)
         limits[pool] = max(before, most)
-    ask(lambda: c.limit(pool.replace("-", "/"), most))
+    ask(lambda: raw("PUT", "limits", pool=pool.replace("-", "/"), most=most))
     # Some of those may still be on their way to us, so only the engine knows when they're gone.
     end = time.time() + 20
-    while next(x["running"] for x in ask(c.limits) if x["pool"] == pool.replace("-", "/")) > most:
+    while next(x["running"] for x in all_limits() if x["pool"] == pool.replace("-", "/")) > most:
         if time.time() > end: wrong.append(f"more than {most} of {pool} for 20 s"); return
         time.sleep(0.005)
     with lock: limits[pool] = most
@@ -107,27 +108,27 @@ def kill():
     with lock: epoch += 1; there.clear()
     children[i] = boot(i)
 for pool, n in (("pay", 5), ("pay-a", 2), ("job", 1)): limit(pool, n)
-names = ["pay.pay", "pay.pay-a", "pay.pay-b", "job.job", "fan.fan"]
+limits["few"] = 2
+names = ["pay.pay", "pay.pay-a", "pay.pay-b", "job.job", "pay.pay-b"]
 ids = {}
 for n in range(total):
-    kind, pool = names[n % 5].split(".") if n % 25 or n % 5 == 4 else ("pay", "pay-a")
-    if kind == "fan" and n % 40 != 4: kind, pool = "pay", "pay-b"
+    kind, pool = names[n % 5].split(".") if n % 25 else ("pay", "pay-a")
     id = f"w{n}.{pool}"
     ids[id] = kind
-    ask(lambda: c.start(id, kind, pool="" if pool == kind else pool.replace("-", "/")))
+    ask(lambda: raw("PUT", "workflows", id, kind=kind, pool="" if pool == kind else pool.replace("-", "/")))
     if n % (total // 8 or 1) == 1: limit("pay", rng.randrange(1, 7)); limit("pay-a", rng.randrange(1, 4))
     if kills and n % (total // kills or 1) == total // kills // 2: kill()
-try: c.limit("a//b", 1); wrong.append("a bad name was fine")
+try: raw("PUT", "limits", pool="a//b", most=1); wrong.append("a bad name was fine")
 except clot.Refused: pass
 end = time.time() + 90
 for id, kind in ids.items():
-    got = ask(lambda: c.result(id, timeout=max(1, end - time.time()))) if time.time() < end else "too late"
-    if got != ("8" if kind == "fan" else "ok"): wrong.append(f"{id} says {got}")
-left = {x["pool"]: x for x in ask(c.limits)}
+    got = ask(lambda: c.get(twice, id).result(timeout=f"{max(1, end - time.time()):.0f}s")) if time.time() < end else "too late"
+    if got != "ok": wrong.append(f"{id} says {got}")
+left = {x["pool"]: x for x in all_limits()}
 if set(left) != {"pay", "pay/a", "job"} or any(x["running"] or x["waiting"] for x in left.values()): wrong.append(f"in the end: {left}")
 if left["pay"]["most"] != limits["pay"]: wrong.append("the limit is another one")
-ask(lambda: c.limit("pay", None))
-if "pay" in {x["pool"] for x in ask(c.limits)}: wrong.append("a limit is still there")
+ask(lambda: raw("DELETE", "limits", pool="pay"))
+if "pay" in {x["pool"] for x in all_limits()}: wrong.append("a limit is still there")
 for p in children: p.kill()
 said.close()
 bad = [l for l in open(said.name) if "clot:" in l and "damag" in l]

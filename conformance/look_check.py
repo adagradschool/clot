@@ -9,17 +9,32 @@ import atexit, glob, json, os, random, socket, subprocess, sys, tempfile, thread
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
 import clot
+from raw import Raw
 
+a = clot.signal("a", str)
 if len(sys.argv) > 1 and sys.argv[1] == "work":
-    def fine(ctx, x): return ctx.run("one", lambda key: "1", retry="safe") + x
-    def bad(ctx, x):
-        a = ctx.run("one", lambda key: "first " + x[:9], retry="safe")
-        b = ctx.run("two", lambda key: key, retry="safe")
-        if "again" not in ctx.id: raise clot.Failure("not today")
-        return f"{a} {b}"
-    def letter(ctx, x): return ctx.wait("a")
-    clot.serve({"fine": fine, "bad": bad, "letter": letter})
+    @clot.step
+    def one(x: str) -> str: return x
+    @clot.step
+    def two() -> str: return clot.key()
+    @clot.workflow
+    def fine(x: str) -> str: return one("1") + x
+    @clot.workflow
+    def bad(x: str) -> list[str]:
+        both = [one("first " + x[:9]), two()]
+        if "again" not in clot.id(): raise clot.Failure("not today")
+        return both
+    @clot.workflow
+    def letter(x: str) -> str: return a.wait()
+    clot.serve([fine, bad, letter])
     sys.exit()
+
+@clot.workflow
+def fine(x: str) -> str: ...
+@clot.workflow
+def bad(x: str) -> list[str]: ...
+@clot.workflow
+def letter(x: str) -> str: ...
 
 server, total, kills, seed = sys.argv[1], *(int(a) for a in (sys.argv[2:] + ["6000", "8", "1"][len(sys.argv) - 2:]))
 rng, folder, size, engines = random.Random(seed), tempfile.mkdtemp(), int(os.environ.get("CLUSTER", "1")), int(os.environ.get("ENGINES", "1"))
@@ -42,16 +57,16 @@ def ask(what):
         except clot.Refused: raise
         except Exception: time.sleep(0.02)
 def client(): return clot.Client(urls, token=env["CLOT_TOKEN"])
-kinds = ["fine", "bad", "letter"]
+kinds = [fine, bad, letter]
 # Long enough that results and those that wait don't fit in memory.
 def text(i): return str(i) if i % 3 == 0 else f"{i} " + "x" * (30000000 * engines // total)
 def key(i): return f"k{i % 50}" if i % 3 == 0 or i % 3 == 1 and i % 2 else ""
 def full(id, i): return f"@{key(i)}/{id}" if key(i) else id
 started, stop = [0] * 8, threading.Event()
 def fill(t):
-    c = client()
+    raw = Raw(urls, env["CLOT_TOKEN"])
     for i in range(t, total, 8):
-        ask(lambda: c.start(f"w{i}", kinds[i % 3], text(i), key=key(i)))
+        ask(lambda: raw("PUT", "workflows", f"w{i}", kind=kinds[i % 3].name, key=key(i), body=json.dumps(text(i))))
         started[t] = i + 8
 def look():
     c = client()
@@ -75,7 +90,7 @@ def kill():
     children[i] = boot(i)
 for _ in range(kills // 2): time.sleep(rng.uniform(0.5, 2.5)); kill()
 for t in threads: t.join()
-c = client()
+c, raw = client(), Raw(urls, env["CLOT_TOKEN"])
 def files(): return b"".join(open(os.path.join(d, f), "rb").read()[-64:] for d in glob.glob(os.path.join(glob.escape(folder), "*.log*.results")) for f in os.listdir(d))
 # Until those that wait are only in files.
 def settle():
@@ -92,40 +107,39 @@ if set(first) != {full(f"w{i}", i) for i in range(total)}: wrong.append(f"{len(f
 for i in range(total):
     w = first.get(full(f"w{i}", i), {})
     want = [("done", f"1{i}"), ("failed", "not today"), ("running", None)][i % 3]
-    if (w.get("status"), w.get("result", w.get("reason"))) != want or w.get("kind") != kinds[i % 3]: wrong.append(f"w{i} is {str(w)[:300]}")
+    if (w.get("status"), w.get("result", w.get("reason"))) != want or w.get("kind") != kinds[i % 3].name: wrong.append(f"w{i} is {str(w)[:300]}")
     elif not (began * 1000 - 2 <= w["began"] <= time.time() * 1000) or ("ended" in w) != (i % 3 < 2) or w.get("ended", w["began"]) < w["began"] - 2: wrong.append(f"the times of w{i} are {w}")
 some = rng.sample(range(1, total, 3), 60) + rng.sample(range(0, total, 3), 10) + rng.sample(range(2, total, 3), 30)
-def histories(): return {i: ask(lambda: c.history(f"w{i}", key=key(i))) for i in some}
+def histories(): return {i: ask(lambda: c.history(full(f"w{i}", i))) for i in some}
 before = histories()
 for i, h in before.items():
     steps = [(s["what"], s["state"], json.loads(s["answer"]) if s["what"] in ("one", "two") else "") for s in h.get("steps", [])]
     if i % 3 == 1 and steps[:1] != [("one", "done", "first " + text(i)[:9])] or i % 3 == 1 and len(steps) != 2 or i % 3 == 0 and "steps" in h or i % 3 == 2 and h.get("waits_for")!= ["wait a"]: wrong.append(f"history of w{i}: {str(h)[:300]}")
 for _ in range(kills - kills // 2): time.sleep(rng.uniform(0.3, 1)); kill()
-if as_it_is() != first: wrong.append("the list changed though nothing happened")
+# Those that weren't on disk run once more after a start.
+end = time.time() + 10
+while (now := as_it_is()) != first and time.time() < end: time.sleep(0.3)
+if now != first: wrong.append(f"the list changed though nothing happened: {[(first.get(k), now.get(k)) for k in first.keys() | now.keys() if first.get(k) != now.get(k)][:2]}"[:900])
 if histories() != before: wrong.append("a history changed though nothing happened")
 those = [i for i in some if i % 3 == 1]
 for n, i in enumerate(those):
-    ask(lambda: c.restart(f"w{i}", again(i), steps=n % 3, key=key(i)))
+    ask(lambda: raw("POST", "workflows", f"w{i}", "restart", as_=again(i), steps=n % 3, key=key(i)))
     if n % 9 == 0: kill()
-    ask(lambda: c.restart(f"w{i}", again(i), steps=n % 3, key=key(i)))
+    ask(lambda: raw("POST", "workflows", f"w{i}", "restart", as_=again(i), steps=n % 3, key=key(i)))
 for n, i in enumerate(those):
-    got, old = ask(lambda: c.result(again(i), timeout=60, key=key(i))), json.loads(before[i]["steps"][1]["answer"])
-    one, two = got[: len(("first " + text(i)[:9]))], got[len(("first " + text(i)[:9])) + 1 :]
-    if one != ("first " + text(i)[:9]) or (two == old) != (n % 3 == 2): wrong.append(f"again{i} says {got}, and w{i} had {old}")
+    (its_one, its_two), old = ask(lambda: c.get(bad, full(again(i), i)).result(timeout="60s")), json.loads(before[i]["steps"][1]["answer"])
+    if its_one != ("first " + text(i)[:9]) or (its_two == old) != (n % 3 == 2): wrong.append(f"again{i} says {its_one} {its_two}, and w{i} had {old}")
 # The other client says the same.
-code = f"""import {{ Client, Refused }} from "{here}/../sdk/typescript/clot.ts";
+code = f"""import {{ Client }} from "{here}/../sdk/typescript/clot.ts";
 const c = new Client({json.dumps(urls)}, {{ token: "{env['CLOT_TOKEN']}" }}), ids = [];
 for await (const w of c.list({{ kind: "bad", status: "failed" }})) ids.push(w.id);
-let refused = false;
-try {{ await c.restart("w0", "x", {{ key: "k0" }}); }} catch (e) {{ refused = e instanceof Refused; }}
-await c.restart("w1", "w1/again-ts", {{ steps: 1, key: "k1" }});
-console.log(JSON.stringify([ids, await c.history("w1", {{ key: "k1" }}), await c.history("nobody") === undefined, refused, await c.result("w1/again-ts", {{ key: "k1" }})]));"""
+console.log(JSON.stringify([ids, await c.history("@k1/w1"), await c.history("nobody") === undefined]));"""
 got = subprocess.run(["node", "--input-type=module", "-e", code], env=env, capture_output=True, text=True)
-want = [sorted(w["id"] for w in ask(lambda: list(c.list(kind="bad", status="failed")))), ask(lambda: c.history("w1", key="k1")), True, True]
+want = [sorted(w["id"] for w in ask(lambda: list(c.list(kind="bad", status="failed")))), ask(lambda: c.history("@k1/w1")), True]
 its = json.loads(got.stdout) if got.returncode == 0 else [[], got.stderr[-300:]]
-if [sorted(its[0]), *its[1:4]] != want or its[4] != f"first {text(1)[:9]} @k1/w1/again-ts#2": wrong.append(f"TypeScript says {str(its[1:])[:400]}")
+if [sorted(its[0]), *its[1:]] != want: wrong.append(f"TypeScript says {str(its[1:])[:400]}")
 stop.set(); watcher.join()
-try: c.restart("w0", "x", key="k0"); wrong.append("one without a history started again")
+try: raw("POST", "workflows", "w0", "restart", as_="x", key="k0"); wrong.append("one without a history started again")
 except clot.Refused as e:
     if e.status != 409: wrong.append(f"{e.status}: {e}")
 ends = files()

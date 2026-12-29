@@ -12,31 +12,40 @@ def note(to, what):
     with open(f"{DIR}/{to}", "ab", 0) as f: f.write(what.encode() + b"\n")
 
 
-def steps(ctx, input):
-    count, ms = map(int, input.split())
+@clot.step(once=True)
+def do(i: int, ms: int) -> str:
+    note("began", f"{clot.key().split('#')[0]}.{i}")
+    time.sleep(ms / 1000)
+    return "ok"
+@clot.step
+def tell(i: int): note("told", f"{clot.key().split('#')[0]}.{i}")
+@clot.step
+def quick() -> str: return "ok"
+
+
+@clot.workflow
+def steps(its: list[int]) -> str:
+    count, ms = its
     for i in range(count):
-        def do(key):
-            note("began", f"{ctx.id}.{i}")
-            time.sleep(ms / 1000)
-            return "ok"
-        try: ctx.run(f"step {i}", do, retry="never")
-        except clot.Interrupted: ctx.run(f"tell {i}", lambda key: note("told", f"{ctx.id}.{i}"), retry="safe")
+        try: do(i, ms)
+        except clot.Interrupted: tell(i)
     return os.environ.get("CLOT_VERSION", "")
 
 
-def nap(ctx, input):
-    ctx.run("a", lambda key: "ok", retry="safe")
-    ctx.sleep(int(input) / 1000)
+@clot.workflow
+def nap(ms: int) -> str:
+    quick()
+    clot.sleep(f"{ms}ms")
     return "rested"
 
 
-IDLE, MOST = float(os.environ.get("IDLE", 200)) / 1000, float(os.environ.get("MOST", 50000)) / 1000
-web = clot.on_request({"steps": steps, "nap": nap}, idle=IDLE, most=MOST)
-on_lambda = clot.on_lambda({"steps": steps, "nap": nap}, idle=IDLE)
+IDLE, MOST = int(os.environ.get("IDLE", 200)), int(os.environ.get("MOST", 50000))
+web = clot.on_request([steps, nap], idle=f"{IDLE}ms", most=f"{MOST}ms")
+on_lambda = clot.on_lambda([steps, nap], idle=f"{IDLE}ms")
 
 
 class Context:
-    def get_remaining_time_in_millis(self): return 2000 * MOST
+    def get_remaining_time_in_millis(self): return 2 * MOST
 
 
 class Platform(http.server.BaseHTTPRequestHandler):

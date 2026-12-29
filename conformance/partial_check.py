@@ -21,28 +21,42 @@ if len(sys.argv) > 1 and sys.argv[1] == "work":
     def note(file, line):
         with open(f"{where}/{file}", "a") as f: f.write(line + "\n")
 
-    def order(ctx, input):
-        note("ran", f"order {kind}")
-        paid = ctx.start("pay", "pay", input, key=input)
-        sent = ctx.start("mail", "mail", input)
-        return f"{ctx.answer(paid)} {ctx.answer(sent)}"
+    @clot.step(once=True)
+    def charge(): note("charges", clot.key())
+    @clot.step
+    def send(to: str) -> str: return f"to-{to}"
 
-    def pay(ctx, _):
+    @clot.workflow
+    def pay(what: str) -> str:
         note("ran", f"pay {kind}")
-        n = int(ctx.get("n") or "0") + 1
-        ctx.set("n", str(n))
-        try: ctx.run("charge", lambda key: note("charges", key), retry="never")
+        try: charge()
         except clot.Interrupted: pass
-        return str(n)
+        return f"paid {what}"
 
-    def mail(ctx, input):
+    @clot.workflow
+    def mail(to: str) -> str:
         note("ran", f"mail {kind}")
-        ctx.sleep(0.1)
-        return ctx.run("send", lambda key: f"to-{input}", retry="safe")
-    mine = {kind: {"order": order, "pay": pay, "mail": mail}[kind]}
-    if len(sys.argv) > 4: clot.connect(mine, sys.argv[4].split(","), at_once=2)
-    else: clot.serve(mine)
+        clot.sleep("100ms")
+        return send(to)
+
+    @clot.workflow
+    def order(its: list[str]) -> list[str]:
+        note("ran", f"order {kind}")
+        me, what = its
+        paid = clot.start(pay, f"{me}/pay", what)
+        sent = clot.start(mail, f"{me}/mail", what)
+        return [paid.result(), sent.result()]
+    clot.serve([{"order": order, "pay": pay, "mail": mail}[kind]], **({"url": sys.argv[4].split(","), "at_once": 2} if len(sys.argv) > 4 else {}))
     sys.exit()
+
+# Only their names and types are for here.
+@clot.workflow
+def order(its: list[str]) -> list[str]: ...
+@clot.workflow
+def pay(what: str) -> str: ...
+@clot.workflow
+def mail(to: str) -> str: ...
+
 
 args = sys.argv[1:] + ["python,typescript,bun", "1500", "14", str(random.randrange(10**6))][len(sys.argv) - 2:]
 CLOT, LANGUAGES = os.path.abspath(args[0]), dict(zip(("order", "pay", "mail"), args[1].split(",")))
@@ -98,21 +112,32 @@ servers, teams = [boot(i, True) for i in range(SIZE)], {"order": [helper("order"
 atexit.register(stop_all)
 c, began, killed = clot.Client(URLS), time.time(), collections.Counter()
 
-# Nobody has `mail` yet.
 MANY = 3000
-ask(lambda: c.start("first", "pay", "x", key="first"))
-ask(lambda: c.result("first", timeout=30, key="first"))
+ask(lambda: c.start(pay, "first", "x"))
+ask(lambda: c.get(pay, "first").result(timeout="30s"))
+# Nobody ever had `mail`. That may be a typo, so it's refused, and the reason says what there is.
+try: ask(lambda: c.start(mail, "typo", "x")); wrong.append("a workflow that nobody ever had was fine")
+except clot.Refused as e:
+    if "mail" not in str(e) or "order" not in str(e): wrong.append(f"refused with: {e}")
+# Then somebody had it, and is away.
+team = helper("mail")
+def knows():
+    try: return ask(lambda: c.start(mail, "m", "m"))
+    except clot.Refused: return None
+while not (h := knows()): time.sleep(0.05) if time.time() < began + 30 else sys.exit("nobody gets to know about mail")
+if h.result(timeout="30s") != "to-m": wrong.append("the first mail got another answer")
+team.kill(); team.wait()
 def flood(t):
     mine = clot.Client(URLS)
-    for i in range(t, MANY, 8): ask(lambda: mine.start(f"m{i}", "mail", f"m{i}"))
+    for i in range(t, MANY, 8): ask(lambda: mine.start(mail, f"m{i}", f"m{i}"))
 threads = [threading.Thread(target=flood, args=(t,)) for t in range(8)]
 for t in threads: t.start()
 for t in threads: t.join()
 waits = []
 for i in range(30):
     at = time.time()
-    ask(lambda: c.start(f"p{i}", "pay", "", key=f"p{i}"))
-    ask(lambda: c.result(f"p{i}", timeout=30, key=f"p{i}"))
+    ask(lambda: c.start(pay, f"p{i}", "it"))
+    ask(lambda: c.get(pay, f"p{i}").result(timeout="30s"))
     waits.append(time.time() - at)
 if sorted(waits)[15] > 0.25: wrong.append(f"others waited for {sorted(waits)[15]:.2f} s behind a kind that nobody has")
 time.sleep(1.5)
@@ -122,7 +147,7 @@ if ask(lambda: c.status("m0"))["status"] in ("done", "failed"): wrong.append("m0
 teams["mail"] = [helper("mail") for _ in range(2)]
 at = time.time()
 for i in range(MANY):
-    if ask(lambda: c.result(f"m{i}", timeout=60)) != f"to-m{i}": wrong.append(f"m{i} got another answer")
+    if ask(lambda: c.get(mail, f"m{i}").result(timeout="60s")) != f"to-m{i}": wrong.append(f"m{i} got another answer")
 late = time.time() - at
 
 # Now with trouble.
@@ -134,10 +159,10 @@ def visit(t):
     try:
         while i < ORDERS or not over.is_set():
             orders[i] = f"k{some.randrange(KEYS)}"
-            ask(lambda: mine.start(f"o{i}", "order", orders[i]))
+            ask(lambda: mine.start(order, f"o{i}", [f"o{i}", orders[i]]))
             i += 16
             time.sleep(0.05)
-        for i in range(t, i, 16): answers[i] = ask(lambda: mine.result(f"o{i}", timeout=90)).split(" ")
+        for i in range(t, i, 16): answers[i] = ask(lambda: mine.get(order, f"o{i}").result(timeout="90s"))
     except Exception as e: wrong.append(f"o{i}: {e!r}")
 
 
@@ -165,13 +190,8 @@ while any(t.is_alive() for t in threads):
     else: over.set()
     if time.time() - trouble > 120: over.set(); wrong.append("took too long"); break
 if not wrong:
-    seen = collections.defaultdict(list)
-    for i, key in orders.items():
-        n, sent = answers[i]
-        seen[key].append(int(n))
-        if sent != f"to-{key}": wrong.append(f"o{i} got the mail {sent}")
-    for key, all_ in seen.items():
-        if sorted(all_) != list(range(1, len(all_) + 1)): wrong.append(f"{key} counted {sorted(all_)[:9]}...")
+    for i, what in orders.items():
+        if answers[i] != [f"paid {what}", f"to-{what}"]: wrong.append(f"o{i} got {answers[i]}")
     charges = open(f"{folder}/charges").read().split("\n")[:-1]
     if len(set(charges)) != len(charges) or len(charges) < len(orders) - 10 * KILLS: wrong.append(f"{len(charges)} charges, {len(set(charges))} of them different")
     left = [w["id"] for s in ("running", "stuck", "paused", "failed") for w in ask(lambda: list(c.list(status=s)))]

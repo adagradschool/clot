@@ -2,8 +2,8 @@
 
     python3 forget_check.py CLOT_SERVER [WORKFLOWS] [KILLS] [SEED]
 
-Results are kept for 3 seconds. Every workflow adds 1 to one of 20 counters. In the end the counters have to say
-exactly how many there were. The log is rewritten again and again while that goes on.
+Results are kept for 3 seconds. Every workflow has a step that leaves a line and must never run twice, not even if someone
+starts the workflow again right after it was forgotten: everyone here only starts theirs once. The log is rewritten again and again while that goes on.
 
 With CLUSTER=3, that's three machines, and now and then one of them is away for so long that the others have
 dropped what it needs next."""
@@ -13,12 +13,22 @@ sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
 import clot
 
 if len(sys.argv) > 1 and sys.argv[1] == "work":
-    def count(ctx, x):
-        n = int(ctx.get("n") or "0")
-        ctx.set("n", str(n + 1))
-        return x
-    clot.serve({"count": count})
+    @clot.step(once=True)
+    def leave(i: int):
+        with open(sys.argv[2], "a") as f: f.write(f"{i}\n")
+    @clot.step
+    def unsure(i: int):
+        with open(sys.argv[2], "a") as f: f.write(f"unsure {i}\n")
+    @clot.workflow
+    def count(i: int) -> int:
+        try: leave(i)
+        except clot.Interrupted: unsure(i)
+        return i
+    clot.serve([count])
     sys.exit()
+
+@clot.workflow
+def count(i: int) -> int: ...
 
 server, total, kills, seed = sys.argv[1], *(int(a) for a in (sys.argv[2:] + ["30000", "8", "1"][len(sys.argv) - 2:]))
 rng = random.Random(seed)
@@ -37,7 +47,7 @@ said = open(os.path.join(folder, "said"), "w")
 def boot(i, first=False):
     return subprocess.Popen([server, "--log", logs[i], "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--keep", "1h", "--keep", "count=3s",
                              *(["--members", members, "--member", str(i + 1)] if size > 1 else []), *(["--first-time"] if first and size > 1 else []), "--",
-                             sys.executable, os.path.abspath(__file__), "work"], stderr=said, env=env)
+                             sys.executable, os.path.abspath(__file__), "work", os.path.join(folder, "ran")], stderr=said, env=env)
 children = [boot(i, True) for i in range(size)]
 wrong, done, lock = [], [0], threading.Lock()
 # So many that it can't be anything else: whoever is let in twice would be counted twice.
@@ -46,7 +56,7 @@ def client(mine):
     for i in mine:
         while True:
             try:
-                c.start(f"w{i}", "count", str(i), key=f"k{i % 20}")
+                c.start(count, f"w{i}", i)
                 break
             except Exception as e:
                 if isinstance(e, clot.Refused): wrong.append(str(e)); return
@@ -85,11 +95,12 @@ def patiently(f):
     raise SystemExit("the server doesn't answer any more")
 until = time.time() + 30
 while True:
-    counts = [int(patiently(lambda: c.value(f"k{k}", "n")) or 0) for k in range(20)]
-    if sum(counts) >= total or time.time() > until: break
+    lines = open(os.path.join(folder, "ran")).read().splitlines()
+    ran, asked = [l for l in lines if l.isdigit()], {l.split()[1] for l in lines if not l.isdigit()}
+    if len(set(ran) | asked) >= total or time.time() > until: break
     time.sleep(0.2)
 time.sleep(4)
-if sum(counts) != total: wrong.append(f"{total} workflows, but the counters say {sum(counts)}")
+if len(ran) != len(set(ran)) or len(set(ran) | asked) != total or len(asked) > 20 * kills: wrong.append(f"{total} workflows, {len(ran)} lines, {len(set(ran))} different, {len(asked)} unsure")
 if patiently(lambda: c.status(f"w{total - 1}")) is not None: wrong.append("the last one is still remembered")
 memory = max(next(int(l.split()[1]) for l in open(f"/proc/{x.pid}/status") if l.startswith("VmRSS")) // 1024 for x in children)
 for x in children: x.kill(); x.wait()

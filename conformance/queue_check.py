@@ -12,16 +12,21 @@ import clot
 TOKEN = "a token for the test"
 def text(i): return f"{i}:" + "x" * (2000 + int(i) % 900)
 if len(sys.argv) > 1 and sys.argv[1] == "work":
-    def order(ctx, x):
+    @clot.step(once=True)
+    def write(i: str):
+        with open(sys.argv[3], "a") as f: f.write(i + "\n")
+    @clot.workflow
+    def order(x: str) -> str:
         i = x.split(":")[0]
         if x != text(i): return "wrong input"
-        def write(key):
-            with open(sys.argv[3], "a") as f: f.write(i + "\n")
-        try: ctx.run("write", write, retry="never")
+        try: write(i)
         except clot.Interrupted: return "unsure"
         return "done " + i
-    clot.connect({"order": order}, sys.argv[2].split(","), token=TOKEN)
+    clot.serve([order], url=sys.argv[2].split(","), token=TOKEN)
     sys.exit()
+
+@clot.workflow
+def order(x: str) -> str: ...
 
 server, total, kills, seed = sys.argv[1], *(int(a) for a in (sys.argv[2:] + ["30000", "8", "1"][len(sys.argv) - 2:]))
 rng, folder = random.Random(seed), tempfile.mkdtemp()
@@ -66,11 +71,11 @@ def many(what):
     for t in threads: t.start()
     return threads
 def begin(c, i):
-    ask(lambda: c.start(f"w{i}", "order", text(i)))
+    ask(lambda: c.start(order, f"w{i}", text(i)))
     # Long after it got in line.
     if i > 8000 and stops(i - 8000): ask(lambda: c.kill(f"w{i - 8000}"))
 def check(c, i):
-    try: got = ask(lambda: c.result(f"w{i}", timeout=60))
+    try: got = ask(lambda: c.get(order, f"w{i}").result(timeout="60s"))
     except clot.Failure: got = "stopped"
     answers[i] = got
     if got not in ("done " + str(i), "unsure") and not (got == "stopped" and stops(i)): wrong.append(f"w{i} says {str(got)[:60]}")

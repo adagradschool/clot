@@ -11,20 +11,31 @@ import clot
 URL, VERSION, *ONLY = sys.argv[1:]
 
 
-def order(ctx, _):
-    steps = [ctx.run(f"{VERSION} charge", lambda key: VERSION, retry="safe")]
-    kid = ctx.start("kid", "kid", "")
-    steps.append(ctx.wait("go"))
-    ctx.sleep(0.3)
-    steps.append(ctx.run(f"{VERSION} ship", lambda key: VERSION, retry="safe"))
-    steps.append(ctx.answer(kid))
-    return " ".join(steps)
+def named(name):
+    """A step that says its version, and whose name does."""
+    def act() -> str: return VERSION
+    act.__name__ = f"{VERSION}_{name}"
+    return clot.step(act)
 
 
-def kid(ctx, _):
-    ctx.sleep(0.2)
-    return ctx.run(f"{VERSION} pack", lambda key: VERSION, retry="safe")
+charge, pack, ship = map(named, ("charge", "pack", "ship"))
+go = clot.signal("go")
+
+
+@clot.workflow
+def kid() -> str:
+    clot.sleep("200ms")
+    return pack()
+
+
+@clot.workflow
+def order() -> list[str]:
+    first = charge()
+    child = clot.start(kid, f"{clot.id()}/kid")
+    go.wait()
+    clot.sleep("300ms")
+    return [first, ship(), child.result()]
 
 
 workflows = {"order": order, "kid": kid}
-clot.connect({k: workflows[k] for k in ONLY or workflows}, URL.split(","), at_once=2, version=VERSION)
+clot.serve([workflows[k] for k in ONLY or workflows], url=URL.split(","), at_once=2, version=VERSION)

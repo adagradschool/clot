@@ -15,24 +15,26 @@ opener, wrong = urllib.request.build_opener(urllib.request.ProxyHandler({})), 0
 PYTHON = """
 import sys, threading, time
 sys.path.insert(0, sys.argv[1]); import clot
-c = clot.Client(sys.argv[2].split(","), token="secret")
-t = threading.Thread(target=lambda: print("waited", c.result("waits"), flush=True)); t.start()
+@clot.workflow
+def collect(n: int) -> list[str]: ...
+c, m = clot.Client(sys.argv[2].split(","), token="secret"), clot.signal("m", str)
+t = threading.Thread(target=lambda: print("waited", c.get(collect, "waits").result(), flush=True)); t.start()
 end, last, longest, n = time.time() + 9, time.time(), 0, 0
 while time.time() < end:
-    n += 1; c.start(f"c{n}", "collect", ""); longest, last = max(longest, time.time() - last), time.time(); time.sleep(0.01)
+    n += 1; c.start(collect, f"c{n}", 1); longest, last = max(longest, time.time() - last), time.time(); time.sleep(0.01)
 print("longest", longest, flush=True)
-c.signal("waits", "m", "end"); t.join()
+c.get(collect, "waits").send(m, "end"); t.join()
 """
 SCRIPT = """
-const { Client } = await import(process.argv[2] + "/clot.ts");
-const c = new Client(process.argv[3].split(","), { token: "secret" });
-const waits = c.result("waits").then(x => console.log("waited", x));
+const { Client, signal, workflow } = await import(process.argv[2] + "/clot.ts");
+const c = new Client(process.argv[3].split(","), { token: "secret" }), collect = workflow("collect", async n => n), h = c.get(collect, "waits");
+const waits = h.result().then(x => console.log("waited", x));
 let [end, last, longest, n] = [Date.now() + 9000, Date.now(), 0, 0];
 while (Date.now() < end) {
-  await c.start(`c${++n}`, "collect", ""); longest = Math.max(longest, Date.now() - last); last = Date.now(); await new Promise(d => setTimeout(d, 10));
+  await c.start(collect, `c${++n}`, 1); longest = Math.max(longest, Date.now() - last); last = Date.now(); await new Promise(d => setTimeout(d, 10));
 }
 console.log("longest", longest / 1000);
-await c.signal("waits", "m", "end"); await waits;
+await h.send(signal("m"), "end"); await waits;
 """
 
 
@@ -43,7 +45,7 @@ def check(what, ok, more=""):
 
 
 def ask(i, method, path, wait=1):
-    r = urllib.request.Request(URLS[i - 1] + path, method=method, data=b"" if method == "PUT" else None, headers={"Authorization": "Bearer secret"})
+    r = urllib.request.Request(URLS[i - 1] + path, method=method, data=b"1" if method == "PUT" else None, headers={"Authorization": "Bearer secret"})
     try: return json.loads(opener.open(r, timeout=wait).read())
     except (OSError, ValueError): return {}
 
@@ -70,8 +72,8 @@ class Closes(http.server.BaseHTTPRequestHandler):
 proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Closes)
 threading.Thread(target=proxy.serve_forever, daemon=True).start()
 to = f"http://127.0.0.1:{proxy.server_port}"
-TWICE = {"python": [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import clot; c = clot.Client(sys.argv[2]); [c.start(f'x{i}', 'k') for i in range(3)]; print('fine')", f"{HERE}/../sdk/python", to]}.get(
-    LANGUAGE, [{"typescript": "node"}.get(LANGUAGE, LANGUAGE), "-e", f"import('{HERE}/../sdk/typescript/clot.ts').then(async m => {{ const c = new m.Client('{to}'); for (const i of [1, 2, 3]) await c.start(`x${{i}}`, 'k'); console.log('fine'); }})"])
+TWICE = {"python": [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import clot; c = clot.Client(sys.argv[2]); exec('@clot.workflow\\ndef k(): pass'); [c.start(k, f'x{i}') for i in range(3)]; print('fine')", f"{HERE}/../sdk/python", to]}.get(
+    LANGUAGE, [{"typescript": "node"}.get(LANGUAGE, LANGUAGE), "-e", f"import('{HERE}/../sdk/typescript/clot.ts').then(async m => {{ const c = new m.Client('{to}'); for (const i of [1, 2, 3]) await c.start(m.workflow('k', async () => 1), `x${{i}}`); console.log('fine'); }})"])
 p = subprocess.run(TWICE, env=clean, capture_output=True, text=True, timeout=30)
 check("a proxy may close each connection", p.stdout.strip() == "fine", p.stderr[-200:])
 

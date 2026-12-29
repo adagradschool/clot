@@ -2,31 +2,45 @@
 
     python3 park_check.py CLOT_SERVER [WORKFLOWS] [KILLS] [SEED]
 
-A third sleeps, a third waits for two letters, and a third holds a key while it waits for one. Everyone adds 1 to
-a number of their own when they carry on, so running twice or losing what they had shows. They're idle for so long
+A third sleeps, a third waits for two letters, and a third holds a lock while it waits for one. They have to
+be right about what they had before, and nobody may get a lock that someone else has. They're idle for so long
 that nearly all of them are only on disk. With CLUSTER=3, that's three machines."""
 import os, random, socket, subprocess, sys, tempfile, threading, time
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(here, "..", "sdk", "python"))
 import clot
 
+a, b = clot.signal("a", str), clot.signal("b", str)
 def text(i): return f"{i}:" + "x" * (300 + int(i) % 600)
 if len(sys.argv) > 1 and sys.argv[1] == "work":
-    def nap(ctx, x):
-        ctx.sleep((8 + int(x.split(":")[0]) % 30))
+    @clot.step
+    def note(what: str) -> str:
+        with open(sys.argv[2], "a") as f: f.write(what + "\n")
+        return what
+    @clot.workflow
+    def nap(x: str) -> str:
+        clot.sleep(f"{8 + int(x.split(':')[0]) % 30}s")
         return "rested " + x
-    def letters(ctx, x):
-        a = ctx.wait("a")
-        b = ctx.wait("b", 3600)
-        return f"{a} {b} {x}"
-    def hold(ctx, x):
-        n = int(ctx.get("n") or "0")
-        ctx.set("n", str(n + 1)); ctx.set("text", x)
-        a = ctx.wait("a")
-        if ctx.get("text") != x or ctx.get("n") != str(n + 1): return "lost its values"
-        return f"{a} {n} {x}"
-    clot.serve({"nap": nap, "letters": letters, "hold": hold})
+    @clot.workflow
+    def letters(x: str) -> str:
+        return f"{a.wait()} {b.wait('1h')} {x}"
+    @clot.workflow
+    def hold(x: str) -> str:
+        i = int(x.split(":")[0])
+        with clot.lock(f"k{i // 6}"):
+            mine = note(f"in {i // 6} {i}")
+            got = a.wait()
+            note(f"out {i // 6} {i}")
+        return f"{got} {mine} {x}"
+    clot.serve([nap, letters, hold])
     sys.exit()
+
+@clot.workflow
+def nap(x: str) -> str: ...
+@clot.workflow
+def letters(x: str) -> str: ...
+@clot.workflow
+def hold(x: str) -> str: ...
 
 server, total, kills, seed = sys.argv[1], *(int(a) for a in (sys.argv[2:] + ["15000", "8", "1"][len(sys.argv) - 2:]))
 rng = random.Random(seed)
@@ -46,7 +60,7 @@ said = open(os.path.join(folder, "said"), "w")
 def boot(i, first=False):
     return subprocess.Popen([server, "--log", logs[i], "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--idle", "1s", *(["--engines", str(engines)] if engines > 1 else []),
                              *(["--members", members, "--member", str(i + 1)] if size > 1 else []), *(["--first-time"] if first and size > 1 else []), "--",
-                             sys.executable, os.path.abspath(__file__), "work"], stderr=said, env=env)
+                             sys.executable, os.path.abspath(__file__), "work", os.path.join(folder, "locks")], stderr=said, env=env)
 children = [boot(i, True) for i in range(size)]
 wrong, unsure = [], [0]
 def ask(what):
@@ -55,27 +69,23 @@ def ask(what):
         except Exception as e:
             if isinstance(e, clot.Refused): raise
             time.sleep(0.02)
-kinds = ["nap", "letters", "hold"]
-# Two workflows want each key, one after the other.
-def key(i): return f"k{i // 6}" if i % 3 == 2 else ""
-def begin(c, i): ask(lambda: c.start(f"w{i}", kinds[i % 3], text(i), key=key(i)))
+kinds = [nap, letters, hold]
+# Two workflows want each lock, one after the other.
+def begin(c, i): ask(lambda: c.start(kinds[i % 3], f"w{i}", text(i)))
 def write(c, i):
     # If the answer got lost, it's sent once more, and the second letter must not take the place of another.
-    if i % 3: ask(lambda: c.signal(f"w{i}", "a", f"a{i}", key=key(i)))
-    if i % 3 == 1: ask(lambda: c.signal(f"w{i}", "b", f"b{i}"))
+    if i % 3: ask(lambda: c.get(kinds[i % 3], f"w{i}").send(a, f"a{i}"))
+    if i % 3 == 1: ask(lambda: c.get(letters, f"w{i}").send(b, f"b{i}"))
 def check(c, i):
-    got, x = ask(lambda: c.result(f"w{i}", timeout=60, key=key(i))), text(i)
-    want = [f"rested {x}"] if i % 3 == 0 else [f"a{i} b{i} {x}"] if i % 3 == 1 else [f"a{i} 0 {x}", f"a{i} 1 {x}"]
+    got, x = ask(lambda: c.get(kinds[i % 3], f"w{i}").result(timeout="60s")), text(i)
+    want = [f"rested {x}"] if i % 3 == 0 else [f"a{i} b{i} {x}"] if i % 3 == 1 else [f"a{i} in {i // 6} {i} {x}"]
     if got not in want: wrong.append(f"w{i} says {str(got)[:40]}")
-    return got.split(" ")[1] if i % 3 == 2 and got in want else ""
-turns = {}
 def phase(what):
     def work(t):
         c = clot.Client(urls, token=env["CLOT_TOKEN"])
         try:
             for i in range(t, total, 16):
-                r = what(c, i)
-                if what is check and i % 3 == 2: turns.setdefault(i // 6, []).append(r)
+                what(c, i)
         except Exception as e: wrong.append(repr(e))
     threads = [threading.Thread(target=work, args=(t,)) for t in range(16)]
     for t in threads: t.start()
@@ -95,6 +105,7 @@ def carry_on(threads, seconds, n):
     """Kills one at a time, until the threads have ended and that much time has passed."""
     global killed, most
     back, pause, end = {}, time.time() + 0.5, time.time() + seconds
+    # After the last kill they need some peace until they go to disk.
     while any(t.is_alive() for t in threads) or time.time() < end or back:
         time.sleep(0.05); most = max(most, parks())
         for i in list(back):
@@ -104,6 +115,7 @@ def carry_on(threads, seconds, n):
         if n and not back and time.time() > pause:
             i = rng.randrange(size)
             children[i].kill(); children[i].wait(); killed += 1; n -= 1
+            end = max(end, time.time() + 4)
             back[i] = time.time() + (rng.choice([0, 0.5, 4]) if size > 1 else 0)
             pause = back[i] + rng.uniform(0.2, 2)
         if time.time() - t0 > 400: wrong.append("took too long"); return
@@ -111,8 +123,13 @@ carry_on(phase(begin), 5, kills)
 low = memory()
 for what, seconds in (write, 3), (check, 0):
     if not wrong: carry_on(phase(what), seconds, kills)
-for k, t in turns.items():
-    if len(t) == 2 and sorted(t) != ["0", "1"]: wrong.append(f"key {k} went {t}")
+has, out = {}, set()
+for line in open(os.path.join(folder, "locks")).read().splitlines():
+    what, k, who = line.split(" ")
+    if what == "out": out.add(who)
+    elif has.get(k, who) != who and has[k] not in out: wrong.append(f"{who} got lock {k} while {has[k]} had it")
+    if what == "in": has[k] = who
+if not wrong and len(out) != len(range(2, total, 3)): wrong.append(f"{len(out)} had their lock")
 if most < 1: wrong.append("hardly anyone was on disk")
 for p in children: p.kill(); p.wait()
 print(f"{total} workflows, {killed} kills, {time.time() - t0:.0f} s; at most {most} files of waiting ones; {low} MB while all waited; {'; '.join(wrong[:5]) or 'nothing wrong'}")

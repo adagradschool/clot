@@ -8,7 +8,7 @@ fail, and some take longer than they may. Half of the workers are started by the
 With POLITE=1, workers are only told to stop, and the server isn't touched. Then nothing is cut off, and nothing is done twice.
 CLUSTER=3 is for three machines, and ENGINES for several engines.
 """
-import atexit, collections, json, os, random, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, collections, os, random, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "sdk", "python"))
@@ -20,26 +20,37 @@ if len(sys.argv) > 1 and sys.argv[1] == "work":
     def note(line):
         with open(f"{folder}/did", "a") as f: f.write(line + "\n")
 
-    def step(ctx, p):
-        def do(key):
-            note(f"B {key}")
-            time.sleep(p["ms"] / 1000)
-            note(f"E {key}")
-            if p["how"] == "fails": raise clot.Failure("no")
-            return p["id"]
-        late = {"timeout": 0.1, "backoff": clot.Backoff(first=0.01, attempts=2)} if p["how"] == "late" else {}
-        try: return ctx.run(p["id"], do, retry="never" if p["once"] else "safe", **late)
+    def act(p: dict) -> str:
+        note(f"B {clot.key()}")
+        time.sleep(p["ms"] / 1000)
+        note(f"E {clot.key()}")
+        if p["how"] == "fails": raise clot.Failure("no")
+        return p["id"]
+
+    def named(name, **options):
+        def its(p: dict) -> str: return act(p)
+        its.__name__ = name
+        return clot.step(**options)(its)
+    late = {"timeout": "100ms", "tries": 2}
+    steps = {"safe": named("safe"), "once": named("once", once=True), "safe_late": named("safe_late", **late), "once_late": named("once_late", once=True, **late)}
+
+    def one(p):
+        try: return steps[("once" if p["once"] else "safe") + ("_late" if p["how"] == "late" else "")](p)
         except clot.Interrupted: return "?"
         except clot.Failure: return "!"
 
-    def mix(ctx, input):
-        before, beside, after = json.loads(input)
-        said = [step(ctx, p) for p in before]
-        said += ctx.all([lambda own, p=p: step(own, p) for p in beside])
-        return " ".join(said + [step(ctx, p) for p in after])
-    if len(sys.argv) > 3: clot.connect({"mix": mix}, sys.argv[3].split(","), at_once=2)
-    else: clot.serve({"mix": mix})
+    @clot.workflow
+    def mix(its: list[list[dict]]) -> list[str]:
+        before, beside, after = its
+        said = [one(p) for p in before]
+        said += clot.all(*[lambda p=p: one(p) for p in beside])
+        return said + [one(p) for p in after]
+    clot.serve([mix], **({"url": sys.argv[3].split(","), "at_once": 2} if len(sys.argv) > 3 else {}))
     sys.exit()
+
+@clot.workflow
+def mix(its: list[list[dict]]) -> list[str]: ...
+
 
 args = sys.argv[1:] + ["python", "600", "12", str(random.randrange(10**6))][len(sys.argv) - 2:]
 CLOT, LANGUAGE = os.path.abspath(args[0]), args[1]
@@ -96,8 +107,8 @@ def visit(t):
     c = clot.Client(URL, token=env["CLOT_TOKEN"])
     try:
         for i in range(t, COUNT, 32):
-            ask(lambda: c.start(f"w{i}", "mix", json.dumps(work[i])))
-            answers[i] = ask(lambda: c.result(f"w{i}", timeout=60)).split()
+            ask(lambda: c.start(mix, f"w{i}", work[i]))
+            answers[i] = ask(lambda: c.get(mix, f"w{i}").result(timeout="60s"))
     except Exception as e: wrong.append(f"{t}: {e!r}")
 
 

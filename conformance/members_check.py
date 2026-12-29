@@ -12,6 +12,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SDK = os.path.join(os.path.dirname(HERE), "sdk")
 sys.path.insert(0, SDK + "/python")
 import clot as sdk
+@sdk.workflow
+def flow() -> str: ...
 COUNT, STEPS, AT_ONCE, ENGINES = 400, 5, 4, int(os.environ.get("ENGINES", "3"))
 
 PYTHON = f"""
@@ -21,39 +23,42 @@ import clot
 me, members, first = int(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3] == "first"
 def note(to, what):
     with open(to, "ab", 0) as f: f.write(what.encode() + b"\\n")
-def flow(ctx, _):
+@clot.step(once=True)
+def do(i: int):
+    note("began", f"{{clot.key().split('#')[0]}}.{{i}}")
+    note(f"at{{me}}", clot.key().split("#")[0])
+    time.sleep(0.02)
+@clot.step
+def tell(i: int): note("told", f"{{clot.key().split('#')[0]}}.{{i}}")
+@clot.workflow
+def flow() -> str:
     for i in range({STEPS}):
-        def do(key):
-            note("began", f"{{ctx.id}}.{{i}}")
-            note(f"at{{me}}", ctx.id)
-            time.sleep(0.02)
-            return "ok"
-        try: ctx.run(f"step {{i}}", do, retry="never")
-        except clot.Interrupted: ctx.run(f"tell {{i}}", lambda key: note("told", f"{{ctx.id}}.{{i}}"), retry="safe")
+        try: do(i)
+        except clot.Interrupted: tell(i)
     return "done"
-with clot.open(f"app{{me}}.log", {{"flow": flow}}, at_once={AT_ONCE}, engines={ENGINES}, cluster=clot.Cluster(me, members, first_time=first), args=["--allow-http"]) as c:
-    c.start(f"from{{me}}", "flow")
-    print("open", c.result(f"from{{me}}"), flush=True)
+with clot.open(f"app{{me}}.log", [flow], at_once={AT_ONCE}, engines={ENGINES}, cluster=clot.Cluster(me, members, first_time=first), args=["--allow-http"]) as c:
+    print("open", clot.start(flow, f"from{{me}}").result(), flush=True)
     sys.stdin.read()
 print("closed", flush=True)
 """
 SCRIPT = f"""
 import {{ appendFileSync }} from "node:fs";
-import {{ open, Interrupted }} from {SDK + "/typescript/clot.ts"!r};
+import {{ get, Interrupted, key, open, start, step, workflow }} from {SDK + "/typescript/clot.ts"!r};
 const [me, members, first] = [Number(process.argv[2]), JSON.parse(process.argv[3]), process.argv[4] === "first"];
-const clot = await open(`app${{me}}.log`, {{ async flow(ctx) {{
+const its = () => key().split("#")[0];
+const act = step("do", async (i) => {{ appendFileSync("began", `${{its()}}.${{i}}\\n`); appendFileSync(`at${{me}}`, `${{its()}}\\n`); await new Promise(d => setTimeout(d, 20)); }}, {{ once: true }});
+const tell = step("tell", i => appendFileSync("told", `${{its()}}.${{i}}\\n`));
+const flow = workflow("flow", async () => {{
   for (let i = 0; i < {STEPS}; i++) {{
-    try {{
-      await ctx.run(`step ${{i}}`, {{ retry: "never" }}, async () => {{ appendFileSync("began", `${{ctx.id}}.${{i}}\\n`); appendFileSync(`at${{me}}`, `${{ctx.id}}\\n`); await new Promise(d => setTimeout(d, 20)); return "ok"; }});
-    }} catch (e) {{
+    try {{ await act(i); }} catch (e) {{
       if (!(e instanceof Interrupted)) throw e;
-      await ctx.run(`tell ${{i}}`, {{ retry: "safe" }}, () => appendFileSync("told", `${{ctx.id}}.${{i}}\\n`));
+      await tell(i);
     }}
   }}
   return "done";
-}} }}, {{ atOnce: {AT_ONCE}, engines: {ENGINES}, cluster: {{ me, members: members.map(([peer, url]) => ({{ peer, url }})), firstTime: first }}, args: ["--allow-http"] }});
-await clot.start(`from${{me}}`, "flow");
-console.log("open", await clot.result(`from${{me}}`));
+}});
+const clot = await open(`app${{me}}.log`, [flow], {{ atOnce: {AT_ONCE}, engines: {ENGINES}, cluster: {{ me, members: members.map(([peer, url]) => ({{ peer, url }})), firstTime: first }}, args: ["--allow-http"] }});
+console.log("open", await (await start(flow, `from${{me}}`)).result());
 process.stdin.on("end", async () => {{ await clot.close(); console.log("closed"); process.exit(0); }}).resume();
 """
 
@@ -89,7 +94,7 @@ def check(clot, name, seed):
         apps = [boot(i, True) for i in range(3)]
         until(lambda: all(opened(i) for i in range(3)), "they didn't all open")
         c = sdk.Client([u for _, u in members], token="a token")
-        for i in range(COUNT): c.start(f"w{i}", "flow")
+        for i in range(COUNT): c.start(flow, f"w{i}")
         for turn in range(4):
             i, before = rnd.randrange(3), None
             before = opened(i)
@@ -104,7 +109,7 @@ def check(clot, name, seed):
         end = time.time() + 60
         for i in range(COUNT):
             try:
-                if c.result(f"w{i}", timeout=max(1, end - time.time())) != "done": wrong.append(f"w{i} isn't done")
+                if c.get(flow, f"w{i}").result(timeout=f"{max(1, end - time.time()):.0f}s") != "done": wrong.append(f"w{i} isn't done")
             except Exception as e: wrong.append(f"w{i}: {e!r}"); break
         for a in apps: a.stdin.close()
         for a in apps:

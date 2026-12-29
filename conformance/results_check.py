@@ -2,9 +2,8 @@
 
     python3 results_check.py CLOT_SERVER [WORKFLOWS] [KILLS] [SEED]
 
-Results are about 1 KB, so a few thousand make a file. Every workflow adds 1 to one of 20 counters. All of them are
-started again, right away and at the end, and have to say what they said before. Then the counters have to say how
-many there were.
+Results are about 1 KB, so a few thousand make a file. Every workflow leaves a line somewhere. All of them are
+started again, right away and at the end, and have to say what they said before. Nobody may have left two lines.
 
 With CLUSTER=3, that's three machines. Sometimes one of them is away for long, and once each, one that's down loses a
 file, gets one that's cut short and gets one with a changed byte."""
@@ -15,12 +14,23 @@ import clot
 
 def text(i): return f"{i}:" + "x" * (700 + int(i) % 600)
 if len(sys.argv) > 1 and sys.argv[1] == "work":
-    def count(ctx, x):
-        ctx.set("n", str(int(ctx.get("n") or "0") + 1))
-        return text(x)
-    def total(ctx, x): return ctx.get("n") or "0"
-    clot.serve({"count": count, "short": lambda ctx, x: text(x), "total": total})
+    @clot.step(once=True)
+    def leave(i: int):
+        with open(sys.argv[2], "a") as f: f.write(f"{i}\n")
+    @clot.workflow
+    def count(i: int) -> str:
+        try: leave(i)
+        except clot.Interrupted: pass
+        return text(i)
+    @clot.workflow
+    def short(i: int) -> str: return text(i)
+    clot.serve([count, short])
     sys.exit()
+
+@clot.workflow
+def count(i: int) -> str: ...
+@clot.workflow
+def short(i: int) -> str: ...
 
 server, total, kills, seed = sys.argv[1], *(int(a) for a in (sys.argv[2:] + ["30000", "8", "1"][len(sys.argv) - 2:]))
 rng = random.Random(seed)
@@ -38,7 +48,7 @@ said = open(os.path.join(folder, "said"), "w")
 def boot(i, first=False):
     return subprocess.Popen([server, "--log", logs[i], "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--keep", "1h", "--keep", "short=5s",
                              *(["--members", members, "--member", str(i + 1)] if size > 1 else []), *(["--first-time"] if first and size > 1 else []), "--",
-                             sys.executable, os.path.abspath(__file__), "work"], stderr=said, env=env)
+                             sys.executable, os.path.abspath(__file__), "work", os.path.join(folder, "ran")], stderr=said, env=env)
 children = [boot(i, True) for i in range(size)]
 wrong, done, lock = [], [0], threading.Lock()
 def ask(what):
@@ -51,12 +61,12 @@ def client(mine, again):
     c = clot.Client(urls, token=env["CLOT_TOKEN"])
     try:
         for i in mine:
-            if i % 7 == 0: ask(lambda: c.start(f"s{i}", "short", str(i)))
-            if not again: ask(lambda: c.start(f"w{i}", "count", str(i), key=f"k{i % 20}"))
+            if i % 7 == 0: ask(lambda: c.start(short, f"s{i}", i))
+            if not again: ask(lambda: c.start(count, f"w{i}", i))
             old = i if again else i // 2
             if again or i % 5 == 0:
-                if ask(lambda: c.start(f"w{old}", "count", str(old), key=f"k{old % 20}")) and again: wrong.append(f"w{old} was let in again")
-                got = ask(lambda: c.result(f"w{old}", timeout=60, key=f"k{old % 20}") if again else "")
+                ask(lambda: c.start(count, f"w{old}", old))
+                got = ask(lambda: c.get(count, f"w{old}").result(timeout="60s") if again else "")
                 if again and got != text(old): wrong.append(f"w{old} says {str(got)[:40]}")
             with lock: done[0] += 1
     except Exception as e: wrong.append(repr(e))
@@ -102,12 +112,10 @@ for again in (False, True):
         if time.time() - t0 > 400: wrong.append(f"took too long, {done[0]} done"); break
     for i in back: children[i] = boot(i)
     if wrong: break
-c = clot.Client(urls, token=env["CLOT_TOKEN"])
 if not wrong:
-    for k in range(20):
-        ask(lambda: c.start(f"total{k}", "total", "", key=f"k{k}"))
-        got, want = ask(lambda: c.result(f"total{k}", timeout=60, key=f"k{k}")), len(range(k, total, 20))
-        if int(got) != want: wrong.append(f"counter {k} says {got}, not {want}")
+    ran = open(os.path.join(folder, "ran")).read().splitlines()
+    # One that was cut off may be missing, and nobody may be there twice.
+    if len(set(ran)) != len(ran) or len(ran) < total - 20 * killed: wrong.append(f"{len(ran)} lines for {total}, {len(set(ran))} different")
     if most < 3: wrong.append("there were hardly any files")
 sizes = [(len(files(i)), sum(os.path.getsize(f) for f in files(i)) >> 20, os.path.getsize(logs[i]) >> 20) for i in range(size)]
 for p in children: p.kill(); p.wait()

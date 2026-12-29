@@ -7,78 +7,110 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import clot
 
 
-def effect(name):
+def effect(name: str) -> None:
     with open(os.environ["EFFECTS"], "a") as f:
         f.write(name + "\n")
     time.sleep(0.002)
 
 
-def collect(ctx, name):
-    try:
-        ctx.run("once", lambda key: effect(name), retry="never")
-    except clot.Interrupted:
-        ctx.run("noted", lambda key: effect(name + " unsure"), retry="safe")
-    got = []
-    while (m := ctx.wait("m")) != "end":
-        got.append(m)
-    ctx.set("got", json.dumps(got))
-    # With several engines, this one is often at another, so what they tell each other has to arrive.
-    if ctx.answer(ctx.start("echo", "echo", name, key=f"e{name}")) != name:
-        raise clot.Failure("the echo is wrong")
-    if name.endswith("7"):
-        raise clot.Failure("seven")
-    return got
+m = clot.signal("m", str)
+noted = clot.step(effect)
 
 
-def echo(ctx, name):
+@clot.step(once=True)
+def once(name: str) -> None:
+    effect(name)
+
+
+@clot.workflow
+def echo(name: str) -> str:
     return name
 
 
-def spin(ctx, _):
+@clot.workflow
+def collect(n: int) -> list[str]:
+    try:
+        once(f"{n}")
+    except clot.Interrupted:
+        noted(f"{n} unsure")
+    got = []
+    while (next := m.wait()) != "end":
+        got.append(next)
+    # With several engines, this one is often at another, so what they tell each other has to arrive.
+    if clot.start(echo, f"{clot.id()}/echo", f"{n}").result() != f"{n}":
+        raise clot.Failure("the echo is wrong")
+    if n % 10 == 7:
+        raise clot.Failure("seven", got)
+    return got
+
+
+# For other checks.
+@clot.workflow
+def spin():
     while True:
         pass
 
 
-def nap(ctx, _):
-    return ctx.run("nap", lambda key: effect(f"nap {ctx.id}") or time.sleep(0.5) or "ok", retry="safe")
+@clot.step
+def rest(name: str) -> str:
+    effect(f"nap {name}")
+    time.sleep(0.5)
+    return "ok"
 
 
-def once(ctx, _):
-    return ctx.run("once", lambda key: time.sleep(0.3) or "ok", retry="never")
+@clot.workflow
+def nap() -> str:
+    return rest(clot.id())
 
 
-def big(ctx, two):
+@clot.step(once=True)
+def rest_once() -> str:
+    time.sleep(0.3)
+    return "ok"
+
+
+@clot.workflow
+def only_once() -> str:
+    return rest_once()
+
+
+only_once.name = "once"  # The other one is the step.
+
+
+@clot.workflow
+def big(two: str) -> str:
     return two * 150000
 
 
 def client(url, count):
-    c = clot.Client(url.split(","), token=os.environ.get("CLOT_TOKEN", ""), patience=int(os.environ.get("PATIENCE", 30)))
+    c = clot.Client(url.split(","), patience=f"{os.environ.get('PATIENCE', 30)}s")
     say, run, began = threading.Lock(), os.environ.get("RUN", ""), []
     end = time.monotonic() + int(count[:-1]) if count.endswith("s") else None
     names = itertools.takewhile(lambda _: time.monotonic() < end, itertools.count()) if end else iter(range(int(count)))
 
     def one(n):
-        id, key, sent = f"{run}w/{n} é", f"{run}k{n}", []
-        c.start(id, "collect", str(n), key=key)
+        id, sent = f"{run}w/{n} é", []
+        h = c.start(collect, id, n)
         for i in range(random.randrange(4)):
             time.sleep(random.random() / 20)
             try:
-                sent.append([f"{i} ☃", c.signal(id, "m", f"{i} ☃", key=key)])
+                sent.append([f"{i} ☃", h.send(m, f"{i} ☃")])
             except clot.Unsure:
                 sent.append([f"{i} ☃", None])
-        while c.status(id, key=key)["status"] == "running":
+        while c.status(id)["status"] == "running":
             try:
-                c.signal(id, "m", "end", key=key)
+                h.send(m, "end")
                 break
             except clot.Unsure:
                 pass
         try:
-            out = json.loads(c.result(id, key=key))
+            out = kept = h.result()
         except clot.Failure as e:
-            out = e.reason
-        again = c.start(id, "collect", str(n), key=key)
+            out, kept = e.reason, e.data
+        # It has ended, so another one with the same id and input is this one.
+        c.start(collect, id, n)
         with say:
-            print(json.dumps([n, sent, out, json.loads(c.value(key, "got")), again]), flush=True)
+            print(json.dumps([n, sent, out, kept, c.status(id)["status"] == "running"]), flush=True)
 
     def work():
         for n in names_safely():
@@ -99,9 +131,10 @@ def client(url, count):
     if end: print(f"began {len(began)}", file=sys.stderr)
 
 
+flows = [collect, echo, spin, nap, only_once, big]
 if sys.argv[1] == "worker":
-    clot.serve({"collect": collect, "echo": echo})
+    clot.serve(flows)
 elif sys.argv[1] == "far":
-    clot.connect({"collect": collect, "echo": echo, "spin": spin, "nap": nap, "once": once, "big": big}, sys.argv[2].split(","), at_once=int(sys.argv[3]))
+    clot.serve(flows, url=sys.argv[2].split(","), at_once=int(sys.argv[3]))
 else:
     client(sys.argv[2], sys.argv[3])

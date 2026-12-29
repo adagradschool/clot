@@ -17,11 +17,19 @@ ENV = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()} | {"CLOT
 WORKER = """
 import sys; sys.path.insert(0, %r)
 import clot
-def parent(ctx, n): return int(ctx.answer(ctx.start("child", "child", n, key=f"k{n}")))
-def child(ctx, n): return ctx.run("double", lambda key: int(n) * 2, retry="safe")
-clot.connect({"parent": parent, "child": child}, sys.argv[1].split(","))
+@clot.step
+def double(n: int) -> int: return n * 2
+@clot.workflow
+def child(n: int) -> int: return double(n)
+@clot.workflow
+def parent(n: int) -> int: return clot.start(child, f"{clot.id()} child", n).result()
+clot.serve([parent, child], url=sys.argv[1].split(","))
 """ % os.path.join(HERE, "../sdk/python")
 bad = []
+
+
+@clot.workflow
+def parent(n: int) -> int: ...
 
 
 def check(what, ok, more=""):
@@ -81,9 +89,9 @@ def work(tag, n=60):
     client = clot.Client(urls)
     w = subprocess.Popen([sys.executable, "-c", WORKER, ",".join(urls)], env=ENV, stderr=subprocess.DEVNULL)
     try:
-        for i in range(n): client.start(f"{tag}{i}", "parent", f"{i}")
-        got = [client.result(f"{tag}{i}", timeout=30) for i in range(n)]
-        return got == [str(2 * i) for i in range(n)] or print("    ", got[:5])
+        for i in range(n): client.start(parent, f"{tag}{i}", i)
+        got = [client.get(parent, f"{tag}{i}").result(timeout="30s") for i in range(n)]
+        return got == [2 * i for i in range(n)] or print("    ", got[:5])
     except Exception as e:
         print("    ", repr(e)); return False
     finally:

@@ -44,6 +44,11 @@ def helper(version, i):
     return subprocess.Popen([sys.executable, f"{HERE}/rolling.py", ",".join(urls), version, *only], env=env, stdout=said, stderr=said)
 
 
+@clot.workflow
+def order() -> list[str]: ...
+go = clot.signal("go")
+
+
 machines = [boot(i, True) for i in range(SIZE)]
 fleets, lock = {1: [helper("v1", 0), helper("v1", 1)]}, threading.Lock()
 wrong, least, killed, over = [], {}, {"machines": 0, "workers": 0}, threading.Event()
@@ -66,14 +71,14 @@ def visit(me):
     while not over.is_set():
         name, at_least = f"o{me}-{n}", confirmed
         n += 1
-        ask(lambda: c.start(name, "order"))
+        ask(lambda: c.start(order, name))
         least[name] = at_least
         open_.append((time.time() + mine.choice([0, 0.5, 2, 6]), name))
         for due, who in [x for x in open_ if x[0] < time.time()]:
-            ask(lambda: c.signal(who, "go", ""))
+            ask(lambda: c.get(order, who).send(go))
             open_.remove((due, who))
         time.sleep(0.03)
-    for _, who in open_: ask(lambda: c.signal(who, "go", ""))
+    for _, who in open_: ask(lambda: c.get(order, who).send(go))
 
 
 def trouble():
@@ -141,7 +146,7 @@ if len(fleets) > 1: wrong.append(f"still there: {ask(c.versions)}")
 used = set()
 for name, at_least in least.items():
     try:
-        got = ask(lambda: c.result(name, timeout=30)).split()
+        got = ask(lambda: c.get(order, name).result(timeout="30s"))
     except (clot.Stuck, clot.Failure, clot.TimedOut) as e:
         wrong.append(f"{name}: {type(e).__name__} {e}")
         continue

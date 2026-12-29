@@ -14,23 +14,28 @@ import clot
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINES = os.environ.get("ENGINES", "1")
 if sys.argv[1] == "work":
-    def note(ctx, x):
-        def write(key):
-            time.sleep(0.004)
-            with open(sys.argv[3], "a") as f: f.write(x + "\n")
-        ctx.run("write", write, retry="never")
+    @clot.step(once=True)
+    def write(x: str):
+        time.sleep(0.004)
+        with open(sys.argv[3], "a") as f: f.write(x + "\n")
+    @clot.workflow
+    def note(x: str) -> str:
+        write(x)
         return "wrote " + x
-    clot.connect({"note": note}, sys.argv[2], at_once=2)
+    clot.serve([note], url=sys.argv[2], at_once=2)
     sys.exit()
+
+@clot.workflow
+def note(x: str) -> str: ...
 
 CLOT, COUNT = sys.argv[1], int((sys.argv[2:] + ["6000"])[0])
 FILES = 700
 TS = """
-import { Client } from "%s/../sdk/typescript/clot.ts";
-const c = new Client(process.argv[2]); let bad = 0;
+import { Client, workflow } from "%s/../sdk/typescript/clot.ts";
+const c = new Client(process.argv[2]), note = workflow("note", async (x: string) => x); let bad = 0;
 await Promise.all(Array.from({ length: %d }, async (_, i) => {
-  if (!await c.start(`t${i}`, "note", `t${i}`)) bad++;
-  if (await c.result(`t${i}`, { timeout: 100_000 }) !== `wrote t${i}`) bad++;
+  const h = await c.start(note, `t${i}`, `t${i}`);
+  if (await h.result("100s") !== `wrote t${i}`) bad++;
 }));
 console.log(bad);
 """
@@ -51,15 +56,14 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as s:
     # Half from TypeScript, all at once. Half from Python, in as many threads as don't fit in either.
     open(f"{d}/t.ts", "w").write(TS % (HERE, COUNT // 2))
     node = subprocess.Popen(["node", "--no-warnings", f"{d}/t.ts", url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    c, left, lock = clot.Client(url, patience=100), iter(range(COUNT // 2)), threading.Lock()
+    c, left, lock = clot.Client(url, patience="100s"), iter(range(COUNT // 2)), threading.Lock()
 
     def one_by_one():
         while True:
             with lock: i = next(left, None)
             if i is None: return
             try:
-                if not c.start(f"p{i}", "note", f"p{i}"): wrong.append(f"p{i} was there already")
-                got = c.result(f"p{i}", timeout=100)
+                got = c.start(note, f"p{i}", f"p{i}").result(timeout="100s")
                 if got != f"wrote p{i}": wrong.append(f"p{i}: {got}")
             except Exception as e: wrong.append(f"p{i}: {e!r}")
     threads = [threading.Thread(target=one_by_one) for _ in range(500)]

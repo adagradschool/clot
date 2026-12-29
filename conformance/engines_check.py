@@ -2,10 +2,9 @@
 
     python3 conformance/engines_check.py CLOT_SERVER [ENGINES] [python|typescript|bun] [ORDERS] [KILLS] [SEED]
 
-Each order starts two payments whose keys belong to any engine, sends a signal to one workflow and waits for the end of
-another. Each payment counts up its key's number. So every key has to end with as many as it had payments, and no payment
-may see the same number as another. The last thing it does is list everything, and compare what the engines say together
-with what was started. Half of the workers are started by the server, and half connect.
+Each order starts two payments, sends a signal to one workflow and waits for the end of another, and all of these belong to any
+engine. Each payment needs a lock, which can be at yet another engine. No two may ever have the same lock, and nothing is
+charged twice. The last thing it does is list everything, and compare what the engines say together with what was started. Half of the workers are started by the server, and half connect.
 
 With CLUSTER=3, that's three machines, each with all the engines, and they get killed one at a time.
 """
@@ -18,31 +17,53 @@ import clot
 if len(sys.argv) > 1 and sys.argv[1] == "work":
     where = sys.argv[2]
 
-    def pay(ctx, _):
-        n = int(ctx.get("n") or "0") + 1
-        ctx.set("n", str(n))
+    def note(file, line):
+        with open(f"{where}/{file}", "a") as f: f.write(line + "\n")
 
-        def charge(key):
-            with open(f"{where}/charges", "a") as f: f.write(key + "\n")
-        try: ctx.run("charge", charge, retry="never")
-        except clot.Interrupted: pass  # A crash left it unsure. What matters is that nothing is charged twice.
-        return str(n)
+    @clot.step
+    def enter(key: str, who: str): note("locks", f"in {key} {who}")
+    @clot.step
+    def leave(key: str, who: str): note("locks", f"out {key} {who}")
+    @clot.step(once=True)
+    def charge(): note("charges", clot.key())
+    from_ = clot.signal("from", str)
 
-    def order(ctx, input):
-        a, b, partner, watched, key, other = [w.strip("-") for w in input.split(" ")]
-        first = ctx.start("a", "pay", input, key=a)
-        second = ctx.start("b", "pay", input, key=b)
-        told = ctx.send(partner, "from", input, key=key)
-        r = ctx.result(watched, key=other)
-        return f"{ctx.answer(first)} {ctx.answer(second)} {'true' if told else 'false'} {r.text}"
+    @clot.workflow
+    def pay(its: tuple[str, str]) -> str:
+        key, who = its
+        with clot.lock(key):
+            enter(key, who)
+            try: charge()
+            except clot.Interrupted: pass  # A crash left it unsure. What matters is that nothing is charged twice.
+            leave(key, who)
+        return who
 
-    def watched(ctx, _):
-        ctx.sleep(0.3)
+    @clot.workflow
+    def partner() -> str: return from_.wait()
+
+    @clot.workflow
+    def watched() -> str:
+        clot.sleep("300ms")
         return "seen"
-    workflows = {"pay": pay, "order": order, "partner": lambda ctx, _: ctx.wait("from"), "watched": watched}
-    if len(sys.argv) > 3: clot.connect(workflows, sys.argv[3], at_once=2)
-    else: clot.serve(workflows)
+
+    @clot.workflow
+    def order(its: list[str]) -> list:
+        me, a, b, other, seen = its
+        first = clot.start(pay, f"{me}/a", (a, f"{me}/a"))
+        second = clot.start(pay, f"{me}/b", (b, f"{me}/b"))
+        told = clot.get(partner, other).send(from_, me)
+        return [told, clot.get(watched, seen).result(), first.result(), second.result()]
+    clot.serve([pay, order, partner, watched], **({"url": sys.argv[3].split(","), "at_once": 2} if len(sys.argv) > 3 else {}))
     sys.exit()
+
+# Only their names and types are for here.
+@clot.workflow
+def order(its: list[str]) -> list: ...
+@clot.workflow
+def partner() -> str: ...
+@clot.workflow
+def watched() -> str: ...
+
 
 args = sys.argv[1:] + ["3", "python", "2000", "12", str(random.randrange(10**6))][len(sys.argv) - 2:]
 CLOT, ENGINES, LANGUAGE = os.path.abspath(args[0]), int(args[1]), args[2]
@@ -81,25 +102,21 @@ def ask(what):
 
 
 servers, workers = [boot(i, True) for i in range(SIZE)], [helper()]
-orders = [[f"k{dice.randrange(KEYS)}", f"k{dice.randrange(KEYS)}", f"p{i}", f"s{i}", f"-other{i % 50}" if i % 2 else "-", f"-another/{i % 200}" if i % 3 else "-"] for i in range(ORDERS)]
-def own(i): return f"o{i % 300}" if i % 4 == 0 else ""
-def full(id, key): return f"@{key.replace('/', '%2F')}/{id}" if key else id
-answers = {}
+orders = [[f"o{i}", f"k{dice.randrange(KEYS)}", f"k{dice.randrange(KEYS)}", f"p{i}", f"s{i}"] for i in range(ORDERS)]
 
 
 def visit(t):
     c = clot.Client(URL, token=env["CLOT_TOKEN"])
     try:
         for i in range(t, ORDERS, 16):
-            o = orders[i]
-            ask(lambda: c.start(o[2], "partner", key=o[4][1:]))
-            ask(lambda: c.start(o[3], "watched", key=o[5][1:]))
-            ask(lambda: c.start(f"o{i}", "order", " ".join(o), key=own(i)))
+            ask(lambda: c.start(partner, f"p{i}"))
+            ask(lambda: c.start(watched, f"s{i}"))
+            ask(lambda: c.start(order, f"o{i}", orders[i]))
         for i in range(t, ORDERS, 16):
-            o = orders[i]
-            answers[i] = ask(lambda: c.result(f"o{i}", timeout=60, key=own(i))).split(" ")
-            if answers[i][2:] != ["true", "seen"]: wrong.append(f"o{i} says {answers[i]}")
-            if ask(lambda: c.result(o[2], timeout=60, key=o[4][1:])) != " ".join(o): wrong.append(f"{o[2]} got another letter")
+            its = ask(lambda: c.get(order, f"o{i}").result(timeout="60s"))
+            if its != [True, "seen", f"o{i}/a", f"o{i}/b"]: wrong.append(f"o{i} says {its}")
+            letter = ask(lambda: c.get(partner, f"p{i}").result(timeout="60s"))
+            if letter != f"o{i}": wrong.append(f"p{i} got another letter: {letter}")
     except Exception as e: wrong.append(repr(e))
 
 
@@ -126,19 +143,22 @@ while any(t.is_alive() for t in threads):
             servers[i] = boot(i)
         else: workers[0].kill(); workers[0].wait(); workers[0] = helper()
     if time.time() - began > 150: wrong.append("took too long"); break
-c, seen = clot.Client(URL, token=env["CLOT_TOKEN"]), collections.defaultdict(list)
+c, waited = clot.Client(URL, token=env["CLOT_TOKEN"]), 0
 if not wrong:
-    for i, o in enumerate(orders):
-        for key, n in zip(o[:2], answers[i]): seen[key].append(int(n))
-    for key, all_ in seen.items():
-        if sorted(all_) != list(range(1, len(all_) + 1)): wrong.append(f"{key} counted {sorted(all_)[:9]}...")
-        if ask(lambda: c.value(key, "n")) != str(len(all_)): wrong.append(f"{key} is {c.value(key, 'n')} after {len(all_)}")
+    # Whoever goes in before the one before has been out had the lock at the same time.
+    holder, out = {}, set()
+    for line in open(f"{folder}/locks").read().split("\n")[:-1]:
+        what, key, who = line.split(" ")
+        if what == "out": out.add(who)
+        elif holder.get(key, who) != who and holder[key] not in out: wrong.append(f"{who} got {key} while {holder[key]} had it")
+        if what == "in": holder[key] = who
+    if len(out) != 2 * ORDERS: wrong.append(f"{len(out)} had their lock")
     charges = open(f"{folder}/charges").read().split("\n")[:-1]
     if len(set(charges)) != len(charges) or len(charges) < 2 * ORDERS - 40 * KILLS - 1: wrong.append(f"{len(charges)} charges, {len(set(charges))} of them different")
-    # All of them, each once. The payments are at any engine.
+    # All of them, each once.
     listed = collections.Counter(w["id"] for w in ask(lambda: list(c.list())))
     twice = [w for w, n in listed.items() if n > 1]
-    missing = [w for i, o in enumerate(orders) for w in (full(f"o{i}", own(i)), full(f"p{i}", o[4][1:]), full(f"s{i}", o[5][1:]), f"@{o[0]}//{full(f'o{i}', own(i))}/a", f"@{o[1]}//{full(f'o{i}', own(i))}/b") if w not in listed]
+    missing = [w for i in range(ORDERS) for w in (f"o{i}", f"p{i}", f"s{i}", f"o{i}/a", f"o{i}/b") if w not in listed]
     if len(listed) != 5 * ORDERS: wrong.append(f"{len(listed)} in the list")
     if twice or missing: wrong.append(f"listed twice: {twice[:4]}, not at all: {missing[:4]}")
 for s in servers: s.send_signal(signal.SIGTERM)

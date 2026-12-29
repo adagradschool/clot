@@ -2,11 +2,12 @@
 
     http_check.py CLOT [ENGINES]
 """
-import collections, json, traceback, os, random, re, socket, subprocess, sys, tempfile, threading, time
+import json, traceback, os, random, re, socket, subprocess, sys, tempfile, threading, time, typing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, f"{HERE}/../sdk/python")
 import clot
+from raw import Raw
 
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0))
@@ -52,16 +53,16 @@ def rude():
     s = connect()
     s.sendall(req("PUT", "/workflows/p1?kind=echo&wait=9", "one") + req("PUT", "/workflows/p2?kind=nap&wait=9", "two") + req("GET", "/workflows/p1") + req("GET", "/nope") + req("PUT", "/workflows/p3?kind=echo", "3"))
     got = read(s, 5)
-    check("pipelining", [x[0] for x in got] == [201, 201, 200, 404, 201] and '"one"' in got[0][1] and '"two"' in got[1][1] and '"one"' in got[2][1], got)
+    check("pipelining", [x[0] for x in got] == [201, 201, 200, 404, 201] and r'\"one\"' in got[0][1] and r'\"two\"' in got[1][1] and r'\"one\"' in got[2][1], got)
     # The second comes while the first waits.
     s.sendall(req("PUT", "/workflows/p4?kind=rest&wait=9", "four"))
     time.sleep(0.1)
     s.sendall(req("GET", "/health"))
     got = read(s, 2)
-    check("taking turns", len(got) == 2 and '"four"' in got[0][1] and "true" in got[1][1], got)
+    check("taking turns", len(got) == 2 and r'\"four\"' in got[0][1] and "true" in got[1][1], got)
     # One byte at a time.
     for b in req("PUT", "/workflows/slow?kind=echo&wait=9", "drip"): s.sendall(bytes([b]))
-    check("drip", '"drip"' in read(s, 1)[0][1])
+    check("drip", r'\"drip\"' in read(s, 1)[0][1])
     # Told to close.
     for r in (req("GET", "/health", headers="Connection: close\r\n"), req("GET", "/health", version="1.0"), b"nonsense\r\n\r\n", b"HEAD /health HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"):
         s = connect()
@@ -103,38 +104,55 @@ def rude():
 
 
 def stopping():
-    c = clot.Client(f"http://127.0.0.1:{PORT}")
-    def ends(id, key=""):
-        try: return c.result(id, timeout=5, key=key)
+    c, raw = clot.Client(f"http://127.0.0.1:{PORT}"), Raw(f"http://127.0.0.1:{PORT}")
+    def begin(id, kind, input="", **more): return raw("PUT", "workflows", id, kind=kind, body=input and json.dumps(input), **more)
+    def ends(id):
+        try: return c.get(echo, id).result(timeout="5s")
         except clot.Failure as e: return f"failed {e.reason}"
-    c.start("undo", "undo", key="one")
-    c.start("behind", "echo", "next", key="one")
-    c.start("called off", "echo", "never", key="one")
-    c.cancel("called off", key="one")
-    check("called off", ends("called off", "one") == "failed cancelled", c.status("called off", key="one"))
-    c.cancel("undo", key="one"); c.cancel("@one/undo")
-    check("cancelled", ends("undo", "one") == "failed undone: cancelled", c.status("undo", key="one"))
-    check("its key is free", ends("behind", "one") == "next")
+    begin("undo", "undo", key="one")
+    begin("behind", "echo", "next", key="one")
+    begin("called off", "echo", "never", key="one")
+    raw("POST", "workflows", "called off", "cancel", key="one")
+    check("called off", ends("@one/called off") == "failed cancelled", c.status("@one/called off"))
+    raw("POST", "workflows", "undo", "cancel", key="one"); c.get(echo, "@one/undo").cancel()
+    check("cancelled", ends("@one/undo") == "failed undone: cancelled", c.status("@one/undo"))
+    check("its key is free", ends("@one/behind") == "next")
     # Another key can have one with the same id, and so can nobody.
-    check("of its key", c.status("undo") is None and c.start("undo", "echo", "2", key="two") and c.start("undo", "echo", "3") and not c.start("undo", "undo", key="one")
-          and [ends("undo", "two"), ends("undo"), ends("@two/undo"), ends("undo", "one")] == ["2", "3", "2", "failed undone: cancelled"])
+    check("undo without a key", c.status("undo") is None)
+    begin("undo", "echo", "2", key="two"); begin("undo", "echo", "3"); begin("undo", "undo", key="one")
+    check("of its key", [ends(x) for x in ("@two/undo", "undo", "@one/undo")] == ["2", "3", "failed undone: cancelled"])
     odd = "a/b%2F é@☃"
-    check("an odd key", c.start("x/y", "echo", "odd", key=odd) and c.result("x/y", 5, key=odd) == "odd" and c.status("x/y", key=odd)["id"] == "@a%2Fb%252F é@☃/x/y" and not c.start("@a%2Fb%252F é@☃/x/y", "echo", "odd"))
-    c.start("stubborn", "never"); c.kill("stubborn"); c.kill("stubborn")
+    begin("x/y", "echo", "odd", key=odd); begin("@a%2Fb%252F é@☃/x/y", "echo", "odd")
+    check("an odd key", ends("@a%2Fb%252F é@☃/x/y") == "odd" and raw("GET", "workflows", "x/y", key=odd)["id"] == "@a%2Fb%252F é@☃/x/y")
+    begin("stubborn", "never"); c.kill("stubborn"); c.kill("stubborn")
     check("killed", ends("stubborn") == "failed killed")
     t = time.time()
-    c.start("later", "echo", "at last", after=0.7)
+    begin("later", "echo", "at last", after=1)
     check("later", ends("later") == "at last" and 0.99 < time.time() - t < 2, time.time() - t)
     for target in ("/workflows/x?kind=echo&after=soon", "/workflows/x?kind=echo&after=99999999999"):
         s = connect(); s.sendall(req("PUT", target)); check("odd after", read(s, 1)[0][0] == 400, target)
     s = connect(); s.sendall(req("POST", "/workflows/nobody/cancel") + req("GET", "/workflows/undo/kill")); check("odd stops", [x[0] for x in read(s, 2)] == [404, 405])
 
 
-def undo(ctx, _):
-    try: return ctx.wait("never")
+never_ = clot.signal("never", str)
+@clot.workflow
+def undo() -> str:
+    try: return never_.wait()
     except clot.Cancelled as e:
-        ctx.sleep(0.05)
+        clot.sleep("50ms")
         raise clot.Failure(f"undone: {e.reason}")
+@clot.workflow
+def echo(x: str) -> str: return x
+@clot.workflow
+def nap(x: str) -> str: clot.sleep("10ms"); return x
+@clot.workflow
+def rest(x: str) -> str: clot.sleep("400ms"); return x
+@clot.workflow
+def never(x: typing.Any) -> str: return never_.wait()
+@clot.workflow
+def bug(x: typing.Any): {}[1]
+@clot.workflow
+def die(x: typing.Any): os._exit(3)
 
 
 def walk_away():
@@ -150,8 +168,7 @@ def polite(n):
     c = clot.Client(f"http://127.0.0.1:{PORT}")
     for i in range(80):
         id = f"{n}-{i}"
-        c.start(id, random.choice(["echo", "nap"]), id)
-        check("result", c.result(id) == id, id)
+        check("result", c.start(random.choice([echo, nap]), id, id).result() == id, id)
 
 
 def in_order(trace):
@@ -179,7 +196,7 @@ def in_order(trace):
 
 
 if sys.argv[1] == "worker":
-    clot.serve({"echo": lambda ctx, x: x, "nap": lambda ctx, x: (ctx.sleep(0.01), x)[1], "undo": undo, "rest": lambda ctx, x: (ctx.sleep(0.4), x)[1], "never": lambda ctx, x: ctx.wait("never"), "bug": lambda ctx, x: {}[1], "die": lambda ctx, x: os._exit(3)})
+    clot.serve([echo, nap, undo, rest, never, bug, die])
     sys.exit()
 with tempfile.TemporaryDirectory() as d:
     log = open(f"{d}/out", "w")
