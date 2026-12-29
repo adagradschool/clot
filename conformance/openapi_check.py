@@ -203,12 +203,12 @@ try:
     # `later_ms` needs a crowd, and the rest of Health a cluster.
     unseen = {f"{n}.{k}" for n, s in strict.items() for k in s["properties"] if k not in fields.get(n, set())} - {"Status.later_ms", "Error.again", "Error.busy", "Health.role", "Health.leader", "Health.engine", "Health.engines", "Version.runs_on", "Listed.paused", "History.version"}
     if unseen: wrong.append(f"nobody has seen {sorted(unseen)}")
-    # The README has the same ones.
-    readme = open(os.path.join(here, "..", "README.md")).read()
+    # The docs have the same ones.
+    readme = open(os.path.join(here, "..", "docs", "http.md")).read()
     table = {(m, re.sub(r"[A-Z]{2,}", "{}", p.split("?")[0].replace("NEWID", "ID"))) for line in readme.split("\n") if line.startswith("| `") for m, p in re.findall(r"`(PUT|GET|POST|DELETE) (/[^`]*)`", line)}
     here_too = {(m, re.sub(r"{\w+}", "{}", p)) for m, p, _ in ops.values()}
-    for x in sorted(table - here_too): wrong.append(f"only the README has {x}")
-    for x in sorted(here_too - table): wrong.append(f"the README doesn't have {x}") if x[1] not in ("/health", "/workflows/{}/resume") else None
+    for x in sorted(table - here_too): wrong.append(f"only docs/http.md has {x}")
+    for x in sorted(here_too - table): wrong.append(f"docs/http.md doesn't have {x}") if x[1] not in ("/health", "/workflows/{}/resume") else None
 
 finally:
     server.kill(); server.wait()

@@ -1,6 +1,6 @@
 # Clot on several machines
 
-It works: [how to run one](README.md#running-a-cluster). This is what it has to promise, why it's built the way
+It works: [how to run one](docs/run.md#running-a-cluster). This is what it has to promise, why it's built the way
 it is, and what's missing. The protocol is in [replica/](replica/README.md), and `server/cluster.blood` connects it
 to the engine.
 
@@ -220,7 +220,7 @@ starts before the promise is on disk.
 
 ## Partitions
 
-[Several engines](README.md#using-more-cores) on one machine are partitions: each has a log, a thread and some of the workflows. `clot/split.blood` says
+[Several engines](docs/run.md#using-more-cores) on one machine are partitions: each has a log, a thread and some of the workflows. `clot/split.blood` says
 who has what, and `clot/mail.blood` is how they reach each other.
 
 - **Where something is:** `hash(id) % N`, up to the first `/` in the id. One with a key is called `@KEY/ID`, so it's always where its key is.

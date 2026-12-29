@@ -178,7 +178,7 @@ Not run: W2, soak and overload tests, and the real failover tests, which need se
 
 ## Several engines on one machine
 
-One engine is one thread. With [`--engines`](../README.md#using-more-cores), there are several, each with its own log and its own part of the
+One engine is one thread. With [`--engines`](../docs/run.md#using-more-cores), there are several, each with its own log and its own part of the
 workflows. They leave each other messages in those logs. On a computer with 4 cores, `clot-bench cores FILE ENGINES WORKFLOWS WAVE KIND` runs
 10 compiled steps for each workflow, with nothing else on the machine: no workers, no HTTP. Workflows a second with 2,000 at a time in each
 engine, the middle one of three runs:
@@ -246,7 +246,7 @@ takes longer the more there is to remember:
 | Results kept for 10 seconds | 82 MB | 0.4–1.3 s |
 
 That's four kills each, with little else going on. The next table has everything measured again, with `ENGINES=3` for
-[an engine led by each machine](../README.md#several-engines-in-a-cluster), three runs each on 28 December 2026:
+[an engine led by each machine](../docs/run.md#several-engines-in-a-cluster), three runs each on 28 December 2026:
 
 | | One engine | Three |
 |---|---|---|
@@ -330,7 +330,7 @@ All that was printed is in [real-servers/](real-servers), runs 6 to 8.
 
 **A cluster of three** (CCX23, 4 dedicated cores each, all in one place, Node.js on the load's server). Each was measured twice, taking turns:
 
-| Clients at a time | [One leader](../README.md#running-a-cluster) | [A leader on each machine](../README.md#several-engines-in-a-cluster) |
+| Clients at a time | [One leader](../docs/run.md#running-a-cluster) | [A leader on each machine](../docs/run.md#several-engines-in-a-cluster) |
 |---|---|---|
 | 450 | 27,900–28,900 a second, half within 15–16 ms | 39,600–40,100 a second, half within 11 ms |
 | 950 | 29,600–31,500 a second, 28–30 ms | 56,500–56,900 a second, 16 ms |
@@ -377,7 +377,7 @@ when the machine at the other end lost its power, froze or was cut off completel
 
 The same three servers for each, one after the other: Hetzner CCX23 with 4 dedicated cores and 16 GB, all in one place. The workers (10 Node.js processes on 10 cores) and
 Restate's load generator (6 cores) were on a fourth, with 16 shared cores (CPX62). `cluster/` has all of it. Everything it printed is in [real-servers/](real-servers): run 9 is
-all three, with clot as it was then, and run 10 is clot with the changes for [overload](../README.md#more-than-the-workers-can-do) that came out of it.
+all three, with clot as it was then, and run 10 is clot with the changes for [overload](../docs/run.md#more-than-the-workers-can-do) that came out of it.
 
 The highest rate held for one minute, in workflows a second:
 

@@ -1,6 +1,6 @@
 # How clot should feel to use
 
-The design of the SDKs, the command line and what clot says when something is wrong. This is what we decided. Nothing of it is built yet, apart from what the README says. Breaking changes are fine, because nobody uses clot yet.
+The design of the SDKs, the command line and what clot says when something is wrong. This is what we decided. The SDKs and the engine are like this now, and the [README](README.md) says how to use them. Breaking changes are fine, because nobody uses clot yet.
 
 ## The rules
 
@@ -162,7 +162,7 @@ charge(item)
 - Forgetting it can be fixed: the workflow is stuck, and goes on after adding `patched` and `retry`, without doing anything twice. The message has to help: `the code now begins with "check", but this workflow began with "charge". If you added "check", put it in: if clot.patched("…")`.
 - Keeping old workers for old versions stays in the engine and in the docs about running clot. It needs nothing in a workflow.
 - **For bigger changes, one `patched` at the top** that picks between the old workflow and the new one, as two ordinary functions. So there's one `if` for each version that still has workflows, instead of many in the middle.
-- **`clot patches` says which ones can go:** `order  check first  can go`, or `3 may still need it, the oldest is order-17, 12 days`. These are the workflows that began before the patch was first used, and have no yes. That can be too careful, but never the other way round.
+- **`clot patches` says which ones can go:** `order  check first  can go`, or `3 may still need it, the oldest is order-17, 12 days`. These are the workflows that have no yes and began before the patch was first used, or up to a day after that, because old workers can still be there then. That can be too careful, but never the other way round.
 
 ## What gets caught, and when
 
@@ -211,7 +211,7 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 - **`clot dev orders.ts`** starts everything, restarts on changes and prints each step.
 - **There's one `serve`**, whether the engine started it or it connects by itself. `open` stays for clot inside a program, and so do the functions for serverless.
 - **A worker does many steps at once**, unless told otherwise.
-- **Tracing works by itself.** You only say where traces go (`--traces`), and nothing in a workflow changes. `start` joins the trace that's running in the caller, and inside a step the step is the current trace, so HTTP libraries that use OpenTelemetry show up below it. Without OpenTelemetry in the program nothing happens, and it isn't a dependency. `traceparent` goes from the SDKs.
+- **Tracing works by itself.** You only say where traces go (`--traces`), and nothing in a workflow changes. `start` joins the trace that's running in the caller, and inside a step the step is the current trace, so HTTP libraries that use OpenTelemetry show up below it. Bun's own `fetch` doesn't. Without OpenTelemetry in the program nothing happens, and it isn't a dependency. `traceparent` goes from the SDKs.
 
 ## Testing
 

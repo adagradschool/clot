@@ -122,6 +122,8 @@ Say what was there and what's there now, because someone has to find the place. 
 
 Before each comparison, skip any steps in the history that are *patched* (7): the code no longer asks about those changes.
 
+The SDKs here only have effects, sleeps, signals, children, cancelling, results and splits. The rest is for others, and Blood uses it.
+
 | Step | Called | Without an answer |
 |---|---|---|
 | an effect | anything | see below |
@@ -139,7 +141,7 @@ Before each comparison, skip any steps in the history that are *patched* (7): th
 | another's result | `result ID` | ask 3, or 7 if it's cancelled and doesn't know. Then it's `+` and the result, `-` and why it failed, or `?` |
 | a call | `fetch METHOD URL` | ask 4 |
 
-**What another is called.** A child without a key is `PARENT/NAME`. One with a key is `@KEY//PARENT/NAME`, with `%25` for a `%` in the key and
+**What another is called.** The SDKs here have no keys, and use the id that the workflow gives them as it is. Otherwise, a child without a key is `PARENT/NAME`. One with a key is `@KEY//PARENT/NAME`, with `%25` for a `%` in the key and
 `%2F` for a `/`. Workflows from before that rule have children with a key that are called `PARENT/NAME`. So look at the next step that isn't a
 patch first: if it's `call PARENT/NAME KIND`, that's what it's called. A workflow that a client started as `ID` with a key is `@KEY/ID`.
 
@@ -203,7 +205,7 @@ bytes, `:`, the reason, and the data. If what follows the byte 1 makes no sense,
 | `u8`, `u64` | 6 and 0 |
 | `u8`, text | how it ended. 0: done, and the result. 1: failed, and why. 2: it's broken, and why (with 3 for how it stopped); it's set aside until someone fixes the code and retries it. 3: it didn't end |
 | places | fresh steps |
-| `u32`, asks | what only the engine can do. The engine ignores those of branches that lost a race, except that an ask 7 still cancels the child. If it ended, there can't be any others |
+| `u32`, asks | what only the engine can do. The engine ignores those of branches that lost a race, except that an ask 7 still cancels the child. If it ended, done or failed, there can't be any others. If it's broken there can, and the engine does those too |
 | records | everything it did, in order, up to the end |
 
 An ask is a tag, an entry and what follows. In the entry, what the step is called is replaced as shown:
@@ -279,6 +281,8 @@ Before a step with a limit begins, that is if it isn't there, is *begun*, or has
 - **It has none yet.** Stop as *suspended* until `FOREVER`, or if the workflow is cancelled and the step hasn't begun, set it cancelled.
 - **There's no record**, or it's called something other than `room ` and what the step is called: add an ask 11 for that step, whether it's there or not. If
   the workflow is cancelled and the step hasn't begun, set it cancelled instead.
+
+If it's cancelled here, what goes into it is noted (62) like with any other step.
 
 A step that's *begun*, mustn't be repeated and isn't fresh needs no room, because it isn't done again. Whatever a step becomes other than *begun* gives the room back.
 

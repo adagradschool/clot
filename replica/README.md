@@ -1,6 +1,6 @@
 # replica
 
-Keeps one log on several machines, for clot's [clusters](../README.md#running-a-cluster). It knows nothing about workflows. [DISTRIBUTED.md](../DISTRIBUTED.md) says why it's built this way.
+Keeps one log on several machines, for clot's [clusters](../docs/run.md#running-a-cluster). It knows nothing about workflows. [DISTRIBUTED.md](../DISTRIBUTED.md) says why it's built this way.
 
 - `node.blood`: one machine's part. It does no I/O. You hand it messages, ticks and finished flushes,
   and it leaves messages to send and writes to make.
