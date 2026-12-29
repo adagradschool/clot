@@ -59,7 +59,7 @@ const workflows: Record<string, Workflow> = {
     },
     echo: (_, name) => name,
     spin: () => { for (;;); },
-    nap: ctx => ctx.run("nap", { retry: "safe" }, () => sleep(500).then(() => "ok")),
+    nap: ctx => ctx.run("nap", { retry: "safe" }, () => (effect(`nap ${ctx.id}`), sleep(500).then(() => "ok"))),
     once: ctx => ctx.run("once", { retry: "never" }, () => sleep(300).then(() => "ok")),
     big: (_, two) => two.repeat(150000),
 };

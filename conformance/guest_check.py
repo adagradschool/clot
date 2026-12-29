@@ -18,6 +18,13 @@ BEGUN = struct.pack("<BQII", 3, 0, 0, 1) + text("pay") + text("") + b"\0"
 FRESH = struct.pack("<III", 1, 0, 1)
 
 
+def away(ticket, limit, safe=True, what="pay", records=BEGUN):
+    """The run ends, but the step it had begun goes on."""
+    ask = struct.pack("<BQII", 9, 0, 0, 1) + text(what) + struct.pack("<QQBQQQQ", ticket, int(limit * 1e9), safe, 0, 1, 0, 2**64 - 1)
+    return frame(struct.pack("<BQ", 0, 2**63 - 1) + b"\x06" + struct.pack("<QB", 0, 3) + text("") + b"\0\0\0\0" + struct.pack("<I", 1) + ask + records)
+def news(ticket, how, said=""): return frame(struct.pack("<BQB", 4, ticket, how) + text(said) + struct.pack("<QQ", 0, 0))
+
+
 class Server:
     def __init__(self, d, *more, token=None):
         with socket.socket() as s:
@@ -218,6 +225,63 @@ with tempfile.TemporaryDirectory() as d:
             check("late: hung up", g.hung_up(5) and 0.8 < time.time() - began < 2, time.time() - began)
             g = Guest(s)
         check("late: set aside", s.how("late", 5)[0] == "stuck" and "1000 ms" in s.how("late")[1], s.how("late"))
+        # A slow step may take longer than a run may. Meanwhile the worker does other things.
+        s.begin("slow"); g.job(); g.say(away(1, 60))
+        time.sleep(1.5)
+        s.begin("quick"); j = g.job(1)
+        check("others aren't held up by a slow step", j and about(j, "quick"))
+        g.say(reply(ENDED, 0, "ok"))
+        check("it's still going", s.how("slow") == ("running", "") and g.job(0.1) is None)
+        g.say(news(1, 0, "paid"))
+        j = g.job(1)
+        check("it ended, so the workflow goes on", j and about(j, "slow") and about(j, "paid"))
+        g.say(news(1, 0, "paid twice") + news(77, 0, "never heard of it") + reply(ENDED, 0, "ok"))
+        check("only the first time counts", s.how("slow", 2) == ("done", "ok"))
+        # If a worker doesn't stop a step in time, the engine does, a few seconds later. What comes after that is ignored.
+        s.begin("endless"); g.job(); g.say(away(2, 0.1)); began = time.time()
+        j = g.job(8)
+        check("too long: again", j and about(j, "endless") and 4.5 < time.time() - began < 7, time.time() - began)
+        g.say(news(2, 0, "paid late") + away(3, 60))
+        time.sleep(0.2)
+        g.say(news(3, 0, "paid"))
+        j = g.job(1)
+        check("the second try counts", j and about(j, "paid") and not about(j, "paid late"))
+        g.say(reply(ENDED, 0, "ok"))
+        # After a goodbye it still says how its steps end, and only then the connection closes. It gets nothing new.
+        s.begin("leaving"); g.job(); g.say(away(4, 60) + b"\xff\xff\xff\xff")
+        s.begin("after"); time.sleep(0.3)
+        check("nothing new after a goodbye", g.job(0.3) is None)
+        g.say(news(4, 0, "paid"))
+        check("then it hangs up", g.hung_up(2))
+        g = Guest(s)
+        for _ in range(2): j = g.job(); check("both are for the next one", j and (about(j, "after") or about(j, "paid"))); g.say(reply(ENDED, 0, "ok"))
+        # Slow steps count towards what it can have at once.
+        small = Guest(s, Clot_Ahead="2")
+        g.say(b"\xff\xff\xff\xff"); g.hung_up(2)
+        for i in range(3): s.begin(f"slow{i}")
+        for i in range(2): small.job(); small.say(away(20 + i, 60))
+        check("no more than two slow ones", small.job(0.4) is None)
+        small.say(news(20, 0, "paid"))
+        two = [small.job(1), small.job(0.3)]
+        check("room for one", two[0] and two[1] is None, two)
+        small.s.close(); g = Guest(s)
+        for _ in range(3): g.job(1); g.say(reply(ENDED, 0))
+        # If it dies in a slow step, that's done again, unless it mustn't be.
+        s.begin("dies"); s.begin("dies-once")
+        whose = [about(g.job(), "dies-once") for _ in range(2)]
+        for n, once in enumerate(whose): g.say(away(5 + n, 60, not once))
+        time.sleep(0.2); g.s.close(); g = Guest(s)
+        jobs = [g.job(), g.job()]
+        lost = next((j for j in jobs if j and about(j, "dies-once")), b"")
+        check("cut off in slow steps", all(jobs) and struct.pack("<BQII", 3, 0, 0, 1) + text("pay") + text("") + b"\x02" in lost, jobs)
+        g.say(reply(ENDED, 0) * 2)
+        # Handing over what it hasn't begun, or for no time at all.
+        for id, b in {"unbegun": away(8, 60, records=b""), "other": away(8, 60, what="other"), "no-time": away(8, 0)}.items():
+            s.begin(id); g.job(); g.say(b)
+            check(f"{id}: set aside", s.how(id, 2)[0] == "stuck", s.how(id))
+        g.say(frame(b"\x04what?"))
+        check("news that make no sense: hung up", g.hung_up(5))
+        g = Guest(s)
         # Nonsense only hurts the one who sends it, and the workflow it was about.
         for what, b in {"too big": b"\xfe\xff\xff\xff", "wasn't asked": reply(ENDED, 0)}.items():
             g.say(b)

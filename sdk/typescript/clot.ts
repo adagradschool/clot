@@ -1426,8 +1426,8 @@ export type ConnectOptions = WorkerOptions & {
   /** How many workflows to run at once, each over its own connection. More than one helps if they wait
    * inside `run` steps. But if one crashes this process, the engine can't tell which one it was. */
   atOnce?: number;
-  /** How many workflows each connection can have waiting. The next ones go to whoever has room first. So make it small if
-   * steps take long, and leave it if they don't. */
+  /** How many workflows each connection can have at once, including those whose slow steps go on here. The next ones go to whoever
+   * has room first. Usually that's 1000, of which 256 can be waiting. */
   ahead?: number;
 };
 

@@ -23,7 +23,7 @@ Everyone who doesn't do this gets every workflow. A function shouldn't do it: th
 
 After that, both sides send frames: the length as a `u32`, then that many bytes. The engine sends jobs and
 the worker sends one reply for each, in the same order. **It has to send a reply before it starts on the
-next job**, because that one might crash it.
+next job**, because that one might crash it. The worker can also say [how a slow step ended](#slow-steps), at any time between two replies.
 
 All numbers are little-endian. *Text* is its length in bytes as a `u32`, then UTF-8. Times are in
 nanoseconds since 1970, and `FOREVER` is 2^63 - 1. *Places* are a `u32` count, then a lane and a step
@@ -62,7 +62,8 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 57 | what the workflow is part of | `u64`, a W3C `traceparent`: text | yes | |
 | 58 | how long a step took | lane, step: `u32`, from, to: `u64` | | yes |
 
-States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched, 8 another engine was asked.
+States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched, 8 another engine was asked, 9 it goes on
+outside of the run (only in jobs).
 
 Applying a record, for both sides:
 
@@ -134,12 +135,15 @@ and cancels even if this workflow is cancelled: they're on their way. When the a
 1. If it mustn't be repeated, set it begun, and note that it's fresh.
 2. If this lane has records that aren't saved, stop as *saving*. The engine sends the job again once they are.
 3. If it was begun, is not fresh and mustn't be repeated: set it lost, and tell the workflow.
-4. Do it. It's no longer fresh. Then set it done, or failed, or note that it's tried again (13) and stop until then.
+4. Do it. It's no longer fresh. Then set it done, or failed, or note that it's tried again (13) and stop until then. If it isn't
+   done within a moment, [hand it over](#slow-steps).
+
+If it's there with the state 9, stop as *suspended* until `FOREVER`.
 
 A lane has unsaved records if it added any since the job came, or if the job said so. A branch starts with
 its parent's. After a split, the parent has those of its branches too.
 
-**Branches** run one after another, each until it ends or has to stop. If any had to stop, so does the
+**Branches** run one after another, each until it ends or has to stop. Hand over their effects at once unless they end right away, and they go on side by side. If any had to stop, so does the
 workflow after the last one: as *diverged* if any is, or else *saving* if any is, or else *suspended* until the first is due.
 
 **Races** are a split with one more step after it, called `first of COUNT` for the first one that ends, `first good of COUNT`
@@ -197,6 +201,7 @@ An ask is a tag, an entry and what follows. In the entry, what the step is calle
 | 3 | id | |
 | 7 | id | The engine doesn't wait: without a result, the step is cancelled |
 | 4 | what the step is called | request: text, time limit `u64`, `u8` 1 if it may be repeated, then `first`, `factor`, `longest`, `attempts`: `u64`s |
+| 9 | what the step is called | the worker's own number for it: `u64`, time limit `u64`, `u8` 1 if it may be repeated, then `first`, `factor`, `longest`, `attempts`: `u64`s |
 
 After an ask, that lane stops as suspended until `FOREVER`. The answer comes with a later job.
 
@@ -205,6 +210,32 @@ the most bytes to accept, body, then a name and a value for each header. Its ans
 status, or `not sent`, why, or `unsure`, why.
 
 The engine checks everything. A reply that makes no sense only sets that workflow aside.
+
+## Slow steps
+
+While a worker runs a workflow it can do nothing else, and a run may only take so long. So an effect that takes longer than a moment
+is handed over: it goes on by itself, and the run ends.
+
+1. If the step isn't *begun* already, set it begun.
+2. Add an ask 9 with a number that you haven't used on this connection. That lane stops as suspended until `FOREVER`.
+3. Send the reply. From now on the worker can get other jobs, also for the same workflow. In those the step has the state 9.
+4. When it ends, send how, but never before that reply. The engine writes it down, and the workflow runs again.
+
+| | |
+|---|---|
+| `u8` | 4, where a reply says how it stopped |
+| `u64` | the number |
+| `u8`, text | 0: done, and the answer. 1: it failed, and why. The engine tries it again after a while, unless it was the last attempt. 2: it failed for good, and why. 3: it mustn't be repeated and nobody knows whether it happened. 4: what it returned makes no sense, and why; the workflow is set aside |
+| `u64`, `u64` | when it began and ended |
+
+The engine sends nothing back. It ignores numbers that it doesn't know, so a step that ends twice does no harm.
+
+- **The worker sees to the time limit.** After that, it says 1, or 3 if the step mustn't be repeated. If it says nothing for 5 more seconds, the
+  engine does that itself.
+- **If the worker goes away, its steps count as cut off.** They're done again after a pause, or if they mustn't be repeated they're lost. That
+  counts as an attempt, but never as the last one.
+- **After a goodbye** the worker still says how its steps end. The engine hangs up once it has heard of all.
+- Code that keeps the whole process busy can't be handed over. It counts as part of the run.
 
 ## From another machine
 
@@ -215,7 +246,7 @@ GET /worker HTTP/1.1
 Host: ...
 Connection: Upgrade
 Upgrade: clot-worker-1
-Clot-Ahead: 4                    (if you want that many jobs at once at most, instead of 256)
+Clot-Ahead: 4                    (if you want that many workflows at once at most, instead of 256 waiting and 1000 in all)
 Authorization: Bearer TOKEN      (if the engine has a CLOT_TOKEN)
 ```
 
@@ -236,9 +267,9 @@ Two frames without contents are new:
 | Length | From | |
 |---|---|---|
 | 0 | worker | "Still here." Send it every 5 seconds, or every second to a cluster. If a machine of a cluster says nothing for longer, and its `/health` does not answer within two seconds while the one of another machine names a leader, go there. The engine sends one back. After 20 seconds of silence without work, either side can hang up |
-| `0xFFFFFFFF` | worker | "Goodbye. I won't start on anything I haven't answered." Then wait for the engine to hang up |
+| `0xFFFFFFFF` | worker | "Goodbye. I won't start on anything I haven't answered." Then finish the steps that you handed over, and wait for the engine to hang up |
 
-- **One connection has one job at a time**, like a process does. To run several at once, open several.
+- **One connection has one job at a time**, like a process does, and as many slow steps as `Clot-Ahead` allows. To run several jobs at once, open several.
 - **When a connection breaks, the engine counts its first unanswered job as crashed.** The others go to
   other workers without a mark against them. But an answer can get lost with the connection, and the worker may still go on with
   what it has. So the steps in them that mustn't be repeated are no longer fresh. After a goodbye they still are.
@@ -251,7 +282,7 @@ Two frames without contents are new:
 
 With `--function URL`, the engine sends `POST URL` with `Authorization: Bearer TOKEN` and no body whenever there's work that nobody takes.
 Check the token, and then connect to the engine like above. Where that is has to come from your own settings, never from the request.
-Say goodbye when there's been nothing to do for a moment, or when your time is nearly up. Then answer with 200. The engine
+Say goodbye when there's been nothing to do for a moment and no step goes on, or when your time is nearly up. Then answer with 200. The engine
 takes any other status as a failure, also a 200 if no worker with that function's version came, and waits longer each time before it calls again.
 
 ## Is yours right?

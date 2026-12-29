@@ -1335,8 +1335,9 @@ def connect(workflows, url="http://127.0.0.1:7878", token=None, at_once=1, versi
     than one helps if they wait inside `run` steps. But if one crashes this process, the engine can't tell
     which one it was. `token` is what the engine has as `CLOT_TOKEN`. `version` is as in `serve`. Workers with a
     new version only get new workflows after `Client.promote`. The old ones have to stay until `Client.versions` says that nothing
-    of theirs is unfinished. `ahead` is how many workflows each connection can have waiting. The next ones go to whoever has room
-    first. So make it small if steps take long, and leave it if they don't. `partial` is as in `serve`."""
+    of theirs is unfinished. `ahead` is how many workflows each connection can have at once,
+    including those whose slow steps go on here. The next ones go to whoever has room first. Usually that's 1000, of which 256 can be waiting.
+    `partial` is as in `serve`."""
     hello = _hello(version, workflows if partial else None)
     token = _os.environ.get("CLOT_TOKEN", "") if token is None else token
     leaving, no = _threading.Event(), []

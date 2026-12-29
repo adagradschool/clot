@@ -108,15 +108,23 @@ fn team_of(mut crew: Crew, version: str, kinds: Option<Vec<str>>) -> u64 {
 pub fn hold_crew(mut crew: Crew, yes: bool) { crew.rests = yes }
 pub fn is_held(crew: Crew) -> bool { crew.rests }
 
-pub fn jobs_given(crew: Crew) -> u64 { let n = 0u64; for t in crew.trays { n += burden(t) + t.steps.len() }; n }
+pub fn jobs_given(crew: Crew) -> u64 { let n = 0u64; for t in crew.trays { n += burden(t) }; n }
 
-fn burden(t: Tray) -> u64 { t.jobs.len() + t.held.len() }
+/// Everything it hasn't finished.
+fn burden(t: Tray) -> u64 { t.jobs.len() + t.held.len() + t.steps.len() }
+
+/// How many workflows a worker can have at once, if it doesn't say, including those whose slow steps it does.
+const MOST_AT_ONCE: u64 = 1000
 
 /// Whether it can be given anything. It first has to say hello, because only then it's clear what it can run.
 fn takes_work(t: Tray) -> bool { t.here && !t.leaves && !t.empty && !t.dismissed && !t.gone }
 
 /// How many more it can be given.
-fn room_in(crew: Crew, i: u64) -> u64 { let most = std.num.min(crew.options.ahead, crew.trays[i].ahead); most - std.num.min(burden(crew.trays[i]), most) }
+fn room_in(crew: Crew, i: u64) -> u64 {
+    let most = std.num.min(crew.trays[i].ahead, MOST_AT_ONCE)
+    let waiting = crew.trays[i].jobs.len() + crew.trays[i].held.len()
+    std.num.min(most - std.num.min(burden(crew.trays[i]), most), crew.options.ahead - std.num.min(waiting, crew.options.ahead))
+}
 
 /// The worker with the least to do, or the one that knows this workflow, if that isn't much busier.
 /// There has to be one in this team.

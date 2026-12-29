@@ -40,7 +40,7 @@ def spin(ctx, _):
 
 
 def nap(ctx, _):
-    return ctx.run("nap", lambda key: time.sleep(0.5) or "ok", retry="safe")
+    return ctx.run("nap", lambda key: effect(f"nap {ctx.id}") or time.sleep(0.5) or "ok", retry="safe")
 
 
 def once(ctx, _):

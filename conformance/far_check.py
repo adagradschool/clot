@@ -52,10 +52,13 @@ with tempfile.TemporaryDirectory() as d:
         time.sleep(0.2)
         p.send_signal(signal.SIGTERM)
         check("stops when told", p.wait(5) == 0, p.returncode)
-        check("finished its steps first", all(http("GET", f"/workflows/last{i}")["status"] == "done" for i in range(10)))
         # Those behind the one it's on go to the next worker, and nobody thinks they were cut off.
         p = far(1)
         procs.append(p)
+        # This one only has to hear how they ended.
+        ended = all(http("GET", f"/workflows/last{i}?wait=5")["status"] == "done" for i in range(10))
+        naps = open(f"{d}/effects").read().split("\n")
+        check("finished its steps first", ended and all(naps.count(f"nap last{i}") == 1 for i in range(10)), naps)
         http("PUT", "/workflows/second?kind=nap&wait=20")
         for i in range(6): http("PUT", f"/workflows/once{i}?kind=once")
         time.sleep(0.5)
