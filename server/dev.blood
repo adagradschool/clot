@@ -128,7 +128,7 @@ pub fn develop(args: Vec<str>, self_path: str) needs { http.Tls, std.sys.Net, st
     defer end_program(move engine)
     let Some(at) = wait_for_engine(mut engine) else { fail Cannot { why: "the engine didn't start" } }
     let url = "http://$at"
-    say("clot is at $url, with ${t.name}. What happened so far is in ${t.log}")?
+    say("clot is at $url, with ${t.name}. Open that in a browser to see the workflows. What happened so far is in ${t.log}")?
     let programs = Vec.new_linear<std.sys.IoChild>()
     defer { for c in move programs { end_program(move c) } }
     programs.push(begin_program(t, url)?)

@@ -247,3 +247,65 @@ test "a connection that only just fits gets one answer, and nobody waits in it" 
         assert told(s, 3) == "" && s.conns[3].wait is .Some(_) && !s.conns[3].last && s.waiting == 2 && s.sent_off == 1
     } }
 }
+
+/// What the server answers to this request, sent as it is.
+fn answer_to(token: str, request: str) -> str needs { std.sys.Net, Front, Here, Hall, Dial, clot.Store } {
+    let s = some_server(100)
+    s.options.token = token.clone()
+    let c = Conn { fd: -1, turn: 0, since: 0 }
+    c.rx.push_str("$request\r\n\r\n")
+    s.conns.push(move c)
+    handle(mut s, 0)
+    told(s, 0)
+}
+
+test "of all web pages, only the dashboard may use this without a token" {
+    let o = clot.Options {}
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, clot.WallClock, clot.FileLog("/clot.log", o), clot.Ledger(o), At(Share {}), SharedHall(1), Untouched } { provide { Api } {
+        let start = "PUT /workflows/a?kind=x HTTP/1.1\r\nContent-Length: 0\r\n"
+        for (host, origin) in [("localhost:80", "http://evil.example"), ("localhost:80", "http://localhost:81"), ("localhost:80", "http://localhost"), ("localhost:80", "http://localhost:801"), ("localhost:80", "http://localhost:80.evil.example"), ("localhost:80", "http://evil.example/http://localhost:80"), ("localhost:80", "https://localhost:80"), ("localhost:80", "null"), ("localhost:80", ""),
+            ("localhost:80", "http://127.0.0.1:80"), ("evil.example", "http://evil.example"), ("localhost.evil.example", "http://localhost.evil.example"), ("evil.example:80", "http://localhost:80")] {
+            let got = answer_to("", "${start}Host: $host\r\nOrigin: $origin")
+            assert got.starts_with("HTTP/1.1 403 ") && !got.contains("Access-Control")
+        }
+        assert clot.status("a")? is .None
+        // Nor does it show the page under another name.
+        assert answer_to("", "GET / HTTP/1.1\r\nHost: evil.example").starts_with("HTTP/1.1 403 ")
+        assert answer_to("", "OPTIONS /workflows/a HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example").starts_with("HTTP/1.1 403 ")
+        let page = answer_to("", "GET / HTTP/1.1\r\nHost: localhost:80")
+        assert page.starts_with("HTTP/1.1 200 ") && page.contains("Content-Type: text/html") && page.contains("frame-ancestors 'none'") && page.contains("script-src 'sha256-") && page.contains("<!doctype html>")
+        assert answer_to("", "${start}Host: LOCALHOST:80\r\nOrigin: http://localhost:80").starts_with("HTTP/1.1 201 ")
+        assert clot.status("a")? is .Some(_)
+    } }
+}
+
+test "with a token, a page can use this if it has it" {
+    let o = clot.Options {}
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, clot.WallClock, clot.FileLog("/clot.log", o), clot.Ledger(o), At(Share {}), SharedHall(1), Untouched } { provide { Api } {
+        let start = "PUT /workflows/a?kind=x HTTP/1.1\r\nHost: clot.example\r\nContent-Length: 0\r\nOrigin: http://other.example"
+        assert answer_to("secret", start).starts_with("HTTP/1.1 401 ") && answer_to("secret", "$start\r\nAuthorization: Bearer wrong").starts_with("HTTP/1.1 401 ")
+        assert clot.status("a")? is .None
+        let got = answer_to("secret", "$start\r\nAuthorization: Bearer secret")
+        assert got.starts_with("HTTP/1.1 201 ") && got.contains("\r\nAccess-Control-Allow-Origin: *\r\n") && !got.contains("Allow-Credentials")
+        // Whatever asks without a page doesn't hear of that.
+        assert !answer_to("secret", "GET /workflows/a HTTP/1.1\r\nHost: clot.example\r\nAuthorization: Bearer secret").contains("Access-Control")
+        let may = answer_to("secret", "OPTIONS /workflows/a HTTP/1.1\r\nHost: clot.example\r\nOrigin: http://other.example")
+        assert may.starts_with("HTTP/1.1 204 ") && may.contains("Access-Control-Allow-Headers: Authorization, Clot-Page\r\n") && !may.contains("Content-Length")
+        // The page itself has no secrets. Everything else does.
+        assert answer_to("secret", "GET / HTTP/1.1\r\nHost: clot.example").starts_with("HTTP/1.1 200 ")
+        for path in ["/workflows", "/metrics", "//", "/openapi.json", "/health"] { assert answer_to("secret", "GET $path HTTP/1.1\r\nHost: clot.example").starts_with("HTTP/1.1 401 ") }
+        assert answer_to("secret", "POST / HTTP/1.1\r\nHost: clot.example\r\nContent-Length: 0").starts_with("HTTP/1.1 401 ")
+    } }
+}
+
+layer Away: Front { fn plan(_a: Ask) -> Plan { .Moved { to: "http://other:1/workflows/a" } } }
+
+test "a page hears where another machine is, and others are sent there" {
+    let o = clot.Options {}
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Net.Live, clot.WallClock, clot.FileLog("/clot.log", o), clot.Ledger(o), At(Share {}), SharedHall(1), Untouched, Away } {
+        let ask = "GET /workflows/a HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret"
+        assert answer_to("secret", ask).starts_with("HTTP/1.1 307 ")
+        let got = answer_to("secret", "$ask\r\nClot-Page: 1\r\nOrigin: http://y")
+        assert got.starts_with("HTTP/1.1 421 ") && got.contains("Access-Control-Allow-Origin: *") && got.ends_with("\r\n\r\n{\"to\":\"http://other:1/workflows/a\"}")
+    }
+}

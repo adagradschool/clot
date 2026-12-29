@@ -11,7 +11,7 @@ clot --log shop.log --workers 4 -- node orders.ts
 That starts your program four times as workers, and an [HTTP API](http.md) on `127.0.0.1:7878`. `clot --help` has the options. It can be killed at any time. Start it again with the same log, and everything carries on.
 
 - **Nothing is answered before it's on disk.**
-- **Without a token, only programs on this machine get in**, and web pages don't. Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
+- **Without a token, only programs on this machine get in**, and of all web pages only [the dashboard](#the-dashboard). Set `CLOT_TOKEN` to change that. The server has no TLS, so put something in front of it that does if it leaves your machine.
 - **`--private KIND`** keeps clients from starting that kind: only other workflows can. Someone who knows the token can still do everything else with it.
 - **The engine is one thread.** Slow requests don't hold it up, but it can't use more than one core. There can be [several](#using-more-cores), and workers can be [anywhere](#workers-on-other-machines).
 
@@ -21,7 +21,7 @@ That starts your program four times as workers, and an [HTTP API](http.md) on `1
 
 ```
 $ clot dev orders.ts
-— clot is at http://127.0.0.1:7878, with orders.ts. What happened so far is in clot-dev.log
+— clot is at http://127.0.0.1:7878, with orders.ts. Open that in a browser to see the workflows. What happened so far is in clot-dev.log
 order-1  begins order: "dune"
 order-1  charge "dune" failed: no answer. Again in 87 ms
 order-1  charge "dune" → "txn-7"
@@ -172,6 +172,16 @@ await clot.kill("order-1");     // ends it at once. Nothing gets undone
 | `clot_leader`, `clot_member_behind`, `clot_member_silent_seconds` | In a cluster: whether anyone leads, and whether the others keep up. Ask every machine, because each one answers for itself |
 
 Counters start at 0 again when the engine does, or when another machine leads. At most 100 kinds of workflow get numbers of their own.
+
+### The dashboard
+
+Open the engine's address in a browser, like `http://127.0.0.1:7878`. It has the same list as `clot list`, and each workflow has a page with its steps, how long they took, and what went in and came out. There you can also try a stuck one again, send a signal, and pause or cancel. It has nothing that the [HTTP API](http.md) doesn't have, and no charts: `/metrics` is there for those.
+
+- **With `CLOT_TOKEN` set, it asks for the token.** It stays in that browser tab until you close it. Whoever has it can do everything, so the dashboard has no accounts, and nobody who may only look.
+- **Without a token, it only works on the engine's machine**, through `localhost` or `127.0.0.1`. Other websites that you visit can't use the engine: it checks where each request comes from.
+- **In a cluster, open any machine.** The page asks the others itself, so your browser has to reach them at the addresses in `--members`. If the page comes over `https://`, those have to be `https://` too.
+- **"Over time" shows when each step ended.** Clot doesn't write down when one began, so a bar starts where the one before it ended. It includes the time a step waited for a worker.
+- **A workflow that's done has no steps any more**, and one that failed does, unless you [keep them](#how-long-workflows-are-remembered).
 
 ### Traces
 

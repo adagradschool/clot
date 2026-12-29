@@ -136,7 +136,9 @@ at = len(d.said)
 put(f"shop.{end}", files[f"shop.{end}"].replace("receipt 1", "receipt 2"))
 at = d.sees("a change", rf"^— lib/shop\.{end} changed, so orders\.{end} starts again$", at)
 at = d.sees("a new start", r"^program \d+ $", at)
-check("one program", len([p for p in family(d.p.pid) if f"orders.{end}".encode() in open(f"/proc/{p}/cmdline", "rb").read() and b"sh\0" not in open(f"/proc/{p}/cmdline", "rb").read()]) == 2, "besides clot dev itself")
+lines = [open(f"/proc/{p}/cmdline", "rb").read().decode().split("\0") for p in family(d.p.pid)]
+those = [l for l in lines if f"orders.{end}" in l and os.path.basename(l[0]) not in ("sh", "bash", "dash")]
+check("one program", len(those) == 2, f"besides clot dev itself: {those}")
 start("o2", "order", '"emma"')
 d.sees("new code", r'^o2  charge "emma" → "receipt 2 for emma"$', at)
 raw("POST", "workflows", "o1", "signals", "approval", body="true")

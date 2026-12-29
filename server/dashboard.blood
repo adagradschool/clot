@@ -1,0 +1,421 @@
+/// The dashboard: one page that uses the HTTP API like any other client. It has no data in it, so it needs no token itself.
+namespace server
+
+/// Only its own script runs in it, so nothing that a workflow says can become one. Other pages can't show it inside of them, where
+/// they could have people click on something they don't see. In a cluster, it also asks the other machines.
+fn page_rules() -> str {
+    let script = PAGE.split("<script>")[1].split("</script>")[0].clone()
+    let hash = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(script)), std.enc.Base64.Standard)
+    "default-src 'none'; script-src 'sha256-$hash'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' http: https:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+}
+
+fn is_page(a: Ask) -> bool { a.method == "GET" && a.path.len() == 1 && a.path[0] == "" }
+
+const PAGE: str = r##"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>clot</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --back: light-dark(#ffffff, #191919); --raised: light-dark(#f6f6f6, #232323); --ink: light-dark(#191919, #efefef); --soft: light-dark(#666666, #9c9c9c);
+  --line: light-dark(#e7e7e7, #303030); --edge: light-dark(#c2c2c2, #474747); --link: light-dark(#1f5fbf, #8ab4f8); --bar: light-dark(#9db4d3, #4f6a8f);
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  font: 14px/1.45 system-ui, sans-serif; background: var(--back); color: var(--ink);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0 auto; padding: 16px 20px 60px; max-width: 1280px; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 14px; }
+header a { font-weight: 600; font-size: 16px; color: var(--ink); }
+#news { margin-left: auto; color: var(--soft); }
+#news.bad { color: var(--critical); }
+h1 { font: 600 18px/1.3 ui-monospace, monospace; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 13px; font-weight: 600; margin: 24px 0 6px; }
+button, input, select, textarea { font: inherit; color: inherit; background: var(--back); border: 1px solid var(--edge); border-radius: 6px; padding: 4px 10px; }
+button { cursor: pointer; }
+button:hover { background: var(--raised); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#tabs button[aria-pressed=true] { background: var(--ink); color: var(--back); border-color: var(--ink); }
+#which { margin-bottom: 10px; }
+#prefix { flex: 0 1 260px; }
+table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+th { text-align: left; font-weight: 400; color: var(--soft); border-bottom: 1px solid var(--edge); }
+th, td { padding: 5px 12px 5px 0; vertical-align: baseline; }
+td { border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mono, pre { font-family: ui-monospace, monospace; font-size: 12.5px; }
+.soft { color: var(--soft); }
+.state { white-space: nowrap; }
+.state i { font-style: normal; display: inline-block; width: 1.3em; }
+.critical i { color: var(--critical); } .serious i { color: var(--serious); } .warning i { color: var(--warning); } .good i { color: var(--good); }
+pre { margin: 0; padding: 8px 10px; background: var(--raised); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 12px 0; }
+dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; }
+#steps tr.step { cursor: pointer; }
+#steps tr.step:hover td { background: var(--raised); }
+#steps tr.more td { white-space: normal; padding: 8px 12px 14px 28px; }
+#steps tr.more pre + .soft { margin-top: 8px; display: block; }
+.what { background: none; border: 0; padding: 0; text-align: left; }
+.what:hover { background: none; }
+.track { position: relative; height: 12px; margin-top: 4px; }
+.track b { position: absolute; top: 0; height: 12px; min-width: 3px; border-radius: 0 4px 4px 0; background: var(--bar); }
+.track b.open { border-radius: 0; background: repeating-linear-gradient(135deg, var(--bar) 0 3px, transparent 3px 6px); }
+#none { color: var(--soft); padding: 24px 0; }
+#ask { max-width: 420px; }
+#signal { margin-top: 10px; padding: 12px; background: var(--raised); border-radius: 6px; }
+#signal textarea { flex: 1 1 260px; min-height: 32px; height: 32px; font-family: ui-monospace, monospace; font-size: 12.5px; }
+@media (max-width: 760px) { .wide { display: none; } body { padding: 12px; } }
+</style>
+<header><a href="#">clot</a><span class="soft" id="where"></span><span id="news" role="status"></span></header>
+
+<form id="ask" hidden>
+  <p>This engine needs its token, the one in <span class="mono">CLOT_TOKEN</span>. It stays in this tab until you close it.</p>
+  <div class="row"><input id="token" type="password" autocomplete="off" aria-label="Token"><button>Open</button></div>
+</form>
+
+<main id="list" hidden>
+  <div class="row" id="which">
+    <div class="row" id="tabs"></div>
+    <input id="prefix" placeholder="id begins with…" aria-label="id begins with" spellcheck="false">
+    <select id="kind" aria-label="Kind"><option value="">every kind</option></select>
+  </div>
+  <table><thead><tr><th style="width:26%">Workflow</th><th style="width:14%" class="wide">Kind</th><th style="width:120px">State</th><th style="width:90px">For</th><th>Why</th></tr></thead><tbody id="rows"></tbody></table>
+  <p id="none" hidden></p>
+  <p><button id="more" hidden>More</button></p>
+</main>
+
+<main id="one" hidden>
+  <h1 id="id"></h1>
+  <p id="how"></p>
+  <div class="row" id="does">
+    <button id="retry">Try again</button><button id="signals">Send a signal…</button><button id="pause">Pause</button><button id="cancel">Cancel…</button>
+  </div>
+  <form id="signal" class="row" hidden>
+    <input id="name" list="names" placeholder="name" aria-label="Name of the signal" required spellcheck="false"><datalist id="names"></datalist>
+    <textarea id="value" placeholder="value, as JSON: true, 5, &quot;text&quot;, {…}. Or nothing" aria-label="Value, as JSON" spellcheck="false"></textarea><button>Send</button>
+  </form>
+  <dl id="facts"></dl>
+  <h2>Steps</h2>
+  <table id="steps"><thead><tr><th style="width:44px">#</th><th style="width:26%">Step</th><th style="width:120px">State</th><th style="width:90px">Took</th><th class="wide">Over time</th></tr></thead><tbody id="did"></tbody></table>
+  <p id="untold" class="soft" hidden></p>
+  <div id="unread"></div>
+</main>
+
+<script>
+"use strict";
+// Everything here comes from workflows, so it only ever gets into the page as text.
+const $ = id => document.getElementById(id);
+const make = (tag, attributes = {}, ...inside) => {
+  const e = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) name === "class" ? (e.className = value) : name.startsWith("on") ? e.addEventListener(name.slice(2), value) : e.setAttribute(name, value);
+  e.append(...inside);
+  return e;
+};
+// Characters that nobody sees, or that turn the text around.
+const visible = text => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+const line = text => visible(text.replace(/\s+/g, " "));
+const pretty = text => { try { return visible(JSON.stringify(JSON.parse(text), null, 2)); } catch { return visible(text); } };
+
+// ---- The engine
+
+let token = "";
+try { token = sessionStorage.getItem("clot token") ?? ""; } catch {}
+class NoToken extends Error {}
+
+/** In a cluster, another machine may have what this is about. That one says so, and where. */
+async function call(method, target, body) {
+  let base = location.origin;
+  for (let hops = 0; hops < 8; hops++) {
+    const headers = { "Clot-Page": "1", ...(token && { Authorization: "Bearer " + token }) };
+    const got = await fetch(base + target, { method, headers, body, redirect: "error", cache: "no-store", signal: AbortSignal.timeout(15000) });
+    const text = await got.text();
+    if (got.status === 401) throw new NoToken(token ? "that isn't the token" : "");
+    let said;
+    try { said = JSON.parse(text); } catch { said = { error: text }; }
+    if (got.status === 421 && said.to) {
+      const to = new URL(said.to);
+      if (to.protocol !== "https:" && (to.protocol !== "http:" || location.protocol === "https:")) throw new Error(`the machine at ${to.host} can't be reached safely from here`);
+      [base, target] = [to.origin, to.pathname + to.search];
+      continue;
+    }
+    if (!got.ok) throw new Error(said.error || `${got.status} ${got.statusText}`);
+    return said;
+  }
+  throw new Error("the machines send each other's requests around in circles");
+}
+const about = (id, more = "") => "/workflows/" + encodeURIComponent(id) + more;
+
+// ---- Words
+
+const STATES = {
+  stuck: ["critical", "✕"], failed: ["serious", "✕"], retrying: ["warning", "↻"], "no worker": ["warning", "!"], running: ["good", "▸"], ready: ["", "▹"], waiting: ["", "·"], paused: ["", "‖"], done: ["good", "✓"],
+  cancelled: ["", "–"], unsure: ["serious", "?"],
+};
+const state = (word, shown = word) => {
+  const [how, sign] = STATES[word] ?? ["", "·"];
+  return make("span", { class: "state " + how }, make("i", { "aria-hidden": "true" }, sign), shown);
+};
+const stateOf = w => (w.status === "running" ? (w.paused ? "paused" : w.doing || "ready") : w.status);
+const span = ms => {
+  if (ms < 1) return "0 ms";
+  if (ms < 1000) return Math.round(ms) + " ms";
+  const s = ms / 1000;
+  return s < 9.95 ? s.toFixed(1) + " s" : s < 100 ? Math.round(s) + " s" : s < 5400 ? Math.round(s / 60) + " min" : s < 129600 ? Math.round(s / 3600) + " h" : Math.round(s / 86400) + " d";
+};
+const clock = ms => new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" });
+const moment = ms => make("time", { datetime: new Date(ms).toISOString() }, clock(ms));
+const whyOf = w => line((w.status === "done" ? w.result : w.status === "failed" || w.status === "stuck" ? w.reason : w.why) ?? "") + (w.more ? `, and ${w.more} more` : "") + (w.wakes && w.status === "running" ? `, until ${clock(w.wakes)}` : "");
+
+/** Puts new rows in, and the focus back where it was. */
+const fill = (table, rows) => {
+  const which = table.contains(document.activeElement) ? document.activeElement.dataset.is : undefined;
+  table.replaceChildren(...rows);
+  if (which !== undefined) [...table.querySelectorAll("[data-is]")].find(e => e.dataset.is === which)?.focus();
+};
+/** Someone is copying something. */
+const isMarking = () => !getSelection().isCollapsed;
+
+// ---- The list
+
+const VIEWS = [["unfinished", "Not ended"], ["stuck", "Stuck"], ["failed", "Failed"], ["done", "Done"], ["", "All"]];
+let view = "unfinished", pages = 1;
+const kinds = new Set();
+for (const [which, name] of VIEWS) $("tabs").append(make("button", { type: "button", "data-view": which, onclick: () => { [view, pages] = [which, 1]; refresh(true); } }, name));
+
+async function readList() {
+  const query = { limit: "100", ...(view && { status: view }), ...($("prefix").value && { prefix: $("prefix").value }), ...($("kind").value && { kind: $("kind").value }) };
+  const all = new Map();
+  let more;
+  const read = async (query, most) => {
+    let from, found = 0;
+    // One answer can have fewer than it was asked for: each engine and each machine starts a new one.
+    for (let asked = 0; asked < 20 * most && found < 100 * most; asked++) {
+      const got = await call("GET", "/workflows?" + new URLSearchParams({ ...query, ...(from && { from }) }));
+      for (const w of got.workflows) all.set(w.id, w);
+      found += got.workflows.length;
+      from = got.next;
+      if (from === undefined) break;
+    }
+    return from !== undefined;
+  };
+  // They come in no order, and these need someone.
+  if (view === "unfinished") await read({ ...query, status: "stuck" }, 1);
+  more = await read(query, pages);
+  return { all: [...all.values()], more };
+}
+
+function showList({ all, more }) {
+  const urgent = w => ["stuck", "retrying", "no worker"].indexOf(stateOf(w)) + 1 || 9;
+  const since = w => w.since ?? w.ended ?? w.began ?? 0;
+  all.sort((a, b) => urgent(a) - urgent(b) || (a.ended && b.ended ? b.ended - a.ended : since(a) - since(b)) || (a.id < b.id ? -1 : 1));
+  for (const b of $("tabs").children) b.setAttribute("aria-pressed", String(b.dataset.view === view));
+  for (const w of all) if (w.kind && !kinds.has(w.kind)) (kinds.add(w.kind), $("kind").append(make("option", { value: w.kind }, line(w.kind))));
+  fill($("rows"), all.map(w => make("tr", {},
+    make("td", { class: "mono", title: visible(w.id) }, make("a", { href: "#" + encodeURIComponent(w.id), "data-is": w.id }, visible(w.id))),
+    make("td", { class: "wide" }, line(w.kind ?? "")),
+    make("td", {}, state(stateOf(w))),
+    make("td", { class: "soft" }, since(w) ? span(Math.max(0, Date.now() - since(w))) : ""),
+    make("td", { title: visible(whyOf(w)) }, whyOf(w)))));
+  $("none").hidden = all.length > 0;
+  $("none").textContent = more ? "None among the first ones. There may be more." : "There are none.";
+  $("more").hidden = !more;
+}
+$("more").addEventListener("click", () => (pages++, refresh(true)));
+
+// ---- One workflow
+
+const open = new Set();
+/** What the page shows now, and how to move on with time. */
+let shown = "", tick = () => {};
+/** Steps that haven't ended, and what to call that. */
+const GOING = { begun: "running", "under way": "running", calling: "running", waiting: "waiting", retrying: "retrying", asked: "waiting" };
+const isAsleep = s => s.until && s.until > Date.now() && s.state === "done";
+const stateOfStep = s => {
+  if (isAsleep(s)) return state("waiting", "asleep");
+  if (s.state === "retrying") return state("retrying", `${s.tries} tries`);
+  const word = GOING[s.state] ?? s.state;
+  return state(word, word);
+};
+
+function showOne(w) {
+  const text = JSON.stringify(w);
+  if (text === shown) return tick();
+  shown = text;
+  document.title = visible(w.id) + " – clot";
+  $("id").textContent = visible(w.id);
+  const word = stateOf(w), since = w.since ?? w.ended;
+  $("how").replaceChildren(state(word), whyOf(w) && !w.result ? " – " + whyOf(w) : "");
+  const over = w.status === "done" || w.status === "failed";
+  $("does").hidden = over;
+  if (over) $("signal").hidden = true;
+  $("retry").hidden = w.status !== "stuck";
+  $("pause").textContent = w.paused ? "Go on" : "Pause";
+  $("cancel").disabled = !!w.cancelled;
+  if (w.cancelled) $("cancel").textContent = "Cancelled";
+  $("names").replaceChildren(...(w.waits_for ?? []).filter(what => what.startsWith("wait ")).map(what => make("option", { value: what.slice(5) })));
+
+  const facts = [];
+  const fact = (name, value) => value !== undefined && value !== "" && facts.push(make("dt", {}, name), make("dd", {}, value));
+  fact("Kind", line(w.kind ?? ""));
+  fact("Version", line(w.version ?? ""));
+  fact("Key", line(w.key ?? ""));
+  if (w.began) fact("Began", moment(w.began));
+  if (w.ended) fact("Ended", w.began ? make("span", {}, moment(w.ended), `, after ${span(w.ended - w.began)}`) : moment(w.ended));
+  else if (since) fact("Like this since", moment(since));
+  if (w.progress !== undefined) fact("Progress", make("span", { class: "mono" }, line(w.progress)));
+  if (w.input) fact("Input", make("pre", {}, pretty(w.input)));
+  if (w.status === "done") fact("Result", make("pre", {}, w.result ? pretty(w.result) : "nothing"));
+  if (w.data) fact("Data", make("pre", {}, pretty(w.data)));
+  $("facts").replaceChildren(...facts);
+
+  const steps = w.steps ?? [];
+  $("steps").hidden = !steps.length;
+  $("untold").hidden = !!steps.length;
+  $("untold").textContent = w.steps || !over ? "None yet." : "They aren't kept once a workflow is done, unless the engine runs with --history all.";
+  // clot only writes down when a step ended, so each takes from the end of the one before.
+  const ends = new Map(), first = w.began ?? steps[0]?.at ?? 0;
+  const present = () => w.ended ?? Math.max(Date.now(), ...steps.map(s => s.at ?? 0));
+  const rows = [], bars = [];
+  steps.forEach((s, i) => {
+    const lane = s.branch ?? 0, name = `${lane}.${s.step}`;
+    const from = ends.get(lane) ?? ends.get(0) ?? first;
+    const goesOn = !over && (s.state in GOING || isAsleep(s));
+    const to = goesOn ? undefined : Math.max(s.state === "done" && s.until ? Math.min(s.until, present()) : (s.at ?? from), from);
+    ends.set(lane, to ?? present());
+    const bar = make("b", goesOn ? { class: "open" } : {}), took = make("td", { class: "soft" });
+    bars.push(now => {
+      const whole = Math.max(now - first, 1);
+      bar.style.left = `${(100 * (from - first)) / whole}%`;
+      bar.style.width = `${(100 * ((to ?? now) - from)) / whole}%`;
+      took.textContent = span((to ?? now) - from);
+    });
+    const told = make("tr", { class: "more" }, make("td", { colspan: "5" }, ...details(s, from)));
+    told.hidden = !open.has(name);
+    const button = make("button", { type: "button", class: "what mono", "data-is": name, "aria-expanded": String(open.has(name)) }, (lane ? "└ " : "") + line(s.what));
+    const turn = () => { open.has(name) ? open.delete(name) : open.add(name); told.hidden = !open.has(name); button.setAttribute("aria-expanded", String(!told.hidden)); };
+    rows.push(make("tr", { class: "step", onclick: turn }, make("td", { class: "soft" }, lane ? `${lane}.${s.step}` : String(s.step)), make("td", { title: visible(s.what) }, button), make("td", {}, stateOfStep(s)),
+      took, make("td", { class: "wide", title: `${clock(from)} – ${goesOn ? "now" : clock(to)}` }, make("div", { class: "track" }, bar))), told);
+  });
+  fill($("did"), rows);
+  tick = () => bars.forEach(draw => draw(present()));
+  tick();
+
+  const unread = w.signals ?? [];
+  $("unread").replaceChildren(...(unread.length ? [make("h2", {}, "Signals that it hasn't read"), ...unread.map(s => make("p", {}, make("span", { class: "mono" }, line(s.name)), make("pre", {}, s.payload ? pretty(s.payload) : "nothing")))] : []));
+}
+
+function details(s, from) {
+  const all = [], add = (name, value) => value !== undefined && all.push(make("span", { class: "soft" }, name), make("pre", {}, value));
+  if (s.input !== undefined) add("In", pretty(s.input));
+  if (s.answer !== undefined) add(s.state === "failed" ? "Failed" : "Out", pretty(s.answer));
+  if (s.data) add("Data", pretty(s.data));
+  if (s.error) add("Last error", visible(s.error));
+  const when = [s.at && `${s.state === "done" || s.state === "failed" ? "ended" : "since"} ${clock(s.at)}`, s.until && `until ${clock(s.until)}`].filter(Boolean).join(", ");
+  all.push(make("span", { class: "soft" }, when || `after ${clock(from)}`));
+  return all;
+}
+
+let sure = 0;
+const does = (button, act) => $(button).addEventListener("click", async () => {
+  const id = here();
+  try {
+    $(button).disabled = true;
+    await act(id);
+    say("");
+  } catch (e) { trouble(e); } finally { $(button).disabled = false; }
+  shown = "";
+  refresh(true);
+});
+does("retry", id => call("POST", about(id, "/retry")));
+does("pause", id => call("POST", about(id, $("pause").textContent === "Pause" ? "/pause" : "/resume")));
+$("signals").addEventListener("click", () => { $("signal").hidden = !$("signal").hidden; if (!$("signal").hidden) { $("name").value ||= $("names").firstChild?.value ?? ""; ($("name").value ? $("value") : $("name")).focus(); } });
+// It can't be taken back, so it takes two clicks.
+$("cancel").addEventListener("click", async () => {
+  const id = here();
+  if (Date.now() - sure > 4000) {
+    sure = Date.now();
+    $("cancel").textContent = "Really cancel it?";
+    setTimeout(() => { if (Date.now() - sure >= 3900 && !$("cancel").disabled) $("cancel").textContent = "Cancel…"; }, 4000);
+    return;
+  }
+  sure = 0;
+  $("cancel").textContent = "Cancel…";
+  try { await call("POST", about(id, "/cancel")); say("It has been asked to stop"); } catch (e) { trouble(e); }
+  shown = "";
+  refresh(true);
+});
+$("signal").addEventListener("submit", async event => {
+  event.preventDefault();
+  const id = here(), value = $("value").value.trim();
+  try {
+    if (value) try { JSON.parse(value); } catch { throw new Error(`that isn't JSON. A text needs quotes: ${JSON.stringify(value)}`); }
+    await call("POST", about(id, "/signals/" + encodeURIComponent($("name").value)), value);
+    say("Sent");
+    [$("value").value, $("signal").hidden] = ["", true];
+  } catch (e) { trouble(e); }
+  shown = "";
+  refresh(true);
+});
+
+// ---- What's on
+
+const here = () => { try { return decodeURIComponent(location.hash.slice(1)); } catch { return ""; } };
+const say = (text, bad = false) => { $("news").textContent = text; $("news").className = bad ? "bad" : ""; };
+const trouble = e => {
+  if (e instanceof NoToken) {
+    for (const id of ["list", "one"]) $(id).hidden = true;
+    $("ask").hidden = false;
+    $("token").focus();
+    return say(e.message, true);
+  }
+  say(e.name === "TimeoutError" ? "the engine doesn't answer" : e instanceof TypeError ? "the engine can't be reached" : visible(e.message), true);
+};
+
+let turn = 0, timer, broken = false, on;
+/** Only the last one counts, if someone clicks around. */
+async function refresh(now = false) {
+  if (!now && (document.hidden || !$("ask").hidden)) return;
+  clearTimeout(timer);
+  const mine = ++turn, id = here();
+  try {
+    const got = await (id ? call("GET", about(id, "/history")) : readList());
+    if (mine !== turn) return;
+    if (broken) (say(""), broken = false);
+    $("ask").hidden = true;
+    [$("list").hidden, $("one").hidden] = [!!id, !id];
+    if (now || !isMarking()) id ? showOne(got) : ((document.title = "clot"), showList(got));
+    on = id;
+  } catch (e) {
+    if (mine !== turn) return;
+    broken = true;
+    // What's there isn't what this is about.
+    if (on !== id) $("list").hidden = $("one").hidden = true;
+    trouble(e);
+  }
+  timer = setTimeout(refresh, id ? 1000 : 3000);
+}
+addEventListener("hashchange", () => { [shown, sure] = ["", 0]; open.clear(); say(""); $("signal").hidden = true; $("name").value = ""; $("cancel").textContent = "Cancel…"; $("cancel").disabled = false; scrollTo(0, 0); refresh(true); });
+document.addEventListener("visibilitychange", () => refresh());
+let typed;
+$("prefix").addEventListener("input", () => { clearTimeout(typed); typed = setTimeout(() => { pages = 1; refresh(true); }, 200); });
+$("kind").addEventListener("change", () => { pages = 1; refresh(true); });
+$("ask").addEventListener("submit", event => {
+  event.preventDefault();
+  token = $("token").value;
+  $("token").value = "";
+  try { sessionStorage.setItem("clot token", token); } catch {}
+  $("ask").hidden = true;
+  say("");
+  refresh(true);
+});
+$("where").textContent = location.host;
+refresh(true);
+</script>
+</html>
+"##

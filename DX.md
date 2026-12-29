@@ -202,7 +202,7 @@ order-40  waiting    6d   signal "approval", until 2 Jan
 - **A stuck workflow still takes signals and cancels.** It acts on them once it goes on.
 - **Every command that shows something has `--json`**, for scripts and coding agents.
 
-**A small dashboard**, built into the engine as one page: the list, and one workflow with its steps over time. It has buttons for what the API does already: retry, cancel, pause and signal. No charts, because `/metrics` is there for that, and no accounts. Away from this machine it needs the token. Today the engine turns web pages away so that no website can start workflows here, so the dashboard needs a safe way in.
+**A small dashboard**, built into the engine as one page: the list, and one workflow with its steps over time. It has buttons for what the API does already: retry, cancel, pause and signal. No charts, because `/metrics` is there for that, and no accounts. Away from this machine it needs the token. No other website can use the engine: without a token, only a page that comes from the engine itself gets in, and only through `localhost`. With one, every request needs the token, and a browser never sends that by itself.
 
 In this order: the API gives all the facts, then `list` and `show`, then the dashboard.
 

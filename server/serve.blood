@@ -59,6 +59,8 @@ struct Conn {
     told: bool = false
     /// It ends after this answer.
     last: bool = false
+    /// A web page asked, and may read the answer.
+    page: bool = false
     /// It's a worker now, with this tray. From then on it doesn't speak HTTP.
     tray: Option<u64> = .None
     /// It's about to go to another engine.
@@ -139,7 +141,7 @@ fn reason(status: u64) -> str {
     match status {
         200 => "OK", 307 => "Temporary Redirect", 503 => "Service Unavailable"
         201 => "Created", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found"
-        405 => "Method Not Allowed", 409 => "Conflict", 411 => "Length Required", 426 => "Upgrade Required", 413 => "Content Too Large", 422 => "Unprocessable Content"
+        405 => "Method Not Allowed", 421 => "Misdirected Request", 409 => "Conflict", 411 => "Length Required", 426 => "Upgrade Required", 413 => "Content Too Large", 422 => "Unprocessable Content"
         431 => "Request Header Fields Too Large", 501 => "Not Implemented", 505 => "HTTP Version Not Supported", _ => "Error"
     }
 }
@@ -148,8 +150,31 @@ fn answer(mut s: Server, slot: u64, status: u64, kind: str, body: str) {
     if s.crowded { s.conns[slot].last = true }
     let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
     let later = if status == 503 { "Retry-After: 1\r\n" } else { "" }
-    s.conns[slot].held_back.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n$later$last\r\n")
+    s.conns[slot].held_back.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n$later${for_pages(s, slot)}$last\r\n")
     s.conns[slot].held_back.push_str(body)
+    s.ready.push(slot)
+}
+
+/// A page asked, and may read the answer.
+fn is_from_page(o: Options, a: Ask) -> bool { o.token != "" && a.header("origin") is .Some(_) }
+
+/// Whoever has the token may use it from any page, like that of another machine in the cluster. Nobody else's page has it, and a
+/// browser never sends it by itself.
+fn for_pages(s: Server, slot: u64) -> str { if s.conns[slot].page { "Access-Control-Allow-Origin: *\r\n" } else { "" } }
+
+/// Before a page asks another server something, the browser asks whether it may.
+fn let_ask(mut s: Server, slot: u64) {
+    if s.crowded { s.conns[slot].last = true }
+    let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
+    s.conns[slot].held_back.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE\r\nAccess-Control-Allow-Headers: Authorization, Clot-Page\r\nAccess-Control-Max-Age: 600\r\n$last\r\n")
+    s.ready.push(slot)
+}
+
+fn show_page(mut s: Server, slot: u64) {
+    if s.crowded { s.conns[slot].last = true }
+    let last = if s.conns[slot].last { "Connection: close\r\n" } else { "" }
+    s.conns[slot].held_back.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${PAGE.len()}\r\nCache-Control: no-cache\r\nContent-Security-Policy: ${page_rules()}\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\n$last\r\n")
+    s.conns[slot].held_back.push_str(PAGE)
     s.ready.push(slot)
 }
 
@@ -180,7 +205,7 @@ fn send_off(mut s: Server, slot: u64, w: Wait) needs { clot.Store } {
     s.sent_off += 1
     let body = if w.plain { "null" } else { with_later(describe(w.id, .Running), ms) }
     let status = if w.plain { 202 } else { w.status }
-    s.conns[slot].held_back.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nRetry-After: ${(ms + 999) / 1000}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    s.conns[slot].held_back.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nRetry-After: ${(ms + 999) / 1000}\r\nContent-Length: ${body.len()}\r\n${for_pages(s, slot)}Connection: close\r\n\r\n$body")
     s.ready.push(slot)
 }
 
@@ -195,9 +220,10 @@ fn turned_away(o: Options, a: Ask) -> Option<Plan> {
         let given = a.header("authorization") ?? ""
         return if std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str("Bearer ${o.token}")) { .None } else { .Some(refuse(401, "the token is missing or wrong")) }
     }
-    // A web page can make a browser send requests here, and can give its own name this address.
-    if a.header("origin") is .Some(_) { return .Some(refuse(403, "without a token, web pages can't use this")) }
+    // A web page can make a browser send requests here, and can give its own name this address. Only the dashboard comes from here
+    // itself, and says so: a page can't choose what the browser says about where it's from.
     let host = std.text.lower(a.header("host") ?? "")
+    if a.header("origin") is .Some(from) && from != "http://$host" { return .Some(refuse(403, "without a token, web pages can't use this")) }
     let name = if host.starts_with("[") { host.split("]")[0].clone() } else { host.split(":")[0].clone() }
     if name == "localhost" || name == "127.0.0.1" || name == "[::1" { .None } else { .Some(refuse(403, "without a token, this only answers to localhost")) }
 }
@@ -271,7 +297,12 @@ fn handle(mut s: Server, slot: u64) needs { Dial, Front, Here, Hall, clot.Store 
             s.conns[slot].told = false
             s.conns[slot].since = s.now
             s.conns[slot].last = !ask.again || s.conns[slot].extra
+            s.conns[slot].page = is_from_page(s.options, ask)
+            if s.conns[slot].page && ask.method == "OPTIONS" { let_ask(mut s, slot); return }
+            // It has no secrets in it, and a browser can't send the token before there's a page that asks for it.
+            if s.options.token != "" && is_page(ask) { show_page(mut s, slot); return }
             let no = turned_away(s.options, ask)
+            if no is .None && is_page(ask) { show_page(mut s, slot); return }
             if no is .None && is_private(s.options, ask) { no = .Some(refuse(403, "only other workflows can start one of this kind")) }
             if no is .None && ask.path.len() == 1 && ask.path[0] == "worker" && s.options.guests {
                 let share = Here.share()
@@ -294,7 +325,8 @@ fn carry_out(mut s: Server, slot: u64, a: Ask, p: Plan) needs { clot.Store, Here
     match p {
         .Elsewhere { engine, ask } => { s.conns[slot].leaves = true; s.leaving.push(Leaving { slot, to: engine, ask: ask.clone() }) }
         .Json { status, body } => { if body == TOO_MUCH { s.refused += 1 }; answer(mut s, slot, status, "application/json", body) }
-        .Moved { to } => point(mut s, slot, to, Here.share())
+        // A browser doesn't send the token along to another machine, so the page has to know where that is.
+        .Moved { to } => if a.header("clot-page") is .Some(_) { answer(mut s, slot, 421, "application/json", "{\"to\":${quoted(to)}}") } else { point(mut s, slot, to, Here.share()) }
         .Text { body } => answer(mut s, slot, 200, "text/plain; charset=utf-8", body)
         .Follow { id, status, wait_ns, plain } => {
             let w = Wait { id: id.clone(), until: s.now + wait_ns.to_u64(), status, plain }
@@ -520,6 +552,7 @@ fn take_over(mut s: Server, mut poll: std.sys.Poller, me: u64) needs { Dial, std
         let slot = place(mut s, c.fd)
         s.conns[slot].rx = c.rest
         s.conns[slot].last = !c.ask.again || c.extra
+        s.conns[slot].page = is_from_page(s.options, c.ask)
         s.conns[slot].extra = c.extra
         if (try std.sys.Poll.register(mut poll, c.fd, std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))) is .Err(_) { close(mut s, slot); continue }
         if c.ask.path.len() == 1 && c.ask.path[0] == "worker" && s.options.guests { take_in(mut s, slot, c.ask, Here.share().of); continue }
