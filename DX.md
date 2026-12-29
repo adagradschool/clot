@@ -51,7 +51,7 @@ def order(item: Item) -> Receipt:
 | 1 | `workflow`, `step`, `start(order, "order-1", item)` | The first five minutes |
 | 2 | `sleep("3d")`, `approval.wait("1h")` | Something has to wait |
 | 3 | `Failure`, `key()`, `once` | Money is involved |
-| 4 | Keys, `all`, `race`, child workflows, versions | It grows |
+| 4 | `lock`, `all`, `race`, child workflows, versions | It grows |
 
 **A signal is called a signal**, because Temporal and Restate call it that too. The docs explain it in one sentence: *a signal is a message for a workflow that's running, and the workflow gets it where it waits for it.* The first example is an approval.
 
@@ -64,6 +64,8 @@ await clot.get(order, "order-1").send(approval, true);      // from outside
 ```
 
 **After a crash, a step runs again, unless it says `once`:** `step("text", sendSms, { once: true })`, `@clot.step(once=True)`. With `once`, the workflow hears that nobody knows whether it happened. `key()` is the same every time a step runs, so the other side can spot a repeat. The docs never show a payment without it, not in level 1 either. `retry: "safe" | "never"` goes.
+
+**A workflow's `key` is called `lock`:** `start(order, "order-1", item, { lock: "alice" })`, `lock="alice"`. Only one workflow has it at a time, from beginning to end, also while it waits. The others get it first come, first served, which the docs have to say, because locks elsewhere don't promise that. In `clot list`: `for lock "alice", held by order-1`.
 
 The docs follow this order. Something new has to fit into a level, or needs a very good reason.
 
@@ -131,15 +133,17 @@ In this order: the API gives all the facts, then `list` and `show`, then the das
 
 These fit what's decided, but they aren't.
 
-**A handle for everything about one workflow**, from outside and for children. Then the key is only said once, and there's no `clot.signal(id, …)` next to it:
+**A handle for everything about one workflow**, from outside and for children. Then the lock is only said once, and there's no `clot.signal(id, …)` next to it:
 
 ```ts
-const h = await clot.start(order, "order-1", item, { key: "alice" });
+const h = await clot.start(order, "order-1", item, { lock: "alice" });
 await h.send(approval, "yes");
 const receipt = await h.result();
 ```
 
 **Signals are listed on the workflow**, so that the engine knows them: `workflow("order", { signals: [approval] }, …)`, `@clot.workflow(signals=[approval])`.
+
+**A workflow that waits for its own child with the same lock** never ends today. It should fail with an error that says so. And if a workflow isn't found, the error says that it may have a lock.
 
 **Failing.** Any error in a step is tried again, and the workflow doesn't see it. `Failure` is final and reaches the `catch`. The docs say when to throw it: only if the workflow can't go on without this step. A receipt that bounces doesn't undo a paid order, so that step returns `"not sent"`:
 
@@ -183,7 +187,7 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 ## Open
 
-- **`key()` in a step and a workflow's `key` are two things with one name.** One needs another.
+- **Do the values that a key keeps stay in the SDKs?** Proposed: no, because people have a database.
 - **What reads the time in a workflow?** `now()`, or a step.
 - **How do private inputs stay out of the log and the dashboard?**
 - **The name of the package.**
