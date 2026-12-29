@@ -231,19 +231,15 @@ The derive itself isn't written, and `lock`, `limit` and `progress` in Blood are
 
 ## Proposed
 
-These fit what's decided, but they aren't.
+What the first version needs on top of what's decided. Everything else is under *Later*.
 
-**A handle for everything about one workflow**, from outside and for children, so there's no `clot.signal(id, …)` next to it:
+**A handle for everything about one workflow**, from outside and for children, so there's no `clot.signal(id, …)` next to it: `send`, `result`, `progress` and `cancel`. Inside, `clot.id()` is the workflow's own id, for a link in an email or for a payment service that calls back.
 
 ```ts
 const h = await clot.start(order, "order-1", item);
-await h.send(approval, "yes");
+await h.send(approval, true);
 const receipt = await h.result();
 ```
-
-**Signals are listed on the workflow**, so that the engine knows them: `workflow("order", { signals: [approval] }, …)`, `@clot.workflow(signals=[approval])`.
-
-**A workflow that waits for a child, while the child waits for its lock,** never ends. Clot should see that and say so.
 
 **Failing.** Any error in a step is tried again, and the workflow doesn't see it. `Failure` is final and reaches the `catch`. The docs say when to throw it: only if the workflow can't go on without this step. A receipt that bounces doesn't undo a paid order, so that step returns `"not sent"`:
 
@@ -261,17 +257,15 @@ const order = workflow("order", async (item: Item) => {
 });
 ```
 
-**How often a step is tried is said where it's declared:** `step("email", send, { tries: 5 })`, `@clot.step(tries=5)`. Without it, there's no limit.
+**A step says how long it may take, and how often it's tried:** `step("ask", askAi, { timeout: "5m", tries: 5 })`, `@clot.step(timeout="5m", tries=5)`. Without them it's a minute, and as often as it takes. After that it's tried again like after any error, or it's `Interrupted` with `once`. A program can't always stop what it has begun, so the old try may still end. This replaces the limit of 10 s for a whole workflow, which is a trap: with today's defaults, a step that took 14 s was done three times, and then the workflow was stuck. With `open`, a step that hung was still the first try after 25 s. The limit stays for a workflow's own code, for endless loops.
+
+**A worker does many steps at once**, unless told otherwise. Today it's one, so a few slow calls to an AI hold up everything else.
+
+**Side by side is `all` and `race`**, with functions, and really at the same time. Today three steps of 300 ms take 908 ms.
 
 **Times have a unit**, `"90s"`, `"1h"`, `"3d"`, in both languages and on the command line. Today `sleep(5)` is 5 ms in TypeScript and 5 s in Python.
 
-**Side by side is `all` and `race`**, with functions, and really at the same time. Today three steps of 300 ms take 908 ms:
-
-```ts
-const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
-```
-
-**Everything is JSON**, with types from the function. Python turns it into dataclasses and back. TypeScript can take a schema to check it.
+**Everything is JSON**, with types from the function. Python turns it into dataclasses and back.
 
 **Python workflows are plain `def`.** Steps can be `async def`. An `async def` workflow is refused when the program starts.
 
@@ -279,11 +273,27 @@ const [user, stock] = await all([() => getUser(id), () => getStock(id)]);
 
 **`npm install` and `pip install` bring the engine along**, ready built. `clot dev orders.ts` restarts on changes and prints each step.
 
-**Tests** use the real engine. Time only moves while the test waits, like in Go's `synctest`. If nothing can happen any more, the test fails and says why. Every step makes the workflow run again from the top. Steps can be replaced. With `fuzz: 500` it goes through every place where it could crash, then makes up trouble from a seed, and shows the shortest way to a failure. This is where a step that ignores `key()` is found. It needs an engine whose clock and crashes the test decides, in memory, and that stops quickly: today that takes 200 ms.
+**`log(...)`** in a workflow only prints the first time. `console.log` prints on every run, which is confusing on the first day.
 
-**`clot replay order-1 orders.ts`** runs local code against the history of a real workflow. Nothing really happens. It's for debugging, and for asking whether new code still fits.
+**One test helper, on the real engine.** Time only moves while the test waits, like in Go's `synctest`. Steps can be replaced. If nothing can happen any more, the test fails and says why. With `crashes: true` the test runs again for each place where it could crash, which finds steps that ignore `key()`. It needs an engine whose clock and crashes the test decides, in memory, and that stops quickly: today that takes 200 ms.
 
-**`log(...)`** in a workflow only prints the first time. `console.log` prints on every run.
+**The SDKs don't have `ctx.fetch`**, starting with `after`, or `restart`. A step makes calls, a workflow can begin with a `sleep`, and the engine keeps all three.
+
+## Later
+
+Nothing in the design is in their way, and there's something to do meanwhile.
+
+| | Until then |
+|---|---|
+| Fuzzing with random trouble from a seed | `crashes: true` goes through all places once, one at a time |
+| `clot replay order-1 orders.ts` | A workflow that doesn't fit gets stuck, and `patched` and `retry` fix that |
+| Workflows at fixed times, like cron | cron starts one with the date in its id, so twice does no harm |
+| Starting over with an empty history, for those that never end | It gets slower with its length: one more message took 6 ms after 100, and 43 ms after 6,000 (today's SDK, one run) |
+| Seeing that a child waits for its parent's lock | `clot list` says who holds it |
+| A schema that checks input in TypeScript | Check it in a step |
+| Encryption, MCP, limits for each customer or per second | See above |
+
+**Gone:** listing a workflow's signals on it. They're declared once, so a program can tell the engine which there are. A signal that exists, but that this workflow never waits for, isn't noticed then.
 
 ## Open
 
