@@ -120,7 +120,18 @@ const make = (tag, attributes = {}, ...inside) => {
 // Characters that nobody sees, or that turn the text around.
 const visible = text => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 const line = text => visible(text.replace(/\s+/g, " "));
-const pretty = text => { try { return visible(JSON.stringify(JSON.parse(text), null, 2)); } catch { return visible(text); } };
+/** Only adds lines and spaces. Reading and writing it again would turn 24.0 into 24, and round big numbers. */
+const pretty = text => {
+  try { JSON.parse(text); } catch { return visible(text); }
+  let out = "", deep = 0;
+  const next = () => "\n" + "  ".repeat(deep);
+  for (const [part] of text.matchAll(/"(?:\\.|[^"\\])*"|\{\s*\}|\[\s*\]|[[\]{},:]|[^\s[\]{},:"]+/g)) {
+    if (part === "{" || part === "[") (deep++, (out += part + next()));
+    else if (part === "}" || part === "]") (deep--, (out += next() + part));
+    else out += part === "," ? part + next() : part === ":" ? ": " : part;
+  }
+  return visible(out);
+};
 
 // ---- The engine
 

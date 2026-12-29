@@ -184,13 +184,21 @@ async function use() {
   await until("one that doesn't exist", async () => !!(await page.text("#news")) && !(await page.isVisible("#one")) && !(await page.isVisible("#list")));
   await page.goBack();
   await until("and back", async () => (await page.text("#id")) === "splits-1" && (await page.isVisible("#one")) && (await page.text("#news")) === "");
+  // As it was written: not every program would read and write these the same.
+  const exact = `{"price":24.0,"big":12345678901234567890,"none":{ },"list":[1,[],{"a \\" b, {":"x: \\\\"}],"e":1E5}`;
+  await fetch(url + "/workflows/exact?kind=asks", { method: "PUT", body: exact });
+  await page.goto(url + "#exact");
+  await until("the exact input", async () => (await page.text("#id")) === "exact");
+  const shown = await page.locator("#facts pre").first().innerText();
+  same("numbers and texts are shown as they are", [shown.replace(/\n */g, "").replaceAll(": ", ":").replace("x:", "x: ").replace("{ }", "{}"), shown.split("\n").length], [exact.replace("{ }", "{}"), 13]);
   // With the keyboard only.
   await page.goto(url + "#quick-1");
   await until("its steps", async () => (await page.isVisible("#untold")) || (await page.locator("#did tr.step").count()) > 0);
   page.setDefaultTimeout(10000);
   await page.goto(url);
   await until("a list again", async () => (await page.locator("#rows a").count()) > 0);
-  await page.focus("#rows a >> nth=0");
+  // One that stays there.
+  await row(page, "exact").locator("a").focus();
   const which = await page.evaluate(() => document.activeElement.dataset.is);
   await nap(3500);
   same("a refresh leaves the focus where it is", await page.evaluate(() => document.activeElement.dataset.is), which);
