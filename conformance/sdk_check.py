@@ -77,7 +77,12 @@ for _ in range(2):  # One mistake mustn't spoil what comes after it.
     expect("time", ENDED, STUCK, "3 days", "isn't a time")
     expect("not_json", ENDED, STUCK, 'what "a" returned', "JSON", without="a")
     expect("id", ENDED, DONE, '"w true"')
+    expect("round_nothing", ENDED, STUCK, "a round of loop() returned nothing: it has to return the state for the next one")
+    expect("round_not_json", ENDED, STUCK, "the state of a loop", "JSON")
+    expect("round_no_function", ENDED, STUCK, "loop() takes a state and a function")
+    expect("rounds", ENDED, DONE, "[3,null]")
     if LANGUAGE == "python":
+        expect("round_async", ENDED, STUCK, "can't be an `async def`")
         expect("loop", ENDED, STUCK, "each of them uses the last n. Write `lambda n=n: …`")
         expect("loop_well", ENDED, DONE, "[0,1,2]")
         expect("on_purpose", ENDED, DONE, "[1,1,1]")

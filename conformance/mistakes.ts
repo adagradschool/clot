@@ -1,6 +1,6 @@
 /** Workflows with mistakes in them, for `sdk_check.py`. */
 import { randomUUID } from "node:crypto";
-import { all, id, key, now, serve, signal, sleep, step, workflow } from "../sdk/typescript/clot.ts";
+import { all, done, id, key, loop, now, serve, signal, sleep, step, workflow } from "../sdk/typescript/clot.ts";
 
 const rest = (ms: number) => new Promise(done => setTimeout(done, ms));
 const never = signal("never");
@@ -73,6 +73,10 @@ await serve([
   workflow("time", () => sleep("3 days" as "3d")),
   workflow("not_json", named(() => new Map([[1, 2]]))),
   workflow("id", () => `${id()} ${now() instanceof Date}`),
+  workflow("round_nothing", () => loop(0, (async () => {}) as never)),
+  workflow("round_not_json", () => loop<unknown, unknown>(0, () => new Map())),
+  workflow("round_no_function", () => loop(0, 5 as never)),
+  workflow("rounds", async () => [await loop(0, n => (n === 3 ? done(n) : n + 1)), (await loop("", () => done(undefined))) ?? null]),
   // Only here:
   workflow("no_await", async () => {
     void late();

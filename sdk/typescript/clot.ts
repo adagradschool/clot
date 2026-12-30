@@ -304,7 +304,7 @@ export async function lock<T>(name: string, act: () => T | Promise<T>): Promise<
  *
  * It can go on for years without getting slow: once in a while clot writes down the state, and from then on nothing before that runs again. So whatever a
  * round needs from those before it has to be in there, and it has to be JSON. */
-export async function loop<S, R = S>(first: S, round: (state: S) => S | Done<R> | Promise<S | Done<R>>): Promise<R> {
+export async function loop<S, R = never>(first: S, round: (state: S) => S | Done<R> | Promise<S | Done<R>>): Promise<R> {
   return (await inWorkflow("loop()").loop(first, round as (state: unknown) => unknown)) as R;
 }
 
@@ -1066,9 +1066,10 @@ class Branch {
     const { [this.#parent!.#step - 1]: loop } = d.lane(this.#parent!.#lane).history;
     this.#rounds!++;
     if (this.#wasHere()) return state;
+    // Every time, so that nobody has to wait for a checkpoint to hear that it can't be kept.
+    const text = toJson(state, "the state of a loop");
     const under = d.under(this.#lane);
     if (!d.isLong(under, loop.rounds!.every, Buffer.byteLength(loop.rounds!.state ?? "")) || d.mustStay(under)) return state;
-    const text = toJson(state, "the state of a loop");
     d.change(this.#parent!.#lane, this.#parent!.#step, { tag: 68, what: LOOP, count: this.#rounds!, every: d.every, state: text });
     [this.#lane, this.#step, this.#logs, this.#gave] = [d.nextLane - 1, 0, 0, undefined];
     // As it will be for later runs, in case something gets lost on the way.

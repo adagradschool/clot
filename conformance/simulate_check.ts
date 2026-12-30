@@ -3,7 +3,7 @@
  *     CLOT_ENGINE=bin/clot node --test conformance/simulate_check.ts      # or bun test ./conformance/simulate_check.ts */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { all, Failure, get, Interrupted, key, lock, now, progress, race, simulate, signal, sleep, start, step, Stuck, TimedOut, workflow } from "../sdk/typescript/clot.ts";
+import { all, done, Failure, get, Interrupted, key, lock, loop, now, progress, race, simulate, signal, sleep, start, step, Stuck, TimedOut, workflow } from "../sdk/typescript/clot.ts";
 
 type Item = { id: string };
 const outside: string[] = [];
@@ -42,7 +42,30 @@ const parent = workflow("parent", async (n: number) => {
 const holds = workflow("holds", async (n: number) => lock("dune", async () => (await sleep("1h"), await charge({ id: `${n}` }), n)));
 const either = workflow("either", async () => race([() => sleep("5d"), () => approval.wait()]));
 const mistaken = workflow("mistaken", async () => charge({ id: `${Math.random()}` }));
-const flows = [order, naps, texts, waits, parent, holds, either, mistaken];
+const said = signal<string>("said");
+/** Goes on for ever, and gets it right. */
+const chat = workflow("chat", async (name: string) => {
+  const all = await loop([name], async heard => {
+    const text = await said.wait("30d");
+    if (text === undefined || text === "bye") return done(heard);
+    await charge({ id: text });
+    return [...heard, text];
+  });
+  await ship({ id: "summary" });
+  return all.join(" ");
+});
+/** What isn't in the state is gone after a checkpoint. */
+const forgets = workflow("forgets", async () => {
+  const heard: string[] = [];
+  const count = await loop(0, async n => {
+    const text = await said.wait();
+    if (text === "bye") return done(n);
+    heard.push(text);
+    return n + 1;
+  });
+  return { count, heard };
+});
+const flows = [chat, forgets, order, naps, texts, waits, parent, holds, either, mistaken];
 
 const fails = async (run: () => Promise<void>, ...parts: (string | RegExp)[]) => {
   const e = await run().then(() => undefined, (e: Error) => e);
@@ -182,6 +205,24 @@ test("others, locks and races, with crashes", simulate(flows, async t => {
   await t.settle();
   assert.equal((await t.client.status("e"))?.status, "done");
 }, { crashes: true }));
+
+test("a loop goes on after every checkpoint", simulate(flows, async t => {
+  const charged = new Map<string, string>();
+  t.replace(charge, item => (charged.set(key(), item.id), { txn: "t" }));
+  t.replace(ship, () => {});
+  const h = await start(chat, "c", "hi");
+  for (const word of "abc") (await h.send(said, word), await t.sleep("1d"));
+  await h.send(said, "bye");
+  assert.equal(await h.result(), "hi a b c");
+  assert.deepEqual([...charged.values()].sort(), ["a", "b", "c"]);
+}, { crashes: true }));
+
+test("a loop that keeps something elsewhere is found", simulate(flows, async t => {
+  const h = await start(forgets, "f");
+  for (const word of ["a", "b", "bye"]) (await h.send(said, word), await t.settle());
+  // A test that expects `["a", "b"]` fails here, long before there would be a checkpoint in production.
+  assert.deepEqual(await h.result(), { count: 2, heard: [] });
+}));
 
 test("a cancel", simulate(flows, async t => {
   const h = await start(waits, "w");

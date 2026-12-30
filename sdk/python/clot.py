@@ -1292,10 +1292,11 @@ class _Branch:
         self._rounds += 1
         if self._was_here():
             return state
+        # Every time, so that nobody has to wait for a checkpoint to hear that it can't be kept.
+        text = self.sure(lambda: _to_json(state, "the state of a loop"))
         under = d.under(self._lane)
         if not d.is_long(under, every, _size(before or "")) or d.must_stay(under):
             return state
-        text = self.sure(lambda: _to_json(state, "the state of a loop"))
         d.change(68, up._lane, up._step, _ROUNDS, self._rounds, d.every, text)
         self._lane, self._step, self._logs, self._gave = d.next_lane - 1, 0, 0, None
         # As it will be for later runs, in case something gets lost on the way.

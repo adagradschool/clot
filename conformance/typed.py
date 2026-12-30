@@ -33,6 +33,28 @@ def order(i: Item) -> int:
     return a
 
 
+@dataclasses.dataclass
+class Chat:
+    heard: list[str]
+
+
+said = clot.signal("said", str)
+
+
+@clot.workflow
+def chat() -> int:
+    def hear(c: Chat) -> Chat | clot.Done[int]:
+        text = said.wait()
+        return clot.done(len(c.heard)) if text == "bye" else Chat(c.heard + [text])
+
+    def wrong(c: Chat) -> int:
+        return 1
+    typing.assert_type(clot.loop(Chat([]), hear), int)
+    clot.loop(Chat([]), wrong)  # type: ignore[arg-type]
+    clot.loop(1, hear)  # type: ignore[arg-type]
+    return clot.loop(0, lambda n: clot.done(n) if n > 3 else n + 1)
+
+
 c = clot.Client("http://x")
 h = c.start(order, "a", Item("a", 1))
 typing.assert_type(h.result(timeout="3s"), int)
