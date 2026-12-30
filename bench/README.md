@@ -3,6 +3,9 @@
 Restate's own benchmark, run against clot, Restate and Temporal, on one machine and as clusters, and a few measurements of clot alone. Each part says what
 it doesn't show. Read that before quoting a number. All of it was run by those who wrote clot, on small machines, with the versions from December 2026.
 
+**The comparisons with Restate and Temporal are older than 0.1.0.** They're from 26 to 28 December, and the SDKs were rewritten on the 29th. For 10 steps at 7,000
+workflows a second, the TypeScript workers now need about 15% more CPU than then, and the engine about as much as before. We haven't run the comparisons again.
+
 
 [restatedev/durable-execution-benchmark](https://github.com/restatedev/durable-execution-benchmark)
 (Apache 2.0), with its load generator unchanged, against clot, one Restate 1.8.2 server and [Temporal](#temporal-too-27-december-2026).
