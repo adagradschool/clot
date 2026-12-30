@@ -663,3 +663,56 @@ test "a child elsewhere with the id of something else isn't mistaken for it" {
         assert Store.counts() == (1, 0)
     } } }
 }
+
+layer Nosy: Workflows needs { Journal, Signals } {
+    fn run(kind: str, input: str) -> str fails { Stop, Interrupted, Failure } { if kind == "waits" { Signals.wait("end")? } else { ask_in_rounds(input)? } }
+}
+
+/// Whoever loses in a round had just asked another engine for something.
+fn ask_in_rounds(them: str) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    let n = rounds<u64, u64>(0) { n =>
+        let _ = race<str>(2) { i => try { if i == 0 { Signals.wait("go")? } else { let _ = Journal.send(them, "news", "$n")?; Signals.wait("never")? } } }?
+        if n == 3 { Round<u64, u64>.Done { result: n } } else { .Again { state: n + 1 } }
+    }?
+    "$n"
+}
+
+test "an answer from another engine can come when a checkpoint has already taken away what asked for it" {
+    for apart in [false, true] {
+        let options = Options { checkpoint: 1 }
+        provide { std.sys.MemFs, TestTime, Seeded(1), Remembered, Floor(2) } { provide { Drawers(2, options) } { provide { Ledger(options) } {
+            let c = all_there(2, options)?
+            let (a, b) = (id_at("a", 0, 2), id_at("b", 1, 2))
+            enter(mut c, 1)
+            assert start(b, "waits", "")?
+            enter(mut c, 0)
+            assert start(a, "asks", b)?
+            for i in 0..4u64 {
+                ask_around(apart)?
+                assert signal(a, "go", "$i")?
+                ask_around(apart)?
+            }
+            assert has_said(a)? == "3"
+            // And one that's still there, with all its answers on the way.
+            let d = id_at("d", 0, 2)
+            assert start(d, "asks", b)?
+            for i in 0..2u64 { ask_around(apart)?; assert signal(d, "go", "$i")? }
+            ask_around(apart)?
+            assert size_of(d).2 == 2
+            Store.save()?
+            for (_, m) in Store.take_mail() { enter(mut c, 1); Store.bring_mail(0, m); Store.save()? }
+            enter(mut c, 1)
+            assert Store.unread().len() == 7
+            for (_, m) in Store.take_mail() { enter(mut c, 0); Store.bring_mail(1, m); Store.save()? }
+            enter(mut c, 0)
+            assert has_said(d)? == "running" && size_of(d).2 == 2
+            for i in 0..2u64 { assert signal(d, "go", "$i")?; ask_around(apart)? }
+            assert has_said(d)? == "3"
+        } } }
+    }
+}
+
+fn ask_around(apart: bool) needs { Store, Journal, Now, Dice } fails { LogError } {
+    if apart { provide { SameTime } { provide { WorkerDesk, DurableSignals, Nosy } { idle_apart()? } } }
+    else { provide { DurableSignals, Nosy, InPlace } { idle()? } }
+}

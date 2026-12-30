@@ -27,6 +27,8 @@ layer Talkers: Workflows needs { Journal, Signals, Timers } {
             "stubborn" => stubborn_rounds()?
             "sleeps" => sleepy_rounds()?
             "races" => racing_rounds()?
+            "losers" => losing_rounds()?
+            "heavy" => heavy_rounds()?
             _ => ""
         }
     }
@@ -101,6 +103,32 @@ fn racing_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Inter
     let first = race<u64>(2) { i => try { if i == 0 { let _ = Signals.wait("go")?; 0u64 } else { listen()? } } }?
     let _ = Signals.wait("end")?
     "${first.which}"
+}
+
+/// In each round, someone does more than the winner, and has a lock.
+fn losing_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let _ = rounds<u64, u64>(0) { n =>
+        let _ = race<str>(2) { i => try {
+            if i == 0 { Signals.wait("go")? } else {
+                let _ = Journal.record("a", "")?
+                let _ = Journal.record("b", "")?
+                Journal.lock("door")?
+                Signals.wait("never")?
+            }
+        } }?
+        if n == 9 { Round<u64, u64>.Done { result: n } } else { .Again { state: n + 1 } }
+    }?
+    ""
+}
+
+/// 300 kB in each round, and from the first one on the state has 1.8 MB.
+fn heavy_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let last = rounds<str, str>("") { had =>
+        let _ = Signals.wait("msg")?
+        let _ = Journal.record("big", "x".repeat(300000))?
+        if had == "never" { Round<str, str>.Done { result: had.clone() } } else { .Again { state: "y".repeat(1800000) } }
+    }?
+    "${last.len()}"
 }
 
 fn listen() -> u64 needs { Journal, Signals } fails { Stop, Failure } {
@@ -290,6 +318,12 @@ test "a worker can't make a checkpoint where there can't be one" {
     assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 0, every: 3, until_ns: 0, state: .None }) is .None
     commit(mut l, begin)
     assert admit(l.state, 0, begin) is .None && admit(l.state, 0, go_on) is .Some(_)
+    // Whoever was told that it's cancelled has to remember.
+    let told = Log {}
+    commit(mut told, .Start { who: NEXT, id: "a", key: "", kind: "talk", input: "", at_ns: 0 })
+    commit(mut told, begin)
+    commit(mut told, .Set { who: 0, lane: 1, step: 1, what: "wait msg", answer: "", state: .Cancelled })
+    assert admit(told.state, 0, go_on) is .None
     assert admit(l.state, 0, .Round { who: 1, lane: 0, step: 1, rounds: 2, every: 500, until_ns: 0, state: .Some("x") }) is .None
     assert admit(l.state, 0, .Set { who: 0, lane: 0, step: 1, what: LOOP, answer: "1 5 y", state: .Done }) is .None
     // Only the engine itself says these.
@@ -393,5 +427,90 @@ test "a list says who has a long history, also on disk" {
             Calendar.pass(60000000000)
             for w in turn_pages(Filter {}, 10)? { assert w.long == (if w.id == "t" { 2005 } else { 0 }) }
         }
+    }
+}
+
+test "whoever lost a race doesn't count, nor do their locks" {
+    for apart in [false, true] { for every in [1u64, 5] {
+        provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(options_for(every)) } {
+            let _ = start("a", "losers", "")?
+            let had: Vec<u64> = Vec.new()
+            for _ in 0..4u64 {
+                talkers_run(apart)?
+                assert who_has("door") == "a+0"
+                let _ = signal("a", "go", "")?
+                talkers_run(apart)?
+                let (_, _, pieces) = size_of("a")
+                had.push(pieces)
+            }
+            // The winner's round is 3 steps.
+            assert had == (if every == 1 { [1u64, 2, 3, 4].to_vec() } else { [0u64, 1, 1, 2].to_vec() })
+        }
+    } }
+}
+
+test "a loop with much in it has a checkpoint sooner, but not one after the other if its state is big" {
+    for apart in [false, true] {
+        provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options {}) } {
+            let _ = start("a", "heavy", "")?
+            let when: Vec<u64> = Vec.new()
+            let before = 0u64
+            for i in 1..14u64 {
+                let _ = signal("a", "msg", "")?
+                talkers_run(apart)?
+                let (_, _, pieces) = size_of("a")
+                if pieces > before { when.push(i) }
+                before = pieces
+            }
+            assert when == [4u64, 10].to_vec()
+        }
+    }
+}
+
+test "another setting counts from the next checkpoint on" {
+    for apart in [false, true] {
+        provide { std.sys.MemFs, TestTime } {
+            provide { FileLog("/l", Options {}), Ledger(Options { checkpoint: 6 }) } { let _ = start("a", "talk", "")?; talkers_run(apart)? }
+            provide { FileLog("/l", Options {}), Ledger(Options { checkpoint: 1 }) } {
+                let had: Vec<u64> = Vec.new()
+                for i in 0..5u64 { say_all("a", i, i + 1)?; talkers_run(apart)?; let (_, _, pieces) = size_of("a"); had.push(pieces) }
+                assert had == [0u64, 0, 1, 2, 3].to_vec()
+            }
+        }
+    }
+}
+
+fn is_saved(text: str) -> bool needs { std.sys.Fs } {
+    let all = try { std.sys.Fs.read("/l")? } catch { _ => return false }
+    let its = std.bytes.of_str(text)
+    for at in 0..all.len() {
+        let same = 0u64
+        while same < its.len() && at + same < all.len() && all[at + same] == its[same] { same += 1 }
+        if same == its.len() { return true }
+    }
+    false
+}
+
+/// What a step does must not depend on something that a power cut could still take back. So this one looks whether it's in the log.
+fn prove() -> str needs { Journal, Signals, std.sys.Fs } fails { Stop, Interrupted, Failure } {
+    let missing = rounds<Talk, u64>(Talk { heard: 0, sum: 0 }) { t =>
+        let there = run("look", .Safe, Backoff {}) { Attempt.Did { answer: "${t.heard == 0 || is_saved("{\"heard\":${t.heard},")}" } }?
+        let missing = t.sum + if there == "true" { 0 } else { 1 }
+        let text = Signals.wait("msg")?
+        if text == "bye" { let _ = Journal.record("last", "the last word")?; return Round<Talk, u64>.Done { result: missing } }
+        Round<Talk, u64>.Again { state: Talk { heard: t.heard + 1, sum: missing } }
+    }?
+    let last = run("look", .Safe, Backoff {}) { Attempt.Did { answer: "${is_saved("the last word")}" } }?
+    "$missing $last"
+}
+layer Provers: Workflows needs { Journal, Signals, std.sys.Fs } { fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { prove()? } }
+
+test "no step is done before the checkpoint that it comes after is safe" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options { checkpoint: 1 }), DurableSignals, Provers, InPlace } {
+        let _ = start("a", "prove", "")?
+        say_all("a", 0, 4)?
+        let _ = signal("a", "msg", "bye")?
+        idle()?
+        assert has_said("a")? == "0 true"
     }
 }
