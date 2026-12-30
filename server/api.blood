@@ -440,6 +440,7 @@ fn write_listed(mut b: std.bytes.Bytes, w: clot.Listed) {
     write_text(mut b, "room", w.now.room)
     write_text(mut b, "behind", w.now.behind)
     if w.now.more > 0 { b.push_str(",\"more\":${w.now.more}") }
+    if w.long > 0 { b.push_str(",\"long\":${w.long}") }
 }
 
 fn write_story(t: clot.Story) -> str {
@@ -456,7 +457,34 @@ fn write_story(t: clot.Story) -> str {
     if t.cancelled { b.push_str(",\"cancelled\":true") }
     write_text(mut b, "progress", t.progress)
     if t.bytes > 0 { b.push_str(",\"bytes\":${t.bytes}") }
-    b.push_str(",\"input\":${quoted(t.input)},\"steps\":[")
+    if t.checkpoints > 0 { b.push_str(",\"checkpoints\":${t.checkpoints}") }
+    b.push_str(",\"input\":${quoted(t.input)}")
+    write_told(mut b, t)
+    b.push_str(",\"signals\":[")
+    for i in 0..t.unread.len() {
+        let (name, payload, bad) = t.unread[i]
+        b.push_str("${if i > 0 { "," } else { "" }}{\"name\":${quoted(name)},\"payload\":${quoted(payload)}${if bad { ",\"rejected\":true" } else { "" }}}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+/// What was before a checkpoint.
+fn write_before(t: clot.Story) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"id\":${quoted(t.about.id)},\"checkpoint\":${t.checkpoints}")
+    write_text(mut b, "kind", t.about.kind)
+    write_text(mut b, "key", t.about.key)
+    write_text(mut b, "version", t.about.version)
+    write_time(mut b, "began", t.about.began_ns)
+    write_time(mut b, "ended", t.about.ended_ns)
+    write_told(mut b, t)
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn write_told(mut b: std.bytes.Bytes, t: clot.Story) {
+    b.push_str(",\"steps\":[")
     for i in 0..t.steps.len() {
         let s = t.steps[i]
         b.push_str("${if i > 0 { "," } else { "" }}{\"step\":${s.step}")
@@ -467,17 +495,12 @@ fn write_story(t: clot.Story) -> str {
         if s.input is .Some(input) { b.push_str(",\"input\":${quoted(input)}") }
         write_text(mut b, "error", s.error)
         if s.tries > 0 { b.push_str(",\"tries\":${s.tries}") }
+        if s.rounds > 0 { b.push_str(",\"rounds\":${s.rounds}") }
         write_time(mut b, "at", s.at_ns)
         write_time(mut b, "until", s.until_ns)
         b.push_str("}")
     }
-    b.push_str("],\"signals\":[")
-    for i in 0..t.unread.len() {
-        let (name, payload, bad) = t.unread[i]
-        b.push_str("${if i > 0 { "," } else { "" }}{\"name\":${quoted(name)},\"payload\":${quoted(payload)}${if bad { ",\"rejected\":true" } else { "" }}}")
-    }
-    b.push_str("]}")
-    b.to_str() ?? ""
+    b.push_str("]")
 }
 
 fn name_of_state(s: clot.Told) -> str {
@@ -540,6 +563,13 @@ fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
         3 if a.path[2] == "history" => {
             if a.method != "GET" { return refuse(405, "only GET works here") }
             if clot.Store.inspect(id) is .Some(t) { .Json { status: 200, body: write_story(t) } } else { unknown(a) }
+        }
+        4 if a.path[2] == "history" => {
+            if a.method != "GET" { return refuse(405, "only GET works here") }
+            let n = std.num.parse_u64(a.path[3]) ?? return refuse(400, "a checkpoint is a number")
+            if clot.Store.inspect_before(id, n) is .Some(t) { return .Json { status: 200, body: write_before(t) } }
+            if clot.Store.status(id) is .None { return unknown(a) }
+            refuse(404, "it had no checkpoint $n, or what was before that isn't kept any more")
         }
         3 if a.path[2] == "progress" => {
             if a.method != "GET" { return refuse(405, "only GET works here") }

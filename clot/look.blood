@@ -43,14 +43,17 @@ pub struct Listed {
     /// See `pause`. Then its status is `.Running`, or `.Stuck` if it was.
     pub paused: bool = false
     pub now: Activity = Activity {}
+    /// How many steps it goes through each time it runs, if that's so many that it takes a while. A loop with checkpoints wouldn't.
+    pub long: u64 = 0
 }
 
 /// Without `next`, that was the last page.
 pub struct Page { pub all: Vec<Listed>, pub next: Option<u64> }
 
-/// One step of a workflow. `lane` is 0, or the number of a branch.
+/// One step of a workflow. `lane` is 0, or the number of a branch or a loop. If it's a loop, `rounds` and `answer` are how many
+/// rounds there were at its last checkpoint, and its state then.
 @derive(Eq, Show)
-pub struct Told { pub lane: u64, pub step: u64, pub what: str, pub state: StepState, pub answer: str, pub data: str = "", pub input: Option<str> = .None, pub error: str = "", pub tries: u64, pub at_ns: i64, pub until_ns: i64 }
+pub struct Told { pub lane: u64, pub step: u64, pub what: str, pub state: StepState, pub answer: str, pub data: str = "", pub input: Option<str> = .None, pub error: str = "", pub tries: u64, pub rounds: u64 = 0, pub at_ns: i64, pub until_ns: i64 }
 
 pub struct Story {
     pub about: Listed
@@ -68,12 +71,23 @@ pub struct Story {
     /// What it waits for: steps, and workflows as `result ID`.
     pub waits_for: Vec<str> = Vec.new()
     pub pool: str = ""
+    /// How many checkpoints its loops had. What was before one is in `inspect_before`, for as long as it's kept.
+    pub checkpoints: u64 = 0
 }
 
 /// How many different places there are in the order.
 const SPACE: u64 = 4294967296
 /// A page ends once it looked at this many.
 const LOOK_AT: u64 = 1000
+/// From so many steps, it's worth telling someone.
+const LONG: u64 = 2000
+
+/// How many steps it goes through each time it runs, if that's many.
+fn how_long_is(w: Workflow) -> u64 {
+    let n = 0u64
+    for lane in w.lanes { if !lane.lost { n += lane.history.len() } }
+    if n >= LONG { n } else { 0 }
+}
 
 fn place_in(name: str) -> u64 { hash_of(name) >> 32 }
 
@@ -202,6 +216,7 @@ fn look_alive(l: Log, f: Filter, from: u64, to: u64, mut found: Vec<(u64, Listed
                 if !fits_filter(f, w) { continue }
                 let s = try { retell(item.body)? } catch { _ => fail LogError.Results { id: l.garages[i].box.id } }
                 w.now = activity(l, s, 0, true, item.due_ns)
+                w.long = how_long_is(s.all[0])
                 if is_wanted(f, s, 0, w) { found.push((place_in(item.name), w)) }
             }
         } }
@@ -228,7 +243,7 @@ fn look_past(l: Log, f: Filter, from: u64, to: u64, mut found: Vec<(u64, Listed)
                 let next = try { next_past(mut r, l.boxes[k].old, from, to)? } catch { _ => fail LogError.Results { id: l.boxes[k].id } }
                 let Some((id, p)) = next else { continue }
                 looked += 1
-                if p.until_ns <= l.now { continue }
+                if p.until_ns <= l.now || is_piece(id) { continue }
                 let w = about_past(id, p)
                 if fits_filter(f, w) { found.push((place_in(id), w)) }
             }
@@ -254,7 +269,7 @@ fn look_through(l: Log, all: std.Map<str, Past>, places: Vec<u64>, f: Filter, fr
         if place < from || place >= to { continue }
         looked += 1
         let id = std.Map.keys_view(all)[i].clone()
-        if is_forgotten(l.state, id, std.Map.values_view(all)[i].until_ns, l.now) { continue }
+        if is_piece(id) || is_forgotten(l.state, id, std.Map.values_view(all)[i].until_ns, l.now) { continue }
         let w = about_past(id, std.Map.values_view(all)[i])
         if fits_filter(f, w) { found.push((place, w)) }
     }
@@ -267,7 +282,7 @@ fn about_workflow(s: State, who: u64) -> Listed {
         id: w.id.clone(), status: w.status.clone(), kind: w.kind.clone()
         key: if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
         version: if w.version is .Some(v) { s.versions[v].name.clone() } else { "" }
-        began_ns: w.began_ns, ended_ns: 0, wakes_ns: due_of(w), paused: w.paused
+        began_ns: w.began_ns, ended_ns: 0, wakes_ns: due_of(w), paused: w.paused, long: how_long_is(w)
     }
 }
 
@@ -336,12 +351,31 @@ fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
     .Some(t)
 }
 
+/// What happened before checkpoint `n` of a workflow, since the one before that of the same loop. They're counted from 1.
+fn story_before(mut l: Log, id: str, n: u64) -> Option<Story> needs { Paper } {
+    let p = find_past(mut l, piece_name(id, n)) ?? return .None
+    let s = try { retell(p.story)? } catch { _ => return .None }
+    let t = tell_story(s, 0, l.now)
+    t.about = about_past(id, p)
+    t.bytes = 0
+    t.waits_for = Vec.new()
+    t.checkpoints = n
+    .Some(t)
+}
+
 fn tell_story(s: State, who: u64, now: i64) -> Story {
     let w = s.all[who]
-    let t = Story { about: about_workflow(s, who), told: true, pool: w.pool.clone(), input: w.input.clone(), cancelled: w.cancelled, progress: w.progress.clone(), bytes: weigh_workflow(s, who) }
+    let t = Story { about: about_workflow(s, who), told: true, pool: w.pool.clone(), input: w.input.clone(), cancelled: w.cancelled, progress: w.progress.clone(), bytes: weigh_workflow(s, who), checkpoints: w.pieces }
     for at in 0..w.lanes.len() { let lane = w.lanes[at].no;
         for i in 0..w.lanes[slot_in(w, lane)].history.len() {
             let e = w.lanes[slot_in(w, lane)].history[i]
+            if e.state == .Loop {
+                let r = read_rounds(e.answer)
+                // Nobody writes down that a loop is over, but then something comes after it.
+                let over = i + 1 < w.lanes[slot_in(w, lane)].history.len() || w.lanes[slot_in(w, lane)].lost || has_ended(s, who)
+                t.steps.push(Told { lane, step: i + 1, what: LOOP.clone(), state: if over { .Done } else { .Loop }, answer: r.state ?? "", tries: 0, rounds: r.rounds, at_ns: e.at_ns, until_ns: 0 })
+                continue
+            }
             let until_ns = until_of(e)
             // If it's at another engine, how it ended comes back into this step. That's nobody's business until it asks.
             let calls = e.what.starts_with("call ")
@@ -376,7 +410,7 @@ fn until_of(e: Entry) -> i64 {
 }
 
 /// Starts a workflow that has ended once more, as another one called `called`, which has the same key. It gets the first `steps` steps, so it
-/// doesn't do those again. For the rest it has other keys than the first one had, so nobody takes
+/// doesn't do those again. If the last of them is a loop that was the last thing it did, it goes on from the last checkpoint of that. For the rest it has other keys than the first one had, so nobody takes
 /// them for repeats.
 fn restart(mut l: Log, id: str, called: str, steps: u64) -> Option<str> needs { Paper } {
     if l.state.by_id.contains(id) || find_parked(mut l, "w$id") is .Some(_) { return .Some("it hasn't ended") }
@@ -390,8 +424,14 @@ fn restart(mut l: Log, id: str, called: str, steps: u64) -> Option<str> needs { 
     // One without a key stays with its parent, and can't look like it had one.
     let near = above(id)
     if p.about.key == "" && !new.starts_with(near) && (key_in(new) is .Some(_) || home_of(new, l.state.of) != l.state.me) { return .Some("the new one needs a name that begins with $near") }
+    if steps > 0 && steps == s.all[0].lanes[slot(s, 0, 0)].history.len() && s.all[0].lanes[slot(s, 0, 0)].history[steps - 1].state == .Loop {
+        let inside = read_rounds(s.all[0].lanes[slot(s, 0, 0)].history[steps - 1].answer).lane
+        for no in lanes_under(s.all[0], inside) { let at = slot(s, 0, no); s.all[0].lanes[at].history = Vec.new() }
+    }
     if cannot_keep(s, id, steps) is .Some(why) { return .Some(why) }
     s.all[0].lanes[slot(s, 0, 0)].history.truncate(steps)
+    // What was before its checkpoints is under the old name.
+    s.all[0].pieces = 0
     let kept: Vec<Record> = Vec.new()
     write_lanes(s, 0, 0, .Some(0), mut kept)
     let _ = add(mut l, new, p.about.key, kind, input, 0, -1, l.now, s.all[0].pool, s.all[0].trace)
@@ -429,7 +469,7 @@ fn cannot_keep(s: State, id: str, steps: u64) -> Option<str> {
             }
             // The new one would have other names for them.
             if e.what.starts_with("call ") && is_under(e.what[5..e.what.len()].clone(), id) { return .Some("$where_ started a workflow whose name begins with $id/") }
-            if split_size(e.what) is .Some(count) { let first = std.num.parse_u64(e.answer) ?? 0; for b in 0..count { lanes.push(first + b) } }
+            if lanes_of(e) is .Some((first, count)) { for b in 0..count { lanes.push(first + b) } }
         }
     }
     .None
@@ -440,6 +480,9 @@ pub fn list(f: Filter, from: u64) -> Page needs { Store } fails { LogError } { S
 
 /// What `id` did so far, or `.None` if there's no such workflow.
 pub fn inspect(id: str) -> Option<Story> needs { Store } { Store.inspect(id) }
+
+/// What `id` did before checkpoint `n`, since the one before that. `.None` if there was no such checkpoint, or if it isn't kept any more.
+pub fn inspect_before(id: str, n: u64) -> Option<Story> needs { Store } { Store.inspect_before(id, n) }
 
 /// Starts a workflow that has ended once more, under another id. The new one doesn't do the first `steps` steps
 /// again, but takes them from the old one. Gives what's wrong, if anything is. Repeating this is safe.

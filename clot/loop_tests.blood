@@ -302,3 +302,96 @@ test "a worker can't make a checkpoint where there can't be one" {
     commit(mut l, .Set { who: 0, lane: 0, step: 2, what: "x", answer: "", state: .Done })
     assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 9, every: 500, until_ns: 0, state: .Some("x") }) is .None
 }
+
+/// As a list of what was done and what came of it.
+fn told_by(t: Option<Story>) -> str {
+    let t = t ?? return "nothing"
+    let all = ""
+    for s in t.steps { all = "$all${if all == "" { "" } else { "; " }}${s.lane}.${s.step} ${s.what}${if s.rounds > 0 { " after ${s.rounds}" } else { "" }} ${s.state}${if s.answer == "" || s.state == .Begun { "" } else { " ${s.answer}" }}" }
+    all
+}
+
+test "what was before a checkpoint is there for people, in memory and on disk, but not in any list" {
+    for disk in [false, true] {
+        provide { std.sys.MemFs, TestTime } {
+            let o = if disk { looking(.All) } else { Options { history: .All } }
+            o.checkpoint = 4
+            provide { FileLog("/clot.log", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Talkers } {
+                assert start_with_key("t", "k", "talk", "")?
+                run_until_idle()?
+                for i in 1..6u64 { assert signal("@k/t", "msg", "$i")?; run_until_idle()? }
+                settle_down()?
+                Calendar.pass(60000000000)
+                let t = first_of(inspect("@k/t"))
+                assert t.checkpoints == 2 && t.about.long == 0
+                assert told_by(.Some(t)) == "0.1 before StepState.Done; 0.2 loop after 4 StepState.Loop {\"heard\":4,\"sum\":10}; 3.1 wait msg StepState.Done +5; 3.2 add 4 StepState.Done 5; 3.3 wait msg StepState.Begun"
+                assert told_by(inspect_before("@k/t", 1)) == "0.1 loop StepState.Loop; 1.1 wait msg StepState.Done +1; 1.2 add 0 StepState.Done 1; 1.3 wait msg StepState.Done +2; 1.4 add 1 StepState.Done 2"
+                assert told_by(inspect_before("@k/t", 2)) == "0.1 loop after 2 StepState.Loop {\"heard\":2,\"sum\":3}; 2.1 wait msg StepState.Done +3; 2.2 add 2 StepState.Done 3; 2.3 wait msg StepState.Done +4; 2.4 add 3 StepState.Done 4"
+                assert inspect_before("@k/t", 0) is .None && inspect_before("@k/t", 3) is .None && inspect_before("nobody", 1) is .None
+                let b = inspect_before("@k/t", 2) ?? Story { about: first_of(.None).about }
+                assert b.about.id == "@k/t" && b.about.kind == "talk" && b.about.key == "k" && b.checkpoints == 2
+                assert ids_of(turn_pages(Filter {}, 10)?) == ["@k/t"].to_vec() && turn_pages(Filter { status: "done" }, 10)?.len() == 0
+                // They're gone after as long as a result would be, and the workflow doesn't mind.
+                Calendar.pass(101 * HOUR)
+                run_until_idle()?
+                assert inspect_before("@k/t", 1) is .None && first_of(inspect("@k/t")).checkpoints == 2
+                assert signal("@k/t", "msg", "bye")? && signal("@k/t", "end", "")?
+                run_until_idle()?
+                assert status("@k/t")? == .Some(.Done { result: "5 15" })
+                // Something comes after the loop, so it's over.
+                assert told_by(inspect("@k/t")).contains("0.2 loop after 4 StepState.Done")
+            }
+        }
+    }
+}
+
+test "one that failed in a loop can start again from the last checkpoint" {
+    provide { std.sys.MemFs, TestTime } {
+        let o = Options { checkpoint: 4 }
+        provide { FileLog("/clot.log", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Talkers } {
+            assert start("t", "talk", "")?
+            run_until_idle()?
+            for m in ["1", "2", "3", "bad"] { assert signal("t", "msg", m)?; run_until_idle()? }
+            assert status("t")? == .Some(.Failed { reason: "after 3" })
+            assert restart_as("t", "a", 2)? is .None && restart_as("t", "b", 1)? is .None && restart_as("t", "c", 3)? == .Some("it only got to step 2")
+            run_until_idle()?
+            assert told_by(inspect("a")) == "0.1 before StepState.Done; 0.2 loop after 2 StepState.Loop {\"heard\":2,\"sum\":3}; 2.1 wait msg StepState.Begun" && first_of(inspect("a")).checkpoints == 0
+            assert told_by(inspect("b")) == "0.1 before StepState.Done; 0.2 loop StepState.Loop; 3.1 wait msg StepState.Begun"
+        }
+        // The same from the log.
+        provide { FileLog("/clot.log", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Talkers } {
+            for id in ["a", "b"] {
+                for m in ["10", "20", "30", "bye"] { assert signal(id, "msg", m)?; run_until_idle()? }
+                assert signal(id, "end", "")?
+                run_until_idle()?
+            }
+            assert status("a")? == .Some(.Done { result: "5 63" }) && status("b")? == .Some(.Done { result: "3 60" })
+            // It has checkpoints of its own, and the first one keeps what it had.
+            assert first_of(inspect("a")).about.kind == "talk" && inspect_before("a", 1) is .Some(_) && inspect_before("t", 1) is .Some(_)
+            // A loop that's over is kept as a whole.
+            assert start("u", "talk", "")?
+            for m in ["1", "2", "3", "bye"] { assert signal("u", "msg", m)?; run_until_idle()? }
+            assert kill("u")? && restart_as("u", "v", 3)? is .None
+            run_until_idle()?
+            assert signal("v", "end", "")?
+            run_until_idle()?
+            assert status("v")? == .Some(.Done { result: "3 6" })
+        }
+    }
+}
+
+test "a list says who has a long history, also on disk" {
+    provide { std.sys.MemFs, TestTime } {
+        let o = looking(.Failed)
+        o.checkpoint = 1000000
+        provide { FileLog("/clot.log", o), Ledger(o), DurableTimers, DurableSignals, DurableWorkers, DurableValues, Talkers } {
+            assert start("t", "talk", "")? && start("u", "talk", "")?
+            for i in 0..1001u64 { assert signal("t", "msg", "1")? }
+            run_until_idle()?
+            for w in turn_pages(Filter {}, 10)? { assert w.long == (if w.id == "t" { 2005 } else { 0 }) }
+            settle_down()?
+            Calendar.pass(60000000000)
+            for w in turn_pages(Filter {}, 10)? { assert w.long == (if w.id == "t" { 2005 } else { 0 }) }
+        }
+    }
+}

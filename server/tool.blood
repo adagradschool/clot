@@ -150,6 +150,7 @@ fn read<T: std.Json>(body: str) -> T fails { Cannot } {
     @std.Json(default: true) lock: str
     @std.Json(default: true) room: str
     @std.Json(default: true) more: u64
+    @std.Json(default: true) long: u64
 }
 
 @derive(std.Json) struct SeenPage { workflows: Vec<Seen>, @std.Json(default: true) next: Option<str> }
@@ -164,6 +165,7 @@ fn read<T: std.Json>(body: str) -> T fails { Cannot } {
     @std.Json(default: true) input: Option<str>
     @std.Json(default: true) error: str
     @std.Json(default: true) tries: u64
+    @std.Json(default: true) rounds: u64
     @std.Json(default: true) at: i64
     @std.Json(default: true) until: i64
 }
@@ -175,9 +177,13 @@ fn read<T: std.Json>(body: str) -> T fails { Cannot } {
     @std.Json(default: true) input: Option<str>
     @std.Json(default: true) progress: str
     @std.Json(default: true) cancelled: bool
+    @std.Json(default: true) checkpoints: u64
     @std.Json(default: true) steps: Vec<SeenStep>
     @std.Json(default: true) signals: Vec<SeenSignal>
 }
+
+/// What was before a checkpoint.
+@derive(std.Json) struct SeenBefore { id: str, checkpoint: u64, @std.Json(default: true) kind: str, @std.Json(default: true) version: str, @std.Json(default: true) ended: i64, @std.Json(default: true) steps: Vec<SeenStep> }
 
 @derive(std.Json) struct SeenLine { @std.Json(default: true) holder: str, @std.Json(default: true) most: u64, @std.Json(default: true) running: u64 }
 
@@ -269,6 +275,9 @@ fn why_of(w: Seen, now: i64) -> str {
     why
 }
 
+/// A number that's easy to read.
+fn in_threes(n: u64) -> str { if n < 1000 { "$n" } else { let rest = "00${n % 1000}"; "${in_threes(n / 1000)},${rest[rest.len() - 3..rest.len()]}" } }
+
 /// The ones that need someone come first.
 fn how_urgent(w: Seen) -> u64 { match state_of(w) { "stuck" => 0, "retrying" => 1, "no worker" => 2, "paused" => 3, "waiting" => 4, "running" => 5, _ => 6 } }
 
@@ -277,7 +286,7 @@ fn show_list(rows: Vec<Seen>, now: i64, others: Vec<(str, u64)>) -> str {
     let table: Vec<Vec<str>> = Vec.new()
     for w in rows {
         let since = if w.doing == "" { w.ended } else { w.since }
-        table.push([on_one_line(w.id), state_of(w), if since > 0 { how_long(now - since) } else { "" }, shortened(why_of(w, now), 300)])
+        table.push([on_one_line(w.id), state_of(w), if since > 0 { how_long(now - since) } else { "" }, "${shortened(why_of(w, now), 300)}${if w.long > 0 { " [long history: ${in_threes(w.long)} steps]" } else { "" }}"])
     }
     let out = in_columns(table)
     let (n, each) = (0u64, "")
@@ -297,11 +306,26 @@ fn show_story(w: Seen, t: SeenStory, now: i64, full: bool) -> str {
     let why = why_of(w, now)
     if why != "" { head.push([if w.doing == "" && w.status == "done" { "result" } else { "why" }, shortened(why, if w.doing == "stuck" { 0 } else { most })]) }
     if t.progress != "" { head.push(["progress", shortened(t.progress, most)]) }
+    if w.long > 0 { head.push(["slow", "it goes through ${in_threes(w.long)} steps whenever something happens. A loop with checkpoints doesn't"]) }
     let Some(input) = t.input else { return "${in_columns(head)}\nIts steps weren't kept. --history says when they are.\n" }
     head.push(["input", shortened(input, most)])
     for s in t.signals { head.push(["unread", "signal \"${on_one_line(s.name)}\"${if s.rejected { ", rejected" } else { "" }}: ${shortened(s.payload, most)}"]) }
+    if t.checkpoints > 0 { head.push(["earlier", "${in_threes(t.checkpoints)} ${if t.checkpoints == 1 { "checkpoint" } else { "checkpoints" }}. What was before the last one: clot show ${on_one_line(w.id)} --checkpoint ${t.checkpoints}"]) }
+    "${in_columns(head)}${show_steps(t.steps, now, most)}"
+}
+
+fn show_before(w: SeenBefore, now: i64, full: bool) -> str {
+    let head: Vec<Vec<str>> = Vec.new()
+    head.push(["id", on_one_line(w.id)])
+    head.push(["workflow", "${on_one_line(w.kind)}${if w.version == "" { "" } else { ", version ${on_one_line(w.version)}" }}"])
+    head.push(["until", "checkpoint ${w.checkpoint}, ${how_long(now - w.ended)} ago"])
+    if w.checkpoint > 1 { head.push(["earlier", "clot show ${on_one_line(w.id)} --checkpoint ${w.checkpoint - 1}"]) }
+    "${in_columns(head)}${show_steps(w.steps, now, if full { 0 } else { 200 })}"
+}
+
+fn show_steps(steps: Vec<SeenStep>, now: i64, most: u64) -> str {
     let table: Vec<Vec<str>> = Vec.new()
-    for s in t.steps {
+    for s in steps {
         let where = if s.branch > 0 { "${s.branch}." } else { "" }
         let how = s.state.clone()
         if s.tries > 1 { how = "$how, ${s.tries} tries" }
@@ -310,15 +334,15 @@ fn show_story(w: Seen, t: SeenStory, now: i64, full: bool) -> str {
     }
     let lines = in_columns(table).split("\n")
     let b = std.bytes.Bytes.new()
-    b.push_str(in_columns(head))
-    if t.steps.len() > 0 { b.push_str("\n") }
+    if steps.len() > 0 { b.push_str("\n") }
     let gap = 0u64
     for row in table { gap = std.num.max(gap, wide(row[0]) + 2) }
     let pad = padded("", gap)
-    for i in 0..t.steps.len() {
+    for i in 0..steps.len() {
         b.push_str("${lines[i]}\n")
-        let s = t.steps[i]
+        let s = steps[i]
         if s.input is .Some(x) { b.push_str("$pad  in   ${shortened(x, most)}\n") }
+        if s.rounds > 0 { b.push_str("$pad  after ${in_threes(s.rounds)} ${if s.rounds == 1 { "round" } else { "rounds" }}: ${shortened(s.answer ?? "", most)}\n"); continue }
         if s.answer is .Some(x) { if x != "" { b.push_str("$pad  ${if s.state == "failed" { "why " } else { "out " }} ${shortened(x, most)}\n") } }
         if s.data != "" { b.push_str("$pad  data ${shortened(s.data, most)}\n") }
         if s.error != "" { b.push_str("$pad  why  ${shortened(s.error, most)}\n") }
@@ -329,10 +353,10 @@ fn show_story(w: Seen, t: SeenStory, now: i64, full: bool) -> str {
 // ---------------------------------------------------------------------------------------------
 // The commands.
 
-struct Command { ids: Vec<str>, query: str, status: str, most: u64, json: bool, full: bool }
+struct Command { ids: Vec<str>, query: str, status: str, most: u64, json: bool, full: bool, before: u64 }
 
 fn wish(name: str, args: Vec<str>) -> Command fails { Cannot } {
-    let w = Command { ids: Vec.new(), query: "", status: "unfinished", most: 100, json: false, full: false }
+    let w = Command { ids: Vec.new(), query: "", status: "unfinished", most: 100, json: false, full: false, before: 0 }
     let i = 1u64
     while i < args.len() {
         let a = args[i].clone()
@@ -340,13 +364,14 @@ fn wish(name: str, args: Vec<str>) -> Command fails { Cannot } {
         if a == "--json" && name != "retry" { w.json = true; continue }
         if a == "--full" && name == "show" { w.full = true; continue }
         if !a.starts_with("-") && (name == "show" || name == "retry") { w.ids.push(a); continue }
-        let known = name == "list" && is_one_of("--doing, --status, --kind, --version, --prefix, --most", a)
+        let known = name == "list" && is_one_of("--doing, --status, --kind, --version, --prefix, --most", a) || name == "show" && a == "--checkpoint"
         if !known { fail Cannot { why: "clot $name doesn't know $a. `clot --help` says what there is" } }
         if i == args.len() { fail Cannot { why: "$a needs something after it" } }
         let value = args[i].clone()
         i += 1
         match a {
             "--most" => { w.most = std.num.parse_u64(value) ?? 0; if w.most == 0 { fail Cannot { why: "--most has to be a number from 1" } } }
+            "--checkpoint" => { w.before = std.num.parse_u64(value) ?? 0; if w.before == 0 { fail Cannot { why: "--checkpoint has to be a number from 1" } } }
             "--status" => w.status = value
             _ => w.query = "${w.query}&${a[2..a.len()]}=${in_query(value)}"
         }
@@ -376,8 +401,9 @@ pub fn use_tool(args: Vec<str>) needs { http.Tls, std.sys.Net, std.sys.Poll, std
         "list" => list_all(w)?
         "show" => {
             let id = in_query(w.ids[0])
-            let body = get("/workflows/$id/history")?
+            let body = get("/workflows/$id/history${if w.before > 0 { "/${w.before}" } else { "" }}")?
             if w.json { std.sys.Stdio.write_out("$body\n")?; return }
+            if w.before > 0 { std.sys.Stdio.write_out(show_before(read<SeenBefore>(body)?, now_ms(), w.full))?; return }
             let seen = read<Seen>(body)?
             say_who(mut seen, mut std.Map.new())?
             std.sys.Stdio.write_out(show_story(seen, read<SeenStory>(body)?, now_ms(), w.full))?

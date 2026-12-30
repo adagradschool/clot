@@ -57,10 +57,10 @@ td { border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: elli
 pre { margin: 0; padding: 8px 10px; background: var(--raised); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 12px 0; }
 dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; }
-#steps tr.step { cursor: pointer; }
-#steps tr.step:hover td { background: var(--raised); }
-#steps tr.more td { white-space: normal; padding: 8px 12px 14px 28px; }
-#steps tr.more pre + .soft { margin-top: 8px; display: block; }
+#one tr.step { cursor: pointer; }
+#one tr.step:hover td { background: var(--raised); }
+#one tr.more td { white-space: normal; padding: 8px 12px 14px 28px; }
+#one tr.more pre + .soft { margin-top: 8px; display: block; }
 .what { background: none; border: 0; padding: 0; text-align: left; }
 .what:hover { background: none; }
 .track { position: relative; height: 12px; margin-top: 4px; }
@@ -104,6 +104,9 @@ dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; }
   <h2>Steps</h2>
   <table id="steps"><thead><tr><th style="width:44px">#</th><th style="width:26%">Step</th><th style="width:120px">State</th><th style="width:90px">Took</th><th class="wide">Over time</th></tr></thead><tbody id="did"></tbody></table>
   <p id="untold" class="soft" hidden></p>
+  <p id="since" class="soft" hidden></p>
+  <div id="before"></div>
+  <p><button id="earlier" hidden></button></p>
   <div id="unread"></div>
 </main>
 
@@ -232,7 +235,7 @@ function showList({ all, more }) {
     make("td", { class: "wide" }, line(w.kind ?? "")),
     make("td", {}, state(stateOf(w))),
     make("td", { class: "soft" }, since(w) ? span(Math.max(0, Date.now() - since(w))) : ""),
-    make("td", { title: visible(whyOf(w)) }, whyOf(w)))));
+    make("td", { title: visible(whyOf(w)) }, whyOf(w), w.long ? make("span", { class: "soft" }, ` [long history: ${w.long.toLocaleString("en")} steps]`) : ""))));
   $("none").hidden = all.length > 0;
   $("none").textContent = more ? "None among the first ones. There may be more." : "There are none.";
   $("more").hidden = !more;
@@ -245,7 +248,7 @@ const open = new Set();
 /** What the page shows now, and how to move on with time. */
 let shown = "", tick = () => {};
 /** Steps that haven't ended, and what to call that. */
-const GOING = { begun: "running", "under way": "running", calling: "running", waiting: "waiting", retrying: "retrying", asked: "waiting" };
+const GOING = { looping: "looping", begun: "running", "under way": "running", calling: "running", waiting: "waiting", retrying: "retrying", asked: "waiting" };
 const isAsleep = s => s.until && s.until > Date.now() && s.state === "done";
 const stateOfStep = s => {
   if (isAsleep(s)) return state("waiting", "asleep");
@@ -279,6 +282,7 @@ function showOne(w) {
   if (w.began) fact("Began", moment(w.began));
   if (w.ended) fact("Ended", w.began ? make("span", {}, moment(w.ended), `, after ${span(w.ended - w.began)}`) : moment(w.ended));
   else if (since) fact("Like this since", moment(since));
+  if (w.long) fact("Slow", `It goes through ${w.long.toLocaleString("en")} steps whenever something happens. A loop with checkpoints doesn't.`);
   if (w.progress !== undefined) fact("Progress", make("span", { class: "mono" }, line(w.progress)));
   if (w.input) fact("Input", make("pre", {}, pretty(w.input)));
   if (w.status === "done") fact("Result", make("pre", {}, w.result ? pretty(w.result) : "nothing"));
@@ -289,12 +293,26 @@ function showOne(w) {
   $("steps").hidden = !steps.length;
   $("untold").hidden = !!steps.length;
   $("untold").textContent = w.steps || !over ? "None yet." : "They aren't kept once a workflow is done, unless the engine runs with --history all.";
-  // clot only writes down when a step ended, so each takes from the end of the one before.
-  const ends = new Map(), first = w.began ?? steps[0]?.at ?? 0;
+  // After a checkpoint, what's here began long after the workflow did.
   const present = () => w.ended ?? Math.max(Date.now(), ...steps.map(s => s.at ?? 0));
+  const { rows, bars } = draw(steps, w.checkpoints ? Math.min(...steps.map(s => s.at ?? Infinity), present()) : (w.began ?? steps[0]?.at ?? 0), over, present, "");
+  fill($("did"), rows);
+  tick = () => bars.forEach(draw => draw(present()));
+  tick();
+  checkpoints = w.checkpoints ?? 0;
+  offerEarlier();
+
+  const unread = w.signals ?? [];
+  $("unread").replaceChildren(...(unread.length ? [make("h2", {}, "Signals that it hasn't read"), ...unread.map(s => make("p", {}, make("span", { class: "mono" }, line(s.name)), make("pre", {}, s.payload ? pretty(s.payload) : "nothing")))] : []));
+}
+
+/** One row for each step, and what makes the bars as long as they are at some time. `which` tells them from others. */
+function draw(steps, first, over, present, which) {
+  // clot only writes down when a step ended, so each takes from the end of the one before.
+  const ends = new Map();
   const rows = [], bars = [];
   steps.forEach((s, i) => {
-    const lane = s.branch ?? 0, name = `${lane}.${s.step}`;
+    const lane = s.branch ?? 0, name = `${which}${lane}.${s.step}`;
     const from = ends.get(lane) ?? ends.get(0) ?? first;
     const goesOn = !over && (s.state in GOING || isAsleep(s));
     const to = goesOn ? undefined : Math.max(s.state === "done" && s.until ? Math.min(s.until, present()) : (s.at ?? from), from);
@@ -313,18 +331,46 @@ function showOne(w) {
     rows.push(make("tr", { class: "step", onclick: turn }, make("td", { class: "soft" }, lane ? `${lane}.${s.step}` : String(s.step)), make("td", { title: visible(s.what) }, button), make("td", {}, stateOfStep(s)),
       took, make("td", { class: "wide", title: `${clock(from)} – ${goesOn ? "now" : clock(to)}` }, make("div", { class: "track" }, bar))), told);
   });
-  fill($("did"), rows);
-  tick = () => bars.forEach(draw => draw(present()));
-  tick();
-
-  const unread = w.signals ?? [];
-  $("unread").replaceChildren(...(unread.length ? [make("h2", {}, "Signals that it hasn't read"), ...unread.map(s => make("p", {}, make("span", { class: "mono" }, line(s.name)), make("pre", {}, s.payload ? pretty(s.payload) : "nothing")))] : []));
+  return { rows, bars };
 }
+
+// ---- What was before a checkpoint. That never changes, so it's only asked for once.
+
+/** How many there were, and how many of those are shown, from the last one on. */
+let checkpoints = 0, last = 0, next = 0;
+function offerEarlier() {
+  // Someone may be reading what's there, so it only begins again when nothing is, or on another page.
+  if (next === last || !checkpoints) [last, next] = [checkpoints, checkpoints], $("before").replaceChildren();
+  $("since").hidden = checkpoints === last;
+  $("since").textContent = `Since you opened this, there were ${checkpoints - last} more checkpoints. Reload the page to see what was before those.`;
+  $("earlier").hidden = next < 1;
+  $("earlier").textContent = next === last ? "Show what was before" : "Show more";
+}
+$("earlier").addEventListener("click", async () => {
+  const id = here(), n = next;
+  try {
+    $("earlier").disabled = true;
+    const got = await call("GET", about(id, `/history/${n}`));
+    if (id !== here() || n !== next) return;
+    const { rows, bars } = draw(got.steps, got.began, true, () => got.ended, `${n}/`);
+    bars.forEach(draw => draw(got.ended));
+    $("before").append(make("h2", {}, `Before checkpoint ${n}, at ${clock(got.ended)}`),
+      make("table", { class: "steps" }, make("thead", {}, make("tr", {}, ...[["44px", "#"], ["26%", "Step"], ["120px", "State"], ["90px", "Took"], ["", "Over time"]].map(([width, name]) => make("th", { style: width && `width:${width}`, class: name === "Over time" ? "wide" : "" }, name)))), make("tbody", {}, ...rows)));
+    next = n - 1;
+    offerEarlier();
+  } catch (e) {
+    if (e instanceof NoToken || !/isn't kept any more/.test(e.message)) return trouble(e);
+    next = 0;
+    offerEarlier();
+    $("before").append(make("p", { class: "soft" }, "What was before that isn't kept any more."));
+  } finally { $("earlier").disabled = false; }
+});
 
 function details(s, from) {
   const all = [], add = (name, value) => value !== undefined && all.push(make("span", { class: "soft" }, name), make("pre", {}, value));
   if (s.input !== undefined) add("In", pretty(s.input));
-  if (s.answer !== undefined) add(s.state === "failed" ? "Failed" : "Out", pretty(s.answer));
+  if (s.rounds) add(`State after ${s.rounds.toLocaleString("en")} ${s.rounds === 1 ? "round" : "rounds"}`, pretty(s.answer ?? ""));
+  else if (s.answer !== undefined) add(s.state === "failed" ? "Failed" : "Out", pretty(s.answer));
   if (s.data) add("Data", pretty(s.data));
   if (s.error) add("Last error", visible(s.error));
   const when = [s.at && `${s.state === "done" || s.state === "failed" ? "ended" : "since"} ${clock(s.at)}`, s.until && `until ${clock(s.until)}`].filter(Boolean).join(", ");
@@ -411,7 +457,7 @@ async function refresh(now = false) {
   }
   timer = setTimeout(refresh, id ? 1000 : 3000);
 }
-addEventListener("hashchange", () => { [shown, sure] = ["", 0]; open.clear(); say(""); $("signal").hidden = true; $("name").value = ""; $("cancel").textContent = "Cancel…"; $("cancel").disabled = false; scrollTo(0, 0); refresh(true); });
+addEventListener("hashchange", () => { [shown, sure, checkpoints] = ["", 0, 0]; offerEarlier(); open.clear(); say(""); $("signal").hidden = true; $("name").value = ""; $("cancel").textContent = "Cancel…"; $("cancel").disabled = false; scrollTo(0, 0); refresh(true); });
 document.addEventListener("visibilitychange", () => refresh());
 let typed;
 $("prefix").addEventListener("input", () => { clearTimeout(typed); typed = setTimeout(() => { pages = 1; refresh(true); }, 200); });

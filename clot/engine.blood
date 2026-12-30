@@ -303,6 +303,7 @@ pub service Store {
     /// These only read. See `look.blood`.
     fn list(f: Filter, from: u64, most: u64) -> Page fails { LogError }
     fn inspect(id: str) -> Option<Story>
+    fn inspect_before(id: str, n: u64) -> Option<Story>
     /// Gives what's wrong, if anything is.
     fn restart(id: str, new: str, steps: u64) -> Option<str>
     /// See `tally.blood`.
@@ -546,6 +547,7 @@ pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { 
     fn limits() -> Vec<LimitInfo> { std.sync.Shared.with_mutex(log) { mut l => list_limits(l.state) } }
     fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut l => metrics_of(l) } }
     fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_of(mut l, id) } } }
+    fn inspect_before(id: str, n: u64) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_before(mut l, id, n) } } }
     fn restart(id: str, new: str, steps: u64) -> Option<str> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; restart(mut l, id, new, steps) } } }
     fn all_values(key: str) -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); if l.state.by_key.get_cloned(key) is .Some(k) { l.state.keys[k].values.clone() } else { Vec.new() } } } }
     fn edit(key: str, name: Option<str>, value: Option<str>) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => edit_value(mut l, key, name, value) } }
