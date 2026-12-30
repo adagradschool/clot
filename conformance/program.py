@@ -166,6 +166,8 @@ def one(op):
             return caught(lambda: looped(int(w[1]), after(2).replace("+", " ").replace("*", ",")))
         case "all":
             return or_broke(lambda: "[" + "|".join(clot.all(*[lambda p=p: may_fail(p) for p in after(1).split("|")])) + "]")
+        case "pair":
+            return or_broke(lambda: "[" + "|".join(clot.all(*[lambda p=p: may_fail(p) for p in (f"run {w[1]}", "sleep 5")])) + "]")
         case "race":
             return or_broke(lambda: clot.race(*[lambda p=p: may_fail(p) for p in after(1).split("|")]))
         case "failwith":

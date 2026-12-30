@@ -28,8 +28,8 @@ apart python3 conformance/apart_check.py $C
 sdk-python python3 conformance/sdk_check.py python
 sdk-node python3 conformance/sdk_check.py typescript
 sdk-bun python3 conformance/sdk_check.py bun
-same-python python3 conformance/check.py bin/conformance same python
-same-node python3 conformance/check.py bin/conformance same typescript
+same-python python3 conformance/check.py bin/conformance same python 402 200
+same-node python3 conformance/check.py bin/conformance same typescript 402 200
 kill-bun python3 conformance/check.py bin/conformance kill bun
 simulate-node CLOT_ENGINE=$C node --test conformance/simulate_check.ts
 simulate-bun CLOT_ENGINE=$C bun test ./conformance/simulate_check.ts

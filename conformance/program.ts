@@ -115,6 +115,8 @@ async function one(op: string): Promise<string> {
     }
     case "all":
       return orBroke(all(after(1).split("|").map(mayFail)).then(out => `[${out.join("|")}]`));
+    case "pair":
+      return orBroke(all([`run ${w[1]}`, "sleep 5"].map(mayFail)).then(out => `[${out.join("|")}]`));
     case "race":
       return orBroke(race(after(1).split("|").map(mayFail)));
     case "failwith":

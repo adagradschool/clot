@@ -39,8 +39,8 @@ def step(depth, n):
     if kind == "lock": return f"lock {dice.choice(['dune', 'é'])} " + ",".join(step(3, n) for _ in range(dice.randint(1, 3))).replace(" ", "_").replace(",", "~")
     if kind == "loop":
         its = [step(4, n) for _ in range(dice.randint(1, 3))] + (["fail x"] if dice.random() < 0.1 else [])
-        # Side by side in a loop: in a branch, `|` would end that.
-        if depth == 0 and dice.random() < 0.3: its.append(f"{dice.choice(['race', 'all'])} " + "|".join(step(4, n) for _ in range(dice.randint(1, 3))))
+        # Side by side in a loop: in a branch, `|` would end that. A `pair` is two more branches in there.
+        if depth == 0 and dice.random() < 0.3: its.append(f"{dice.choice(['race', 'all'])} " + "|".join(dice.choice([step(4, n), f"pair {dice.randrange(1000)}"]) for _ in range(dice.randint(1, 3))))
         return f"loop {dice.randint(1, 6)} " + ",".join(its).replace(" ", "+").replace(",", "*")
     if kind in ("race", "all") and depth == 0:
         # Some of them fail.

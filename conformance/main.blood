@@ -109,6 +109,7 @@ fn step(op: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals
         "lock" => try { locked(w[1], after(op, 2).replace("_", " ").replace("~", ","))? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
         "loop" => try { looped(number(w[1]), after(op, 2).replace("+", " ").replace("*", ","))? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
         "all" => side_by_side(after(op, 1).split("|"))?
+        "pair" => side_by_side(["run ${w[1]}", "sleep 5"].to_vec())?
         "race" => {
             let branches = after(op, 1).split("|")
             clot.race<str>(branches.len()) { i => try { may_fail(branches[i])? } }?.answer ?? "broke"
