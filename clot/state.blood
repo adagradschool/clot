@@ -273,6 +273,8 @@ struct Workflow {
     far: Vec<Asker> = Vec.new()
     /// What it got an answer to since a worker has it.
     heard: Vec<Place> = Vec.new()
+    /// What that worker says is being read. What comes of it is news to the rest of it as well: one branch gives back a lock, and the next one gets it.
+    reading: bool = false
     /// How many of its steps are in line for a lock, or have it.
     locks: u64 = 0
     /// See `room.blood`. And since when there's no worker for it although it has room.

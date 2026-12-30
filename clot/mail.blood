@@ -209,7 +209,7 @@ fn hear_answer(mut l: Log, ticket: u64, text: str) {
     let locks = what.starts_with(LOCK)
     commit(mut l, .Set { who: t.who, lane: t.lane, step: t.step, what, answer: if locks { "$ticket" } else { text.clone() }, state: if locks { .Held } else { .Done } })
     l.state.all[t.who].changed = true
-    if l.state.all[t.who].away { l.state.all[t.who].heard.push(Place { lane: t.lane, step: t.step }) }
+    if l.state.all[t.who].away || l.state.all[t.who].reading { l.state.all[t.who].heard.push(Place { lane: t.lane, step: t.step }) }
     if !l.state.all[t.who].lanes[slot(l.state, t.who, t.lane)].lost { wake(mut l.state, t.who) }
 }
 

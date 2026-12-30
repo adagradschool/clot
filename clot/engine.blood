@@ -977,6 +977,8 @@ fn hand_in(mut l: Log, who: u64, reply: [u8]) needs { Paper } {
     l.state.all[who].crashes = 0
     // It was killed meanwhile.
     if !is_running(l.state, who) { return }
+    l.state.all[who].reading = true
+    defer { l.state.all[who].reading = false }
     try { take_reply(mut l, who, reply)? } catch { _ => if is_running(l.state, who) {
         l.state.all[who].changed = true
         close(mut l, who, .Stuck { reason: "its worker sent something that makes no sense" })
