@@ -228,7 +228,7 @@ try:
     if unseen: wrong.append(f"nobody has seen {sorted(unseen)}")
     # The docs have the same ones.
     readme = open(os.path.join(here, "..", "docs", "http.md")).read()
-    table = {(m, re.sub(r"[A-Z]{2,}", "{}", p.split("?")[0].replace("NEWID", "ID"))) for line in readme.split("\n") if line.startswith("| `") for m, p in re.findall(r"`(PUT|GET|POST|DELETE) (/[^`]*)`", line)}
+    table = {(m, re.sub(r"\b[A-Z]+\b", "{}", p.split("?")[0].replace("NEWID", "ID"))) for line in readme.split("\n") if line.startswith("| `") for m, p in re.findall(r"`(PUT|GET|POST|DELETE) (/[^`]*)`", line)}
     here_too = {(m, re.sub(r"{\w+}", "{}", p)) for m, p, _ in ops.values()}
     for x in sorted(table - here_too): wrong.append(f"only docs/http.md has {x}")
     for x in sorted(here_too - table): wrong.append(f"docs/http.md doesn't have {x}") if x[1] not in ("/health", "/workflows/{}/resume") else None

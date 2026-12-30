@@ -9,7 +9,10 @@ from raw import Raw, clot
 
 server, engines = os.path.abspath(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "1"
 root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-folder, port, wrong, checked = tempfile.mkdtemp(), 20000 + os.getpid() * 20 % 20000, [], 0
+folder, wrong, checked = tempfile.mkdtemp(), [], 0
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
 url, token = f"http://127.0.0.1:{port}", "a-token-for-this-check"
 
 WORKER = """
