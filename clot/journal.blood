@@ -434,6 +434,7 @@ fn child_id(l: Log, name: str, key: str, kind: str) -> str {
 fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) needs { Paper } fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { not_taken(mut l, id)?; return }
+    if is_piece(id) { halt<()>(mut l, .Broken { why: BAD_ID.clone() })? }
     // It may be about to wait for this one, and that has to show before it's told.
     if is_cancelled(l) { l.state.all[l.run.who].blind = true }
     if elsewhere(l.state, id) is .Some(e) {

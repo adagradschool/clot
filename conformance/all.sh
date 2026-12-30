@@ -71,6 +71,9 @@ forget python3 conformance/forget_check.py $C
 queue-3 ENGINES=3 python3 conformance/queue_check.py $C 24000 8 41
 queue-cluster CLUSTER=3 python3 conformance/queue_check.py $C 24000 8 42
 park python3 conformance/park_check.py $C 15000 6
+loop-python python3 conformance/loop_check.py $C python
+loop-bun ENGINES=3 python3 conformance/loop_check.py $C bun
+loop-cluster CLUSTER=3 ENGINES=3 python3 conformance/loop_check.py $C typescript 12 150 6 2
 cluster python3 conformance/cluster_check.py $C typescript python 5000 60"
 
 if [ "${1:-}" = quick ]; then all=$quick; else all="$quick

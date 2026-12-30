@@ -167,3 +167,43 @@ test "a line is printed once, also when the run ends right after it, and not at 
         assert Printed.lines() == "[a] begins; [a] did the first; [a] ends; "
     }
 }
+
+const diary: Flow<Vec<u64>, u64> = Flow<Vec<u64>, u64> { name: "diary" }
+/// How many said yes. It begins again from the state that it had when that was written down.
+fn keep_diary(first: Vec<u64>) -> u64 needs { Steps, Signals } fails { Stop, Failure } {
+    let last = rounds<Vec<u64>, Vec<u64>>(first.clone()) { yes =>
+        let round = yes[yes.len() - 1] + 1
+        log("round $round")
+        if !nod.wait()? { return Round<Vec<u64>, Vec<u64>>.Done { result: yes.clone() } }
+        let next = yes.clone()
+        next.push(round)
+        Round<Vec<u64>, Vec<u64>>.Again { state: move next }
+    }?
+    last.len() - 1
+}
+layer Diarists: Workflows needs { Steps, Signals } {
+    fn run(_kind: str, input: str) -> str fails { Stop, Interrupted, Failure } { diary.write(keep_diary(diary.read(input)?)?) }
+}
+
+test "rounds need nothing but Steps, and print each line once" {
+    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options { checkpoint: 2 }), Ledger(Options { checkpoint: 2 }), NoWork, Paperroll, NotedSteps, DurableSignals, Diarists } {
+        assert diary.start("d", [0u64].to_vec())?
+        run_until_idle()?
+        for i in 0..5 { assert nod.send("d", i < 4)?; run_until_idle()? }
+        assert if diary.look("d")? is .Gave { it } { it == 4 } else { false }
+        assert Printed.lines() == "[d] round 1; [d] round 2; [d] round 3; [d] round 4; [d] round 5; "
+    }
+}
+
+/// Starts one with a name that isn't allowed.
+fn cheat() needs { Steps, Workers } fails { Stop, Failure } { Workers.start_as("\u{1}1 d", "diary", "[0]")? }
+layer Cheats: Workflows needs { Steps, Workers } { fn run(_kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } { cheat()?; "" } }
+
+test "no workflow is called like a piece of another one" {
+    provide { std.sys.MemFs, TestTime, FileLog("/f.log", Options {}), Ledger(Options {}), NoWork, std.sys.Stdio.Null, DurableSteps, DurableSignals, DurableWorkers, Cheats } {
+        assert !start("\u{1}1 d", "diary", "[0]")?
+        assert start("c", "cheat", "")?
+        run_until_idle()?
+        assert stuck_at("c")? == "an id can't begin with the character U+0001"
+    }
+}

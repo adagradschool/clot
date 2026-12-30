@@ -35,6 +35,10 @@ Start with `clot list`, then `clot show ID`.
 
 **Never repair one by starting the same work under another id.** Its steps would be done again.
 
+**`[long history: 6,000 steps]` in `clot list`** means that it goes through all of them whenever something happens, so it's slow. Loops without an end belong in `loop`. Those that already run would get stuck with it, so pick between the old workflow and the new one with `patched` at the top.
+
+**A `loop` shows only what came after its last checkpoint.** `clot show ID --checkpoint 12` has what was before the twelfth, for 24 hours unless `--keep` says otherwise.
+
 `cancel` lets a workflow undo things. `kill` ends it at once, and nothing gets undone.
 
 ## Changing code while workflows run

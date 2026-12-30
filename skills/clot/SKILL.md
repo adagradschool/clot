@@ -62,7 +62,8 @@ Some workflows are in the middle of the old code. Before you add, take out, reor
 - `race` with a loser that leaves something half done. Nothing cleans up after it.
 - An id with something random in it. An id says what the work is, like `order-17`, so that starting it twice does no harm.
 - Passwords, keys or whole documents as the input of a workflow or a step. Inputs are stored and shown. Pass an id.
-- A loop that never ends in one workflow. It gets slower as its history grows. Let each round be a workflow of its own.
+- `while (true)` or a loop of thousands of rounds. It gets slower with each one. Use `loop` (`clot.loop`, in Blood `clot.rounds`), which has checkpoints.
+- A round of `loop` that changes a variable outside of it, or reads one that an earlier round changed. That's gone after a checkpoint. It has to be in the state.
 - Relying on an id being remembered for ever. A result is kept for 24 hours, unless `--keep` says otherwise. After that the same id runs again.
 
 ## What it's not for

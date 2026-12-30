@@ -516,6 +516,7 @@ fn unknown(a: Ask) -> Plan { refuse(404, if a.param("key") is .Some(_) || clot.k
 
 fn workflow(a: Ask) -> Plan needs { clot.Store, clot.Now } {
     let id = clot.Store.named(a.path[1], a.param("key") ?? "")
+    if clot.is_piece(id) { return refuse(400, clot.BAD_ID) }
     let wait_ns = wait_of(a) ?? return refuse(400, "wait has to be a number of seconds")
     match a.path.len() {
         2 => match a.method {

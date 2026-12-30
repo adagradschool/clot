@@ -197,7 +197,9 @@ fn take_lanes(mut s: State, who: u64, lane: u64) -> Vec<Lane> {
 /// A piece is remembered under a name that no workflow has. They're counted from 1.
 const PIECE: str = "\u{1}"
 fn piece_name(id: str, n: u64) -> str { "$PIECE$n $id" }
-fn is_piece(name: str) -> bool { name.starts_with(PIECE) }
+/// So no workflow may be called that.
+pub fn is_piece(name: str) -> bool { name.starts_with(PIECE) }
+pub const BAD_ID: str = "an id can't begin with the character U+0001"
 
 /// A small workflow that begins with the loop as it was, and has done nothing else.
 fn tell_piece(w: Workflow, before: Entry, gone: Vec<Lane>) -> std.bytes.Bytes {

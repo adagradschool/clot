@@ -342,7 +342,7 @@ function offerEarlier() {
   // Someone may be reading what's there, so it only begins again when nothing is, or on another page.
   if (next === last || !checkpoints) [last, next] = [checkpoints, checkpoints], $("before").replaceChildren();
   $("since").hidden = checkpoints === last;
-  $("since").textContent = `Since you opened this, there were ${checkpoints - last} more checkpoints. Reload the page to see what was before those.`;
+  $("since").textContent = `Since you opened this, there ${checkpoints - last === 1 ? "was another checkpoint" : `were ${checkpoints - last} more checkpoints`}. Reload the page to see what was before.`;
   $("earlier").hidden = next < 1;
   $("earlier").textContent = next === last ? "Show what was before" : "Show more";
 }

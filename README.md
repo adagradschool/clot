@@ -258,6 +258,37 @@ first = clot.race(lambda: approval.wait(), lambda: clot.sleep("1h"))
 
 They take functions. `all` waits until all of them ended, and then throws what the first of them threw. `race` ends with the first that ends, however it does. The others stop where they are, and nothing cleans up after them. So if a loser could leave something half done, don't race it.
 
+**For ever**, like a chat, an agent or a subscription: use `loop` instead of `while (true)`.
+
+```ts
+const chat = workflow("chat", async (user: string) => {
+  const last = await loop({ user, messages: [] } as Chat, async state => {
+    const text = await message.wait();
+    if (text === "bye") return done(state);
+    return reply(state, text);               // the state for the next round
+  });
+  await sendSummary(last);
+});
+```
+
+```python
+@clot.workflow
+def chat(user: str):
+    def hear(state: Chat):
+        text = message.wait()
+        if text == "bye":
+            return clot.done(state)
+        return reply(state, text)               # the state for the next round
+    last = clot.loop(Chat(user, []), hear)
+    send_summary(last)
+```
+
+An ordinary loop gets slower with every round, because the workflow goes through all of them again each time. In a `loop`, clot writes down the state every 500 steps or so, always between two rounds. That's a checkpoint. From then on, runs begin there: message 20,000 takes as long as message 250.
+
+- **Whatever a round needs from the ones before has to be in the state.** A list outside that rounds add to is gone after a checkpoint. `clot dev` and `simulate` have one after every round, so you see that right away and not after 500 steps.
+- **The steps before a checkpoint aren't lost.** They go to disk for [24 hours](docs/run.md#how-long-workflows-are-remembered), and `clot show ID --checkpoint 3` and the dashboard show them.
+- **The state is JSON**, and code that you deploy later has to be able to read it.
+
 **How far it is:** `progress("packing")` in the workflow, and `await h.progress()` from outside. It's anything that's JSON, and only the last one counts.
 
 **A workflow can start others.** Each has a life of its own, and `start` gives the same kind of handle:
@@ -376,7 +407,7 @@ The engine is the program `clot`, which `open` starts in the background and talk
 - **A worker is one program that does many slow steps at once.** In TypeScript, a step must not keep the whole program busy, with a long calculation or `readFileSync`. Nothing else gets a turn then. In Python, each slow step has a thread, or use `async def`, which is called without `await`.
 - **A workflow's own code may take 10 s between two waits**, against endless loops. Steps don't count.
 - **Python workflows are plain `def`**, and one can have about 1,000 slow steps side by side.
-- **A workflow gets slower as its history grows**: one more message took 6 ms after 100, and 43 ms after 6,000. There's no way yet to start over with an empty one.
+- **Without [`loop`](#when-it-grows), a workflow gets slower as its history grows.** One more message, with a step for it, took 6 ms after 1,000 of them in TypeScript, and 36 ms after 6,000. In Python it was 18 ms after 1,000. `clot list` marks those with more than 2,000 steps.
 - **Results are kept for 24 hours**, [unless you say otherwise](docs/run.md#how-long-workflows-are-remembered). After that, starting the same id runs it again.
 - **On Node 22, `node --experimental-async-context-frame` takes about 10% off the CPU time of a worker.**
 - An engine is one thread. There can be [several](docs/run.md#using-more-cores).

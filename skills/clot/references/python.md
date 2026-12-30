@@ -159,6 +159,7 @@ pytest finds these. For `unittest`, put `@clot.simulate` on a method of a `TestC
 | `clot.all(lambda: a(), lambda: b())` | Side by side. Takes functions. Waits for all, then raises what the first of them raised |
 | `clot.race(lambda: a(), lambda: b())` | The first that ends, however it does. The others just stop |
 | `with clot.lock(name):` | One workflow at a time. Not inside another lock |
+| `clot.loop(first, hear)` | For what goes on for ever, instead of `while True`. `hear(state)` is one round. It returns the state for the next one, or `clot.done(result)` to end it. Everything that a round needs from earlier ones has to be in the state, because clot drops the rest at a checkpoint. `simulate` does that after every round |
 | `clot.progress(value)`, `h.progress()` | How far it is. Only the last one counts |
 | `clot.patched(name)` | Whether this workflow takes the new way. Keep the answer in a variable if two places belong together |
 | `clot.start(flow, id, input)`, `clot.get(flow, id)` | A handle: `result("10s")`, `send(signal, value)`, `cancel()`, `progress()`. In a workflow, `start` starts another one |

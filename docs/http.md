@@ -22,6 +22,7 @@ If `CLOT_TOKEN` is set, send it as `Authorization: Bearer TOKEN`. Inputs, signal
 | `POST /workflows/ID/pause`, `…/resume` | Have it do nothing [for a while](run.md#pausing-and-stopping) |
 | `POST /workflows/ID/move?to=VERSION` | Run it on another [version](run.md#versions-of-the-code) of the code |
 | `GET /workflows/ID/history` | What it did, step by step, and what it waits for. See [Looking into it](run.md#looking-into-it) |
+| `GET /workflows/ID/history/N` | What it did before checkpoint `N` of its [loops](../README.md#when-it-grows), since the one before that. They count from 1, and `checkpoints` in its history says how many there were. Kept as long as a [result](run.md#how-long-workflows-are-remembered) |
 | `GET /workflows/ID/progress` | How far it says it is, if it does |
 | `POST /workflows/ID/restart?as=NEWID&steps=N` | [Start one that has ended once more](#starting-over), as `NEWID`. It doesn't do the first `N` steps again |
 | `GET /workflows` | List workflows, a page at a time: `?status=`, `kind=`, `key=`, `version=`, `prefix=`, `limit=`. `status=unfinished` is everything that hasn't ended. `doing=` takes what's in each one's `doing`: `running`, `retrying`, `waiting`, `no-worker`, `paused` or `stuck`. `why` says why it isn't further. `without_patch=NAME&before=MS`: those that never took that patch and began before then |
@@ -86,4 +87,4 @@ curl -X PUT 'localhost:7878/workflows/p-1?kind=payment&pool=payment/acme' -d '{}
 
 ## Starting over
 
-`POST /workflows/ID/restart?as=NEWID&steps=N` starts a workflow that has ended once more, for example after a bug is fixed. **It needs the steps**, because the input is with them: those of failed workflows are kept, and all with `--history all`. The new one has the same kind, key and input, and runs on the current version. Its steps have keys of their own, so **everything you don't keep really happens again**. Steps that hadn't ended, or that started a child, can't be kept. With several engines, `NEWID` has to begin with the old id and a `/`.
+`POST /workflows/ID/restart?as=NEWID&steps=N` starts a workflow that has ended once more, for example after a bug is fixed. **It needs the steps**, because the input is with them: those of failed workflows are kept, and all with `--history all`. The new one has the same kind, key and input, and runs on the current version. Its steps have keys of their own, so **everything you don't keep really happens again**. Steps that hadn't ended, or that started a child, can't be kept. A `loop` that had checkpoints goes on from its last one if you keep its step, and does what came after that again. With several engines, `NEWID` has to begin with the old id and a `/`.

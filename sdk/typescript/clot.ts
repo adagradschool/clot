@@ -2319,6 +2319,8 @@ export type Listed = Status & {
   behind?: string;
   /** How many other branches are doing or waiting for something. */
   more?: number;
+  /** How many steps it goes through whenever something happens, if that's so many that it's slow. A `loop` keeps them few. */
+  long?: number;
 };
 
 /** One step. `until` is how long it waits. Answers and inputs are as the engine keeps them, so they're JSON. That of a `wait` has a `+` before it, or
@@ -2327,8 +2329,11 @@ export type Did = {
   step: number;
   branch?: number;
   what: string;
-  state: "begun" | "done" | "waiting" | "calling" | "retrying" | "failed" | "unsure" | "cancelled" | "patched";
+  state: "begun" | "done" | "waiting" | "calling" | "retrying" | "failed" | "unsure" | "cancelled" | "patched" | "looping";
+  /** For a `loop` that had a checkpoint, the state that was written down there. */
   answer?: string;
+  /** How many rounds that was after. */
+  rounds?: number;
   /** What a failure came with. */
   data?: unknown;
   /** What went into it, if the workflow says so. */
@@ -2340,7 +2345,12 @@ export type Did = {
   until?: number;
 };
 
+/** What a workflow did between two checkpoints. It began and ended there. */
+export type Before = { id: string; checkpoint: number; kind?: string; version?: string; began?: number; ended?: number; steps: Did[] };
+
 export type History = Listed & {
+  /** How many checkpoints its loops had. What was before one is in `history(id, { checkpoint })`. */
+  checkpoints?: number;
   waits_for?: string[];
   cancelled?: boolean;
   /** How far it says it is. */
@@ -2393,8 +2403,12 @@ export class Client {
 
   /** What a workflow did and what it waits for, or `undefined` if there's no such workflow. Once it has ended, it only has `steps` if it failed, or
    * if the engine was told to keep them. */
-  async history(id: string): Promise<History | undefined> {
-    const got = await this.#engine.call("GET", ["workflows", id, "history"], {}, undefined, 404);
+  async history(id: string): Promise<History | undefined>;
+  /** What it did before a checkpoint of a `loop`, since the one before that. They're counted from 1. `undefined` if there was none, or if that isn't
+   * kept any more. */
+  async history(id: string, which: { checkpoint: number }): Promise<Before | undefined>;
+  async history(id: string, { checkpoint }: { checkpoint?: number } = {}): Promise<History | Before | undefined> {
+    const got = await this.#engine.call("GET", ["workflows", id, "history", ...(checkpoint === undefined ? [] : [String(checkpoint)])], {}, undefined, 404);
     return got.status === 404 ? undefined : readable(JSON.parse(got.text));
   }
 

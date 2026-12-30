@@ -60,6 +60,21 @@ fn trip(guest: str) -> str needs { clot.Steps, clot.Timers } fails { clot.Stop, 
 }
 ```
 
+A workflow that goes on for ever, like a chat, does it in `rounds`. That's `loop` in TypeScript and Python, which is a word of Blood's own:
+
+```blood
+fn chat(user: str) -> str needs { clot.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    let last = clot.rounds<Chat, Chat>(Chat { user: user.clone(), messages: [] }) { state =>
+        let text = message.wait()?
+        if text == "bye" { return clot.Round<Chat, Chat>.Done { result: state.clone() } }
+        clot.Round<Chat, Chat>.Again { state: Desk.Steps.reply(state.clone(), text)? }
+    }?
+    "${last.messages.len()} messages"
+}
+```
+
+Every 500 steps or so, clot writes down the state between two rounds, and later runs begin there. So [everything that a round needs](../README.md#when-it-grows) from the ones before has to be in it. In tests, `clot.Options { checkpoint: 1 }` does that after every round.
+
 To use it in a program of your own: `blood pkg add github:adagradschool/clot@TAG --path clot --caps Fs,Clock,Process,Stdio,Scheduler`, with a tag or a commit of this repository.
 
 ## Testing it

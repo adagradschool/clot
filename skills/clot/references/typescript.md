@@ -129,6 +129,7 @@ test("no approval in three days gives the money back", simulate([order], async t
 | `await all([() => a(), () => b()])` | Side by side. Takes functions. Waits for all, then throws what the first of them threw |
 | `await race([() => a(), () => b()])` | The first that ends, however it does. The others just stop |
 | `await lock(name, async () => …)` | One workflow at a time. Not inside another lock |
+| `await loop(first, async state => next)` | For what goes on for ever, instead of `while (true)`. Each round gets the state that the one before returned, and `return done(result)` ends it. Everything that a round needs from earlier ones has to be in the state, because clot drops the rest at a checkpoint. `simulate` does that after every round |
 | `progress(value)`, `await h.progress()` | How far it is. Only the last one counts |
 | `patched(name)` | Whether this workflow takes the new way. Keep the answer in a variable if two places belong together |
 | `await start(flow, id, input)`, `get(flow, id)` | A handle: `result("10s")`, `send(signal, value)`, `cancel()`, `progress()`. In a workflow, `start` starts another one |

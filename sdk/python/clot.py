@@ -2754,10 +2754,13 @@ class Client:
                 return
             query["from"] = page["next"]
 
-    def history(self, id: str) -> dict[str, _t.Any] | None:
+    def history(self, id: str, *, checkpoint: int | None = None) -> dict[str, _t.Any] | None:
         """What a workflow did and what it waits for, or `None` if there's no such workflow. Once it has ended, it only
-        has `steps` if it failed, or if the engine was told to keep them."""
-        status, text = self._engine.call("GET", ["workflows", id, "history"], {}, "", 404)
+        has `steps` if it failed, or if the engine was told to keep them.
+
+        With `checkpoint`, it's what the workflow did before that checkpoint of a `loop`, since the one before. They're counted from 1, and
+        `checkpoints` says how many there were. `None` if there was none, or if that isn't kept any more."""
+        status, text = self._engine.call("GET", ["workflows", id, "history", *([] if checkpoint is None else [str(checkpoint)])], {}, "", 404)
         return None if status == 404 else _readable(_json.loads(text))
 
     def retry(self, id: str) -> None:

@@ -1,0 +1,25 @@
+/// A workflow that goes on for as long as someone has something to say.
+namespace shop
+
+@derive(std.Json, Eq, Show) struct Chat { user: str, messages: Vec<str> }
+
+@derive(clot.Step)
+shareable service Desk { fn reply(chat: Chat, text: str) -> Chat }
+
+const message: clot.Signal<str> = clot.Signal<str> { name: "message" }
+const chats: clot.Flow<str, str> = clot.Flow<str, str> { name: "chat" }
+
+fn chat(user: str) -> str needs { clot.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    let last = clot.rounds<Chat, Chat>(Chat { user: user.clone(), messages: [] }) { state =>
+        let text = message.wait()?
+        if text == "bye" { return clot.Round<Chat, Chat>.Done { result: state.clone() } }
+        clot.Round<Chat, Chat>.Again { state: Desk.Steps.reply(state.clone(), text)? }
+    }?
+    "${last.messages.len()} messages"
+}
+
+layer Chats: clot.Workflows needs { clot.Steps, clot.Signals } {
+    fn run(kind: str, input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } {
+        match kind { "chat" => chats.write(chat(chats.read(input)?)?), _ => clot.unknown(kind)? }
+    }
+}

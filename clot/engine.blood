@@ -669,7 +669,7 @@ fn given(mut l: Log, id: str, key: str) -> (str, str) needs { Paper } {
 
 fn add(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, now: i64, pool: str, trace: str) -> bool needs { Paper } {
     l.now = now
-    if is_known(mut l, id) { return false }
+    if is_piece(id) || is_known(mut l, id) { return false }
     fetch_key(mut l, key)
     let who = free_place(mut l)
     commit(mut l, .Start { who, id: id.clone(), key: key.clone(), kind: kind.clone(), input: input.clone(), at_ns })

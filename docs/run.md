@@ -130,6 +130,7 @@ order-3   retrying  4m  charge, 9 tries: no answer (again in 41s)
 order-22  waiting   2d  signal "approval", until 1 Jan
 
 $ clot show order-22      # its steps, with what went in and what came out
+$ clot show chat-3 --checkpoint 12    # what a loop did before that checkpoint
 $ clot retry order-17     # it goes on, after a fix
 $ clot patches            # which `patched` can go from the code
 ```
@@ -154,6 +155,8 @@ await clot.kill("order-1");     // ends it at once. Nothing gets undone
 - **`doing` says where it stands**: `running`, `retrying`, `waiting`, `no worker`, `paused` or `stuck`. `why` says why it isn't further, and `since` since when. Only `stuck` surely needs a person.
 - **A list has everyone who's there the whole time**, in memory or on disk, in no useful order. One that ends meanwhile can come twice. A page with a filter can be empty and still have a `next`, because a page only looks at about 1,000 workflows.
 - **`history` works while a workflow runs**, and doesn't wake it if it's on disk. Once it has ended, only those that failed keep their steps, for as long as their result. `--history all` keeps everyone's, `--history none` nobody's, and `--history payment=all` is for one kind. They're on disk, but they can be much bigger than results.
+- **A `loop` only shows what came after its last checkpoint.** `checkpoints` in its history says how many there were, and `clot.history("chat-3", { checkpoint: 12 })` or `history("chat-3", checkpoint=12)` has what was before that one, for as long as it's kept.
+- **`long` is there if a workflow goes through more than 2,000 steps** whenever something happens. `clot list` and the dashboard say so too. A [`loop`](../README.md#when-it-grows) doesn't get there.
 - **Times are from the first engine that wrote them down.** Older workflows don't have any.
 - **Looking doesn't slow the workflows down.** Lists and metrics get at most a tenth of the engine's time, and wait their turn if there are many.
 
@@ -181,6 +184,7 @@ Open the engine's address in a browser, like `http://127.0.0.1:7878`. It has the
 - **Without a token, it only works on the engine's machine**, through `localhost` or `127.0.0.1`. Other websites that you visit can't use the engine: it checks where each request comes from.
 - **In a cluster, open any machine.** The page asks the others itself, so your browser has to reach them at the addresses in `--members`. If the page comes over `https://`, those have to be `https://` too.
 - **"Over time" shows when each step ended.** Clot doesn't write down when one began, so a bar starts where the one before it ended. It includes the time a step waited for a worker.
+- **"Show what was before" loads what a `loop` did before its last checkpoint**, one checkpoint at a time.
 - **A workflow that's done has no steps any more**, and one that failed does, unless you [keep them](#how-long-workflows-are-remembered).
 
 ### Traces
@@ -222,7 +226,8 @@ Over HTTP, `keep` says it for one workflow.
 
 - **Give outside services an id of your own too**, like the order's number. However long clot remembers, a payment service that knows it can catch a repeat that comes later still.
 - **It counts from when the workflow ended.** Stuck ones haven't, so they stay.
-- **A child is remembered for as long as its parent runs**, so the parent can always ask how it ended.
+- **A child is remembered for as long as its parent runs**, so the parent can always ask how it ended. Except in a `loop`: once there's a checkpoint after the round that started it, it's remembered like any other. So keep what you need from it in the state.
+- **What a `loop` did before a checkpoint is kept for as long**, counted from that checkpoint. With `--history none` it isn't kept at all. `--checkpoint 100` has checkpoints more often than every 500 steps.
 - **Results are on disk.** In memory, each takes about 5 bytes, so clot can tell almost always without the disk that it has never seen an id. Only real repeats read a file.
 
 The results are in `shop.log.results`, in files that never change. Every few megabytes, clot writes the ones it still has in memory to new files, sorted by how long they have left, and deletes each file once everything in it has expired. The files belong to the log: **back up and move both together**. If one is damaged or missing, clot stops and says so, because it could no longer tell whether a workflow has run.

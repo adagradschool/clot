@@ -1,0 +1,20 @@
+namespace shop
+
+layer FakeDesk: Desk {
+    fn reply(chat: Chat, text: str) -> Chat { let next = chat.clone(); next.messages.push("$text yourself, ${chat.user}"); next }
+}
+
+test "a chat has a checkpoint after every message, and any of them can crash" {
+    let crashes = clot.Crashes.everywhere()
+    defer crashes.done()
+    while crashes.next() {
+        provide {
+            clot.Simulated, clot.FileLog("/test.log", clot.Options { checkpoint: 1 }), clot.Ledger(clot.Options { checkpoint: 1 }), clot.CrashesAt(crashes),
+            FakeDesk, clot.NoWork, Desk.Work, clot.SimulatedSteps, Chats,
+        } {
+            let _ = chats.start("c1", "Ada")?
+            for text in ["hello", "how are you", "bye"] { assert message.send("c1", text)? }
+            assert chats.result("c1")? == "2 messages"
+        }
+    }
+}

@@ -63,6 +63,7 @@ python3 conformance/peer_check.py bin/clot   # strangers, recordings and nonsens
 CLUSTER=3 python3 conformance/forget_check.py bin/clot   # and with machines that are away for long
 python3 conformance/results_check.py bin/clot   # results on disk, with `kill -9`. With CLUSTER=3, disks damage files too
 python3 conformance/queue_check.py bin/clot   # a queue that's too long for memory, with `kill -9`. Also with CLUSTER=3 and ENGINES=3
+python3 conformance/loop_check.py bin/clot python   # chats that go on and on in a loop with checkpoints, with `kill -9`. Or typescript, or bun. Also with CLUSTER=3 and ENGINES=3
 python3 conformance/park_check.py bin/clot   # workflows that wait on disk, with `kill -9`. Also with CLUSTER=3
 python3 conformance/rolling_check.py bin/clot   # one new version after the other, with `kill -9`. Also with CLUSTER=3
 python3 conformance/move_check.py bin/clot python   # moving workflows between versions, and commands with one. Or typescript
