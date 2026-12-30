@@ -49,9 +49,7 @@ struct Tray {
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     sent: u64 = 0
     got: std.bytes.Bytes = std.bytes.Bytes.new()
-    /// Which workflow it keeps in each place, and roughly how many bytes that takes.
-    keeps: Vec<u64> = Vec.new()
-    kept: u64 = 0
+    keeps: Keeping = Keeping {}
     /// How many workflows it wants to have waiting, if that's less than usual.
     ahead: u64 = std.u64.MAX
     /// It has said hello, and which workflows it has: a position in `Crew.teams`.
@@ -76,11 +74,6 @@ pub linear struct Crew { children: Vec<std.sys.IoChild>, trays: Vec<Tray>, teams
 /// Workers keep ending before they've said hello. That's not any workflow's fault: the command is
 /// wrong, or the program can't start.
 @derive(Copy, Eq, Show) pub struct WorkersWontStart {}
-
-/// How many workflows a worker can keep.
-const PLACES: u64 = 65536
-fn place_of(who: u64) -> u64 { who % PLACES }
-fn has_it(t: Tray, who: u64) -> bool { place_of(who) < t.keeps.len() && t.keeps[place_of(who)] == who }
 
 /// Who's ready for work, and how much more they can be given. The second part says which team each room is for.
 fn rooms_here(crew: Crew) -> (Vec<Room>, Vec<u64>) {
@@ -147,7 +140,7 @@ fn who_takes(crew: Crew, who: u64, team: u64) -> u64 {
         if !takes_work(crew.trays[k]) || crew.trays[k].team != team { continue }
         let room = room_in(crew, k) > 0
         if least == crew.trays.len() || room && full || room != full && burden(crew.trays[k]) < burden(crew.trays[least]) { least = k; full = !room }
-        if has_it(crew.trays[k], who) { knows = .Some(k) }
+        if has_it(crew.trays[k].keeps, who) { knows = .Some(k) }
     }
     if knows is .Some(k) && room_in(crew, k) > 0 && burden(crew.trays[k]) <= burden(crew.trays[least]) + crew.options.ahead / 4 { k } else { least }
 }
@@ -224,18 +217,13 @@ fn hand_round(mut crew: Crew) needs { Store, std.sys.Process, std.sys.Clock } fa
         crew.here = rooms.len()
         for job in Store.take_for(rooms) {
             let i = who_takes(crew, job.who, teams[job.room])
+            let had = has_it(crew.trays[i].keeps, job.who)
             // Once it keeps too much, it only gets them to run and not to keep.
-            let had = has_it(crew.trays[i], job.who)
-            let keep = had || crew.trays[i].kept < crew.options.megabytes * 100000
-            let place = place_of(job.who)
-            let packed = Store.hand_out(job.who, if keep { place } else { NOWHERE }, had)
-            if keep && !had {
-                while crew.trays[i].keeps.len() <= place { crew.trays[i].keeps.push(NOWHERE) }
-                crew.trays[i].keeps[place] = job.who
-                crew.trays[i].kept += packed.len() + 1000
-            }
+            let place = place_for(mut crew.trays[i].keeps, job.who, crew.options.megabytes * 100000)
+            let packed = Store.hand_out(job.who, place, had)
+            if !had { grow(mut crew.trays[i].keeps, job.who, packed.len() + KEPT_EACH) }
             // A worker that has an old copy mustn't use it later.
-            for k in 0..crew.trays.len() { if k != i && has_it(crew.trays[k], job.who) { crew.trays[k].keeps[place] = NOWHERE } }
+            for k in 0..crew.trays.len() { if k != i { stop_keeping(mut crew.trays[k].keeps, job.who) } }
             // What a child answered is in the pipe even if it dies, so then only one can be in doubt.
             if job.risky && crew.trays[i].guest && crew.trays[i].risky >= MOST_RISKY { crew.trays[i].held.push_back(HeldBack { who: job.who, packed }) }
             else { give(mut crew, i, job.who, job.risky, packed) }
@@ -345,6 +333,7 @@ fn collect(mut crew: Crew, i: u64, patience_ns: u64) -> bool needs { Store, std.
         let .Some(job) = crew.trays[i].jobs.pop_front() else { break }
         if job.risky { crew.trays[i].risky -= 1 }
         Store.hand_in(job.who, got.view_of()[at + 4..at + 4 + size])
+        if first == RUN_ENDED { stop_keeping(mut crew.trays[i].keeps, job.who) } else { grow(mut crew.trays[i].keeps, job.who, size) }
         for h in Store.take_handed() { crew.trays[i].steps.push(UnderWay { step: h, until: ends_by(h.limit_ns, std.sys.Clock.now()) }) }
         at += 4 + size
         crew.trays[i].since = std.sys.Clock.now()

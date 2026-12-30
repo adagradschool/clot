@@ -1,0 +1,63 @@
+/// Which workflows a worker keeps in memory between two jobs, so that the next step doesn't need the whole history again.
+///
+/// They mustn't take too much, and it has to be possible to go on for months. So whoever is done makes room at once, and when
+/// it's full, so do those that weren't needed for a while: they may be waiting for days, and other workers may have them now.
+namespace clot
+
+struct Keeping {
+    /// Where each one is.
+    at: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    places: Vec<KeptPlace> = Vec.new()
+    /// The worker still has what was there last, until it gets something else for that place. So the last one that was left
+    /// is the next one to be used, and there are never more than there were workflows at once.
+    free: Vec<u64> = Vec.new()
+    /// Roughly how much they all take.
+    bytes: u64 = 0
+    /// How many jobs there were since the last time it made room.
+    turns: u64 = 0
+}
+
+@derive(Copy) struct KeptPlace { who: u64, bytes: u64, used: bool }
+
+/// What each one takes besides its history.
+const KEPT_EACH: u64 = 1000
+
+fn has_it(k: Keeping, who: u64) -> bool { k.at.contains(who) }
+
+/// Where to keep it, or `NOWHERE` if there's no room.
+fn place_for(mut k: Keeping, who: u64, most: u64) -> u64 {
+    k.turns += 1
+    if k.at.lookup(who) is .Some(p) { k.places[p].used = true; return p }
+    // Looking at all of them takes a while. After as many jobs as there are places, that's nothing for each.
+    if k.bytes >= most && k.turns > k.places.len() { drop_unused(mut k) }
+    if k.bytes >= most { return NOWHERE }
+    let one = KeptPlace { who, bytes: 0, used: true }
+    let p = k.free.pop() ?? k.places.len()
+    if p == k.places.len() { k.places.push(one) } else { k.places[p] = one }
+    k.at.insert(who, p)
+    p
+}
+
+/// It got this much bigger.
+fn grow(mut k: Keeping, who: u64, bytes: u64) {
+    let p = k.at.lookup(who) ?? return
+    k.places[p].bytes += bytes
+    k.bytes += bytes
+}
+
+fn stop_keeping(mut k: Keeping, who: u64) {
+    let p = k.at.lookup(who) ?? return
+    let _ = k.at.remove(who)
+    k.bytes -= k.places[p].bytes
+    k.places[p] = KeptPlace { who: NOWHERE, bytes: 0, used: false }
+    k.free.push(p)
+}
+
+fn drop_unused(mut k: Keeping) {
+    k.turns = 0
+    for p in 0..k.places.len() {
+        let one = k.places[p]
+        if one.who == NOWHERE { continue }
+        if one.used { k.places[p].used = false } else { stop_keeping(mut k, one.who) }
+    }
+}

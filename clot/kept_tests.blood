@@ -1,0 +1,58 @@
+namespace clot
+
+/// Gives `who` a place, like the crew does when it hands out a job of this size.
+fn keep_one(mut k: Keeping, who: u64, bytes: u64, most: u64) -> u64 {
+    let had = has_it(k, who)
+    let p = place_for(mut k, who, most)
+    if !had { grow(mut k, who, bytes) }
+    p
+}
+
+test "whoever is done makes room, however many there were" {
+    let k = Keeping {}
+    for who in 0..100000u64 {
+        assert keep_one(mut k, who, 100, 1000) == 0
+        grow(mut k, who, 50)
+        stop_keeping(mut k, who)
+    }
+    assert k.bytes == 0 && k.places.len() == 1 && !has_it(k, 99999)
+}
+
+test "each one that goes on has a place of its own, and stays there" {
+    let k = Keeping {}
+    let first: Vec<u64> = Vec.new()
+    for who in 0..9u64 { first.push(keep_one(mut k, who, 100, 1000)) }
+    for who in 0..9u64 { assert has_it(k, who) && keep_one(mut k, who, 100, 1000) == first[who]; for other in 0..who { assert first[other] != first[who] } }
+    assert k.bytes == 900
+    // The place that was left last goes to the next one.
+    stop_keeping(mut k, 3)
+    stop_keeping(mut k, 5)
+    stop_keeping(mut k, 5)
+    assert keep_one(mut k, 77, 100, 1000) == first[5] && keep_one(mut k, 78, 100, 1000) == first[3] && k.places.len() == 9
+}
+
+test "when it's full, those that weren't needed for a while make room" {
+    let k = Keeping {}
+    // These wait for days.
+    for who in 0..10u64 { assert keep_one(mut k, who, 100, 1000) != NOWHERE }
+    let turned_away = 0u64
+    for i in 0..1000u64 {
+        // One of them does something all the time, so it stays.
+        assert keep_one(mut k, 4, 100, 1000) != NOWHERE
+        if keep_one(mut k, 100 + i, 100, 1000) == NOWHERE { turned_away += 1 } else { stop_keeping(mut k, 100 + i) }
+        assert k.bytes <= 1000
+    }
+    assert has_it(k, 4) && !has_it(k, 0) && !has_it(k, 9) && turned_away > 0 && turned_away < 20
+}
+
+test "one that grows too big keeps others out only until it's done" {
+    let k = Keeping {}
+    let _ = keep_one(mut k, 1, 100, 1000)
+    grow(mut k, 1, 5000)
+    assert keep_one(mut k, 2, 100, 1000) == NOWHERE && !has_it(k, 2) && k.bytes == 5100
+    grow(mut k, 2, 100)
+    stop_keeping(mut k, 2)
+    assert k.bytes == 5100
+    stop_keeping(mut k, 1)
+    assert keep_one(mut k, 2, 100, 1000) == 0 && k.bytes == 100
+}
