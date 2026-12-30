@@ -266,7 +266,7 @@ layer Orders: clot.Workflows needs { clot.Steps, clot.Signals } {
 - **`@clot.step(once: true, timeout: "5m", tries: 5, limit: 10)`** is as in the other languages. A parameter of type `clot.Key` gets the key, and the workflow doesn't pass it. Any other error than `Failure` is tried again. `clot.NotDone` says that it certainly didn't happen, so that even a `once` step can be tried again.
 - **In a worker, `clot.OwnHands` and `clot.WorkerSteps` do each step in a thread**, so a slow one holds up nothing. That costs about 35 µs of CPU for each step. `clot.DurableSteps` does steps in place, for about 5 µs. Then `timeout` does nothing, and a workflow has its 10 s for everything. It's also the one for tests and for clot inside of a program.
 - A thread can't be stopped. A step whose time is up may still be at it, and it keeps its thread. A worker has 32.
-- **Python can have about 1,000 slow steps side by side in one workflow**, because it goes through the workflow again after each of them. With more, the run takes longer than its 10 s and the workflow gets stuck. TypeScript did 2,000 in half a second. Blood did them too, 32 at a time.
+- **Python does about 50 slow steps at once with 512 MB**, because each has a thread that reserves 8 MB. The others wait for their turn. **And one workflow can have about 1,000 of them**, because it goes through the workflow again after each of them. With more, the run takes longer than its 10 s and the workflow gets stuck. TypeScript did 2,000 in half a second. Blood did them too, 32 at a time.
 
 Each of these mistakes was tried, and doesn't compile:
 

@@ -43,7 +43,9 @@ import hmac as _hmac
 import http.client as _http
 import inspect as _inspect
 import json as _json
+import mmap as _mmap
 import os as _os
+import queue as _queue
 import random as _random
 import re as _re
 import secrets as _secrets
@@ -2084,6 +2086,22 @@ class _Under:
         self.began, self.ticket, self.away, self.told, self.end = _time.monotonic_ns(), 0, False, False, None
 
 
+def _has_room():
+    """Whether another thread fits below the limit on this process, with something left for what the steps do."""
+    try:
+        import resource
+        if resource.getrlimit(resource.RLIMIT_DATA)[0] == resource.RLIM_INFINITY:
+            return True
+        stack = _threading.stack_size() or resource.getrlimit(resource.RLIMIT_STACK)[0]
+        # It's never touched, so this only asks.
+        _mmap.mmap(-1, (8 << 20 if stack == resource.RLIM_INFINITY else stack) + (32 << 20), flags=_mmap.MAP_PRIVATE | _mmap.MAP_ANONYMOUS).close()
+    except ImportError:
+        return True  # Windows has no such limits.
+    except (OSError, MemoryError):
+        return False
+    return True
+
+
 class _Hands:
     """Runs what the engine sends, one workflow after the other. A step that takes longer than a moment doesn't hold up the others:
     a second thread, which is always looking, then takes over. It hands the step over to the engine, runs the workflow again to
@@ -2208,9 +2226,10 @@ class _Hands:
         seen, quiet = None, 0
         while not self.over.is_set():
             s = self.step
-            if s and s is seen:
+            if s and s is seen and (go := self._another()):
                 with self.lock:
                     if self.step is not s:
+                        go.put(False)
                         continue
                     self.step, s.away, self.tickets = None, True, self.tickets + 1
                     s.ticket = self.tickets
@@ -2219,7 +2238,7 @@ class _Hands:
                     self.first = min(self.first, s.began + s.kind.limit)
                 if self.tally:
                     self.tally.step(1)
-                _threading.Thread(target=self._look, daemon=True).start()
+                go.put(True)
                 self.context.copy().run(self._go, lambda: self._take_over(s))
                 return
             seen, quiet = s, 0 if s else quiet + 1
@@ -2235,6 +2254,18 @@ class _Hands:
             if not self.step:
                 self.awake.wait(None if self.first == _FOREVER else max(self.first - now, 0) / 1e9)
             self.asleep, quiet = False, 0
+
+    def _another(self):
+        """A thread that looks from now on, once it hears `True`. Or nothing, if there's no room for one. Then the step holds up the others until
+        another one has ended, which is slow, but nothing is lost. Each thread reserves its whole stack, usually 8 MB, and that counts as memory."""
+        if not _has_room():
+            return None
+        go = _queue.SimpleQueue()
+        try:
+            _threading.Thread(target=lambda: go.get() and self._look(), daemon=True).start()
+        except (RuntimeError, MemoryError):
+            return None
+        return go
 
     def _take_over(self, s):
         d = self.desk

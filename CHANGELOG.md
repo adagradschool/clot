@@ -1,5 +1,9 @@
 # Changes
 
+## Unreleased
+
+- **Python: many slow steps at once no longer stop a worker for good.** With the usual 512 MB, that happened from about 60 on. Now those that don't fit wait for their turn. `--memory` makes room for more.
+
 ## 0.1.0, 30 December 2026
 
 The first version.
