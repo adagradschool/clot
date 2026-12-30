@@ -392,3 +392,7 @@ mkdir -p ~/.claude/skills && cp -r skills/clot ~/.claude/skills/
 ## Taking part
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to build and check it, [SECURITY.md](SECURITY.md) how to report a hole, and [CHANGELOG.md](CHANGELOG.md) what's new.
+
+## Licence
+
+[MIT](LICENSE). [THIRD_PARTY.md](THIRD_PARTY.md) lists what comes from others.
