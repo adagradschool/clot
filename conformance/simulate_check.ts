@@ -65,7 +65,14 @@ const forgets = workflow("forgets", async () => {
   });
   return { count, heard };
 });
-const flows = [chat, forgets, order, naps, texts, waits, parent, holds, either, mistaken];
+const note = step("note", (kind: string) => kind);
+/** After a checkpoint, a date is a text, and it's one for this run as well as for all later ones. */
+const dated = workflow("dated", async () =>
+  loop({ kinds: [] as string[], when: "" as unknown as Date }, async s => {
+    const kinds = [...s.kinds, await note(typeof s.when)];
+    return kinds.length === 4 ? done(kinds) : { kinds, when: now() };
+  }));
+const flows = [chat, forgets, dated, order, naps, texts, waits, parent, holds, either, mistaken];
 
 const fails = async (run: () => Promise<void>, ...parts: (string | RegExp)[]) => {
   const e = await run().then(() => undefined, (e: Error) => e);
@@ -223,6 +230,10 @@ test("a loop that keeps something elsewhere is found", simulate(flows, async t =
   // A test that expects `["a", "b"]` fails here, long before there would be a checkpoint in production.
   assert.deepEqual(await h.result(), { count: 2, heard: [] });
 }));
+
+test("a round gets what JSON makes of its state", simulate(flows, async () => {
+  assert.deepEqual(await (await start(dated, "d")).result(), ["string", "string", "string", "string"]);
+}, { crashes: true }));
 
 test("a cancel", simulate(flows, async t => {
   const h = await start(waits, "w");

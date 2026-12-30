@@ -136,7 +136,21 @@ def forgets() -> list:
     return [clot.loop(0, hear), heard]
 
 
-FLOWS = [chat, forgets, order, naps, texts, waits, parent, holds, tidy, mistaken]
+@clot.step
+def note(kind: str) -> str:
+    return kind
+
+
+@clot.workflow
+def listed() -> list:
+    """After a checkpoint, a tuple is a list, and it's one for this run as well as for all later ones."""
+    def go(s: dict):
+        kinds = [*s["kinds"], note(type(s["pair"]).__name__)]
+        return clot.done(kinds) if len(kinds) == 4 else {"kinds": kinds, "pair": (1, 2)}
+    return clot.loop({"kinds": [], "pair": []}, go)
+
+
+FLOWS = [chat, forgets, listed, order, naps, texts, waits, parent, holds, tidy, mistaken]
 
 
 def fails(run, *parts):
@@ -307,6 +321,10 @@ class Simulate(unittest.TestCase):
             t.settle()
         # A test that expects `["a", "b"]` fails here, long before there would be a checkpoint in production.
         self.assertEqual(h.result(), [2, []])
+
+    @clot.simulate(FLOWS, crashes=True)
+    def test_a_round_gets_what_json_makes_of_its_state(self, t):
+        self.assertEqual(clot.start(listed, "d").result(), ["list"] * 4)
 
     @clot.simulate(FLOWS)
     def test_a_cancel(self, t):

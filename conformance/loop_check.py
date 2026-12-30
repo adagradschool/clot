@@ -43,7 +43,16 @@ def chat() -> int:
         else: got = add(n)
         return Sum(n, s.total + got)
     return clot.loop(Sum(), hear)
-clot.serve([chat, kid])
+@clot.step
+def big(n: int) -> str: return "x" * 300_000
+@clot.workflow
+def heavy():
+    def hear(n: int):
+        said.wait(); big(n)
+        return clot.done(n) if n == 5 else n + 1
+    clot.progress(clot.loop(1, hear))
+    said.wait()
+clot.serve([chat, kid, heavy])
 '''
 TS = f'''
 import {{ appendFileSync }} from "node:fs";
@@ -63,12 +72,19 @@ const chat = clot.workflow("chat", async () => clot.loop({{ last: 0, total: 0 }}
   else got = await add(n);
   return {{ last: n, total: s.total + got }};
 }}));
-clot.serve([chat, kid]);
+const big = clot.step("big", async (n: number) => "x".repeat(300_000));
+const heavy = clot.workflow("heavy", async () => {{
+  await clot.progress(await clot.loop(1, async n => {{ await said.wait(); await big(n); return n === 5 ? clot.done(n) : n + 1; }}));
+  await said.wait();
+}});
+clot.serve([chat, kid, heavy]);
 '''
 
 
 @clot.workflow
 def chat() -> int: ...
+@clot.workflow
+def heavy(): ...
 
 
 dice, folder, wrong, began = random.Random(SEED), tempfile.mkdtemp(prefix="clot-loop-"), [], time.time()
@@ -152,6 +168,14 @@ try:
         checkpoints += n - 1
         # What came after the last one isn't kept, because the workflow is over.
         if heard != list(range(1, len(heard) + 1)) or len(heard) < MESSAGES - EVERY: wrong.append(f"what chat{c} did before its {n - 1} checkpoints: {str(heard)[:200]}")
+    # There aren't 15 steps, but after 4 rounds there's more than 1 MiB.
+    client = clot.Client(urls, token=env["CLOT_TOKEN"])
+    h = ask(lambda: client.start(heavy, "heavy"))
+    for n in range(5): ask(lambda: h.send(clot.signal("said", int), n))
+    while ask(lambda: h.progress()) != 5 and time.time() < began + 150: time.sleep(0.02)
+    has = ask(lambda: client.history("heavy"))
+    before = ask(lambda: client.history("heavy", checkpoint=1))
+    if has.get("checkpoints") != 1 or not before or sum(s["what"] == "big" for s in before["steps"]) != 4: wrong.append(f"the big one had {has.get('checkpoints')} checkpoints, and {str(before)[:300]}")
 finally:
     for s in servers:
         s.kill()
