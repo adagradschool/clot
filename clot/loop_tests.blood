@@ -1,0 +1,303 @@
+/// Loops with checkpoints, one rule at a time. `dst_tests.blood` and `mail_tests.blood` do this at random.
+namespace clot
+
+@derive(Eq, std.Json) struct Talk { heard: u64, sum: u64 }
+
+/// Two steps for each message, which is a number. Then what came of it.
+fn talk(move first: Talk) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } {
+    let last = rounds<Talk, Talk>(move first) { t =>
+        let text = Signals.wait("msg")?
+        if text == "bye" { return Round<Talk, Talk>.Done { result: t.clone() } }
+        if text == "bad" { fail Failure { reason: "after ${t.heard}" } }
+        let n = std.num.parse_u64(Journal.record("add ${t.heard}", text)?) ?? 0
+        Round<Talk, Talk>.Again { state: Talk { heard: t.heard + 1, sum: t.sum + n } }
+    }?
+    "${last.heard} ${last.sum}"
+}
+
+fn fields(text: str) -> (u64, u64) { let p = text.split(" "); (std.num.parse_u64(p[0]) ?? 0, std.num.parse_u64(p[1]) ?? 0) }
+
+layer Talkers: Workflows needs { Journal, Signals, Timers } {
+    fn run(kind: str, _input: str) -> str fails { Stop, Interrupted, Failure } {
+        match kind {
+            "talk" => talk_twice()?
+            "wide" => wide_rounds()?
+            "deep" => deep_rounds()?
+            "locks" => door_rounds()?
+            "stubborn" => stubborn_rounds()?
+            "sleeps" => sleepy_rounds()?
+            "races" => racing_rounds()?
+            _ => ""
+        }
+    }
+}
+
+fn talk_twice() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let _ = Journal.record("before", "")?
+    let said = talk(Talk { heard: 0, sum: 0 })?
+    let _ = Journal.record("after", said)?
+    let _ = Signals.wait("end")?
+    said
+}
+
+/// Three in each round, side by side.
+fn wide_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let n = rounds<u64, u64>(0) { n =>
+        let got = all<str>(3) { i => try { Journal.record("$n.$i", "$i")? } }?
+        for i in 0..3u64 { if got[i] != .Some("$i") { fail Failure { reason: "branch $i" } } }
+        if n == 4 { let _ = Signals.wait("end")?; return Round<u64, u64>.Done { result: n } }
+        Round<u64, u64>.Again { state: n + 1 }
+    }?
+    "$n"
+}
+
+/// Two loops side by side, and a loop inside each.
+fn deep_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let got = all<u64>(2) { i => try { deep(i)? } }?
+    let _ = Signals.wait("end")?
+    "${got[0] ?? 0} ${got[1] ?? 0}"
+}
+
+fn deep(i: u64) -> u64 needs { Journal } fails { Stop, Failure } {
+    rounds<u64, u64>(0) { n =>
+        let inner = rounds<u64, u64>(n) { m =>
+            let _ = Journal.record("$i.$n.$m", "")?
+            if m >= n + 3 { Round<u64, u64>.Done { result: m } } else { .Again { state: m + 1 } }
+        }?
+        let _ = Journal.record("$i.$n", "$inner")?
+        if n == 5 { Round<u64, u64>.Done { result: inner } } else { .Again { state: n + 1 } }
+    }?
+}
+
+/// Whoever has a lock keeps it, and so does the history that it's in.
+fn door_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let n = rounds<u64, u64>(0) { n =>
+        if n % 4 == 0 { Journal.lock("door")? }
+        if n % 4 == 2 { Journal.unlock("door")? }
+        let _ = Signals.wait("msg")?
+        if n == 7 { Round<u64, u64>.Done { result: n } } else { .Again { state: n + 1 } }
+    }?
+    "$n"
+}
+
+/// Hears once that it's cancelled, and goes on for a while.
+fn stubborn_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let n = rounds<Talk, u64>(Talk { heard: 0, sum: 0 }) { s =>
+        let more = try { let _ = Signals.wait("msg")?; 0u64 } catch { Failure { .. } => 1u64, _ => ? }
+        if s.heard == 5 { Round<Talk, u64>.Done { result: s.sum + more } } else { .Again { state: Talk { heard: s.heard + 1, sum: s.sum + more } } }
+    }?
+    "told $n"
+}
+
+fn sleepy_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let n = rounds<u64, u64>(0) { n =>
+        Timers.sleep(hours(1))?
+        if n == 9 { Round<u64, u64>.Done { result: n } } else { .Again { state: n + 1 } }
+    }?
+    "$n"
+}
+
+fn racing_rounds() -> str needs { Journal, Signals, Timers } fails { Stop, Interrupted, Failure } {
+    let first = race<u64>(2) { i => try { if i == 0 { let _ = Signals.wait("go")?; 0u64 } else { listen()? } } }?
+    let _ = Signals.wait("end")?
+    "${first.which}"
+}
+
+fn listen() -> u64 needs { Journal, Signals } fails { Stop, Failure } {
+    rounds<u64, u64>(0) { n =>
+        let _ = Signals.wait("msg")?
+        if n == 1000 { Round<u64, u64>.Done { result: n } } else { .Again { state: n + 1 } }
+    }?
+}
+
+/// What the workflow has now: lanes, all steps in them, and pieces that were put away.
+fn size_of(id: str) -> (u64, u64, u64) needs { Store } {
+    let l = Store.swap(empty_log())
+    let out = (0u64, 0u64, 0u64)
+    if l.state.by_id.get_cloned(id) is .Some(who) {
+        let steps = 0u64
+        for lane in l.state.all[who].lanes { steps += lane.history.len() }
+        out = (l.state.all[who].lanes.len(), steps, l.state.all[who].pieces)
+    }
+    let _ = Store.swap(move l)
+    out
+}
+
+fn say_all(id: str, from: u64, to: u64) needs { Store } fails { LogError } { for i in from..to { assert signal(id, "msg", "$i")? } }
+
+fn talkers_run(apart: bool) needs { Store, Journal, Now } fails { LogError } {
+    if apart { provide { Seeded(3), SameTime } { provide { WorkerDesk, DurableSignals, DurableTimers, Talkers } { idle_apart()? } } }
+    else { provide { DurableSignals, DurableTimers, Talkers, InPlace } { idle()? } }
+}
+
+test "a loop has a checkpoint after so many steps, and runs go on from there" {
+    for apart in [false, true] { for every in [1u64, 6, 500] {
+        provide { std.sys.MemFs, TestTime } {
+            for (from, to) in [(0u64, 7u64), (7, 20), (20, 21), (21, 40)] {
+                // Each time by another engine, which has only the log.
+                provide { FileLog("/l", Options {}), Ledger(Options { checkpoint: every }) } {
+                    let _ = start("a", "talk", "")?
+                    say_all("a", from, to)?
+                    talkers_run(apart)?
+                    assert has_said("a")? == "running"
+                    let (lanes, steps, pieces) = size_of("a")
+                    assert lanes == 2
+                    // Outside there are two, and in here there's a wait.
+                    if every == 500 { assert steps == 3 + 2 * to && pieces == 0 } else { assert steps <= 3 + every + 2 && pieces > 0 }
+                    if every == 1 { assert pieces == to }
+                }
+            }
+            provide { FileLog("/l", Options {}), Ledger(Options { checkpoint: every }) } {
+                let _ = signal("a", "msg", "bye")?
+                let _ = signal("a", "end", "")?
+                talkers_run(apart)?
+                assert has_said("a")? == "40 780"
+            }
+        }
+    } }
+}
+
+/// Saves after every step, in new engines, with a log that's rewritten each time.
+fn options_for(every: u64) -> Options { Options { checkpoint: every, compact_over: 0, compact_bytes: 200, compact_first: true, park_over: 0, park_after: std.time.Duration { ns: 0 }, pack_over: 0 } }
+
+/// In memory or in a file.
+fn has_piece(id: str, n: u64) -> bool needs { Store, Paper, Now } {
+    let l = Store.swap(empty_log())
+    l.now = Now.ns()
+    let yes = find_past(mut l, piece_name(id, n)) is .Some(_)
+    let _ = Store.swap(move l)
+    yes
+}
+
+test "loops in branches, branches in loops, and loops in loops" {
+    for apart in [false, true] { for every in [1u64, 5, 9, 500] {
+        provide { std.sys.MemFs, TestTime } {
+            provide { FileLog("/l", Options {}), Ledger(options_for(every)) } {
+                for kind in ["wide", "deep"] { let _ = start(kind, kind, "")? }
+                talkers_run(apart)?
+                assert has_said("wide")? == "running" && has_said("deep")? == "running"
+                // Only the last round is there.
+                if every == 1 { assert size_of("wide") == (5u64, 6u64, 4u64) }
+            }
+            for _ in 0..3u64 { provide { FileLog("/l", Options {}), Ledger(options_for(every)) } { talkers_run(apart)?; assert has_said("deep")? == "running"; Store.save()? } }
+            provide { FileLog("/l", Options {}), Ledger(options_for(every)) } {
+                for kind in ["wide", "deep"] { let _ = signal(kind, "end", "")? }
+                talkers_run(apart)?
+                assert has_said("wide")? == "4" && has_said("deep")? == "8 8"
+            }
+        }
+    } }
+}
+
+test "nothing goes while a lock is held or asked for in there" {
+    for apart in [false, true] {
+        provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(options_for(1)) } {
+            let _ = start("a", "locks", "")?
+            let pieces: Vec<u64> = Vec.new()
+            for i in 0..8u64 {
+                talkers_run(apart)?
+                assert who_has("door") == ["a+0", "nobody"][i / 2 % 2]
+                let (_, _, n) = size_of("a")
+                pieces.push(n)
+                let _ = signal("a", "msg", "")?
+            }
+            // Rounds 0 and 1 go together with 2, in which it gave the lock back.
+            assert pieces == [0u64, 0, 0, 1, 2, 2, 2, 3].to_vec()
+            talkers_run(apart)?
+            assert has_said("a")? == "7"
+        }
+    }
+}
+
+test "someone who was told that it's cancelled isn't told again" {
+    for apart in [false, true] { for every in [1u64, 500] {
+        provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(options_for(every)) } {
+            let _ = start("a", "stubborn", "")?
+            for i in 0..5u64 {
+                talkers_run(apart)?
+                if i == 2 { assert cancel("a")? } else { let _ = signal("a", "msg", "")? }
+            }
+            talkers_run(apart)?
+            let _ = signal("a", "msg", "")?
+            talkers_run(apart)?
+            assert has_said("a")? == "told 1"
+        }
+    } }
+}
+
+test "a loop that loses a race" {
+    for apart in [false, true] {
+        provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(options_for(1)) } {
+            let _ = start("a", "races", "")?
+            say_all("a", 0, 4)?
+            talkers_run(apart)?
+            let (_, _, pieces) = size_of("a")
+            assert pieces == 4 && signal("a", "go", "")?
+            talkers_run(apart)?
+            // It doesn't take any more.
+            assert signal("a", "msg", "x")?
+            talkers_run(apart)?
+            assert Store.unread().len() == 1 && signal("a", "end", "")?
+            talkers_run(apart)?
+            assert has_said("a")? == "0"
+        }
+    }
+}
+
+test "time goes on in a loop, and a failure in there gets out" {
+    provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(options_for(1)) } {
+        let _ = start("a", "sleeps", "")?
+        let _ = start("b", "talk", "")?
+        say_all("b", 0, 3)?
+        let _ = signal("b", "msg", "bad")?
+        for _ in 0..9u64 { talkers_run(true)?; assert has_said("a")? == "running"; Calendar.pass(HOUR) }
+        assert has_said("b")? == "failed: after 3"
+        talkers_run(false)?
+        assert has_said("a")? == "running"
+        Calendar.pass(HOUR)
+        talkers_run(true)?
+        assert has_said("a")? == "9"
+    }
+}
+
+test "what was before a checkpoint is kept for as long as a result" {
+    for which in [History.None, .Failed, .All] {
+        provide { std.sys.MemFs, TestTime, FileLog("/l", Options {}), Ledger(Options { checkpoint: 1, history: which, compact_over: 0, compact_first: true, pack_over: 0 }) } {
+            let _ = start("a", "talk", "")?
+            say_all("a", 0, 2)?
+            talkers_run(true)?
+            assert has_piece("a", 1) == (which != .None) && has_piece("a", 2) == (which != .None) && !has_piece("a", 3)
+            Calendar.pass(20 * HOUR)
+            say_all("a", 2, 3)?
+            talkers_run(true)?
+            Calendar.pass(5 * HOUR)
+            for _ in 0..4u64 { say_all("a", 0, 1)?; talkers_run(true)?; Store.save()? }
+            assert !has_piece("a", 1) && !has_piece("a", 2) && has_piece("a", 3) == (which != .None)
+        }
+    }
+}
+
+test "a worker can't make a checkpoint where there can't be one" {
+    let l = Log {}
+    for id in ["a", "b"] { commit(mut l, .Start { who: NEXT, id: id.clone(), key: "", kind: "talk", input: "", at_ns: 0 }) }
+    let begin = Record.Round { who: 0, lane: 0, step: 1, rounds: 0, until_ns: 0, state: .None }
+    let go_on = Record.Round { who: 0, lane: 0, step: 1, rounds: 2, until_ns: 0, state: .Some("x") }
+    assert admit(l.state, 0, go_on) is .None && admit(l.state, 0, begin) is .Some(_)
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 2, rounds: 0, until_ns: 0, state: .None }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 1, step: 1, rounds: 0, until_ns: 0, state: .None }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 0, until_ns: 5, state: .None }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 0, until_ns: 0, state: .Some("x") }) is .None
+    commit(mut l, begin)
+    assert admit(l.state, 0, begin) is .None && admit(l.state, 0, go_on) is .Some(_)
+    assert admit(l.state, 0, .Round { who: 1, lane: 0, step: 1, rounds: 2, until_ns: 0, state: .Some("x") }) is .None
+    assert admit(l.state, 0, .Set { who: 0, lane: 0, step: 1, what: LOOP, answer: "1 5 y", state: .Done }) is .None
+    // Only the engine itself says these.
+    assert admit(l.state, 0, .Next { who: 0, lane: 9, pieces: 0 }) is .None && admit(l.state, 0, .Every { steps: 3 }) is .None
+    commit(mut l, go_on)
+    // Fewer rounds than before, or the lane that's gone.
+    assert admit(l.state, 0, go_on) is .None
+    assert admit(l.state, 0, .Set { who: 0, lane: 1, step: 1, what: "x", answer: "", state: .Done }) is .None
+    assert admit(l.state, 0, .Set { who: 0, lane: 2, step: 1, what: "x", answer: "", state: .Done }) is .Some(_)
+    commit(mut l, .Set { who: 0, lane: 0, step: 2, what: "x", answer: "", state: .Done })
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 9, until_ns: 0, state: .Some("x") }) is .None
+}

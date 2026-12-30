@@ -48,7 +48,7 @@ fn take_note(mut t: Tally, s: State, r: Record, now: i64) {
         .Start { kind, .. } => { let k = kind_at(mut t, kind); t.kinds[k].started += 1 }
         .Call { kind, .. } => { let k = kind_at(mut t, kind); t.kinds[k].started += 1; t.steps += 1 }
         .Set { state, .. } => if state == .Done || state == .Failed || state == .Lost { t.steps += 1 }
-        .Take { .. } | .Put { .. } | .Fork { .. } => t.steps += 1
+        .Take { .. } | .Put { .. } | .Fork { .. } | .Round { rounds: 0, .. } => t.steps += 1
         .Send { .. } => { t.steps += 1; t.signals += 1 }
         .Signal { .. } => t.signals += 1
         .Again { .. } => t.retries += 1

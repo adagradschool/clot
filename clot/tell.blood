@@ -87,7 +87,7 @@ fn tell_step(mut l: Log, who: u64, lane: u64, step: u64, what: str, answer: str,
 
 /// `what` is over, or will be tried again.
 fn tell_end_of(mut l: Log, who: u64, lane: u64, step: u64, what: str, how: str, bad: bool) {
-    let history = l.state.all[who].lanes[lane].history
+    let history = l.state.all[who].lanes[slot(l.state, who, lane)].history
     let input: Option<str> = if step <= history.len() { history[step - 1].input.clone() } else { .None }
     l.told.push(Happening { id: l.state.all[who].id.clone(), what: what.clone(), input, how: how.clone(), bad, who, lane, step })
 }

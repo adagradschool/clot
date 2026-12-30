@@ -552,9 +552,9 @@ test "a worker can't make up what went into a step that's over" {
         commit(mut l, .Set { who: 0, lane: 0, step: 1, what: "s", answer: "", state: .Done })
         assert admit(l.state, 0, given) is .Some(_)
         // It's under way outside of a run, and whoever has it said long ago what goes in.
-        l.state.all[0].lanes[0].history[0].out = true
+        l.state.all[0].lanes[slot(l.state, 0, 0)].history[0].out = true
         assert admit(l.state, 0, given) is .None
-        l.state.all[0].lanes[0].history[0].out = false
+        l.state.all[0].lanes[slot(l.state, 0, 0)].history[0].out = false
         commit(mut l, given)
         assert admit(l.state, 0, given) is .None
         commit(mut l, .Set { who: 0, lane: 0, step: 2, what: "s", answer: "", state: .Done })

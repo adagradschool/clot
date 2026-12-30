@@ -157,7 +157,7 @@ test "an effect that was put off isn't taken for one that was interrupted" {
     }
 }
 
-fn held(o: Office, lane: u64) -> bool { o.desks[1].log.state.all[0].lanes[lane].last > o.desks[1].log.saved }
+fn held(o: Office, lane: u64) -> bool { o.desks[1].log.state.all[0].lanes[slot(o.desks[1].log.state, 0, lane)].last > o.desks[1].log.saved }
 
 /// What comes after a split has ended depends on all its branches. The worker that saw it end knows that,
 /// but the next one only has what the engine says.

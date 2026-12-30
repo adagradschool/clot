@@ -81,8 +81,8 @@ fn activity(l: Log, s: State, who: u64, parked: bool, due_ns: i64) -> Activity {
     let all: Vec<Activity> = Vec.new()
     let best: Option<u64> = .None
     let first = (std.u64.MAX, std.i64.MAX)
-    for lane in 0..w.lanes.len() {
-        if w.lanes[lane].lost { continue }
+    for at in 0..w.lanes.len() { let lane = w.lanes[at].no;
+        if w.lanes[slot_in(w, lane)].lost { continue }
         let Some((rank, until_ns, a)) = open_step(l, s, who, lane) else { continue }
         if (rank, until_ns) < first { first = (rank, until_ns); best = .Some(all.len()) }
         all.push(a)
@@ -102,9 +102,9 @@ fn open_step(l: Log, s: State, who: u64, lane: u64) -> Option<(u64, i64, Activit
         let step = bare(r.name)
         return .Some((2, FOREVER, Activity { doing: .Waiting, why: "for room in ${in_words(step)}${who_is_in(l, r.name)}", since_ns: last_moved(w), room: step.clone(), step }))
     } }
-    let n = w.lanes[lane].history.len()
+    let n = w.lanes[slot_in(w, lane)].history.len()
     if n == 0 { return .None }
-    let e = w.lanes[lane].history[n - 1]
+    let e = w.lanes[slot_in(w, lane)].history[n - 1]
     let a = Activity { doing: .Waiting, since_ns: e.from_ns, step: plainly(e.what), tries: e.tries }
     let until_ns = until_of(e)
     match e.state {

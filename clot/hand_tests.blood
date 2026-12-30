@@ -273,7 +273,7 @@ test "a worker can't touch a step while it goes on somewhere else" {
         assert take_over_step(mut l, h, "s") && !take_over_step(mut l, h, "s")
         assert admit(l.state, 0, said_so(.Done)) is .None && admit(l.state, 0, said_so(.Begun)) is .None
         handed_ended(mut l, h, .Did { answer: "" }, 0)
-        assert !is_handed(l.state, h) && l.state.all[0].lanes[0].history[0].state == .Done
+        assert !is_handed(l.state, h) && l.state.all[0].lanes[slot(l.state, 0, 0)].history[0].state == .Done
     }
 }
 

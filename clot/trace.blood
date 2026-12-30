@@ -105,7 +105,7 @@ fn note_spans(mut l: Log, r: Record) {
             step_over(mut l, who, lane, step)
             if state == .Begun || state == .Asked || state == .Posted || state == .Away || state == .Patched || state == .Freed { return }
             // Only which branch won.
-            if what.starts_with(RACE) && step > 1 && split_size(l.state.all[who].lanes[lane].history[step - 2].what) is .Some(_) { return }
+            if what.starts_with(RACE) && step > 1 && split_size(l.state.all[who].lanes[slot(l.state, who, lane)].history[step - 2].what) is .Some(_) { return }
             // Its span comes when it's over.
             if what.starts_with("sleep ") && state == .Done { return }
             let bad: Option<str> = match state { .Failed => .Some(read_failure(answer).reason), .Lost => .Some("interrupted"), .Cancelled => .Some("cancelled"), _ => .None }
@@ -120,12 +120,24 @@ fn note_spans(mut l: Log, r: Record) {
         }
         .Call { who, lane, step, what, .. } => { step_over(mut l, who, lane, step); note_step(mut l, who, lane, step, what, .None) }
         .Again { who, lane, step, .. } | .Send { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } | .Drop { who, lane, step, .. } => step_over(mut l, who, lane, step)
+        .Round { who, lane, step, .. } => {
+            step_over(mut l, who, lane, step)
+            if !is_sampled(l.state.all[who].trace) || !has_entry(l.state, who, lane, step) { return }
+            // Nobody will come back to these.
+            let w = l.state.all[who]
+            let all: Vec<(u64, u64)> = Vec.new()
+            for no in lanes_under(w, read_rounds(w.lanes[slot_in(w, lane)].history[step - 1].answer).lane) {
+                let i = slot_in(w, no)
+                if i < w.lanes.len() && w.lanes[i].history.len() > 0 { all.push((no, w.lanes[i].history.len())) }
+            }
+            for (no, last) in all { note_sleep(mut l, who, no, last) }
+        }
         .Close { who, status, .. } => note_end(mut l, who, status)
         _ => ()
     }
 }
 
-fn has_entry(s: State, who: u64, lane: u64, step: u64) -> bool { step <= s.all[who].lanes[lane].history.len() }
+fn has_entry(s: State, who: u64, lane: u64, step: u64) -> bool { step <= s.all[who].lanes[slot(s, who, lane)].history.len() }
 
 /// If this step is new and a sleep was before it, that's over.
 fn step_over(mut l: Log, who: u64, lane: u64, step: u64) {
@@ -134,7 +146,7 @@ fn step_over(mut l: Log, who: u64, lane: u64, step: u64) {
 }
 
 fn note_sleep(mut l: Log, who: u64, lane: u64, step: u64) {
-    let e = l.state.all[who].lanes[lane].history[step - 1].clone()
+    let e = l.state.all[who].lanes[slot(l.state, who, lane)].history[step - 1].clone()
     if !e.what.starts_with("sleep ") || e.state != .Done { return }
     let w = l.state.all[who]
     add_span(mut l.tracing, Span { trace: trace_of(w.trace), id: step_span(w.trace, w.id, lane, step), parent: flow_span(w.trace, w.id), name: "sleep", from_ns: e.at_ns, to_ns: std.num.min(end_of(e), std.num.max(l.now, e.at_ns)), about: about_flow(l.state, who) })
@@ -145,7 +157,7 @@ fn note_step(mut l: Log, who: u64, lane: u64, step: u64, what: str, error: Optio
     l.tracing.took = .None
     let w = l.state.all[who]
     if !is_sampled(w.trace) { return }
-    let history = w.lanes[lane].history
+    let history = w.lanes[slot_in(w, lane)].history
     // Since when it could have been going on.
     let (from, to): (i64, i64) = if step <= history.len() && (history[step - 1].tries > 0 || took is .None) { (history[step - 1].from_ns, l.now) }
         else if took is .Some(t) && t.lane == lane && t.step == step { (t.from_ns, t.to_ns) }
@@ -181,7 +193,7 @@ fn without_query(what: str) -> str {
 fn note_end(mut l: Log, who: u64, status: Status) {
     if !is_sampled(l.state.all[who].trace) { return }
     let ends = !(status is .Stuck { .. })
-    if ends { for lane in 0..l.state.all[who].lanes.len() { let n = l.state.all[who].lanes[lane].history.len(); if n > 0 { note_sleep(mut l, who, lane, n) } } }
+    if ends { for at in 0..l.state.all[who].lanes.len() { let lane = l.state.all[who].lanes[at].no; let n = l.state.all[who].lanes[slot(l.state, who, lane)].history.len(); if n > 0 { note_sleep(mut l, who, lane, n) } } }
     let w = l.state.all[who]
     let error: Option<str> = match status { .Failed { reason, .. } | .Stuck { reason } => .Some(reason.clone()), _ => .None }
     let above = w.trace[36..52].clone()

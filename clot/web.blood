@@ -156,7 +156,7 @@ fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, bac
             .Done | .Patched => return answer(l)
             .Lost => fail Interrupted { step: l.run.step }
             .Asked => ()
-            .Posted | .Away | .Held | .Freed => halt<()>(mut l, changed_at(l.run.step))?
+            .Posted | .Away | .Held | .Freed | .Loop => halt<()>(mut l, changed_at(l.run.step))?
             .Begun => again = true
             .Failed | .Cancelled => fail read_failure(answer(l))
             .Waiting => {
@@ -170,14 +170,14 @@ fn outside(mut l: Log, what: str, request: str, limit_ns: i64, retry: Retry, bac
             }
         }
         if answer(l) == MAYBE { again = true }
-        if l.state.all[who].lanes[lane].history[l.run.step - 1].out { halt<()>(mut l, .Suspended { until_ns: FOREVER })? }
+        if l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step - 1].out { halt<()>(mut l, .Suspended { until_ns: FOREVER })? }
         // Nobody has it, so it went out before a crash.
         if state(l) == .Begun && retry == .Never {
             set(mut l, what, "", .Lost)
             fail Interrupted { step: l.run.step }
         }
     } else { set(mut l, what, "", if retry == .Never { .Asked } else { .Begun }) }
-    l.state.all[who].lanes[lane].history[l.run.step - 1].out = true
+    l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step - 1].out = true
     l.calls.push_back(Call { who, born: l.state.all[who].born, lane, step: l.run.step, key: step_key(l), request: request.clone(), limit_ns, retry, backoff, again })
     halt<str>(mut l, .Suspended { until_ns: FOREVER })?
 }
@@ -189,10 +189,10 @@ fn take_calls(mut l: Log, most: u64) -> Vec<Call> {
     while out.len() < most {
         let .Some(c) = l.calls.pop_front() else { break }
         if !awaited(l.state, c) { continue }
-        if c.retry == .Never && l.state.all[c.who].lanes[c.lane].history[c.step - 1].state == .Asked {
-            let what = l.state.all[c.who].lanes[c.lane].history[c.step - 1].what.clone()
+        if c.retry == .Never && l.state.all[c.who].lanes[slot(l.state, c.who, c.lane)].history[c.step - 1].state == .Asked {
+            let what = l.state.all[c.who].lanes[slot(l.state, c.who, c.lane)].history[c.step - 1].what.clone()
             commit(mut l, .Set { who: c.who, lane: c.lane, step: c.step, what, answer: "", state: .Begun })
-            l.state.all[c.who].lanes[c.lane].history[c.step - 1].out = true
+            l.state.all[c.who].lanes[slot(l.state, c.who, c.lane)].history[c.step - 1].out = true
         }
         c.request = with_trace(c.request, pass_on(l.state, c.who, c.lane, c.step))
         out.push(c)
@@ -212,15 +212,15 @@ fn with_trace(request: str, trace: str) -> str {
 /// Whether the workflow still waits for this call.
 fn awaited(s: State, c: Call) -> bool {
     // Another one may have its position by now.
-    if s.all[c.who].born != c.born || c.lane >= s.all[c.who].lanes.len() || c.step > s.all[c.who].lanes[c.lane].history.len() { return false }
-    s.all[c.who].lanes[c.lane].history[c.step - 1].out
+    if s.all[c.who].born != c.born || !has_lane(s, c.who, c.lane) || c.step > s.all[c.who].lanes[slot(s, c.who, c.lane)].history.len() { return false }
+    s.all[c.who].lanes[slot(s, c.who, c.lane)].history[c.step - 1].out
 }
 
 fn call_done(mut l: Log, c: Call, answer: str, now: i64) {
     if !awaited(l.state, c) { return }
     let r = read_response(answer)
     if worth_repeating(r, c.retry) {
-        let what = l.state.all[c.who].lanes[c.lane].history[c.step - 1].what.clone()
+        let what = l.state.all[c.who].lanes[slot(l.state, c.who, c.lane)].history[c.step - 1].what.clone()
         if put_off(mut l, c.who, c.lane, c.step, what, "", c.again || !(r is .NotSent { .. }), c.backoff, now) {
             l.state.all[c.who].changed = true
             // It has to say how long it waits now.
@@ -235,7 +235,7 @@ fn call_done(mut l: Log, c: Call, answer: str, now: i64) {
 
 fn settle_call(mut l: Log, c: Call, answer: str, state: StepState) {
     if !awaited(l.state, c) { return }
-    let what = l.state.all[c.who].lanes[c.lane].history[c.step - 1].what.clone()
+    let what = l.state.all[c.who].lanes[slot(l.state, c.who, c.lane)].history[c.step - 1].what.clone()
     commit(mut l, .Set { who: c.who, lane: c.lane, step: c.step, what, answer: answer.clone(), state })
     l.state.all[c.who].changed = true
     wake(mut l.state, c.who)

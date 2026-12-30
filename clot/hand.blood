@@ -44,10 +44,10 @@ const STEP_ENDED: u8 = 4
 
 /// The worker has begun this step and goes on with it. `false` if that can't be.
 fn take_over_step(mut l: Log, h: Handed, what: str) -> bool {
-    let its = l.state.all[h.who].lanes[h.lane].history
+    let its = l.state.all[h.who].lanes[slot(l.state, h.who, h.lane)].history
     if h.step != its.len() || its[h.step - 1].what != what || its[h.step - 1].state != .Begun || its[h.step - 1].out || h.limit_ns <= 0 { return false }
-    l.state.all[h.who].lanes[h.lane].history[h.step - 1].out = true
-    l.state.all[h.who].lanes[h.lane].history[h.step - 1].handed = true
+    l.state.all[h.who].lanes[slot(l.state, h.who, h.lane)].history[h.step - 1].out = true
+    l.state.all[h.who].lanes[slot(l.state, h.who, h.lane)].history[h.step - 1].handed = true
     l.handed.push(h)
     true
 }
@@ -55,7 +55,7 @@ fn take_over_step(mut l: Log, h: Handed, what: str) -> bool {
 /// The run's side: `begin` said that it's to be done, and it takes a while.
 fn mark_begun(mut l: Log, what: str) fails { Stop, Failure } {
     if stopped(l) is .Some(s) { fail s }
-    if l.run.step > l.state.all[l.run.who].lanes[l.run.lane].history.len() || state(l) != .Begun { set(mut l, what, "", .Begun) }
+    if l.run.step > l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history.len() || state(l) != .Begun { set(mut l, what, "", .Begun) }
 }
 
 fn desk_hand_over(mut d: Desk, what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff) fails { Stop, Failure } {
@@ -75,13 +75,13 @@ fn hand_over_here(mut l: Log, what: str, ticket: u64, limit_ns: i64, retry: Retr
 
 /// Whether the workflow still waits for it. Another one may have its position by now.
 fn is_handed(s: State, h: Handed) -> bool {
-    if h.who >= s.all.len() || s.all[h.who].born != h.born || !is_running(s, h.who) || h.lane >= s.all[h.who].lanes.len() || h.step > s.all[h.who].lanes[h.lane].history.len() { return false }
-    s.all[h.who].lanes[h.lane].history[h.step - 1].handed && !s.all[h.who].lanes[h.lane].lost
+    if h.who >= s.all.len() || s.all[h.who].born != h.born || !is_running(s, h.who) || !has_lane(s, h.who, h.lane) || h.step > s.all[h.who].lanes[slot(s, h.who, h.lane)].history.len() { return false }
+    s.all[h.who].lanes[slot(s, h.who, h.lane)].history[h.step - 1].handed && !s.all[h.who].lanes[slot(s, h.who, h.lane)].lost
 }
 
 fn handed_ended(mut l: Log, h: Handed, how: HandedEnd, now: i64) {
     if !is_handed(l.state, h) { return }
-    let what = l.state.all[h.who].lanes[h.lane].history[h.step - 1].what.clone()
+    let what = l.state.all[h.who].lanes[slot(l.state, h.who, h.lane)].history[h.step - 1].what.clone()
     let (answer, state): (str, StepState) = match how {
         .Did { answer } => (answer.clone(), .Done)
         .GiveUp { why } => (why.clone(), .Failed)
@@ -106,7 +106,7 @@ fn handed_lost(mut l: Log, h: Handed, now: i64) {
     if !is_handed(l.state, h) { return }
     if h.retry == .Never { handed_ended(mut l, h, .Unsure, now); return }
     let b = Backoff { first: h.backoff.first, factor: h.backoff.factor, longest: h.backoff.longest }
-    let what = l.state.all[h.who].lanes[h.lane].history[h.step - 1].what.clone()
+    let what = l.state.all[h.who].lanes[slot(l.state, h.who, h.lane)].history[h.step - 1].what.clone()
     let tries = std.num.min(1 + tries_of(l, h.who, h.lane, h.step), h.backoff.attempts - std.num.min(h.backoff.attempts, 1))
     let wait = wait_after(b, std.num.max(tries, 1), "${l.state.all[h.who].id}#${h.lane}.${h.step}")
     let due = if wait > FOREVER - now { FOREVER } else { now + wait }
@@ -115,8 +115,8 @@ fn handed_lost(mut l: Log, h: Handed, now: i64) {
 }
 
 fn handed_back(mut l: Log, h: Handed) {
-    l.state.all[h.who].lanes[h.lane].history[h.step - 1].out = false
-    l.state.all[h.who].lanes[h.lane].history[h.step - 1].handed = false
+    l.state.all[h.who].lanes[slot(l.state, h.who, h.lane)].history[h.step - 1].out = false
+    l.state.all[h.who].lanes[slot(l.state, h.who, h.lane)].history[h.step - 1].handed = false
     l.state.all[h.who].changed = true
     wake(mut l.state, h.who)
 }

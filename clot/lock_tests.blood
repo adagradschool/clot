@@ -211,7 +211,7 @@ test "a worker can't take a lock, or give back what it doesn't have" {
         guards_run()?
         let l = Store.swap(empty_log())
         let (a, b) = (l.state.by_id.get_cloned("a") ?? 9, l.state.by_id.get_cloned("b") ?? 9)
-        let ticket = l.state.all[b].lanes[0].history[0].answer.clone()
+        let ticket = l.state.all[b].lanes[slot(l.state, b, 0)].history[0].answer.clone()
         let set = Record.Set { who: 0, lane: 0, step: 1, what: "lock x", answer: ticket.clone(), state: .Held }
         assert admit(l.state, b, set) is .None && admit(l.state, a, set) is .None
         assert admit(l.state, b, .Set { who: 0, lane: 0, step: 1, what: "lock x", answer: "", state: .Freed }) is .None

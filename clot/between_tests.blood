@@ -533,7 +533,7 @@ fn has_and_knows(mut c: Cast, name: str, ids: [str]) -> str needs { Store, Turn 
     for id in ids {
         enter(mut c, home_of(id, c.of))
         let l = Store.swap(empty_log())
-        if l.state.by_id.get_cloned(id) is .Some(who) { for e in l.state.all[who].lanes[0].history { if e.state == .Held { out = "$out, $id knows" } } }
+        if l.state.by_id.get_cloned(id) is .Some(who) { for e in l.state.all[who].lanes[slot(l.state, who, 0)].history { if e.state == .Held { out = "$out, $id knows" } } }
         let _ = Store.swap(move l)
     }
     out

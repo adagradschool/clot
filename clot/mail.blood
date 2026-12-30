@@ -205,12 +205,12 @@ fn write_ending(s: Status) -> str {
 fn hear_answer(mut l: Log, ticket: u64, text: str) {
     let .Some(t) = l.state.errands.get_cloned(ticket) else { return }
     if t.room { enter_room(mut l, t, ticket); return }
-    let what = l.state.all[t.who].lanes[t.lane].history[t.step - 1].what.clone()
+    let what = l.state.all[t.who].lanes[slot(l.state, t.who, t.lane)].history[t.step - 1].what.clone()
     let locks = what.starts_with(LOCK)
     commit(mut l, .Set { who: t.who, lane: t.lane, step: t.step, what, answer: if locks { "$ticket" } else { text.clone() }, state: if locks { .Held } else { .Done } })
     l.state.all[t.who].changed = true
     if l.state.all[t.who].away { l.state.all[t.who].heard.push(Place { lane: t.lane, step: t.step }) }
-    if !l.state.all[t.who].lanes[t.lane].lost { wake(mut l.state, t.who) }
+    if !l.state.all[t.who].lanes[slot(l.state, t.who, t.lane)].lost { wake(mut l.state, t.who) }
 }
 
 /// Says how `id` ended, once it has.

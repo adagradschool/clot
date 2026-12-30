@@ -93,7 +93,7 @@ fn make_room(mut l: Log, who: u64) {
     while i > 0 {
         i -= 1
         let (lane, step) = (l.state.all[who].rooms[i].lane, l.state.all[who].rooms[i].step)
-        if step <= l.state.all[who].lanes[lane].history.len() { if l.state.all[who].lanes[lane].history[step - 1].out { continue } }
+        if step <= l.state.all[who].lanes[slot(l.state, who, lane)].history.len() { if l.state.all[who].lanes[slot(l.state, who, lane)].history[step - 1].out { continue } }
         commit(mut l, .Room { who, lane, step, name: "", ticket: 0, inside: false })
         l.state.all[who].changed = true
     }
@@ -122,12 +122,12 @@ fn needs_room(mut l: Log, what: str, retry: Retry, now: i64) -> bool fails { Sto
     not_in_step(mut l, what)?
     let (who, lane) = (l.run.who, l.run.lane)
     let at = l.run.step + 1
-    let there = l.state.all[who].lanes[lane].history.len()
-    while at <= there && l.state.all[who].lanes[lane].history[at - 1].state == .Patched { at += 1 }
+    let there = l.state.all[who].lanes[slot(l.state, who, lane)].history.len()
+    while at <= there && l.state.all[who].lanes[slot(l.state, who, lane)].history[at - 1].state == .Patched { at += 1 }
     // Then it can't be cancelled any more, because it may have happened.
     let began = false
     if at <= there {
-        let e = l.state.all[who].lanes[lane].history[at - 1]
+        let e = l.state.all[who].lanes[slot(l.state, who, lane)].history[at - 1]
         if e.what != what { return false }
         match e.state {
             .Waiting => if now < due_again(e.answer) { return false }

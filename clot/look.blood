@@ -339,16 +339,16 @@ fn story_of(mut l: Log, id: str) -> Option<Story> needs { Paper } {
 fn tell_story(s: State, who: u64, now: i64) -> Story {
     let w = s.all[who]
     let t = Story { about: about_workflow(s, who), told: true, pool: w.pool.clone(), input: w.input.clone(), cancelled: w.cancelled, progress: w.progress.clone(), bytes: weigh_workflow(s, who) }
-    for lane in 0..w.lanes.len() {
-        for i in 0..w.lanes[lane].history.len() {
-            let e = w.lanes[lane].history[i]
+    for at in 0..w.lanes.len() { let lane = w.lanes[at].no;
+        for i in 0..w.lanes[slot_in(w, lane)].history.len() {
+            let e = w.lanes[slot_in(w, lane)].history[i]
             let until_ns = until_of(e)
             // If it's at another engine, how it ended comes back into this step. That's nobody's business until it asks.
             let calls = e.what.starts_with("call ")
             let again = if e.state == .Waiting { read_failure(why_again(e.answer)).reason } else { "" }
             let f = if e.state == .Failed { read_failure(e.answer) } else if e.state == .Waiting { Failure { reason: "" } } else { Failure { reason: if calls { "" } else { e.answer.clone() } } }
             t.steps.push(Told { lane, step: i + 1, what: plainly(e.what), state: if calls { .Done } else { e.state }, answer: f.reason, data: f.data, input: e.input.clone(), error: again, tries: e.tries, at_ns: e.at_ns, until_ns })
-            if i + 1 < w.lanes[lane].history.len() || w.lanes[lane].lost { continue }
+            if i + 1 < w.lanes[slot_in(w, lane)].history.len() || w.lanes[slot_in(w, lane)].lost { continue }
             if e.state == .Asked || e.state == .Posted && !calls || until_ns > now { t.waits_for.push(plainly(e.what)) }
         }
     }
@@ -391,7 +391,7 @@ fn restart(mut l: Log, id: str, called: str, steps: u64) -> Option<str> needs { 
     let near = above(id)
     if p.about.key == "" && !new.starts_with(near) && (key_in(new) is .Some(_) || home_of(new, l.state.of) != l.state.me) { return .Some("the new one needs a name that begins with $near") }
     if cannot_keep(s, id, steps) is .Some(why) { return .Some(why) }
-    s.all[0].lanes[0].history.truncate(steps)
+    s.all[0].lanes[slot(s, 0, 0)].history.truncate(steps)
     let kept: Vec<Record> = Vec.new()
     write_lanes(s, 0, 0, .Some(0), mut kept)
     let _ = add(mut l, new, p.about.key, kind, input, 0, -1, l.now, s.all[0].pool, s.all[0].trace)
@@ -410,15 +410,15 @@ fn above(id: str) -> str {
 
 /// Why the first `steps` steps can't be used again, if so.
 fn cannot_keep(s: State, id: str, steps: u64) -> Option<str> {
-    let main = s.all[0].lanes[0].history
+    let main = s.all[0].lanes[slot(s, 0, 0)].history
     if steps > main.len() { return .Some("it only got to step ${main.len()}") }
     if steps > 0 && steps < main.len() && split_size(main[steps - 1].what) is .Some(_) && main[steps].what.starts_with(RACE) { return .Some("step $steps and ${steps + 1} belong together") }
     let lanes = [0u64].to_vec()
     while (try lanes.pop()) is .Ok(lane) {
-        if s.all[0].lanes[lane].lost { continue }
-        let n = if lane == 0 { steps } else { s.all[0].lanes[lane].history.len() }
+        if s.all[0].lanes[slot(s, 0, lane)].lost { continue }
+        let n = if lane == 0 { steps } else { s.all[0].lanes[slot(s, 0, lane)].history.len() }
         for i in 0..n {
-            let e = s.all[0].lanes[lane].history[i]
+            let e = s.all[0].lanes[slot(s, 0, lane)].history[i]
             let where_ = if lane == 0 { "step ${i + 1}" } else { "step ${i + 1} of branch $lane" }
             match e.state {
                 .Begun | .Asked | .Waiting | .Posted | .Away | .Held => return .Some("$where_ hadn't ended")

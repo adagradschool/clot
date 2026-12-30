@@ -27,6 +27,8 @@ pub enum StepState {
     Held
     /// It had the lock, or this is where it gave it back.
     Freed
+    /// A loop. The answer says where its rounds are: see `loop.blood`.
+    Loop
 }
 
 /// Every way the state can change. `who` and `to` are positions in `State.all`. A position is used
@@ -143,6 +145,13 @@ enum Record {
     Known { kinds: Vec<str>, signals: Vec<str> }
     /// Only in a rewritten log: when workflows of this kind first and last took a patch.
     PatchUse { kind: str, name: str, first_ns: i64, last_ns: i64 }
+    /// A loop begins, or if this step is there already, it has a checkpoint: it did so many rounds, and the next one gets
+    /// this `state`. The steps before are kept until then, or not at all if that's 0.
+    Round { who: u64, lane: u64, step: u64, rounds: u64, until_ns: i64, state: Option<str> }
+    /// The number of the next lane, and how many pieces of the past there have been. Only in a rewritten log and in jobs.
+    Next { who: u64, lane: u64, pieces: u64 }
+    /// Only in jobs: after how many steps a loop has a checkpoint.
+    Every { steps: u64 }
 }
 
 struct Entry {
@@ -172,6 +181,8 @@ struct Letter { name: str, payload: str, bad: bool }
 
 /// One line of steps. A workflow has one, and one more for every branch it splits into.
 struct Lane {
+    /// 0 for the workflow itself. Nobody ever gets a number again that someone had: it's in the keys of steps.
+    no: u64 = 0
     /// Another branch won the race. This one never runs again.
     lost: bool = false
     history: Vec<Entry> = Vec.new()
@@ -193,7 +204,12 @@ struct Workflow {
     kind: str
     input: str
     status: Status = .Running
+    /// In the order of their numbers. See `slot`.
     lanes: Vec<Lane> = Vec.new()
+    /// The number that the next one gets.
+    next_lane: u64 = 1
+    /// See `piece_name`.
+    pieces: u64 = 0
     /// Who to wake when this one ends.
     watchers: Vec<Watcher> = Vec.new()
     inbox: Vec<Letter> = Vec.new()
@@ -362,6 +378,8 @@ struct State {
     /// See `known.blood`.
     known: Known = Known {}
     patches: Vec<PatchUse> = Vec.new()
+    /// See `is_long`.
+    every: u64 = CHECKPOINT
 }
 
 /// A position that nobody has.
@@ -394,6 +412,22 @@ fn want_no_more(mut s: State, what: str) {
 }
 
 fn want_none_of(mut s: State, w: Workflow) { for lane in w.lanes { for e in lane.history { want_no_more(mut s, e.what) } } }
+
+/// Where the lane with this number is, or the end of all of them if it's gone.
+fn slot(s: State, who: u64, lane: u64) -> u64 { slot_in(s.all[who], lane) }
+
+fn slot_in(w: Workflow, lane: u64) -> u64 {
+    // Only loops leave gaps.
+    if lane < w.lanes.len() && w.lanes[lane].no == lane { return lane }
+    let (from, to) = (0u64, w.lanes.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if w.lanes[mid].no < lane { from = mid + 1 } else { to = mid }
+    }
+    if from < w.lanes.len() && w.lanes[from].no == lane { from } else { w.lanes.len() }
+}
+
+fn has_lane(s: State, who: u64, lane: u64) -> bool { slot(s, who, lane) < s.all[who].lanes.len() }
 
 /// Whether it knows that it's cancelled. Some branches may still have to hear of it.
 fn was_told(w: Workflow) -> bool { for lane in w.lanes { for e in lane.history { if e.state == .Cancelled { return true } } }; false }
@@ -470,24 +504,24 @@ fn deliver(mut s: State, to: u64, name: str, payload: str, bad: bool) {
 
 fn write_entry(mut s: State, who: u64, lane: u64, step: u64, what: str, answer: str, state: StepState) {
     let entry = Entry { what: what.clone(), answer: answer.clone(), state, at_ns: s.clock, from_ns: s.clock }
-    if step <= s.all[who].lanes[lane].history.len() {
-        entry.tries = s.all[who].lanes[lane].history[step - 1].tries
-        entry.from_ns = s.all[who].lanes[lane].history[step - 1].from_ns
-        if s.all[who].lanes[lane].history[step - 1].what == what { entry.input = s.all[who].lanes[lane].history[step - 1].input.clone() }
-        let old = s.all[who].lanes[lane].history[step - 1]
+    if step <= s.all[who].lanes[slot(s, who, lane)].history.len() {
+        entry.tries = s.all[who].lanes[slot(s, who, lane)].history[step - 1].tries
+        entry.from_ns = s.all[who].lanes[slot(s, who, lane)].history[step - 1].from_ns
+        if s.all[who].lanes[slot(s, who, lane)].history[step - 1].what == what { entry.input = s.all[who].lanes[slot(s, who, lane)].history[step - 1].input.clone() }
+        let old = s.all[who].lanes[slot(s, who, lane)].history[step - 1]
         if in_lock(old) { s.all[who].locks -= 1 }
         if old.state == .Posted { let _ = s.errands.remove(ticket_of(old)) }
         if old.what != what { want_no_more(mut s, old.what); want(mut s, what) }
         resize(mut s, who, weigh_entry(entry), weigh_entry(old))
-        s.all[who].lanes[lane].history[step - 1] = move entry
+        s.all[who].lanes[slot(s, who, lane)].history[step - 1] = move entry
     } else {
         resize(mut s, who, weigh_entry(entry), 0)
-        s.all[who].lanes[lane].history.push(move entry)
+        s.all[who].lanes[slot(s, who, lane)].history.push(move entry)
         want(mut s, what)
     }
-    s.all[who].lanes[lane].last = s.count
+    s.all[who].lanes[slot(s, who, lane)].last = s.count
     if state != .Begun { step_left(mut s, who, lane, step) }
-    let e = s.all[who].lanes[lane].history[step - 1]
+    let e = s.all[who].lanes[slot(s, who, lane)].history[step - 1]
     if in_lock(e) { s.all[who].locks += 1; note_ticket(mut s, ticket_of(e)) }
     if state == .Posted { expect_answer(mut s, std.num.parse_u64(answer) ?? 0, Target { who, lane, step }) }
 }
@@ -635,7 +669,7 @@ fn find_letter(s: State, who: u64, name: str) -> Option<u64> {
 fn apply(mut s: State, r: Record) {
     s.count += 1
     match r {
-        .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Child { who, .. } | .Waits { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } | .Given { who, .. } | .Progress { who, .. } => s.all[who].stamp = s.count
+        .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Send { who, .. } | .Fork { who, .. } | .Round { who, .. } | .Child { who, .. } | .Waits { who, .. } | .Call { who, .. } | .Put { who, .. } | .Hold { who, .. } | .Traced { who, .. } | .Due { who } | .Lined { who, .. } | .Close { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Pause { who, .. } | .Drop { who, .. } | .Watched { who, .. } | .Given { who, .. } | .Progress { who, .. } => s.all[who].stamp = s.count
         _ => ()
     }
     match r {
@@ -665,9 +699,9 @@ fn apply(mut s: State, r: Record) {
             if !on { wake(mut s, who) }
         }
         .Spare { who, lane, .. } => {
-            let n = s.all[who].lanes[lane].history.len()
-            if n > 0 { resize(mut s, who, 0, weigh_entry(s.all[who].lanes[lane].history[n - 1])) }
-            let _ = try s.all[who].lanes[lane].history.pop()
+            let n = s.all[who].lanes[slot(s, who, lane)].history.len()
+            if n > 0 { resize(mut s, who, 0, weigh_entry(s.all[who].lanes[slot(s, who, lane)].history[n - 1])) }
+            let _ = try s.all[who].lanes[slot(s, who, lane)].history.pop()
         }
         .Drop { who, lane, step, what, name } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
@@ -711,7 +745,7 @@ fn apply(mut s: State, r: Record) {
         }
         .Again { who, lane, step, what, answer, tries } => {
             write_entry(mut s, who, lane, step, what, answer, .Waiting)
-            s.all[who].lanes[lane].history[step - 1].tries = tries
+            s.all[who].lanes[slot(s, who, lane)].history[step - 1].tries = tries
         }
         .Take { who, lane, step, what, name } => if find_letter(s, who, name) is .Some(i) {
             write_entry(mut s, who, lane, step, what, "${if s.all[who].inbox[i].bad { "!" } else { "+" }}${s.all[who].inbox[i].payload}", .Done)
@@ -725,10 +759,9 @@ fn apply(mut s: State, r: Record) {
         .Fork { who, lane, step, what, count } => {
             // The branches depend on what came before the split, but not on the split itself: if
             // it's lost, the same history leads to the same split.
-            let last = s.all[who].lanes[lane].last
-            write_entry(mut s, who, lane, step, what, "${s.all[who].lanes.len()}", .Done)
-            for _ in 0..count { s.all[who].lanes.push(Lane { last }) }
-            resize(mut s, who, count * LANE_BYTES, 0)
+            let last = s.all[who].lanes[slot(s, who, lane)].last
+            write_entry(mut s, who, lane, step, what, "${s.all[who].next_lane}", .Done)
+            add_lanes(mut s, who, lane, count, last)
         }
         .Call { who, lane, step, what, to, id, key, kind, input, at_ns } => {
             write_entry(mut s, who, lane, step, what, "", .Done)
@@ -769,9 +802,9 @@ fn apply(mut s: State, r: Record) {
         .Room { who, lane, step, name, ticket, inside } => note_room(mut s, who, StepRoom { lane, step, name: name.clone(), ticket, inside })
         .OutOfLock { name, asker } => get_out_of_lock(mut s, name, asker)
         .Given { who, lane, step, input } => {
-            let before = weigh_entry(s.all[who].lanes[lane].history[step - 1])
-            s.all[who].lanes[lane].history[step - 1].input = .Some(input.clone())
-            let after = weigh_entry(s.all[who].lanes[lane].history[step - 1])
+            let before = weigh_entry(s.all[who].lanes[slot(s, who, lane)].history[step - 1])
+            s.all[who].lanes[slot(s, who, lane)].history[step - 1].input = .Some(input.clone())
+            let after = weigh_entry(s.all[who].lanes[slot(s, who, lane)].history[step - 1])
             resize(mut s, who, after, before)
         }
         .Progress { who, value } => {
@@ -781,7 +814,17 @@ fn apply(mut s: State, r: Record) {
         }
         .Known { kinds, signals } => know(mut s, kinds, signals)
         .PatchUse { kind, name, first_ns, last_ns } => note_patch(mut s, kind, name, first_ns, last_ns)
+        .Round { who, lane, step, rounds, until_ns, state } => new_round(mut s, who, lane, step, rounds, until_ns, state)
+        .Every { steps } => s.every = steps
+        .Next { who, lane, pieces } => { s.all[who].next_lane = lane; s.all[who].pieces = pieces }
     }
+}
+
+/// Those that come from one that lost never run either. That happens when a log is read that was rewritten.
+fn add_lanes(mut s: State, who: u64, from: u64, count: u64, last: u64) {
+    let lost = s.all[who].lanes[slot(s, who, from)].lost
+    for _ in 0..count { s.all[who].lanes.push(Lane { no: s.all[who].next_lane, last, lost }); s.all[who].next_lane += 1 }
+    resize(mut s, who, count * LANE_BYTES, 0)
 }
 
 /// What a decided race is called in the history, right after its split.
@@ -789,24 +832,23 @@ const RACE: str = "first "
 
 /// The branches that lost never run again, so calls of theirs that haven't gone out don't have to.
 fn drop_losers(mut s: State, who: u64, lane: u64, step: u64) {
-    if step < 2 || step > s.all[who].lanes[lane].history.len() { return }
-    let split = s.all[who].lanes[lane].history[step - 2].clone()
+    if step < 2 || step > s.all[who].lanes[slot(s, who, lane)].history.len() { return }
+    let split = s.all[who].lanes[slot(s, who, lane)].history[step - 2].clone()
     let count = split_size(split.what) ?? return
     let first = std.num.parse_u64(split.answer) ?? return
-    let winner = std.num.parse_u64(s.all[who].lanes[lane].history[step - 1].answer) ?? return
+    let winner = std.num.parse_u64(s.all[who].lanes[slot(s, who, lane)].history[step - 1].answer) ?? return
     for i in 0..count { if i != winner { abandon(mut s, who, first + i) } }
 }
 
 fn abandon(mut s: State, who: u64, lane: u64) {
-    if lane >= s.all[who].lanes.len() { return }
-    s.all[who].lanes[lane].lost = true
+    if !has_lane(s, who, lane) { return }
+    s.all[who].lanes[slot(s, who, lane)].lost = true
     drop_rooms(mut s, who, .Some(lane))
-    for i in 0..s.all[who].lanes[lane].history.len() {
-        s.all[who].lanes[lane].history[i].out = false
-        s.all[who].lanes[lane].history[i].handed = false
-        if split_size(s.all[who].lanes[lane].history[i].what) is .Some(count) {
+    for i in 0..s.all[who].lanes[slot(s, who, lane)].history.len() {
+        s.all[who].lanes[slot(s, who, lane)].history[i].out = false
+        s.all[who].lanes[slot(s, who, lane)].history[i].handed = false
+        if lanes_of(s.all[who].lanes[slot(s, who, lane)].history[i]) is .Some((first, count)) {
             // Its branches always come after it, so this ends.
-            let first = std.num.parse_u64(s.all[who].lanes[lane].history[i].answer) ?? 0
             if first > lane { for b in 0..count { abandon(mut s, who, first + b) } }
         }
     }
@@ -823,7 +865,7 @@ fn fits(s: State, r: Record) -> bool {
         .Start { who, id, .. } => can_begin(s, who, id)
         .Signal { to, .. } => is_there(s, to)
         .Set { who, lane, step, .. } | .Again { who, lane, step, .. } | .Fork { who, lane, step, .. } | .Put { who, lane, step, .. } | .Drop { who, lane, step, .. } => has_place(s, who, lane, step)
-        .Spare { who, lane, step } => is_there(s, who) && lane < s.all[who].lanes.len() && step > 0 && step == s.all[who].lanes[lane].history.len() && s.all[who].lanes[lane].history[step - 1].state == .Begun && s.all[who].lanes[lane].history[step - 1].tries == 0
+        .Spare { who, lane, step } => is_there(s, who) && has_lane(s, who, lane) && step > 0 && step == s.all[who].lanes[slot(s, who, lane)].history.len() && s.all[who].lanes[slot(s, who, lane)].history[step - 1].state == .Begun && s.all[who].lanes[slot(s, who, lane)].history[step - 1].tries == 0
         .Take { who, lane, step, name, .. } => has_place(s, who, lane, step) && find_letter(s, who, name) is .Some(_)
         .Send { who, lane, step, to, .. } => has_place(s, who, lane, step) && is_there(s, to)
         .Call { who, lane, step, to, id, .. } => has_place(s, who, lane, step) && can_begin(s, to, id)
@@ -842,9 +884,11 @@ fn fits(s: State, r: Record) -> bool {
         .InLock { most, .. } => most > 0
         .Room { who, lane, step, .. } => has_place(s, who, lane, step)
         .OutOfLock { name, .. } => s.by_lock.contains(name)
-        .Given { who, lane, step, .. } => has_place(s, who, lane, step) && step <= s.all[who].lanes[lane].history.len()
+        .Given { who, lane, step, .. } => has_place(s, who, lane, step) && step <= s.all[who].lanes[slot(s, who, lane)].history.len()
         .Progress { who, .. } => is_there(s, who)
-        .Known { .. } | .PatchUse { .. } => true
+        .Known { .. } | .PatchUse { .. } | .Every { .. } => true
+        .Round { who, lane, step, rounds, state, .. } => has_place(s, who, lane, step) && (step > s.all[who].lanes[slot(s, who, lane)].history.len() || state is .Some(_) && can_go_on(s.all[who], lane, step, rounds))
+        .Next { who, lane, .. } => is_there(s, who) && lane >= s.all[who].next_lane
         .Box { note } => !has_box(s, note.id)
         .Unbox { id } => has_box(s, id)
         .Park { note } => find_park(s, note.id) is .None && note.count <= MOST_ITEMS
@@ -861,49 +905,59 @@ fn has_room(s: State, park: u64, n: u64) -> bool { if find_park(s, park) is .Som
 fn has_box(s: State, id: u64) -> bool { for b in s.boxes { if b.id == id { return true } }; false }
 
 fn has_place(s: State, who: u64, lane: u64, step: u64) -> bool {
-    is_there(s, who) && lane < s.all[who].lanes.len() && step >= 1 && step <= s.all[who].lanes[lane].history.len() + 1
+    is_there(s, who) && has_lane(s, who, lane) && step >= 1 && step <= s.all[who].lanes[slot(s, who, lane)].history.len() + 1
 }
 
-/// Splits number their branches in the order they happened, so they have to be written in that
-/// order too, each after the steps before it in its own lane.
+/// Every split and every loop gives its branches the next numbers. So they're written in the order of those, each after the steps before
+/// it in its own lane. Numbers that are gone are skipped.
 /// `to` is the number it gets in `out`. With `clock`, it also says when they happened, if that's another time.
 fn write_lanes(s: State, who: u64, to: u64, clock: Option<i64>, mut out: Vec<Record>) {
+    let w = s.all[who]
     let now = clock ?? 0
-    let written = Vec.filled<u64>(s.all[who].lanes.len(), 0)
-    let known = 1u64
-    let moved = true
-    while moved {
-        moved = false
-        for lane in 0..std.num.min(known, s.all[who].lanes.len()) {
-            while written[lane] < s.all[who].lanes[lane].history.len() {
-                let i = written[lane]
-                let what = s.all[who].lanes[lane].history[i].what.clone()
-                let answer = s.all[who].lanes[lane].history[i].answer.clone()
-                let at_ns = s.all[who].lanes[lane].history[i].at_ns
-                let from_ns = s.all[who].lanes[lane].history[i].from_ns
-                let size = split_size(what)
-                if size is .Some(_) && answer != "$known" { break }
-                if clock is .Some(_) && from_ns != at_ns && size is .None {
-                    out.push(.At { ns: from_ns })
-                    out.push(.Set { who: to, lane, step: i + 1, what: what.clone(), answer: "", state: .Begun })
-                    now = from_ns
-                }
-                if clock is .Some(_) && at_ns != now { now = at_ns; out.push(.At { ns: now }) }
-                if size is .Some(count) {
-                    out.push(.Fork { who: to, lane, step: i + 1, what, count })
-                    known += count
-                } else {
-                    let tries = s.all[who].lanes[lane].history[i].tries
-                    // One whose worker died can wait without having had a try.
-                    if tries > 0 || s.all[who].lanes[lane].history[i].state == .Waiting { out.push(.Again { who: to, lane, step: i + 1, what: what.clone(), answer: answer.clone(), tries }) }
-                    if s.all[who].lanes[lane].history[i].state != .Waiting { out.push(.Set { who: to, lane, step: i + 1, what, answer, state: s.all[who].lanes[lane].history[i].state }) }
-                    if s.all[who].lanes[lane].history[i].input is .Some(input) { out.push(.Given { who: to, lane, step: i + 1, input: input.clone() }) }
-                }
-                written[lane] = i + 1
-                moved = true
-            }
+    let written = Vec.filled<u64>(w.lanes.len(), 0)
+    // The next split or loop of each lane, by the first number that it gave.
+    let ahead: std.BinaryHeap<std.Reverse<(u64, u64)>> = std.BinaryHeap.new()
+    if write_steps(w.lanes[0], 0, to, clock, mut now, mut written, mut out) is .Some(first) { ahead.push(std.Reverse { value: (first, 0) }) }
+    let next = 1u64
+    while ahead.pop() is .Some(std.Reverse { value: (first, at) }) {
+        let i = written[at]
+        let e = w.lanes[at].history[i]
+        let lane = w.lanes[at].no
+        let Some((_, count)) = lanes_of(e) else { break }
+        if first != next { out.push(.Next { who: to, lane: first, pieces: w.pieces }); next = first }
+        if clock is .Some(_) && e.at_ns != now { now = e.at_ns; out.push(.At { ns: now }) }
+        if e.state == .Loop { let r = read_rounds(e.answer); out.push(.Round { who: to, lane, step: i + 1, rounds: r.rounds, until_ns: 0, state: r.state }) }
+        else { out.push(.Fork { who: to, lane, step: i + 1, what: e.what.clone(), count }) }
+        next += count
+        written[at] = i + 1
+        for no in first..first + count {
+            let b = slot_in(w, no)
+            if b < w.lanes.len() { if write_steps(w.lanes[b], b, to, clock, mut now, mut written, mut out) is .Some(f) { ahead.push(std.Reverse { value: (f, b) }) } }
         }
+        if write_steps(w.lanes[at], at, to, clock, mut now, mut written, mut out) is .Some(f) { ahead.push(std.Reverse { value: (f, at) }) }
     }
+    if w.next_lane != next || w.pieces > 0 { out.push(.Next { who: to, lane: w.next_lane, pieces: w.pieces }) }
+}
+
+/// Goes on with one lane up to its next split or loop, and gives the first number of that.
+fn write_steps(l: Lane, at: u64, to: u64, clock: Option<i64>, mut now: i64, mut written: Vec<u64>, mut out: Vec<Record>) -> Option<u64> {
+    while written[at] < l.history.len() {
+        let step = written[at] + 1
+        let e = l.history[step - 1]
+        if lanes_of(e) is .Some((first, _)) { return .Some(first) }
+        if clock is .Some(_) && e.from_ns != e.at_ns {
+            out.push(.At { ns: e.from_ns })
+            out.push(.Set { who: to, lane: l.no, step, what: e.what.clone(), answer: "", state: .Begun })
+            now = e.from_ns
+        }
+        if clock is .Some(_) && e.at_ns != now { now = e.at_ns; out.push(.At { ns: now }) }
+        // One whose worker died can wait without having had a try.
+        if e.tries > 0 || e.state == .Waiting { out.push(.Again { who: to, lane: l.no, step, what: e.what.clone(), answer: e.answer.clone(), tries: e.tries }) }
+        if e.state != .Waiting { out.push(.Set { who: to, lane: l.no, step, what: e.what.clone(), answer: e.answer.clone(), state: e.state }) }
+        if e.input is .Some(input) { out.push(.Given { who: to, lane: l.no, step, input: input.clone() }) }
+        written[at] = step
+    }
+    .None
 }
 
 /// What a split is called in the history, followed by the number of branches.
