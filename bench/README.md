@@ -8,7 +8,7 @@ workflows a second, the TypeScript workers now need about 15% more CPU than then
 
 
 [restatedev/durable-execution-benchmark](https://github.com/restatedev/durable-execution-benchmark)
-(Apache 2.0), with its load generator unchanged, against clot, one Restate 1.8.2 server and [Temporal](#temporal-too-27-december-2026).
+(Apache 2.0, and [Restate's post about it](https://restate.dev/blog/durable-execution-benchmark)), with its load generator unchanged, against clot, one Restate 1.8.2 server and [Temporal](#temporal-too-27-december-2026).
 There's also one with [clusters of all three](#clusters-of-clot-restate-and-temporal-28-december-2026).
 
 ## The same TypeScript for both, 26 December 2026

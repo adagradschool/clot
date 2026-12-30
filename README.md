@@ -72,9 +72,35 @@ The three days can go by with nothing running. A crash, a deploy or a reboot in 
 | [bench/](bench/README.md) | How fast it is, next to Restate and Temporal, and what those numbers don't show |
 | [skills/clot](skills/clot/SKILL.md) | The same for a coding agent. [How to give it to yours](#with-a-coding-agent) |
 
+## How fast it is
+
+[Restate's own benchmark](https://restate.dev/blog/durable-execution-benchmark) on clusters of clot, Restate and Temporal: the same three servers for each, with 4 cores apiece, and workers in TypeScript. The highest rate held for a minute, in workflows a second:
+
+| | Clot | Restate | Temporal |
+|---|---|---|---|
+| 3 steps in a row | **42,609** | 4,734 | 124 |
+| 10 steps in a row | **30,375** | 2,025 | 47 |
+| 8 steps side by side | **32,273** | 3,375 | 93 |
+| 8 branches of 3 steps | **28,477** | 1,519 | 40 |
+| 8 child workflows of 3 steps | **5,625** | 417 | 5 |
+| Keyed counters | **37,969** | 5,438 | 463 |
+
+Then 10 steps in a row for ten minutes, at 80% of what each had held:
+
+| | Rate | Half within | 99% within |
+|---|---|---|---|
+| Clot | 24,300 a second | 73 ms | 148 ms |
+| Restate | 1,620 a second | 64 ms | 220 ms |
+| Temporal | 38 a second | 578 ms | 2.1 s |
+
+- **A million workflows that wait** take 29 MB of memory, and a new process answers after 0.05 s.
+- **Nothing was lost** when we killed, froze and cut off real servers: all 1.2 million starts that were acknowledged meanwhile were still there.
+
+**Read this before you quote it.** We made clot, and we ran all of this ourselves, once for each number, on small machines. Restate and Temporal are made for bigger ones, and have been used in earnest for years. Clot's numbers are from a second run, after we fixed what the first one found: there it held 4 to 17 times as much as Restate, not 7 to 19, and fell over in the ten minutes. The SDKs were rewritten since, and TypeScript workers need about 15% more CPU now. [bench/](bench/README.md#clusters-of-clot-restate-and-temporal-28-december-2026) has the rest: both runs, all workloads, the settings, and what the numbers don't show.
+
 ## The first five minutes
 
-To try the examples, build clot. That takes [Blood](https://github.com/anomalyco/blood#readme) 0.0.27 and clang 16 or later, on Linux. It has never been tried on a Mac. The workflows need Node 22.18 or later, Bun, or Python 3.10 or later.
+To try the examples, build clot. That takes [Blood](https://github.com/anomalyco/blood#readme) 0.0.27 and clang 16 or later, on Linux or a Mac with Apple silicon. Macs are new: the engine's tests and the quick checks pass there, but the long ones and clusters haven't been tried, and [`--memory`](docs/run.md) doesn't limit anything. The workflows need Node 22.18 or later, Bun, or Python 3.10 or later.
 
 ```sh
 git clone https://github.com/adagradschool/clot && cd clot
