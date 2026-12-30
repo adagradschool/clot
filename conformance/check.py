@@ -24,10 +24,10 @@ def word():
 
 
 def step(depth, n):
-    """`depth` is 0 for a workflow, 1 for a child, 2 for a branch and 3 for a part with a lock."""
+    """`depth` is 0 for a workflow, 1 for a child, 2 for a branch, 3 for a part with a lock, and 4 for a round of a loop."""
     kinds = ["run"] * 3 + ["few", "few", "patch", "patch", "fails", "again", "giveup", "sleep", "wait", "wait", "send", "send", "sorry", "now", "progress"]
     kinds += ["never"] * 2 if MODE == "same" else ["once"] * 2
-    kind = dice.choice(kinds + (["all", "all", "child", "child", "race", "race", "lock", "lock"] if depth == 0 else ["all"] if depth == 1 and dice.random() < 0.2 else ["lock"] if depth == 2 else []))
+    kind = dice.choice(kinds + (["all", "all", "child", "child", "race", "race", "lock", "lock", "loop", "loop", "loop"] if depth == 0 else ["all"] if depth == 1 and dice.random() < 0.2 else ["lock", "loop"] if depth == 2 else ["lock"] if depth == 4 else []))
     if kind in ("run", "never", "once", "few"): return f"{kind} {dice.randrange(1000)}"
     if kind in ("fails", "again"): return f"{kind} {dice.randint(1, 4)}"
     if kind == "patch": return f"patch {dice.choice('ab')}{dice.randrange(9)}"
@@ -37,6 +37,11 @@ def step(depth, n):
     if kind in ("sorry", "progress"): return f"{kind} {word()}"
     if kind == "child": return f"child c{n} " + ",".join(step(1, n) for _ in range(dice.randint(1, 3))).replace(" ", "_").replace(",", "~")
     if kind == "lock": return f"lock {dice.choice(['dune', 'é'])} " + ",".join(step(3, n) for _ in range(dice.randint(1, 3))).replace(" ", "_").replace(",", "~")
+    if kind == "loop":
+        its = [step(4, n) for _ in range(dice.randint(1, 3))] + (["fail x"] if dice.random() < 0.1 else [])
+        # Side by side in a loop: in a branch, `|` would end that.
+        if depth == 0 and dice.random() < 0.3: its.append(f"{dice.choice(['race', 'all'])} " + "|".join(step(4, n) for _ in range(dice.randint(1, 3))))
+        return f"loop {dice.randint(1, 6)} " + ",".join(its).replace(" ", "+").replace(",", "*")
     if kind in ("race", "all") and depth == 0:
         # Some of them fail.
         ends = lambda: ",fail x" if dice.random() < 0.3 else ""
@@ -83,6 +88,7 @@ def main():
         # old way is gone, so workflows that went it get stuck.
         editions = ["0", "1", "2"] if MODE == "same" else ["1"]
         env["CLOT_VERSION"] = "v-é"
+        env["CHECKPOINT"] = str(dice.choice([1, 2, 3, 5, 9, 500]))
         end = time.time() + 40
         while True:
             errors = open(f"{d}/errors", "a")
@@ -119,7 +125,7 @@ def main():
             end = time.time() + 10
             while any(not os.path.getsize(f) for f in glob.glob(f"{d}/report.*")) and time.time() < end: time.sleep(0.1)
             jobs = sum(int(open(f).read() or 0) for f in glob.glob(f"{d}/report.*"))
-            note = f"{jobs} jobs, the same bytes; {old} went the old way, {new} the new one"
+            note = f"{jobs} jobs, the same bytes; {old} went the old way, {new} the new one, a checkpoint every {env['CHECKPOINT']} steps"
             if os.path.exists(f"{d}/report"): wrong.append(open(f"{d}/report").read()[:3000])
             if jobs < COUNT: wrong.append(f"only {jobs} jobs")
         else:
@@ -128,7 +134,7 @@ def main():
             if twice: wrong.append(f"done twice: {twice[:5]}")
             unsure = sum(how.count("unsure") + how.count("interrupted") for how in ends.values())
             again = sum(n - 1 for k, n in did.items() if k.startswith("run"))
-            note = f"killed {dict(killed)}; {sum(k.startswith('never') for k in did)} never-steps, none twice, {unsure} unsure; {again} safe steps repeated"
+            note = f"killed {dict(killed)}; {sum(k.startswith('never') for k in did)} never-steps, none twice, {unsure} unsure; {again} safe steps repeated, a checkpoint every {env['CHECKPOINT']} steps"
     print(f"{MODE} {LANGUAGE} {SEED}: {COUNT} programs in {time.time() - t:.0f} s; {note}" if not wrong else f"WRONG {MODE} {LANGUAGE} {SEED}\n" + "\n".join(wrong[:6]), flush=True)
     sys.exit(bool(wrong))
 

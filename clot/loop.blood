@@ -86,8 +86,8 @@ fn read_number(text: str, mut at: u64) -> u64 {
 /// The lanes that a step made: the first one, and how many.
 fn lanes_of(e: Entry) -> Option<(u64, u64)> {
     if e.state == .Loop { return .Some((read_rounds(e.answer).lane, 1)) }
-    let n = split_size(e.what) ?? return .None
-    .Some((std.num.parse_u64(e.answer) ?? 0, n))
+    if e.branches == 0 { return .None }
+    .Some((std.num.parse_u64(e.answer) ?? 0, e.branches))
 }
 
 /// This lane and all that came from it, in order.

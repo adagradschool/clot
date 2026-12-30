@@ -295,6 +295,32 @@ export async function lock<T>(name: string, act: () => T | Promise<T>): Promise<
   return inWorkflow("lock()").lock(name, act);
 }
 
+/** Does `round` again and again, until it gives back `done(…)`. The first one gets `first`, and each of the others what the one before returned:
+ *
+ *     const last = await loop({ heard: 0 }, async state => {
+ *       const text = await message.wait();
+ *       return text === "bye" ? done(state) : { heard: state.heard + 1 };
+ *     });
+ *
+ * It can go on for years without getting slow: once in a while clot writes down the state, and from then on nothing before that runs again. So whatever a
+ * round needs from those before it has to be in there, and it has to be JSON. */
+export async function loop<S, R = S>(first: S, round: (state: S) => S | Done<R> | Promise<S | Done<R>>): Promise<R> {
+  return (await inWorkflow("loop()").loop(first, round as (state: unknown) => unknown)) as R;
+}
+
+/** Ends a `loop`, which then returns `result`. */
+export function done<R>(result: R): Done<R> {
+  return new Done(result);
+}
+
+/** What `done` gives. */
+export class Done<R> {
+  readonly result: R;
+  constructor(result: R) {
+    this.result = result;
+  }
+}
+
 type Results<T extends readonly (() => unknown)[]> = { -readonly [K in keyof T]: Awaited<ReturnType<T[K]>> };
 
 /** Does things side by side: `all([() => a(), () => b()])`. Waits until all of them ended, and then gives what they returned, or throws what the
@@ -387,20 +413,33 @@ const CANCELLED = "cancelled";
 const FOREVER = 2n ** 63n - 1n;
 const NOWHERE = 0xffffffff;
 const HAS_DATA = "\u0001";
-const State = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7, Posted: 8, Away: 9, Held: 10, Freed: 11 } as const;
+const State = { Begun: 0, Done: 1, Lost: 2, Asked: 3, Waiting: 4, Failed: 5, Cancelled: 6, Patched: 7, Posted: 8, Away: 9, Held: 10, Freed: 11, Loop: 12 } as const;
 const How = { Suspended: 0, Saving: 1, Ended: 3 } as const;
 
 /** With a `why`, the code has to be fixed. */
 type Stop = { how: number; detail: bigint; why?: string };
-type Entry = { what: string; answer: string; state: number; fresh: boolean; tries: bigint; input?: string };
-type Lane = { history: Entry[]; last: number };
+type Entry = { what: string; answer: string; state: number; fresh: boolean; tries: bigint; input?: string; branches?: number; rounds?: Rounds };
+/** What a loop is at: `lane` is where its rounds are, since its last checkpoint. That was after this many rounds, with this state. The next one
+ * comes after `every` steps. */
+type Rounds = { lane: number; count: bigint; every: bigint; state: string | undefined };
+/** One that's `lost` was in a race that someone else won. */
+type Lane = { history: Entry[]; last: number; lost?: boolean };
 type Letter = { name: string; payload: string; bad: boolean };
 type Change =
   | { tag: 3; what: string; answer: string; state: number }
   | { tag: 4; what: string; name: string }
   | { tag: 8; what: string; count: number }
-  | { tag: 13; what: string; answer: string; tries: bigint };
+  | { tag: 13; what: string; answer: string; tries: bigint }
+  | { tag: 68; what: string; count: bigint; every: bigint; state: string | undefined };
 type Settled = { ok: true; value: unknown } | { ok: false; error: unknown };
+
+/** What a loop is called in the history, and the beginning of each round when it's about what came before. */
+const LOOP = "loop";
+const NEW_ROUND = "round";
+/** A checkpoint comes after this many steps, unless the engine says otherwise. */
+const CHECKPOINT = 500n;
+/** Or once they have this many bytes, and more than the state. */
+const CHECKPOINT_BYTES = 1 << 20;
 
 /** Never settles. A new one each time: whatever waits for a promise lives as long as that promise. */
 const never = () => new Promise<never>(() => {});
@@ -422,7 +461,10 @@ class Desk {
   id = "";
   kind = "";
   input = "";
-  lanes: Lane[] = [{ history: [], last: 0 }];
+  /** By number, and in that order. Nobody gets a number again that someone had. */
+  lanes = new Map<number, Lane>([[0, { history: [], last: 0 }]]);
+  nextLane = 1;
+  every = CHECKPOINT;
   inbox: Letter[] = [];
   /** Steps that have room, or wait for it: see *Limits* in PROTOCOL.md. */
   rooms = new Map<string, { name: string; inside: boolean }>();
@@ -447,6 +489,12 @@ class Desk {
 
   /** Applies a record, the way the engine will, and sends it along. */
   change(lane: number, step: number, c: Change) {
+    if (c.tag === 68) {
+      const w = this.line.pending.u8(68).u64(0n).u32(lane).u32(step).u64(c.count).u64(c.every).u64(0n);
+      if (c.state === undefined) w.u8(0);
+      else w.u8(1).text(c.state);
+      return this.apply(lane, step, c);
+    }
     const w = this.line.pending.entry(c.tag, lane, step, c.what);
     if (c.tag === 3) w.text(c.answer).u8(c.state);
     else if (c.tag === 4) w.text(c.name);
@@ -472,25 +520,98 @@ class Desk {
 
   apply(lane: number, step: number, c: Change) {
     this.count++;
-    if (c.tag === 3) this.write(lane, step, c.what, c.answer, c.state);
-    else if (c.tag === 4) {
+    if (c.tag === 3) {
+      this.write(lane, step, c.what, c.answer, c.state);
+      if (c.what.startsWith("first ")) this.dropLosers(lane, step, Number(c.answer));
+    } else if (c.tag === 4) {
       const [m] = this.inbox.splice(this.inbox.findIndex(m => m.name === c.name), 1);
       this.write(lane, step, c.what, (m.bad ? "!" : "+") + m.payload, State.Done);
     } else if (c.tag === 8) {
-      const last = this.lanes[lane].last;
-      this.write(lane, step, c.what, String(this.lanes.length), State.Done);
-      for (let i = 0; i < c.count; i++) this.lanes.push({ history: [], last });
-    } else {
-      this.write(lane, step, c.what, c.answer, State.Waiting);
-      this.lanes[lane].history[step - 1].tries = c.tries;
+      const { last, lost } = this.lane(lane);
+      this.write(lane, step, c.what, String(this.nextLane), State.Done).branches = c.count;
+      for (let i = 0; i < c.count; i++) this.lanes.set(this.nextLane++, { history: [], last, lost });
+    } else if (c.tag === 68) {
+      let { history: { [step - 1]: before }, last, lost } = this.lane(lane);
+      if (before) {
+        // What was before a checkpoint isn't needed any more.
+        for (const old of this.under(before.rounds!.lane)) {
+          this.lanes.delete(old);
+          for (const at of this.rooms.keys()) if (at.startsWith(`${old}.`)) this.rooms.delete(at);
+        }
+        last = this.count;
+      }
+      const { count, every, state } = c;
+      this.write(lane, step, c.what, "", State.Loop).rounds = { lane: this.nextLane, count, every, state };
+      this.lanes.set(this.nextLane++, { history: [], last, lost });
+    } else this.write(lane, step, c.what, c.answer, State.Waiting).tries = c.tries;
+  }
+
+  /** Whoever didn't win a race never goes on. */
+  dropLosers(lane: number, step: number, winner: number) {
+    const { branches = 0, answer } = this.lane(lane).history[step - 2] ?? {};
+    for (let i = 0; i < branches; i++) {
+      if (i === winner) continue;
+      for (const no of this.under(Number(answer) + i)) {
+        const l = this.lanes.get(no);
+        if (l) l.lost = true;
+      }
     }
   }
 
-  write(lane: number, step: number, what: string, answer: string, state: number) {
-    const l = this.lanes[lane];
+  lane(no: number): Lane {
+    return this.lanes.get(no)!;
+  }
+
+  /** This lane and all that came from it. */
+  under(lane: number): number[] {
+    const out = [lane];
+    for (const no of out) {
+      for (const { rounds, branches = 0, answer } of this.lanes.get(no)?.history ?? []) {
+        if (rounds) out.push(rounds.lane);
+        for (let i = 0; i < branches; i++) out.push(Number(answer) + i);
+      }
+    }
+    return out;
+  }
+
+  /** Whether something in these lanes must not be forgotten. If the workflow was told there that it's cancelled, it would be told again. And whoever
+   * has a lock has to give it back first.
+   *
+   * The engine and every run have to come to the same answer here and in `isLong`, because where a checkpoint was is a part of the keys of steps. */
+  mustStay(lanes: number[]): boolean {
+    return lanes.some(no => {
+      const { history = [], lost } = this.lanes.get(no) ?? {};
+      return history.some(({ what, state }, i) => {
+        if (state === State.Cancelled) return true;
+        if (lost || (state !== State.Held && state !== State.Posted) || !what.startsWith("lock ")) return false;
+        return !history.some((e, k) => k > i && e.state === State.Freed && e.what === `un${what}`);
+      });
+    });
+  }
+
+  /** Whether these lanes have enough in them for a checkpoint. `size` is how big the state was at the last one. */
+  isLong(lanes: number[], every: bigint, size: number): boolean {
+    let steps = 0;
+    let letters = 0;
+    const all: string[] = [];
+    for (const no of lanes) {
+      const l = this.lanes.get(no);
+      if (!l || l.lost) continue;
+      for (const { what, answer, state, input = "" } of l.history) {
+        steps++;
+        for (const text of [what, state === State.Done || state === State.Failed ? answer : "", input]) letters += text.length, all.push(text);
+      }
+    }
+    const most = Math.max(CHECKPOINT_BYTES, size);
+    // A letter has at most three bytes here, so most of the time there's no need to look at them.
+    return steps >= every || (letters * 3 >= most && all.reduce((n, text) => n + Buffer.byteLength(text), 0) >= most);
+  }
+
+  write(lane: number, step: number, what: string, answer: string, state: number): Entry {
+    const l = this.lane(lane);
     const was = l.history[step - 1];
-    l.history[step - 1] = { what, answer, state, fresh: false, tries: was?.tries ?? 0n, input: was?.what === what ? was.input : undefined };
     l.last = this.count;
+    return (l.history[step - 1] = { what, answer, state, fresh: false, tries: was?.tries ?? 0n, input: was?.what === what ? was.input : undefined });
   }
 
   /** With its length in front. */
@@ -501,7 +622,7 @@ class Desk {
     const w = reply.clear().u32(0).u8(stop.how).u64(stop.detail).u8(6).u64(0n).u8(status).text(text);
     const count = w.u32(0).at;
     let fresh = 0;
-    for (const [lane, l] of this.lanes.entries()) {
+    for (const [lane, l] of this.lanes) {
       for (let i = 0; i < l.history.length; i++) {
         if (!l.history[i].fresh || l.history[i].state !== State.Begun) continue;
         w.u32(lane).u32(i + 1);
@@ -559,6 +680,8 @@ class Branch {
   /** What goes into the step it's at. */
   #gave: string | undefined;
   #parent: Branch | undefined;
+  /** If these are the rounds of a loop: how many there were before this one. */
+  #rounds: bigint | undefined;
   #busy = false;
   #logs = 0;
   /** It ended or had to stop, so whatever still uses it gets nowhere. */
@@ -575,7 +698,7 @@ class Branch {
     if (!parent) return;
     this.#knows = parent.#knows;
     this.#locked = parent.#locked;
-    this.#past = parent.#past || desk.lanes[parent.#lane].history.length > parent.#step;
+    this.#past = parent.#past || desk.lane(parent.#lane).history.length > parent.#step;
   }
 
   get alive(): boolean {
@@ -697,7 +820,7 @@ class Branch {
   #room({ name, once }: Kind, most: bigint, gave: string | undefined) {
     const d = this.#desk;
     const step = this.#next() + 1;
-    const e = d.lanes[this.#lane].history[step - 1];
+    const e = d.lane(this.#lane).history[step - 1];
     // Then it can't be cancelled any more, because it may have happened.
     let began = false;
     if (e) {
@@ -819,7 +942,7 @@ class Branch {
   patched(name: string): boolean {
     return this.#quick("patched()", () => {
       const what = `patched ${name}`.toWellFormed();
-      const history = this.#desk.lanes[this.#lane].history;
+      const history = this.#desk.lane(this.#lane).history;
       let at = this.#step;
       while (history[at]?.state === State.Patched) {
         if (history[at++].what === what) {
@@ -859,7 +982,7 @@ class Branch {
   /** Whether an earlier run already got to what comes next. */
   #wasHere(): boolean {
     const at = this.#next();
-    return this.#past || at < this.#desk.lanes[this.#lane].history.length || this.#desk.rooms.has(`${this.#lane}.${at + 1}`);
+    return this.#past || at < this.#desk.lane(this.#lane).history.length || this.#desk.rooms.has(`${this.#lane}.${at + 1}`);
   }
 
   // ---- Side by side
@@ -890,7 +1013,7 @@ class Branch {
       const what = `first of ${branches.length}`;
       const first = this.#split(branches);
       // Once it's decided, only the winner runs again, to get at its answer.
-      const known = this.#desk.lanes[this.#lane].history[this.#step];
+      const known = this.#desk.lane(this.#lane).history[this.#step];
       const winner = known?.what === what ? Number(known.answer) : undefined;
       let worst: Stop | undefined;
       let anyKnows = this.#knows;
@@ -907,6 +1030,49 @@ class Branch {
       }
       this.#join(worst, anyKnows, first, branches.length);
     });
+  }
+
+  loop(first: unknown, round: (state: unknown) => unknown): Promise<unknown> {
+    return this.#enter(async () => {
+      if (typeof round !== "function") throw new Misuse("loop() takes a state and a function: loop({ heard: 0 }, async state => …)");
+      const d = this.#desk;
+      if (!this.#advance(LOOP)) d.change(this.#lane, this.#step, { tag: 68, what: LOOP, count: 0n, every: d.every, state: undefined });
+      const { rounds } = this.#entry();
+      // It's one of the workflow's own steps, and happens to have this name.
+      if (!rounds) this.#halt(How.Ended, 0n, `the code changed at step ${this.#step}`);
+      const own = new Branch(d, rounds.lane, this);
+      own.#rounds = rounds.count;
+      const ended = await own.attempt(async () => {
+        let state = rounds.state === undefined ? first : fromJson(rounds.state);
+        while (true) {
+          const next = await round(state);
+          if (next instanceof Done) return next.result;
+          if (next === undefined) throw own.refuse("a round of loop() returned nothing: it has to return the state for the next one, or done(…)");
+          state = own.#quick("another round", () => own.#roundOver(next));
+        }
+      });
+      this.#alive();
+      const { stop } = d;
+      d.stop = undefined;
+      this.#join(stop, own.#knows, own.#lane, 1);
+      if (!ended!.ok) throw ended!.error;
+      return ended!.value;
+    });
+  }
+
+  /** Gives the state for the next round, which begins in a new lane if there's a checkpoint. */
+  #roundOver(state: unknown): unknown {
+    const d = this.#desk;
+    const { [this.#parent!.#step - 1]: loop } = d.lane(this.#parent!.#lane).history;
+    this.#rounds!++;
+    if (this.#wasHere()) return state;
+    const under = d.under(this.#lane);
+    if (!d.isLong(under, loop.rounds!.every, Buffer.byteLength(loop.rounds!.state ?? "")) || d.mustStay(under)) return state;
+    const text = toJson(state, "the state of a loop");
+    d.change(this.#parent!.#lane, this.#parent!.#step, { tag: 68, what: LOOP, count: this.#rounds!, every: d.every, state: text });
+    [this.#lane, this.#step, this.#logs, this.#gave] = [d.nextLane - 1, 0, 0, undefined];
+    // As it will be for later runs, in case something gets lost on the way.
+    return fromJson(text);
   }
 
   /** Gives the number of the first branch's lane. */
@@ -932,8 +1098,8 @@ class Branch {
     if (stop) this.#halt(stop.how, stop.detail, stop.why);
     this.#knows = knows;
     const { lanes } = this.#desk;
-    const own = lanes[this.#lane];
-    for (const l of lanes.slice(first, first + count)) own.last = Math.max(own.last, l.last);
+    const own = lanes.get(this.#lane)!;
+    for (let i = first; i < first + count; i++) own.last = Math.max(own.last, lanes.get(i)!.last);
   }
 
   /** Runs `act` until it ends, or has to stop. */
@@ -1053,7 +1219,7 @@ class Branch {
   }
 
   #entry(): Entry {
-    return this.#desk.lanes[this.#lane].history[this.#step - 1];
+    return this.#desk.lane(this.#lane).history[this.#step - 1];
   }
 
   #key(): string {
@@ -1070,7 +1236,7 @@ class Branch {
 
   /** How many steps come before the next one. The code doesn't ask for patches in between any more. */
   #next(): number {
-    const { history } = this.#desk.lanes[this.#lane];
+    const { history } = this.#desk.lane(this.#lane);
     let at = this.#step;
     while (history[at]?.state === State.Patched) at++;
     return at;
@@ -1080,7 +1246,7 @@ class Branch {
   #advance(what: string, gave?: string): boolean {
     this.#step = this.#next() + 1;
     this.#gave = gave;
-    const e = this.#desk.lanes[this.#lane].history[this.#step - 1];
+    const e = this.#desk.lane(this.#lane).history[this.#step - 1];
     if (!e) return false;
     if (e.what !== what) this.#halt(How.Ended, 0n, otherStep(this.#before(), e.what, what));
     if (e.input !== undefined && gave !== undefined && !sameJson(e.input, gave)) this.#halt(How.Ended, 0n, otherInput(what, e.input, gave));
@@ -1096,8 +1262,9 @@ class Branch {
     let at: Branch | undefined = this;
     let i = this.#step - 1;
     while (at) {
-      const { history } = this.#desk.lanes[at.#lane];
+      const { history } = this.#desk.lane(at.#lane);
       while (i > 0) if (history[--i].state !== State.Patched) return history[i].what;
+      if (at.#rounds !== undefined) return NEW_ROUND;
       at = at.#parent;
       if (at) i = at.#step;
     }
@@ -1129,7 +1296,7 @@ class Branch {
 
   /** Nothing may reach the outside before everything that led to it is on disk. */
   #settle() {
-    if (this.#desk.lanes[this.#lane].last > this.#desk.saved) this.#halt(How.Saving);
+    if (this.#desk.lane(this.#lane).last > this.#desk.saved) this.#halt(How.Saving);
   }
 
   /** The recorded answer, or `undefined` to do it now. */
@@ -1205,6 +1372,8 @@ function inWords(what: string): string {
   if ((first === "lock" || first === "unlock") && rest.length) return `${first} "${rest.join(" ")}"`;
   if (first === "call" && rest.length === 2) return `the start of ${rest[1]} ${rest[0]}`;
   if (first === "result" && rest.length) return `the result of ${rest.join(" ")}`;
+  if (what === LOOP) return "a loop";
+  if (what === NEW_ROUND) return "the beginning of a round";
   if (first === "split" && rest.length) return `${rest[0]} things side by side`;
   return `"${beginning(what)}"`;
 }
@@ -1575,7 +1744,9 @@ function unpack(r: Reader, line: Line): Desk {
   const d = new Desk(line);
   const fresh = r.places();
   const unsaved = r.places();
-  if (r.u8() !== 1) throw new Error("a job starts with its workflow");
+  let first = r.u8();
+  if (first === 70) [d.every, first] = [r.u64(), r.u8()];
+  if (first !== 1) throw new Error("a job starts with its workflow");
   [d.id, , d.kind, d.input] = [r.text(), r.text(), r.text(), r.text()];
   while (r.left > 0) {
     const tag = r.u8();
@@ -1593,7 +1764,15 @@ function unpack(r: Reader, line: Line): Desk {
       d.trace = r.text();
     } else if (tag === 62) {
       r.u64();
-      d.lanes[r.u32()].history[r.u32() - 1].input = r.text();
+      d.lane(r.u32()).history[r.u32() - 1].input = r.text();
+    } else if (tag === 68) {
+      r.u64();
+      const [lane, step, count, every] = [r.u32(), r.u32(), r.u64(), r.u64()];
+      r.u64();
+      d.apply(lane, step, { tag, what: LOOP, count, every, state: r.u8() === 1 ? r.text() : undefined });
+    } else if (tag === 69) {
+      r.u64();
+      [d.nextLane] = [r.u32(), r.u64()];
     } else {
       r.u64();
       const [lane, step, what] = [r.u32(), r.u32(), r.text()];
@@ -1604,9 +1783,9 @@ function unpack(r: Reader, line: Line): Desk {
       else throw new Error(`record ${tag} is new to this version`);
     }
   }
-  for (const l of d.lanes) l.last = 0;
-  for (const [lane] of unsaved) d.lanes[lane].last = d.count + 1;
-  for (const [lane, step] of fresh) d.lanes[lane].history[step - 1].fresh = true;
+  for (const l of d.lanes.values()) l.last = 0;
+  for (const [lane] of unsaved) d.lane(lane).last = d.count + 1;
+  for (const [lane, step] of fresh) d.lane(lane).history[step - 1].fresh = true;
   return d;
 }
 
@@ -1636,7 +1815,7 @@ async function runJob(r: Reader, line: Line, workflows: Table): Promise<Uint8Arr
     d = line.desks.get(place)!;
     [d.asked, d.stop] = [0, undefined];
     // The job before may have said that some lanes weren't saved. That's over, even if nothing was added since.
-    for (const l of d.lanes) l.last = 0;
+    for (const l of d.lanes.values()) l.last = 0;
   } else {
     d = unpack(r, line);
     if (place !== NOWHERE) line.desks.set(place, d);

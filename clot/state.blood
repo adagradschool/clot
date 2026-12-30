@@ -166,6 +166,8 @@ struct Entry {
     out: bool = false
     /// That one is a step which a worker was handed over.
     handed: bool = false
+    /// How many branches it split into. A step of someone's own can have the same name, and then this is 0.
+    branches: u64 = 0
     /// How many attempts have failed.
     tries: u64 = 0
     /// When it got to be like this, or 0 if that's from before the log said so.
@@ -761,6 +763,7 @@ fn apply(mut s: State, r: Record) {
             // it's lost, the same history leads to the same split.
             let last = s.all[who].lanes[slot(s, who, lane)].last
             write_entry(mut s, who, lane, step, what, "${s.all[who].next_lane}", .Done)
+            s.all[who].lanes[slot(s, who, lane)].history[step - 1].branches = count
             add_lanes(mut s, who, lane, count, last)
         }
         .Call { who, lane, step, what, to, id, key, kind, input, at_ns } => {
@@ -834,8 +837,7 @@ const RACE: str = "first "
 fn drop_losers(mut s: State, who: u64, lane: u64, step: u64) {
     if step < 2 || step > s.all[who].lanes[slot(s, who, lane)].history.len() { return }
     let split = s.all[who].lanes[slot(s, who, lane)].history[step - 2].clone()
-    let count = split_size(split.what) ?? return
-    let first = std.num.parse_u64(split.answer) ?? return
+    let Some((first, count)) = lanes_of(split) else { return }
     let winner = std.num.parse_u64(s.all[who].lanes[slot(s, who, lane)].history[step - 1].answer) ?? return
     for i in 0..count { if i != winner { abandon(mut s, who, first + i) } }
 }
