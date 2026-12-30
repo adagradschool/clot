@@ -382,184 +382,186 @@ pub const ONE_DAY: std.time.Duration = std.time.Duration { ns: 86400000000000 }
 
 /// The engine, on top of a log.
 pub layer Ledger(options: Options): Journal, Store needs { Paper, Now } fails { LogError } {
-    let log: std.sync.Shared<std.sync.Mutex<Log>> = share(options)?
+    let log: std.sync.Shared<std.sync.Mutex<std.Box<Log>>> = share(options)?
 
     fn begin(what: str, retry: Retry) -> Option<str> fails { Stop, Interrupted, Failure } {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => begin(mut l, what, retry, now)? }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); begin(mut l[0], what, retry, now)? } }
     }
     fn failed(what: str, why: str, backoff: Backoff) fails { Stop, Failure } {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => failed(mut l, what, why, backoff, now)? }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); failed(mut l[0], what, why, backoff, now)? } }
     }
     fn hand_over(what: str, ticket: u64, limit_ns: i64, retry: Retry, backoff: Backoff) fails { Stop, Failure } {
-        std.sync.Shared.with_mutex(log) { mut l => hand_over_here(mut l, what, ticket, limit_ns, retry, backoff)? }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); hand_over_here(mut l[0], what, ticket, limit_ns, retry, backoff)? } }
     }
-    fn finish(what: str, answer: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => finish(mut l, what, answer)? } }
-    fn unsure(what: str) fails { Stop, Interrupted } { std.sync.Shared.with_mutex(log) { mut l => unsure(mut l, what)? } }
-    fn stuck(why: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => stuck(mut l, why)? } }
-    fn cut_off() fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => halt<()>(mut l, .Saving)? } }
-    fn record(what: str, answer: str) -> str fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => record(mut l, what, answer)? } }
+    fn finish(what: str, answer: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); finish(mut l[0], what, answer)? } } }
+    fn unsure(what: str) fails { Stop, Interrupted } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); unsure(mut l[0], what)? } } }
+    fn stuck(why: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); stuck(mut l[0], why)? } } }
+    fn cut_off() fails { Stop } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); halt<()>(mut l[0], .Saving)? } } }
+    fn record(what: str, answer: str) -> str fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); record(mut l[0], what, answer)? } } }
     fn outside(what: str, request: str, limit_ns: i64, retry: Retry, backoff: Backoff) -> str fails { Stop, Interrupted, Failure } {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => outside(mut l, what, request, limit_ns, retry, backoff, now)? }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); outside(mut l[0], what, request, limit_ns, retry, backoff, now)? } }
     }
-    fn suspend(until_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => suspend(mut l, until_ns)? } }
+    fn suspend(until_ns: i64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); suspend(mut l[0], until_ns)? } } }
     fn wait(name: str, timeout_ns: i64) -> Option<str> fails { Stop, Failure } {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => wait(mut l, name, timeout_ns, now)? }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); wait(mut l[0], name, timeout_ns, now)? } }
     }
-    fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => send(mut l, to, name, payload)? } }
-    fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => call(mut l, id, key, kind, input, at_ns, pool)? } }
-    fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => cancel_step(mut l, id)? } }
-    fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => result(mut l, id)? } }
-    fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => room_step(mut l, what, most, retry, now)? } }
-    fn given(input: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => say_given(mut l, input)? } }
-    fn progress(value: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => say_progress(mut l, value)? } }
-    fn lock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => lock_step(mut l, name)? } }
-    fn unlock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => if unlock_step(mut l, name)? { let who = l.run.who; let lane = l.run.lane; unlock_here(mut l, who, lane, name) } } }
-    fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get(mut l, name)? } }
-    fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => put_value(mut l, name, value)? } }
-    fn drop(name: Option<str>) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => drop_value(mut l, name)? } }
-    fn values() -> Vec<(str, str)> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => get_values(mut l)? } }
-    fn split(count: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => split(mut l, count)? } }
-    fn enter_branch(i: u64) { std.sync.Shared.with_mutex(log) { mut l => enter_branch(mut l, i) } }
-    fn leave_branch() -> bool { std.sync.Shared.with_mutex(log) { mut l => leave_branch(mut l) } }
-    fn winner(what: str) -> Option<u64> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => winner(mut l, what)? } }
-    fn won(what: str, i: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => { won(mut l, what, i)?; let who = l.run.who; free_lost(mut l, who) } } }
-    fn patched(name: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => is_patched(mut l, name)? } }
-    fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => join(mut l)? } }
-    fn enter_loop() -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut l => enter_loop(mut l)? } }
-    fn round_over() -> bool fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => round_over(mut l)? } }
-    fn checkpoint(state: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut l => { let until_ns = keep_piece(l, l.run.who); checkpoint(mut l, state, until_ns)? } } }
-    fn leave_loop() { std.sync.Shared.with_mutex(log) { mut l => leave_loop(mut l) } }
-    fn now() -> i64 fails { Stop, Failure } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => now_in(mut l, now)? } }
-    fn news(line: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => new_line(mut l, line) } }
-    fn id() -> str { std.sync.Shared.with_mutex(log) { mut l => l.state.all[l.run.who].id.clone() } }
-    fn child(name: str, key: str, kind: str) -> str { std.sync.Shared.with_mutex(log) { mut l => child_id(l, name, key, kind) } }
-    fn key() -> str { std.sync.Shared.with_mutex(log) { mut l => step_key(l) } }
+    fn send(to: str, name: str, payload: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); send(mut l[0], to, name, payload)? } } }
+    fn call(id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); call(mut l[0], id, key, kind, input, at_ns, pool)? } } }
+    fn cancel(id: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); cancel_step(mut l[0], id)? } } }
+    fn result(id: str) -> Status fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); result(mut l[0], id)? } } }
+    fn room(what: str, most: u64, retry: Retry) fails { Stop, Failure } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); room_step(mut l[0], what, most, retry, now)? } } }
+    fn given(input: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); say_given(mut l[0], input)? } } }
+    fn progress(value: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); say_progress(mut l[0], value)? } } }
+    fn lock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); lock_step(mut l[0], name)? } } }
+    fn unlock(name: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); if unlock_step(mut l[0], name)? { let who = l[0].run.who; let lane = l[0].run.lane; unlock_here(mut l[0], who, lane, name) } } } }
+    fn get(name: str) -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); get(mut l[0], name)? } } }
+    fn put(name: str, value: str) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); put_value(mut l[0], name, value)? } } }
+    fn drop(name: Option<str>) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); drop_value(mut l[0], name)? } } }
+    fn values() -> Vec<(str, str)> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); get_values(mut l[0])? } } }
+    fn split(count: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); split(mut l[0], count)? } } }
+    fn enter_branch(i: u64) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); enter_branch(mut l[0], i) } } }
+    fn leave_branch() -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); leave_branch(mut l[0]) } } }
+    fn winner(what: str) -> Option<u64> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); winner(mut l[0], what)? } } }
+    fn won(what: str, i: u64) fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); won(mut l[0], what, i)?; let who = l[0].run.who; free_lost(mut l[0], who) } } }
+    fn patched(name: str) -> bool fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); is_patched(mut l[0], name)? } } }
+    fn join() fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); join(mut l[0])? } } }
+    fn enter_loop() -> Option<str> fails { Stop, Failure } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); enter_loop(mut l[0])? } } }
+    fn round_over() -> bool fails { Stop } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); round_over(mut l[0])? } } }
+    fn checkpoint(state: str) fails { Stop } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); let until_ns = keep_piece(l[0], l[0].run.who); checkpoint(mut l[0], state, until_ns)? } } }
+    fn leave_loop() { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); leave_loop(mut l[0]) } } }
+    fn now() -> i64 fails { Stop, Failure } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); now_in(mut l[0], now)? } } }
+    fn news(line: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); new_line(mut l[0], line) } } }
+    fn id() -> str { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].state.all[l[0].run.who].id.clone() } } }
+    fn child(name: str, key: str, kind: str) -> str { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); child_id(l[0], name, key, kind) } } }
+    fn key() -> str { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); step_key(l[0]) } } }
 
-    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); add(mut l, full, its, kind, input, 0, -1, now, "", "") } } }
-    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str, trace: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); add(mut l, full, its, kind, input, at_ns, keep_ns, now, pool, trace) } } }
-    fn cancel_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; cancel_by_id(mut l, id) } } }
-    fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; kill_by_id(mut l, id) } } }
-    fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => post(mut l, id, name, payload, bad) } }
-    fn has_space(id: str, more: u64) -> bool { std.sync.Shared.with_mutex(log) { mut l => has_space(mut l, id, more) } }
-    fn has_key_space(key: str, name: str, value: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => has_key_space(mut l, key, name, value) } }
-    fn bytes() -> u64 { std.sync.Shared.with_mutex(log) { mut l => l.state.bytes } }
-    fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut l => unstick(mut l, id) } }
-    fn pause(id: str, on: bool) -> bool { std.sync.Shared.with_mutex(log) { mut l => pause_by_id(mut l, id, on) } }
-    fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; status_of(mut l, id) } } }
-    fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; let (full, its) = given(mut l, id, key); is_same(mut l, full, its, kind, input) } } }
-    fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut l => { let n = 0u64; for p in l.state.parks { n += p.left }; (l.state.by_id.len(), n) } } }
-    fn is_tidying() -> bool { std.sync.Shared.with_mutex(log) { mut l => l.copying || l.joining || l.packing || l.parking } }
-    fn ready() -> u64 { std.sync.Shared.with_mutex(log) { mut l => all_ready(l) } }
-    fn has_room() -> bool { std.sync.Shared.with_mutex(log) { mut l => all_ready(l) < options.most_ready } }
-    fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => next_alarm(mut l) } }
-    fn next_event() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut l => first_alarm(mut l.state) } }
+    fn start(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; let (full, its) = given(mut l[0], id, key); add(mut l[0], full, its, kind, input, 0, -1, now, "", "") } } }
+    fn start_at(id: str, key: str, kind: str, input: str, at_ns: i64, keep_ns: i64, pool: str, trace: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; let (full, its) = given(mut l[0], id, key); add(mut l[0], full, its, kind, input, at_ns, keep_ns, now, pool, trace) } } }
+    fn cancel_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; cancel_by_id(mut l[0], id) } } }
+    fn kill_one(id: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; kill_by_id(mut l[0], id) } } }
+    fn signal(id: str, name: str, payload: str, bad: bool) -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); post(mut l[0], id, name, payload, bad) } } }
+    fn has_space(id: str, more: u64) -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); has_space(mut l[0], id, more) } } }
+    fn has_key_space(key: str, name: str, value: str) -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); has_key_space(mut l[0], key, name, value) } } }
+    fn bytes() -> u64 { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].state.bytes } } }
+    fn retry(id: str) -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); unstick(mut l[0], id) } } }
+    fn pause(id: str, on: bool) -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); pause_by_id(mut l[0], id, on) } } }
+    fn status(id: str) -> Option<Status> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; status_of(mut l[0], id) } } }
+    fn is_same(id: str, key: str, kind: str, input: str) -> bool { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; let (full, its) = given(mut l[0], id, key); is_same(mut l[0], full, its, kind, input) } } }
+    fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of(); let n = 0u64; for p in l[0].state.parks { n += p.left }; (l[0].state.by_id.len(), n) } } }
+    fn is_tidying() -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].copying || l[0].joining || l[0].packing || l[0].parking } } }
+    fn ready() -> u64 { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); all_ready(l[0]) } } }
+    fn has_room() -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); all_ready(l[0]) < options.most_ready } } }
+    fn next_wake() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); next_alarm(mut l[0]) } } }
+    fn next_event() -> Option<i64> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); first_alarm(mut l[0].state) } } }
     fn take_ready(most: u64) -> Vec<Job> {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_ready(mut l, now, std.num.min(most, options.round)) } }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; take_ready(mut l[0], now, std.num.min(most, options.round)) } }
     }
     fn take_for(rooms: Vec<Room>) -> Vec<Job> {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => { l.now = now; take_for(mut l, now, rooms, options.round) } }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; take_for(mut l[0], now, rooms, options.round) } }
     }
-    fn needs_of() -> Vec<Need> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; list_needs(mut l, now, options.round) } } }
-    fn expect(versions: Vec<str>) { std.sync.Shared.with_mutex(log) { mut l => expect_workers(mut l, versions) } }
-    fn has_more() -> bool { std.sync.Shared.with_mutex(log) { mut l => { call_in(mut l.state); waiting_here(l) > 0 } } }
-    fn hear_of(said: Said) { std.sync.Shared.with_mutex(log) { mut l => hear_of(mut l, said) } }
-    fn no_such_kind(kind: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => no_such_kind(l, kind) } }
-    fn no_such_signal(name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => no_such_signal(l, name) } }
-    fn patches() -> Vec<PatchUse> { std.sync.Shared.with_mutex(log) { mut l => l.state.patches.clone() } }
-    fn lock_info(name: str) -> Option<LineInfo> { std.sync.Shared.with_mutex(log) { mut l => line_info(l, "$LOCK$name") } }
-    fn room_info(step: str) -> Option<LineInfo> { std.sync.Shared.with_mutex(log) { mut l => line_info(l, "$ROOM_LINE$step") } }
-    fn meet(version: str, own: bool) { std.sync.Shared.with_mutex(log) { mut l => meet(mut l, version, own) } }
-    fn versions() -> Vec<VersionInfo> { std.sync.Shared.with_mutex(log) { mut l => list_versions(l) } }
-    fn promote(version: str, certain: bool) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => promote(mut l, version, certain) } }
-    fn move_all(from: str, to: str, certain: bool) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_version(mut l, from, to, certain) } }
-    fn move_one(id: str, to: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => move_one(mut l, id, to) } }
-    fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { l.run = Run { who }; l.in_run = true } } }
-    fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.in_run = false; leave(mut l, ended); settle_pool(mut l, l.run.who) } } }
-    fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => confirm(mut l, certain)? } }
-    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); timed_save(mut l)? } }
+    fn needs_of() -> Vec<Need> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; list_needs(mut l[0], now, options.round) } } }
+    fn expect(versions: Vec<str>) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); expect_workers(mut l[0], versions) } } }
+    fn has_more() -> bool { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); call_in(mut l[0].state); waiting_here(l[0]) > 0 } } }
+    fn hear_of(said: Said) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); hear_of(mut l[0], said) } } }
+    fn no_such_kind(kind: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); no_such_kind(l[0], kind) } } }
+    fn no_such_signal(name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); no_such_signal(l[0], name) } } }
+    fn patches() -> Vec<PatchUse> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].state.patches.clone() } } }
+    fn lock_info(name: str) -> Option<LineInfo> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); line_info(l[0], "$LOCK$name") } } }
+    fn room_info(step: str) -> Option<LineInfo> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); line_info(l[0], "$ROOM_LINE$step") } } }
+    fn meet(version: str, own: bool) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); meet(mut l[0], version, own) } } }
+    fn versions() -> Vec<VersionInfo> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); list_versions(l[0]) } } }
+    fn promote(version: str, certain: bool) -> Option<str> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); promote(mut l[0], version, certain) } } }
+    fn move_all(from: str, to: str, certain: bool) -> Option<str> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); move_version(mut l[0], from, to, certain) } } }
+    fn move_one(id: str, to: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); move_one(mut l[0], id, to) } } }
+    fn enter(who: u64) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].run = Run { who }; l[0].in_run = true } } }
+    fn leave(ended: Status) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; l[0].in_run = false; leave(mut l[0], ended); settle_pool(mut l[0], l[0].run.who) } } }
+    fn confirm(certain: bool) fails { LogError } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); confirm(mut l[0], certain)? } } }
+    fn save() fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; pin_some(mut l[0], options.round); timed_save(mut l[0])? } }
         // What waits for a round shouldn't wait for this every time.
         tidy_sometimes(log, options)?
     }
-    fn landed(wait: bool) -> u64 fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => land(mut l, wait)? } }
+    fn landed(wait: bool) -> u64 fails { LogError } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); land(mut l[0], wait)? } } }
     fn save_later() -> u64 fails { LogError } {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); let _ = save_later(mut l)? } }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; pin_some(mut l[0], options.round); let _ = save_later(mut l[0])? } }
         tidy_sometimes(log, options)?
         // Tidying may have saved something as well.
-        std.sync.Shared.with_mutex(log) { mut l => l.left }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].left } }
     }
-    fn promise_save() { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; pin_some(mut l, options.round); l.saved = l.state.count } } }
+    fn promise_save() { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; pin_some(mut l[0], options.round); l[0].saved = l[0].state.count } } }
     fn hand_out(who: u64, place: u64, has_it: bool) -> std.bytes.Bytes {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => { l.state.all[who].away = true; l.state.all[who].heard.clear(); l.state.all[who].handed_ns = now; pack_job(mut l, who, now, place, has_it) } }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].state.all[who].away = true; l[0].state.all[who].heard.clear(); l[0].state.all[who].handed_ns = now; pack_job(mut l[0], who, now, place, has_it) } }
     }
-    fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; hand_in(mut l, who, reply); settle_pool(mut l, who) } } }
-    fn take_handed() -> Vec<Handed> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<Handed>>(mut l.handed, Vec.new()) } }
+    fn hand_in(who: u64, reply: [u8]) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; hand_in(mut l[0], who, reply); settle_pool(mut l[0], who) } } }
+    fn take_handed() -> Vec<Handed> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); std.mem.replace<Vec<Handed>>(mut l[0].handed, Vec.new()) } } }
     fn handed_ended(h: Handed, how: HandedEnd, from_ns: i64, to_ns: i64) {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => {
-            l.now = now
-            if is_handed(l.state, h) && from_ns > 0 { hear_took(mut l, h.lane, h.step, from_ns.to_u64(), to_ns.to_u64()) }
-            handed_ended(mut l, h, how, now)
-            settle_pool(mut l, h.who)
+        std.sync.Shared.with_mutex(log) { mut b => {
+        let l = b.view_of_mut()
+            l[0].now = now
+            if is_handed(l[0].state, h) && from_ns > 0 { hear_took(mut l[0], h.lane, h.step, from_ns.to_u64(), to_ns.to_u64()) }
+            handed_ended(mut l[0], h, how, now)
+            settle_pool(mut l[0], h.who)
         } }
     }
-    fn handed_lost(h: Handed) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; handed_lost(mut l, h, now); settle_pool(mut l, h.who) } } }
-    fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut l => { lost(mut l, who, why, most); settle_pool(mut l, who) } } }
-    fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { came_back(mut l.state, who); wake(mut l.state, who); settle_pool(mut l, who) } } }
-    fn doubt(who: u64) { std.sync.Shared.with_mutex(log) { mut l => { if is_running(l.state, who) { nothing_fresh(mut l.state, who) }; came_back(mut l.state, who); wake(mut l.state, who); settle_pool(mut l, who) } } }
-    fn part() fails { LogError } { std.sync.Shared.with_mutex(log) { mut l => { spare_all(mut l); timed_save(mut l)? } } }
+    fn handed_lost(h: Handed) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; handed_lost(mut l[0], h, now); settle_pool(mut l[0], h.who) } } }
+    fn lost(who: u64, why: str, most: u64) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); lost(mut l[0], who, why, most); settle_pool(mut l[0], who) } } }
+    fn give_back(who: u64) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); came_back(mut l[0].state, who); wake(mut l[0].state, who); settle_pool(mut l[0], who) } } }
+    fn doubt(who: u64) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); if is_running(l[0].state, who) { nothing_fresh(mut l[0].state, who) }; came_back(mut l[0].state, who); wake(mut l[0].state, who); settle_pool(mut l[0], who) } } }
+    fn part() fails { LogError } { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); spare_all(mut l[0]); timed_save(mut l[0])? } } }
     fn take_calls(most: u64) -> Vec<Call> fails { LogError } {
-        std.sync.Shared.with_mutex(log) { mut l => { let calls = take_calls(mut l, most); if calls.len() > 0 { timed_save(mut l)? }; calls } }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); let calls = take_calls(mut l[0], most); if calls.len() > 0 { timed_save(mut l[0])? }; calls } }
     }
-    fn calls_waiting() -> u64 { std.sync.Shared.with_mutex(log) { mut l => l.calls.len() } }
+    fn calls_waiting() -> u64 { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].calls.len() } } }
     fn call_done(c: Call, answer: str) {
         let now = Now.ns()
-        std.sync.Shared.with_mutex(log) { mut l => { call_done(mut l, c, answer, now); settle_pool(mut l, c.who) } }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); call_done(mut l[0], c, answer, now); settle_pool(mut l[0], c.who) } }
     }
-    fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut l => { call_lost(mut l, c, began); settle_pool(mut l, c.who) } } }
-    fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => unread(mut l) } }
-    fn take_told() -> Vec<Happening> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<Happening>>(mut l.told, Vec.new()) } }
-    fn take_spans(most: u64) -> Vec<Span> { std.sync.Shared.with_mutex(log) { mut l => take_spans(mut l, most) } }
-    fn span_counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut l => (l.tracing.spans.len(), l.tracing.lost) } }
-    fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut l => std.mem.replace<Vec<(str, Status)>>(mut l.finished, Vec.new()) } }
-    fn list(f: Filter, from: u64, most: u64) -> Page fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; list_page(mut l, f, from, most)? } } }
+    fn call_lost(c: Call, began: bool) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); call_lost(mut l[0], c, began); settle_pool(mut l[0], c.who) } } }
+    fn unread() -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); unread(mut l[0]) } } }
+    fn take_told() -> Vec<Happening> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); std.mem.replace<Vec<Happening>>(mut l[0].told, Vec.new()) } } }
+    fn take_spans(most: u64) -> Vec<Span> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); take_spans(mut l[0], most) } } }
+    fn span_counts() -> (u64, u64) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); (l[0].tracing.spans.len(), l[0].tracing.lost) } } }
+    fn take_finished() -> Vec<(str, Status)> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); std.mem.replace<Vec<(str, Status)>>(mut l[0].finished, Vec.new()) } } }
+    fn list(f: Filter, from: u64, most: u64) -> Page fails { LogError } { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; list_page(mut l[0], f, from, most)? } } }
     fn limit(pool: str, most: Option<u64>) -> Option<str> {
         if bad_pool(pool, true) is .Some(why) { return .Some(why) }
         let most = most ?? NO_LIMIT
-        std.sync.Shared.with_mutex(log) { mut l => if (l.state.gates.limits.get_cloned(pool) ?? NO_LIMIT) != most { commit(mut l, .Limit { pool: pool.clone(), most }) } }
+        std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); if (l[0].state.gates.limits.get_cloned(pool) ?? NO_LIMIT) != most { commit(mut l[0], .Limit { pool: pool.clone(), most }) } } }
         .None
     }
-    fn take_mail() -> Vec<(u64, Mail)> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.state.lend.now = now; take_mail(mut l) } } }
-    fn bring_mail(from: u64, m: Mail) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; l.state.lend.now = now; bring_mail(mut l, from, m) } } }
-    fn unheard() -> Vec<(u64, u64)> { std.sync.Shared.with_mutex(log) { mut l => unheard_of(l) } }
-    fn send_again(to: u64) { std.sync.Shared.with_mutex(log) { mut l => send_again(mut l, to) } }
-    fn swap(move l: Log) -> Log { std.sync.Shared.with_mutex(log) { mut now => std.mem.replace<Log>(mut now, move l) } }
-    fn named(id: str, key: str) -> str { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; given(mut l, id, key).0 } } }
-    fn locks() -> Vec<LockInfo> { std.sync.Shared.with_mutex(log) { mut l => list_locks(l.state) } }
-    fn rooms() -> Vec<RoomInfo> { std.sync.Shared.with_mutex(log) { mut l => list_rooms(l.state) } }
-    fn limits() -> Vec<LimitInfo> { std.sync.Shared.with_mutex(log) { mut l => list_limits(l.state) } }
-    fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut l => metrics_of(l) } }
-    fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_of(mut l, id) } } }
-    fn inspect_before(id: str, n: u64) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; story_before(mut l, id, n) } } }
-    fn restart(id: str, new: str, steps: u64) -> Option<str> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut l => { l.now = now; restart(mut l, id, new, steps) } } }
-    fn all_values(key: str) -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); if l.state.by_key.get_cloned(key) is .Some(k) { l.state.keys[k].values.clone() } else { Vec.new() } } } }
-    fn edit(key: str, name: Option<str>, value: Option<str>) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => edit_value(mut l, key, name, value) } }
-    fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut l => { fetch_key(mut l, key); lasting(l.state, key, name) } } }
+    fn take_mail() -> Vec<(u64, Mail)> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].state.lend.now = now; take_mail(mut l[0]) } } }
+    fn bring_mail(from: u64, m: Mail) { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; l[0].state.lend.now = now; bring_mail(mut l[0], from, m) } } }
+    fn unheard() -> Vec<(u64, u64)> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); unheard_of(l[0]) } } }
+    fn send_again(to: u64) { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); send_again(mut l[0], to) } } }
+    fn swap(move l: Log) -> Log { std.sync.Shared.with_mutex(log) { mut b => std.mem.replace<std.Box<Log>>(mut b, std.Box.new(move l)).into_inner() } }
+    fn named(id: str, key: str) -> str { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; given(mut l[0], id, key).0 } } }
+    fn locks() -> Vec<LockInfo> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); list_locks(l[0].state) } } }
+    fn rooms() -> Vec<RoomInfo> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); list_rooms(l[0].state) } } }
+    fn limits() -> Vec<LimitInfo> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); list_limits(l[0].state) } } }
+    fn metrics() -> str { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); metrics_of(l[0]) } } }
+    fn inspect(id: str) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; story_of(mut l[0], id) } } }
+    fn inspect_before(id: str, n: u64) -> Option<Story> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; story_before(mut l[0], id, n) } } }
+    fn restart(id: str, new: str, steps: u64) -> Option<str> { let now = Now.ns(); std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); l[0].now = now; restart(mut l[0], id, new, steps) } } }
+    fn all_values(key: str) -> Vec<(str, str)> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); fetch_key(mut l[0], key); if l[0].state.by_key.get_cloned(key) is .Some(k) { l[0].state.keys[k].values.clone() } else { Vec.new() } } } }
+    fn edit(key: str, name: Option<str>, value: Option<str>) -> Option<str> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); edit_value(mut l[0], key, name, value) } } }
+    fn value(key: str, name: str) -> Option<str> { std.sync.Shared.with_mutex(log) { mut b => { let l = b.view_of_mut(); fetch_key(mut l[0], key); lasting(l[0].state, key, name) } } }
 }
 
-fn tidy_sometimes(log: std.sync.Shared<std.sync.Mutex<Log>>, options: Options) needs { Paper, Now } fails { LogError } {
+fn tidy_sometimes(log: std.sync.Shared<std.sync.Mutex<std.Box<Log>>>, options: Options) needs { Paper, Now } fails { LogError } {
     let from = Now.ns()
-    std.sync.Shared.with_mutex(log) { mut l => {
-        if from < l.tidy_at && l.tidy_at < later(from, ONE_SECOND) { return }
-        tidy(mut l, options)?
-        l.tidy_at = later(from, std.time.Duration { ns: (Now.ns() - from) * TIDY_SHARE })
+    std.sync.Shared.with_mutex(log) { mut b => {
+        let l = b.view_of_mut()
+        if from < l[0].tidy_at && l[0].tidy_at < later(from, ONE_SECOND) { return }
+        tidy(mut l[0], options)?
+        l[0].tidy_at = later(from, std.time.Duration { ns: (Now.ns() - from) * TIDY_SHARE })
     } }
 }
 
@@ -570,7 +572,9 @@ fn timed_save(mut l: Log) needs { Paper, Now } fails { LogError } {
     if l.frames != frames { observe_time(mut l.tally.flushes, Now.ns() - from) }
 }
 
-fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<Log>> needs { Paper, Now } fails { LogError } { std.sync.Shared.new_mutex<Log>(open_engine(options)?) }
+/// The lock moves what it holds out and back for every call. The log is several kilobytes, and there are dozens of calls for each
+/// workflow, so it only holds where the log is.
+fn share(options: Options) -> std.sync.Shared<std.sync.Mutex<std.Box<Log>>> needs { Paper, Now } fails { LogError } { std.sync.Shared.new_mutex<std.Box<Log>>(std.Box.new(open_engine(options)?)) }
 
 fn open_engine(options: Options) -> Log needs { Paper, Now } fails { LogError } {
     let l = Paper.load()?

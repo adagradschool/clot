@@ -52,8 +52,8 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     b.push_u64_le(who)
     b.push_u32_le(place.to_u32())
     b.push_u64_le(now.to_u64())
-    // With everything saved, the worker can also take it that everything it did is saved.
-    if has_it && !l.state.all[who].changed && l.pending.len() == 0 {
+    // What others did may still have to be saved. That's no concern of this one.
+    if has_it && !l.state.all[who].changed && all_saved(l, who) {
         b.push_byte(1)
         return b
     }
@@ -88,6 +88,9 @@ fn pack_job(mut l: Log, who: u64, now: i64, place: u64, has_it: bool) -> std.byt
     if w.cancelled && !w.blind { encode(mut b, .Cancel { who: 0 }) }
     move b
 }
+
+/// Whether everything it did counts as saved.
+fn all_saved(l: Log, who: u64) -> bool { for lane in l.state.all[who].lanes { if lane.last > l.saved { return false } }; true }
 
 struct Desk { who: u64 = NOWHERE, log: Log = Log {}, asks: Vec<Ask> = Vec.new(), now: i64 = 0, began: i64 = 0 }
 

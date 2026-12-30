@@ -32,7 +32,7 @@ fn settings(rules: Rules) -> http.ClientReactorConfig {
 
 /// Runs until the engine goes away, and then stops at once. Call this when the program is started
 /// as a courier.
-pub fn carry(rules: Rules) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn carry(rules: Rules) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { std.sys.IoError } {
     let config = settings(rules)
     let reactor = http.ClientReactorCore.open(config)?
     defer http.ClientReactorCore.shutdown(move reactor)
@@ -60,9 +60,11 @@ pub fn carry(rules: Rules) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, 
             for (number, why) in got.refused { clot.put_answer(mut out, number, why) }
             for r in move got.ready {
                 let Ready { number, most, call } = move r
-                let ticket = reactor.submit_open(move call, std.sys.Clock.now())
-                let _ = trips.insert(trip_key(ticket.slot, ticket.gen), Trip { number, most })
-                // Right away, because one that fails at once has no place of its own.
+                match (try reactor.submit_open(move call, std.sys.Clock.now())) {
+                    .Ok(ticket) => { let _ = trips.insert(trip_key(ticket.slot, ticket.gen), Trip { number, most }) }
+                    // It was turned down before it had a place, so there won't be any news of it.
+                    .Err(e) => clot.put_answer(mut out, number, what_failed(e))
+                }
                 take_news(mut reactor, mut trips, mut bodies, mut out)
             }
             take_news(mut reactor, mut trips, mut bodies, mut out)
@@ -72,7 +74,7 @@ pub fn carry(rules: Rules) needs { std.sys.Stdio, std.sys.Process, std.sys.Net, 
         // Something broke. The other threads may be waiting for something that never comes.
         std.sys.Process.exit(1)
         line.close()
-        Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move b => if move b is .Some(body) { let _ = reactor.submit_close(move body, true, std.sys.Clock.now()) } }
+        Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move b => if move b is .Some(body) { let _ = try reactor.submit_close(move body, .Abort, std.sys.Clock.now()) } }
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move helpers) { move h => h.join_ok() }
         reader.join_ok()
     }
@@ -148,21 +150,21 @@ fn swap_body(mut bodies: Vec<Option<http.BodyHandle>>, slot: u32, move new: Opti
 }
 
 /// Asks for the next piece, or gives up on the rest.
-fn read_on(mut reactor: http.ClientReactorCore, mut bodies: Vec<Option<http.BodyHandle>>, slot: u32, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn read_on(mut reactor: http.ClientReactorCore, mut bodies: Vec<Option<http.BodyHandle>>, slot: u32, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     if move swap_body(mut bodies, slot, .None) is .Some(body) {
-        let ok = reactor.submit_read(body, CHUNK, now) is .Ok(_)
-        if move swap_body(mut bodies, slot, .Some(move body)) is .Some(old) { let _ = reactor.submit_close(move old, true, now) }
+        let ok = (try reactor.submit_read(body, CHUNK, now)) is .Ok(_)
+        if move swap_body(mut bodies, slot, .Some(move body)) is .Some(old) { let _ = try reactor.submit_close(move old, .Abort, now) }
         return ok
     }
     false
 }
 
-fn end_body(mut reactor: http.ClientReactorCore, mut bodies: Vec<Option<http.BodyHandle>>, slot: u32, abort: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if move swap_body(mut bodies, slot, .None) is .Some(body) { let _ = reactor.submit_close(move body, abort, now) }
+fn end_body(mut reactor: http.ClientReactorCore, mut bodies: Vec<Option<http.BodyHandle>>, slot: u32, abort: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    if move swap_body(mut bodies, slot, .None) is .Some(body) { let _ = try reactor.submit_close(move body, if abort { .Abort } else { .Graceful }, now) }
 }
 
 /// Everything that happened to the calls since the last look.
-fn take_news(mut reactor: http.ClientReactorCore, mut trips: std.Map<u64, Trip>, mut bodies: Vec<Option<http.BodyHandle>>, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn take_news(mut reactor: http.ClientReactorCore, mut trips: std.Map<u64, Trip>, mut bodies: Vec<Option<http.BodyHandle>>, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     while reactor.has_events() {
         let news = reactor.take_events()
         Vec.drain_with<http.ReactorEvent>(move news) { move n =>
@@ -170,7 +172,7 @@ fn take_news(mut reactor: http.ClientReactorCore, mut trips: std.Map<u64, Trip>,
             match move n {
                 http.ReactorEvent.Opened { slot, gen, response } => {
                     let (status, _, body) = http.OpenedResponse.into_parts(move response)
-                    if move swap_body(mut bodies, slot, .Some(move body)) is .Some(old) { let _ = reactor.submit_close(move old, true, now) }
+                    if move swap_body(mut bodies, slot, .Some(move body)) is .Some(old) { let _ = try reactor.submit_close(move old, .Abort, now) }
                     if trips.remove(trip_key(slot, gen)) is .Some(t) {
                         let trip = t.clone()
                         trip.status = status.to_u64()
@@ -204,7 +206,7 @@ fn take_news(mut reactor: http.ClientReactorCore, mut trips: std.Map<u64, Trip>,
     }
 }
 
-fn give_up(mut reactor: http.ClientReactorCore, mut trips: std.Map<u64, Trip>, mut bodies: Vec<Option<http.BodyHandle>>, mut out: std.bytes.Bytes, slot: u32, gen: u32, why: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn give_up(mut reactor: http.ClientReactorCore, mut trips: std.Map<u64, Trip>, mut bodies: Vec<Option<http.BodyHandle>>, mut out: std.bytes.Bytes, slot: u32, gen: u32, why: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     end_body(mut reactor, mut bodies, slot, true, now)
     if trips.remove(trip_key(slot, gen)) is .Some(t) { clot.put_answer(mut out, t.number, .Unsure { reason: why.clone() }) }
 }
@@ -214,7 +216,7 @@ fn what_failed(e: http.ClientError) -> clot.Response {
     let why = reason(e)
     match e {
         .Request { kind, .. } => match kind {
-            .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Connect { .. } | .Dns { .. } => .NotSent { reason: why }
+            .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .Connect { .. } | .Dns { .. } | .PrivateAddress { .. } => .NotSent { reason: why }
             .Timeout { phase: .Connect } => .NotSent { reason: why }
             .Tls { kind: .BadCert, .. } | .Tls { kind: .UnknownCa, .. } | .Tls { kind: .HostnameMismatch, .. } | .Tls { kind: .Expired, .. } | .Tls { kind: .Disabled, .. } => .NotSent { reason: why }
             _ => .Unsure { reason: why }

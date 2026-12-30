@@ -12,7 +12,7 @@ IP=$(curl -s http://169.254.169.254/hetzner/v1/metadata/public-ipv4)
 printf '%s.sslip.io {\n  root * /root/www\n  file_server\n}\n' "${IP//./-}" > /etc/caddy/Caddyfile; systemctl restart caddy
 
 cd /root/dl; get() { curl -fsSL --retry 3 -o "$1" "$2" && echo "$3  $1" | sha256sum -c || fail "$1"; }
-get blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a &
+get blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a &
 get go.tgz https://go.dev/dl/go1.27.5.linux-amd64.tar.gz 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 &
 get temporal.tgz https://github.com/temporalio/temporal/releases/download/v1.32.2/temporal_1.32.2_linux_amd64.tar.gz 6260f110b6853d2d7f8daa31793d1fac44096077e3b058dc3482de6ac50bc543 &
 get cassandra.tgz https://archive.apache.org/dist/cassandra/5.0.9/apache-cassandra-5.0.9-bin.tar.gz eee1460b47ebe188a29521207230617f22aad7f9e1674f5ea454f10c8f344d61 &
@@ -28,7 +28,7 @@ export PATH=/root/tc:/root/$N/bin:/root/go/bin:$PATH
 tell "downloads done"
 for i in 1 2 3; do echo "10.77.0.1$i temporal-machines" >> /etc/hosts; done
 
-cd $C && blood pkg fetch && blood build server.main --release -o $O/clot-server || fail "building clot"
+cd $C && blood pkg fetch && blood build program.main --release -o $O/clot-server || fail "building clot"
 U=$C/bench/.work/upstream; git clone -q --depth 1 https://github.com/restatedev/durable-execution-benchmark $U || fail "the benchmark"
 (cd $U/restate && npm ci --silent && npx tsc --noEmitOnError) || fail "Restate's workflows"
 cp -r $U/temporal $O/temporal-app; (cd $O/temporal-app && npm ci --silent && npm run build) || fail "Temporal's workflows"

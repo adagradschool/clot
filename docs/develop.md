@@ -24,7 +24,7 @@ Workers are other processes. They get a workflow's input and history, run it as 
 | `clot/derive.blood`, `clot/steps.blood`, `clot/flow.blood`, `clot/aside.blood` | [Workflows in Blood](blood.md) |
 | `clot/web.blood`, `clot/courier.blood`, `courier/` | HTTP calls from the engine |
 | `replica/` | Keeping the log on several machines |
-| `server/` | The program `clot`: the HTTP API, its commands, workers that connect, and [clusters](run.md#running-a-cluster) |
+| `program/`, `server/` | The program `clot`: the HTTP API, its commands, workers that connect, and [clusters](run.md#running-a-cluster) |
 | `sdk/` | TypeScript and Python |
 
 ## Tests
@@ -97,13 +97,13 @@ python3 conformance/apart_check.py bin/clot   # clot as a package in a Blood pro
 `useclot` for npm and PyPI has the SDK and the engine in it, so there's nothing else to install. The engines for Linux are static and run on any distribution, and on any CPU of their kind:
 
 ```sh
-BLOOD_CPU=generic blood build server.main --release --target x86_64-unknown-linux-musl -o clot-linux-x64       # needs musl-dev
-BLOOD_CPU=generic blood build server.main --release --target aarch64-unknown-linux-musl -o clot-linux-arm64    # needs BLOOD_MUSL_SYSROOT too
+BLOOD_CPU=generic blood build program.main --release --target x86_64-unknown-linux-musl -o clot-linux-x64       # needs musl-dev
+BLOOD_CPU=generic blood build program.main --release --target aarch64-unknown-linux-musl -o clot-linux-arm64    # needs BLOOD_MUSL_SYSROOT too
 python3 packages/make.py dist tsc linux-x64=clot-linux-x64 linux-arm64=clot-linux-arm64
 python3 packages/check.py dist                  # installs them with npm, Bun, pnpm, pip and uv, and kills what they start
 ```
 
-The first two need musl for that system: `BLOOD_MUSL_SYSROOT` is where Debian's `musl-dev` for arm64 was unpacked. The engine for ARM has only run in an emulator so far, where a workflow survived `kill -9`. What makes HTTP calls for workflows can't start in there, so that's untested on ARM. The one for Macs (`darwin-arm64`) has to be built on a Mac, and nobody has tried yet. `make.py` takes it when it's there. The version is in `server/main.blood` and in `clot.py`, and both have to be the same.
+The first two need musl for that system: `BLOOD_MUSL_SYSROOT` is where Debian's `musl-dev` for arm64 was unpacked. The engine for ARM has only run in an emulator so far, where a workflow survived `kill -9`. What makes HTTP calls for workflows can't start in there, so that's untested on ARM. The one for Macs (`darwin-arm64`) has to be built on a Mac, and nobody has tried yet. `make.py` takes it when it's there. The version is in `server/options.blood` and in `clot.py`, and both have to be the same.
 
 ## Benchmark
 

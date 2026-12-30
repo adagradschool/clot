@@ -166,7 +166,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
         "slow" => provide {
             std.tasks.PoolTasks, RealActs(std.sys.Env.arg(1) ?? ""), clot.NoWork, Acts.Work, clot.OwnWatch, clot.WorkerDesk, clot.OwnHands, clot.WorkerSteps, Mixes,
         } { clot.serve("", ["mix"], [])? }
-        "courier" => provide { std.tasks.PoolTasks, http.DnsLookup } { courier.carry(courier.Rules { allow_http: true, allow_private: true })? }
+        "courier" => provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } { courier.carry(courier.Rules { allow_http: true, allow_private: true })? }
         "run" => {
             let command: Vec<str> = Vec.new()
             let i = 3u64

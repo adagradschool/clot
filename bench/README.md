@@ -3,6 +3,9 @@
 Restate's own benchmark, run against clot, Restate and Temporal, on one machine and as clusters, and a few measurements of clot alone. Each part says what
 it doesn't show. Read that before quoting a number. All of it was run by those who wrote clot, on small machines, with the versions from December 2026.
 
+**The comparisons with Restate and Temporal are older than 0.1.0.** They're from 26 to 28 December, and the SDKs were rewritten on the 29th. For 10 steps at 7,000
+workflows a second, the TypeScript workers now need about 15% more CPU than then, and the engine about as much as before. We haven't run the comparisons again.
+
 
 [restatedev/durable-execution-benchmark](https://github.com/restatedev/durable-execution-benchmark)
 (Apache 2.0), with its load generator unchanged, against clot, one Restate 1.8.2 server and [Temporal](#temporal-too-27-december-2026).
@@ -180,6 +183,14 @@ acknowledged: clot at 17,000 a second, isolated at 12,000, Restate at 500.
 
 Not run: W2, soak and overload tests, and the real failover tests, which need several machines.
 
+## How to compare two versions
+
+- **Give every process its own core**, for example with `taskset`. When everything shares 4 cores, Linux moves the processes around, and then the
+  same Python worker needs anything from 335 to 550 µs for a workflow. With fixed cores it's 280 to 288.
+- **Count instructions as well.** `bench/instructions.sh ./clot-bench` says how many the engine needs for a workflow with 10 compiled steps. That's nearly
+  the same on every run, and GitHub's checks fail if it gets much more. It went from 665,000 to 104,000 on 30 December: every call moved all of the engine's
+  state out of its lock and back, so everything that was added there made every step slower.
+
 ## Several engines on one machine
 
 One engine is one thread. With [`--engines`](../docs/run.md#using-more-cores), there are several, each with its own log and its own part of the
@@ -189,10 +200,12 @@ engine, the middle one of three runs:
 
 | Engines | Without keys | With a key | Each starts one more with a key, and waits for it |
 |---|---|---|---|
-| 1 | 60,400 | 58,800 | 45,500 |
-| 2 | 118,100 | 114,100 | 71,900 |
-| 3 | 175,600 | 162,100 | 102,800 |
-| 4 | 220,700 | 214,900 | 129,700 |
+| 1 | 86,900 | 82,800 | 59,800 |
+| 2 | 158,300 | 150,300 | 78,500 |
+| 3 | 228,700 | 210,800 | 105,200 |
+| 4 | 285,000 | 266,900 | 129,700 |
+
+The table is from 30 December. The comparisons below are older, from when one engine did about 60,000 a second:
 
 - **A key costs next to nothing**, because it's part of the workflow's name, and so says by itself which engine has it.
 - **Before, the id decided for itself where it belongs.** With 4 engines, three of four workflows with a key then ran at another engine than the one with

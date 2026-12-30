@@ -5,7 +5,7 @@
 
 SYSTEM is linux-x64, linux-arm64 or darwin-arm64, and PATH the engine that was built for it, like this:
 
-    BLOOD_CPU=generic blood build server.main --release --target x86_64-unknown-linux-musl -o clot-linux-x64
+    BLOOD_CPU=generic blood build program.main --release --target x86_64-unknown-linux-musl -o clot-linux-x64
 
 TSC is TypeScript's compiler, because Node doesn't run TypeScript that's in `node_modules`. What comes out is always the same for the
 same engines. `packages/check.py` installs and tries it.
@@ -60,7 +60,7 @@ def main():
 
 
 def version():
-    found = {re.search(r'const VERSION: str = "(.+?)"', read("server", "main.blood"))[1], re.search(r'^__version__ = "(.+?)"', read("sdk", "python", "clot.py"), re.M)[1]}
+    found = {re.search(r'const VERSION: str = "(.+?)"', read("server", "options.blood"))[1], re.search(r'^__version__ = "(.+?)"', read("sdk", "python", "clot.py"), re.M)[1]}
     if len(found) != 1: sys.exit(f"the engine and the SDK have different versions: {found}")
     return found.pop()
 

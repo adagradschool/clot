@@ -310,7 +310,7 @@ fn take_mail(mut l: Log) -> Vec<(u64, Mail)> {
         out.push((to, Mail { first: from + 1, errands, got: l.mail.safe_got[to], had }))
     }
     // These needn't be safe first, because nothing in them is in the log.
-    for (to, slip) in take_slips(mut l.state) {
+    for (to, slip) in move take_slips(mut l.state) {
         let at = out.len()
         for i in 0..out.len() { if out[i].0 == to { at = i } }
         if at == out.len() { out.push((to, Mail { first: std.num.max(l.mail.sent[to], l.mail.cleared[to]) + 1, errands: Vec.new(), got: l.mail.safe_got[to], had: l.mail.cleared[to] })) }

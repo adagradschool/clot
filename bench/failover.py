@@ -1,6 +1,6 @@
 """What it costs to have three machines, and what happens when the leader dies under load.
 
-    bench/failover.py CLOT                    # `blood build server.main --release -o CLOT`
+    bench/failover.py CLOT                    # `blood build program.main --release -o CLOT`
 
 Everything runs on this computer, so there's no distance between the machines, and they share its cores.
 """

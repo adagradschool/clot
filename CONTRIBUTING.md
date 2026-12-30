@@ -4,7 +4,7 @@ Bug reports are the most useful thing right now, above all when a workflow did s
 
 ## Setting it up
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.23, clang 16 or later, Node 22.18 or later, [Bun](https://bun.sh) and Python 3.10 or later. Linux is where everything has been tried.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.27, clang 16 or later, Node 22.18 or later, [Bun](https://bun.sh) and Python 3.10 or later. Linux is where everything has been tried.
 
 ```sh
 blood pkg fetch

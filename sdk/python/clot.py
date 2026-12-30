@@ -214,6 +214,7 @@ class _Kind:
             if type(n) is not int or n < 1:
                 raise ValueError(f"the {what} of {name} has to be a whole number from 1")
             return n
+        self.takes_what, self.gives_what = f'what goes into "{name}"', f'what "{name}" returned'
         self.name, self.act, self.once, self.limit, self.most = name, act, bool(once), _nanos(timeout), count(limit, "limit")
         if self.limit <= 0:
             raise ValueError(f"the timeout of {name} has to be more than 0")
@@ -245,7 +246,7 @@ class _Kind:
         if not given and not named:
             return None
         what = given[0] if len(given) == 1 and not named else [*given, named] if named else given
-        return _to_json(what, f'what goes into "{self.name}"') or "null"
+        return _to_json(what, self.takes_what) or "null"
 
     def do(self, given, named, instead=None):
         out = (instead or self.act)(*given, **named)
@@ -977,14 +978,20 @@ class _Branch:
 
     def step(self, kind, given, named):
         self._ready()
-        gave = self.sure(lambda: kind.input(given, named))
+        try:
+            gave = kind.input(given, named)
+        except (TypeError, ValueError) as e:
+            raise self.refuse(str(e)) from None
         if kind.most is not None:
             self._room(kind, gave)
         text = self._begin(kind, gave)
         if text is None:
             stage = self._desk.hands.client.stage
             text = self._act(kind, gave, (lambda: stage.play(kind, given, named, self._desk.hands, self.id)) if stage else lambda: kind.do(given, named))
-        return self.sure(lambda: _fit(text, kind.gives, f'what "{kind.name}" returned'))
+        try:
+            return _fit(text, kind.gives, kind.gives_what)
+        except (TypeError, ValueError) as e:
+            raise self.refuse(str(e)) from None
 
     def _act(self, kind, gave, do):
         """Does it now, and gives the answer as JSON."""
@@ -1461,6 +1468,13 @@ class _Branch:
     def _begin(self, kind, gave):
         """The recorded answer, or `None` to do it now."""
         name = kind.name
+        # A replay is mostly this, so it's here as well. Everything else goes the long way.
+        history, at = self._desk.lanes[self._lane].history, self._step
+        if at < len(history):
+            e = history[at]
+            if e.state == _DONE and e.what == name and (gave is None or e.input is None or e.input == gave):
+                self._step, self._gave = at + 1, gave
+                return e.answer
         if self._advance(name, gave):
             e = self._entry()
             if e.state == _DONE:
@@ -1595,6 +1609,9 @@ def _plain(o):
 
 
 _dump = _json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=_plain).encode
+_quote = _json.encoder.encode_basestring
+_scan = _json.JSONDecoder().scan_once
+_BIG = 2**63
 _HALF = _re.compile("[\ud800-\udfff]")
 
 
@@ -1602,8 +1619,11 @@ def _to_json(value, what):
     """Nothing at all is an empty text."""
     if value is None:
         return ""
+    # Replaying comes through here for every step there was, and these are most of them.
+    if type(value) is int and -_BIG < value < _BIG:
+        return repr(value)
     try:
-        text = _dump(value)
+        text = _quote(value) if type(value) is str else _dump(value)
     except (TypeError, ValueError, RecursionError) as e:
         if _inspect.iscoroutine(value):
             value.close()
@@ -1617,6 +1637,13 @@ def _from_json(text):
     """Something that others sent may be just a text."""
     if not text:
         return None
+    try:
+        value, end = _scan(text, 0)
+        if end == len(text):
+            return value
+    except (StopIteration, ValueError):
+        pass
+    # There's space around it, or it isn't JSON.
     try:
         return _json.loads(text)
     except ValueError:

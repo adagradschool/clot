@@ -160,7 +160,7 @@ fn restart_engine(mut c: Scene, e: u64) {
     c.engines[e] = new_engine(mut c, e)
     c.busy[e] = Vec.new()
     c.asleep[e] = Vec.new()
-    for w in old {
+    for w in move old {
         if w.id == "" || !(w.status is .Running) { continue }
         c.made -= 1
         arrive(mut c, e, w.pool, w.kind)

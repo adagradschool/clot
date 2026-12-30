@@ -39,6 +39,9 @@ enum HandedEnd {
 /// A worker says when it's over. This is only for one that can't even do that any more.
 const HANDED_GRACE: u64 = 5000000000
 
+/// How a run stopped, at the beginning of an answer: it won't run again, unless someone retries it.
+const RUN_ENDED: u8 = 3
+
 /// Instead of how a run stopped, at the beginning of what a worker sends. That isn't an answer to a job.
 const STEP_ENDED: u8 = 4
 

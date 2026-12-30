@@ -4,7 +4,7 @@
 
 ```sh
 blood pkg fetch    # once, after cloning
-mkdir -p bin && blood build server.main --release -o bin/clot && export PATH=$PWD/bin:$PATH
+mkdir -p bin && blood build program.main --release -o bin/clot && export PATH=$PWD/bin:$PATH
 clot --log shop.log --workers 4 -- node orders.ts
 ```
 

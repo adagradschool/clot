@@ -11,12 +11,12 @@ chmod 600 /root/id
 apt-get update -q && apt-get install -yq caddy clang lld || fail packages
 IP=$(curl -s http://169.254.169.254/hetzner/v1/metadata/public-ipv4)
 printf '%s.sslip.io {\n  root * /root/www\n  file_server\n}\n' "${IP//./-}" > /etc/caddy/Caddyfile; systemctl restart caddy
-curl -fsSLo /root/blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz || fail "the compiler's download"
-echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  /root/blood.tgz" | sha256sum -c || fail "the compiler's checksum"
+curl -fsSLo /root/blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz || fail "the compiler's download"
+echo "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  /root/blood.tgz" | sha256sum -c || fail "the compiler's checksum"
 mkdir -p /root/tc && tar xzf /root/blood.tgz -C /root/tc
 N=node-v22.24.0-linux-x64; cd /root && curl -fsSLO https://nodejs.org/dist/v22.24.0/$N.tar.xz && curl -fsSL https://nodejs.org/dist/v22.24.0/SHASUMS256.txt | grep " $N.tar.xz" | sha256sum -c && tar xJf $N.tar.xz || fail node
 export PATH=/root/tc:/root/$N/bin:$PATH
-cd $C && blood pkg fetch && blood build server.main --release -o /root/clot-server || fail "building clot"
+cd $C && blood pkg fetch && blood build program.main --release -o /root/clot-server || fail "building clot"
 git clone -q --depth 1 https://github.com/restatedev/durable-execution-benchmark bench/.work/upstream && (cd bench/.work/upstream/restate && npm ci --silent && npx tsc --noEmitOnError) || fail "the benchmark's steps"
 # The checks open thousands of connections a second, and each keeps its port for a minute.
 sysctl -w net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range="1024 65535"

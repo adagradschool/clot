@@ -98,9 +98,12 @@ type Kind = { name: string; once: boolean; timeout: Time; limit: bigint; backoff
  * What goes in and what comes out is kept as JSON. Outside a workflow it just runs. */
 export function step<A extends unknown[], R>(name: string, act: (...input: A) => R | Promise<R>, options: StepOptions = {}): (...input: A) => Promise<Stored<R>> {
   const kind = kindOf(name, options);
-  const its = async (...input: A): Promise<Stored<R>> => {
+  const its = (...input: A): Promise<Stored<R>> => {
     const at = place.getStore();
-    if (at instanceof Branch) return (await at.step(kind, input, act)) as Stored<R>;
+    // Without another promise around it: replaying goes through here for every step that was.
+    return at instanceof Branch ? (at.step(kind, input, act) as Promise<Stored<R>>) : outside(at, input);
+  };
+  const outside = async (at: Doing | undefined, input: A): Promise<Stored<R>> => {
     if (at) throw at.misuse(`"${name}" is a step inside the step "${at.name}"`);
     // So that it can be tested like any function.
     const alone = new Doing(name, nodeCrypto.randomUUID());
@@ -1513,6 +1516,7 @@ function toFailure(text: string): Failure {
 /** Nothing at all is an empty text. */
 function toJson(value: unknown, what: string): string {
   if (value === undefined) return "";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null) return JSON.stringify(value);
   const why = isThenable(value) ? "is a promise: put `await` before it" : value instanceof Map || value instanceof Set ? `is a ${value.constructor.name}, and that isn't JSON` : "isn't JSON";
   let text: string | undefined;
   try {

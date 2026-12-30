@@ -39,7 +39,7 @@ for name in os.listdir(os.path.join(root, "examples", "blood")):
 
 # What the docs say, with this copy in place of GitHub.
 docs = open(os.path.join(root, "docs", "blood.md")).read()
-caps = re.search(r"blood pkg add github:adagradschool/clot@TAG --path clot --caps ([A-Za-z,]+)", docs)
+caps = re.search(r"blood pkg add github:adagradschool/clot@v[0-9.]+ --path clot --caps ([A-Za-z,]+)", docs)
 if not caps: sys.exit("WRONG docs/blood.md doesn't say how to add clot")
 run("adding clot", "blood", "pkg", "add", "file://" + copy, "--rev", rev, "--path", "clot", "--caps", caps[1], cwd=shop)
 run("the check", "blood", "check", cwd=shop)

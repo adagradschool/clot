@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 export C=$PWD/bin/clot PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 TSC=${TSC:-$(command -v tsc)}
 mkdir -p bin conformance/said && rm -f conformance/said/*
 if [ -z "${NO_BUILD:-}" ]; then
-  blood pkg fetch && blood build server.main --release -o bin/clot && blood build shop.main --release -o bin/shop &&
+  blood pkg fetch && blood build program.main --release -o bin/clot && blood build shop.main --release -o bin/shop &&
     blood build conformance.main --release -o bin/conformance || exit 1
 fi
 

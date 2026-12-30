@@ -159,7 +159,7 @@ fn values_of(s: State, name: str) -> str {
     let .Some(k) = s.by_key.get_cloned(name) else { return "" }
     let out = ""
     for (n, v) in s.keys[k].values { out = "$out $n=$v" }
-    for i in 0..s.keys[k].line.len() { if s.keys[k].line.get(i) is .Some(w) { out = "$out ${s.all[w.to_owned()].id}" } }
+    for i in 0..s.keys[k].line.len() { if s.keys[k].line.get(i) is .Some(w) { out = "$out ${s.all[w].id}" } }
     out
 }
 

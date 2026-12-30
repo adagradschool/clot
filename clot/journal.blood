@@ -192,15 +192,15 @@ fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
     l.run.step += 1
     l.run.gave = std.mem.replace<Option<str>>(mut l.run.gives, .None)
     let who = l.run.who
-    let lane = l.run.lane
+    let at = slot(l.state, who, l.run.lane)
     // The code doesn't ask for these changes any more, because it no longer has the old way.
-    while l.run.step <= l.state.all[who].lanes[slot(l.state, who, lane)].history.len() && l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step - 1].state == .Patched { l.run.step += 1 }
-    if l.run.step > l.state.all[who].lanes[slot(l.state, who, lane)].history.len() { return false }
-    let was = l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step - 1].what.clone()
-    if was != what {
+    while l.run.step <= l.state.all[who].lanes[at].history.len() && l.state.all[who].lanes[at].history[l.run.step - 1].state == .Patched { l.run.step += 1 }
+    if l.run.step > l.state.all[who].lanes[at].history.len() { return false }
+    if l.state.all[who].lanes[at].history[l.run.step - 1].what != what {
+        let was = l.state.all[who].lanes[at].history[l.run.step - 1].what.clone()
         halt<()>(mut l, .Broken { why: other_step(step_before(l), was, what) })?
     }
-    if l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step - 1].input is .Some(before) { if l.run.gave is .Some(now) { if before != now {
+    if l.state.all[who].lanes[at].history[l.run.step - 1].input is .Some(before) { if l.run.gave is .Some(now) { if before != now {
         halt<()>(mut l, .Broken { why: other_input(what, before, now) })?
     } } }
     if state(l) == .Cancelled {

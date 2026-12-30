@@ -74,12 +74,12 @@ The three days can go by with nothing running. A crash, a deploy or a reboot in 
 
 ## The first five minutes
 
-Clot isn't on npm or PyPI yet, so build it. That takes [Blood](https://github.com/anomalyco/blood#readme) 0.0.23 and clang 16 or later, on Linux. It has never been tried on a Mac. The workflows need Node 22.18 or later, Bun, or Python 3.10 or later.
+To try the examples, build clot. That takes [Blood](https://github.com/anomalyco/blood#readme) 0.0.27 and clang 16 or later, on Linux. It has never been tried on a Mac. The workflows need Node 22.18 or later, Bun, or Python 3.10 or later.
 
 ```sh
 git clone https://github.com/adagradschool/clot && cd clot
 blood pkg fetch
-mkdir -p bin && blood build server.main --release -o bin/clot
+mkdir -p bin && blood build program.main --release -o bin/clot
 export PATH=$PWD/bin:$PATH
 
 clot dev examples/orders.ts                     # or examples/orders.py, with PYTHONPATH=sdk/python
@@ -96,7 +96,14 @@ order-1  waits for signal "approval", for 3 days at most
 
 Now stop `clot dev` with Ctrl-C, or kill it, and start it again. Then approve the order with `node examples/buy.ts 1 yes`. It goes on where it was, and nobody pays twice.
 
-**In a project of your own**, import [clot.ts](sdk/typescript/clot.ts) or [clot.py](sdk/python/clot.py) by its path: each SDK is one file without dependencies. Or [make the packages](docs/develop.md#packages) and install those. They're called `useclot`, as in the examples here, and have the engine inside.
+**In a project of your own**, install `useclot`. It has the engine in it, for Linux on x64 and ARM, so there's nothing to build. It isn't on npm or PyPI yet, but in the [release](https://github.com/adagradschool/clot/releases):
+
+```sh
+npm install https://github.com/adagradschool/clot/releases/download/v0.1.0/useclot-0.1.0.tgz      # or bun add, or pnpm add
+pip install https://github.com/adagradschool/clot/releases/download/v0.1.0/useclot-0.1.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.musllinux_1_1_x86_64.whl
+```
+
+The `clot` command comes with it, for example as `npx clot dev orders.ts`. For ARM, take the Python package with `aarch64` in its name. Each SDK is also just one file without dependencies, [clot.ts](sdk/typescript/clot.ts) and [clot.py](sdk/python/clot.py), so you can import it by its path instead.
 
 Any other program can start a workflow. It needs `order` too, so keep `serve` in a file of its own if others import it.
 
