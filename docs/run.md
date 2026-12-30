@@ -260,7 +260,7 @@ A worker is a process of its own, and the engine never runs your code. So:
 |---|---|
 | crashes its worker | The engine starts another one, and the workflow is tried again. After 3 in a row it's stuck |
 | runs for ever | The same, after `--limit` (10 s). Steps don't count |
-| uses too much memory | The same, at `--memory` (512 MB) |
+| uses too much memory | The same, at `--memory` (512 MB). Not on a Mac, which has no such limit |
 | gets too big for the engine | It's stuck at once. See below |
 | has a mistake in its code | It's stuck. Fix it, then `retry` |
 

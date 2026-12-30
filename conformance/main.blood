@@ -120,16 +120,19 @@ fn step(op: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals
     }
 }
 
-fn courier_command() -> Vec<str> needs { std.sys.Fs } {
+fn courier_command() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let command: Vec<str> = Vec.new()
-    command.push(std.sys.Fs.resolve("/proc/self/exe") ?? "clot-conformance")
+    // A Mac has no such file.
+    let is_linux = try { std.sys.Fs.exists("/proc/self/exe")? } catch { _ => false }
+    let started_as = if std.sys.Env.arg0_bytes() is .Some(b) { b.to_str() ?? "clot-conformance" } else { "clot-conformance" }
+    command.push(if is_linux { std.sys.Fs.resolve("/proc/self/exe") ?? started_as } else { started_as })
     command.push("courier")
     command
 }
 
 /// Runs a file of programs, one on each line: id, key and program, with tabs in between. If it's started
 /// again it carries on. The log is `conformance.log`, here.
-fn run_all(file: str, workers: u64, checkpoint: u64, command: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+fn run_all(file: str, workers: u64, checkpoint: u64, command: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let ids: Vec<str> = Vec.new()
     let names: Vec<str> = Vec.new()
     provide { clot.WallClock, clot.FileLog("conformance.log", clot.Options { compact_over: 100000 }), clot.Ledger(clot.Options { compact_over: 100000, checkpoint }) } {
