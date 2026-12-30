@@ -3,7 +3,7 @@
     loop_check.py SERVER python|typescript|bun [CHATS] [MESSAGES] [KILLS] [SEED]
 
 Each chat is one `loop` that gets numbers and adds them up, with a step for each, and now and then two things side by side, a lock or a child. Checkpoints
-come all the time. In the end every sum has to be right, every step must have had the same key however often it was tried, and what was before each
+come all the time, and after each kill the setting for them is another one. In the end every sum has to be right, every step must have had the same key however often it was tried, and what was before each
 checkpoint has to be there, with every number once. With CLUSTER=3, that's three machines, and with ENGINES=3 three engines in each."""
 import collections, json, os, random, shutil, socket, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -106,9 +106,9 @@ env = {**os.environ, "CLOT_SECRET": "a secret for the test", "CLOT_TOKEN": "a to
 said = open(os.path.join(folder, "said"), "w")
 
 
-def boot(i, first=False):
+def boot(i, first=False, every=EVERY):
     return subprocess.Popen([SERVER, "--log", os.path.join(folder, f"{i}.log"), "--listen", f"127.0.0.1:{ports[i]}", "--workers", "2", "--idle", "1s", "--engines", ENGINES,
-                             "--checkpoint", str(EVERY), *(["--members", members, "--member", str(i + 1)] if SIZE > 1 else []), *(["--first-time"] if first and SIZE > 1 else []),
+                             "--checkpoint", str(every), *(["--members", members, "--member", str(i + 1)] if SIZE > 1 else []), *(["--first-time"] if first and SIZE > 1 else []),
                              "--", {"python": sys.executable, "typescript": "node", "bun": "bun"}[LANG], program], stderr=said, env=env)
 
 
@@ -145,7 +145,7 @@ try:
         servers[i].kill()
         servers[i].wait()
         time.sleep(dice.uniform(0, 0.5))
-        servers[i] = boot(i)
+        servers[i] = boot(i, every=dice.choice([12, EVERY, 25]))
     for t in chats: t.join()
     for c, got in sorted(ends.items()):
         if got != MESSAGES * (MESSAGES + 1) // 2: wrong.append(f"chat{c} came to {got}")
@@ -167,8 +167,8 @@ try:
             n += 1
         checkpoints += n - 1
         # What came after the last one isn't kept, because the workflow is over.
-        if heard != list(range(1, len(heard) + 1)) or len(heard) < MESSAGES - EVERY: wrong.append(f"what chat{c} did before its {n - 1} checkpoints: {str(heard)[:200]}")
-    # There aren't 15 steps, but after 4 rounds there's more than 1 MiB.
+        if heard != list(range(1, len(heard) + 1)) or len(heard) < MESSAGES - 25: wrong.append(f"what chat{c} did before its {n - 1} checkpoints: {str(heard)[:200]}")
+    # There aren't 12 steps, but after 4 rounds there's more than 1 MiB.
     client = clot.Client(urls, token=env["CLOT_TOKEN"])
     h = ask(lambda: client.start(heavy, "heavy"))
     for n in range(5): ask(lambda: h.send(clot.signal("said", int), n))

@@ -88,12 +88,14 @@ def main():
         # old way is gone, so workflows that went it get stuck.
         editions = ["0", "1", "2"] if MODE == "same" else ["1"]
         env["CLOT_VERSION"] = "v-é"
-        env["CHECKPOINT"] = str(dice.choice([1, 2, 3, 5, 9, 500]))
+        # And another setting, which must not change what loops do that have already begun.
+        every = []
         end = time.time() + 40
         while True:
             errors = open(f"{d}/errors", "a")
             page = open(f"{d}/out", "w+")
-            p = subprocess.Popen([BIN, "run", "programs", "3", *command], cwd=d, env={**env, "EDITION": editions[min(killed["engine"], len(editions) - 1)]}, stdout=page, stderr=errors)
+            every.append(str(dice.choice([1, 2, 3, 5, 9, 500])))
+            p = subprocess.Popen([BIN, "run", "programs", "3", *command], cwd=d, env={**env, "EDITION": editions[min(killed["engine"], len(editions) - 1)], "CHECKPOINT": every[-1]}, stdout=page, stderr=errors)
             dies = time.time() + dice.uniform(0.2, 1.5) if MODE == "kill" and killed["engine"] < 6 else time.time() + 0.6 if killed["engine"] < len(editions) - 1 else end + 20
             while p.poll() is None and time.time() < dies:
                 time.sleep(dice.uniform(0.02, 0.3) if MODE == "kill" else 0.1)
@@ -125,7 +127,7 @@ def main():
             end = time.time() + 10
             while any(not os.path.getsize(f) for f in glob.glob(f"{d}/report.*")) and time.time() < end: time.sleep(0.1)
             jobs = sum(int(open(f).read() or 0) for f in glob.glob(f"{d}/report.*"))
-            note = f"{jobs} jobs, the same bytes; {old} went the old way, {new} the new one, a checkpoint every {env['CHECKPOINT']} steps"
+            note = f"{jobs} jobs, the same bytes; {old} went the old way, {new} the new one, a checkpoint every {', '.join(every)} steps"
             if os.path.exists(f"{d}/report"): wrong.append(open(f"{d}/report").read()[:3000])
             if jobs < COUNT: wrong.append(f"only {jobs} jobs")
         else:
@@ -134,7 +136,7 @@ def main():
             if twice: wrong.append(f"done twice: {twice[:5]}")
             unsure = sum(how.count("unsure") + how.count("interrupted") for how in ends.values())
             again = sum(n - 1 for k, n in did.items() if k.startswith("run"))
-            note = f"killed {dict(killed)}; {sum(k.startswith('never') for k in did)} never-steps, none twice, {unsure} unsure; {again} safe steps repeated, a checkpoint every {env['CHECKPOINT']} steps"
+            note = f"killed {dict(killed)}; {sum(k.startswith('never') for k in did)} never-steps, none twice, {unsure} unsure; {again} safe steps repeated, a checkpoint every {', '.join(every)} steps"
     print(f"{MODE} {LANGUAGE} {SEED}: {COUNT} programs in {time.time() - t:.0f} s; {note}" if not wrong else f"WRONG {MODE} {LANGUAGE} {SEED}\n" + "\n".join(wrong[:6]), flush=True)
     sys.exit(bool(wrong))
 
