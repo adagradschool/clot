@@ -486,8 +486,9 @@ fn is_child(mut l: Log, id: str, by: str) -> bool needs { Paper } { if fetch(mut
 fn cancel_child(mut l: Log, who: u64, id: str) needs { Paper } {
     let me = l.state.all[who].id.clone()
     if elsewhere(l.state, id) is .Some(to) {
-        // Only the other engine knows whether it was there before.
-        if own_call(l.state, who, id) is .Some(e) && e.state == .Posted { send_errand(mut l, to, .Cancel { asker: NOBODY, id: id.clone(), by: me }) }
+        // Only the other engine knows whether it was there before. In a loop, the step that started it may be gone.
+        let started = if own_call(l.state, who, id) is .Some(e) { e.state == .Posted } else { true }
+        if started { send_errand(mut l, to, .Cancel { asker: NOBODY, id: id.clone(), by: me }) }
     } else if is_child(mut l, id, me) { let _ = cancel_by_id(mut l, id) }
 }
 

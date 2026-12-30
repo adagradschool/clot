@@ -58,18 +58,29 @@ pub const CHECKPOINT: u64 = 500
 /// Or once they have this many bytes, and more than the state.
 const CHECKPOINT_BYTES: u64 = 1048576
 
-/// The answer of a loop's step: `LANE ROUNDS`, and after a checkpoint ` STATE`.
-struct Rounds { lane: u64, rounds: u64, state: Option<str> }
+/// The answer of a loop's step: `LANE ROUNDS EVERY`, and after a checkpoint ` STATE`.
+///
+/// `every` is after how many steps the next checkpoint comes. It has to be here: if a step that can be done again was cut off by
+/// a crash, it has the same key only if it's in the same lane again, also when the engine has another setting by then.
+struct Rounds { lane: u64, rounds: u64, every: u64, state: Option<str> }
 
-fn write_rounds(r: Rounds) -> str { if r.state is .Some(s) { "${r.lane} ${r.rounds} $s" } else { "${r.lane} ${r.rounds}" } }
+fn write_rounds(r: Rounds) -> str { if r.state is .Some(s) { "${r.lane} ${r.rounds} ${r.every} $s" } else { "${r.lane} ${r.rounds} ${r.every}" } }
 
 fn read_rounds(answer: str) -> Rounds {
-    let b = std.bytes.of_str(answer)
-    let i = 0u64
-    while i < b.len() && b[i] != 32 { i += 1 }
-    let j = std.num.min(i + 1, b.len())
-    while j < b.len() && b[j] != 32 { j += 1 }
-    Rounds { lane: std.num.parse_u64(answer[0..i]) ?? 0, rounds: std.num.parse_u64(answer[std.num.min(i + 1, j)..j]) ?? 0, state: if j < b.len() { .Some(answer[j + 1..b.len()].clone()) } else { .None } }
+    let at = 0u64
+    let lane = read_number(answer, mut at)
+    let rounds = read_number(answer, mut at)
+    let every = read_number(answer, mut at)
+    Rounds { lane, rounds, every, state: if at <= answer.len() { .Some(answer[at..answer.len()].clone()) } else { .None } }
+}
+
+/// The number that begins here, and then `at` is behind the space that follows it.
+fn read_number(text: str, mut at: u64) -> u64 {
+    let b = std.bytes.of_str(text)
+    let n = 0u64
+    while at < b.len() && b[at] != 32 { n = n * 10 + (b[at] & 15).to_u64(); at += 1 }
+    at += 1
+    n
 }
 
 /// The lanes that a step made: the first one, and how many.
@@ -95,11 +106,25 @@ fn lanes_under(w: Workflow, lane: u64) -> Vec<u64> {
 
 /// Whether there's something in these lanes that must not be forgotten. If it was told there that it's cancelled, it would be
 /// told again. And whoever has a lock has to give it back first.
+///
+/// This and `is_long` have to say the same whenever a run gets to this point, in the engine and in a worker, before a crash and
+/// after it. A worker only knows that a lock was given back because there's a step for that. And how far a branch got that lost
+/// a race isn't sure.
 fn must_stay(w: Workflow, lanes: Vec<u64>) -> bool {
     for lane in lanes {
         let i = slot_in(w, lane)
-        if i < w.lanes.len() { for e in w.lanes[i].history { if e.state == .Cancelled || in_lock(e) || e.state == .Held { return true } } }
+        if i >= w.lanes.len() { continue }
+        for at in 0..w.lanes[i].history.len() {
+            let e = w.lanes[i].history[at]
+            if e.state == .Cancelled || !w.lanes[i].lost && in_lock(e) && e.what.starts_with(LOCK) && !gave_back(w.lanes[i], at, bare(e.what)) { return true }
+        }
     }
+    false
+}
+
+/// Whether the lock from step `at + 1` was given back in the same lane.
+fn gave_back(l: Lane, at: u64, name: str) -> bool {
+    for i in at + 1..l.history.len() { if l.history[i].state == .Freed && l.history[i].what == "$UNLOCK$name" { return true } }
     false
 }
 
@@ -109,9 +134,9 @@ fn is_long(w: Workflow, lanes: Vec<u64>, every: u64, size: u64) -> bool {
     let bytes = 0u64
     for lane in lanes {
         let i = slot_in(w, lane)
-        if i >= w.lanes.len() { continue }
+        if i >= w.lanes.len() || w.lanes[i].lost { continue }
         steps += w.lanes[i].history.len()
-        for e in w.lanes[i].history { bytes += e.what.len() + e.answer.len() + if e.input is .Some(x) { x.len() } else { 0 } }
+        for e in w.lanes[i].history { bytes += e.what.len() + (if e.state == .Done || e.state == .Failed { e.answer.len() } else { 0 }) + if e.input is .Some(x) { x.len() } else { 0 } }
     }
     steps >= every || bytes >= std.num.max(CHECKPOINT_BYTES, size)
 }
@@ -125,7 +150,7 @@ fn can_go_on(w: Workflow, lane: u64, step: u64, rounds: u64) -> bool {
 }
 
 /// A loop begins, or has a checkpoint.
-fn new_round(mut s: State, who: u64, lane: u64, step: u64, rounds: u64, until_ns: i64, state: Option<str>) {
+fn new_round(mut s: State, who: u64, lane: u64, step: u64, rounds: u64, every: u64, until_ns: i64, state: Option<str>) {
     let new = s.all[who].next_lane
     let last = s.all[who].lanes[slot(s, who, lane)].last
     let again = step <= s.all[who].lanes[slot(s, who, lane)].history.len()
@@ -141,7 +166,7 @@ fn new_round(mut s: State, who: u64, lane: u64, step: u64, rounds: u64, until_ns
         // A step that's done outside must not depend on this: without it, that step would have another key.
         last = s.count
     }
-    write_entry(mut s, who, lane, step, LOOP, write_rounds(Rounds { lane: new, rounds, state: state.clone() }), .Loop)
+    write_entry(mut s, who, lane, step, LOOP, write_rounds(Rounds { lane: new, rounds, every, state: state.clone() }), .Loop)
     s.all[who].lanes[slot(s, who, lane)].history[step - 1].from_ns = s.clock
     add_lanes(mut s, who, lane, 1, last)
 }
@@ -197,7 +222,7 @@ const NEW_ROUND: str = "round"
 
 /// Gives the state of the last checkpoint, if there was one.
 fn enter_loop(mut l: Log) -> Option<str> fails { Stop, Failure } {
-    if !advance(mut l, LOOP)? { commit(mut l, .Round { who: l.run.who, lane: l.run.lane, step: l.run.step, rounds: 0, until_ns: 0, state: .None }) }
+    if !advance(mut l, LOOP)? { commit(mut l, .Round { who: l.run.who, lane: l.run.lane, step: l.run.step, rounds: 0, every: l.state.every, until_ns: 0, state: .None }) }
     // One of its own steps can happen to have this name.
     if state(l) != .Loop { halt<()>(mut l, changed_at(l.run.step))? }
     let r = read_rounds(answer(l))
@@ -216,14 +241,14 @@ fn round_over(mut l: Log) -> bool fails { Stop } {
     let w = l.state.all[who]
     let under = lanes_under(w, l.run.lane)
     let before = read_rounds(w.lanes[slot_in(w, l.run.splits[top].lane)].history[l.run.splits[top].step - 1].answer)
-    is_long(w, under, l.state.every, if before.state is .Some(s) { s.len() } else { 0 }) && !must_stay(w, under)
+    is_long(w, under, before.every, if before.state is .Some(s) { s.len() } else { 0 }) && !must_stay(w, under)
 }
 
 fn checkpoint(mut l: Log, state: str, until_ns: i64) fails { Stop } {
     if stopped(l) is .Some(s) { fail s }
     let top = l.run.splits.len() - 1
     let (who, lane, step) = (l.run.who, l.run.splits[top].lane, l.run.splits[top].step)
-    commit(mut l, .Round { who, lane, step, rounds: l.run.splits[top].rounds ?? 0, until_ns, state: .Some(state.clone()) })
+    commit(mut l, .Round { who, lane, step, rounds: l.run.splits[top].rounds ?? 0, every: l.state.every, until_ns, state: .Some(state.clone()) })
     l.run.splits[top].first = l.state.all[who].next_lane - 1
     l.run.lane = l.run.splits[top].first
     l.run.step = 0

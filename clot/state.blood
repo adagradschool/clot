@@ -147,7 +147,7 @@ enum Record {
     PatchUse { kind: str, name: str, first_ns: i64, last_ns: i64 }
     /// A loop begins, or if this step is there already, it has a checkpoint: it did so many rounds, and the next one gets
     /// this `state`. The steps before are kept until then, or not at all if that's 0.
-    Round { who: u64, lane: u64, step: u64, rounds: u64, until_ns: i64, state: Option<str> }
+    Round { who: u64, lane: u64, step: u64, rounds: u64, every: u64, until_ns: i64, state: Option<str> }
     /// The number of the next lane, and how many pieces of the past there have been. Only in a rewritten log and in jobs.
     Next { who: u64, lane: u64, pieces: u64 }
     /// Only in jobs: after how many steps a loop has a checkpoint.
@@ -814,7 +814,7 @@ fn apply(mut s: State, r: Record) {
         }
         .Known { kinds, signals } => know(mut s, kinds, signals)
         .PatchUse { kind, name, first_ns, last_ns } => note_patch(mut s, kind, name, first_ns, last_ns)
-        .Round { who, lane, step, rounds, until_ns, state } => new_round(mut s, who, lane, step, rounds, until_ns, state)
+        .Round { who, lane, step, rounds, every, until_ns, state } => new_round(mut s, who, lane, step, rounds, every, until_ns, state)
         .Every { steps } => s.every = steps
         .Next { who, lane, pieces } => { s.all[who].next_lane = lane; s.all[who].pieces = pieces }
     }
@@ -926,7 +926,7 @@ fn write_lanes(s: State, who: u64, to: u64, clock: Option<i64>, mut out: Vec<Rec
         let Some((_, count)) = lanes_of(e) else { break }
         if first != next { out.push(.Next { who: to, lane: first, pieces: w.pieces }); next = first }
         if clock is .Some(_) && e.at_ns != now { now = e.at_ns; out.push(.At { ns: now }) }
-        if e.state == .Loop { let r = read_rounds(e.answer); out.push(.Round { who: to, lane, step: i + 1, rounds: r.rounds, until_ns: 0, state: r.state }) }
+        if e.state == .Loop { let r = read_rounds(e.answer); out.push(.Round { who: to, lane, step: i + 1, rounds: r.rounds, every: r.every, until_ns: 0, state: r.state }) }
         else { out.push(.Fork { who: to, lane, step: i + 1, what: e.what.clone(), count }) }
         next += count
         written[at] = i + 1

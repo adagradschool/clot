@@ -280,16 +280,17 @@ test "what was before a checkpoint is kept for as long as a result" {
 test "a worker can't make a checkpoint where there can't be one" {
     let l = Log {}
     for id in ["a", "b"] { commit(mut l, .Start { who: NEXT, id: id.clone(), key: "", kind: "talk", input: "", at_ns: 0 }) }
-    let begin = Record.Round { who: 0, lane: 0, step: 1, rounds: 0, until_ns: 0, state: .None }
-    let go_on = Record.Round { who: 0, lane: 0, step: 1, rounds: 2, until_ns: 0, state: .Some("x") }
+    let begin = Record.Round { who: 0, lane: 0, step: 1, rounds: 0, every: 500, until_ns: 0, state: .None }
+    let go_on = Record.Round { who: 0, lane: 0, step: 1, rounds: 2, every: 500, until_ns: 0, state: .Some("x") }
     assert admit(l.state, 0, go_on) is .None && admit(l.state, 0, begin) is .Some(_)
-    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 2, rounds: 0, until_ns: 0, state: .None }) is .None
-    assert admit(l.state, 0, .Round { who: 0, lane: 1, step: 1, rounds: 0, until_ns: 0, state: .None }) is .None
-    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 0, until_ns: 5, state: .None }) is .None
-    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 0, until_ns: 0, state: .Some("x") }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 2, rounds: 0, every: 500, until_ns: 0, state: .None }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 1, step: 1, rounds: 0, every: 500, until_ns: 0, state: .None }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 0, every: 500, until_ns: 5, state: .None }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 0, every: 500, until_ns: 0, state: .Some("x") }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 0, every: 3, until_ns: 0, state: .None }) is .None
     commit(mut l, begin)
     assert admit(l.state, 0, begin) is .None && admit(l.state, 0, go_on) is .Some(_)
-    assert admit(l.state, 0, .Round { who: 1, lane: 0, step: 1, rounds: 2, until_ns: 0, state: .Some("x") }) is .None
+    assert admit(l.state, 0, .Round { who: 1, lane: 0, step: 1, rounds: 2, every: 500, until_ns: 0, state: .Some("x") }) is .None
     assert admit(l.state, 0, .Set { who: 0, lane: 0, step: 1, what: LOOP, answer: "1 5 y", state: .Done }) is .None
     // Only the engine itself says these.
     assert admit(l.state, 0, .Next { who: 0, lane: 9, pieces: 0 }) is .None && admit(l.state, 0, .Every { steps: 3 }) is .None
@@ -299,5 +300,5 @@ test "a worker can't make a checkpoint where there can't be one" {
     assert admit(l.state, 0, .Set { who: 0, lane: 1, step: 1, what: "x", answer: "", state: .Done }) is .None
     assert admit(l.state, 0, .Set { who: 0, lane: 2, step: 1, what: "x", answer: "", state: .Done }) is .Some(_)
     commit(mut l, .Set { who: 0, lane: 0, step: 2, what: "x", answer: "", state: .Done })
-    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 9, until_ns: 0, state: .Some("x") }) is .None
+    assert admit(l.state, 0, .Round { who: 0, lane: 0, step: 1, rounds: 9, every: 500, until_ns: 0, state: .Some("x") }) is .None
 }

@@ -354,8 +354,8 @@ fn admit(s: State, who: u64, r: Record) -> Option<Record> {
         .Fork { who: 0, lane, step, what, count } if split_size(what) == .Some(count) && count <= MOST_BRANCHES => .Fork { who, lane, step, what: what.clone(), count }
         .Drop { who: 0, lane, step, what, name } => .Drop { who, lane, step, what: what.clone(), name: name.clone() }
         .Put { who: 0, lane, step, what, name, value } => .Put { who, lane, step, what: what.clone(), name: name.clone(), value: value.clone() }
-        .Round { who: 0, lane, step, rounds, until_ns: 0, state } if (state is .None) == (rounds == 0) => {
-            let to: Record = .Round { who, lane, step, rounds, until_ns: 0, state: state.clone() }
+        .Round { who: 0, lane, step, rounds, every, until_ns: 0, state } if (state is .None) == (rounds == 0) && every == s.every => {
+            let to: Record = .Round { who, lane, step, rounds, every, until_ns: 0, state: state.clone() }
             return if fits(s, to) && !s.all[who].lanes[slot(s, who, lane)].lost && (step > s.all[who].lanes[slot(s, who, lane)].history.len()) == (rounds == 0) { .Some(to) } else { .None }
         }
         _ => return .None
@@ -456,7 +456,12 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
         if said is .Took { lane, step, from_ns, to_ns } { hear_took(mut l, lane, step, from_ns, to_ns); continue }
         let .Some(real) = admit(l.state, who, said) else { fail Unreadable {} }
         let before = ticket_given_up(l.state, real)
-        if real is .Round { lane, step, rounds, state, .. } && rounds > 0 { commit(mut l, .Round { who, lane, step, rounds, until_ns: keep_piece(l, who), state: state.clone() }); continue }
+        if real is .Round { lane, step, rounds, every, state, .. } && rounds > 0 {
+            // They're gone after this.
+            free_lost(mut l, who)
+            commit(mut l, .Round { who, lane, step, rounds, every, until_ns: keep_piece(l, who), state: state.clone() })
+            continue
+        }
         commit(mut l, real)
         if real is .Set { state: .Freed, lane, what, .. } { unlock_here(mut l, who, lane, what[UNLOCK.len()..what.len()].clone()) }
         if before is .Some(t) { leave_lock(mut l, t.0, t.1) }
@@ -478,6 +483,8 @@ fn take_reply(mut l: Log, who: u64, bytes: [u8]) needs { Paper } fails { Unreada
     let broken = ended is .Stuck { .. }
     for a in asks {
         let (lane, step): (u64, u64) = match a { .Send { lane, step, .. } | .Call { lane, step, .. } | .Result { lane, step, .. } | .Cancel { lane, step, .. } | .Lock { lane, step, .. } | .Room { lane, step, .. } | .Outside { lane, step, .. } | .HandOver { lane, step, .. } => (lane, step) }
+        // It asked, then another branch won the race, and then there was a checkpoint.
+        if !has_lane(l.state, who, lane) && lane < l.state.all[who].next_lane { continue }
         // Always the next step of a lane: an answer that's there already isn't asked for. Only a call
         // can have been begun before.
         if !has_place(l.state, who, lane, step) { fail Unreadable {} }
