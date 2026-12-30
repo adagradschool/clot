@@ -532,7 +532,7 @@ fn place(mut s: Server, fd: i32) -> u64 {
 
 /// Hands on the connections that belong to other engines. From then on, this one doesn't touch them.
 fn see_off(mut s: Server, mut poll: std.sys.Poller) needs { Dial, std.sys.Net, std.sys.Poll, Hall } {
-    for l in std.mem.replace<Vec<Leaving>>(mut s.leaving, Vec.new()) {
+    for l in move std.mem.replace<Vec<Leaving>>(mut s.leaving, Vec.new()) {
         if !s.conns[l.slot].open || !s.conns[l.slot].leaves { continue }
         let fd = s.conns[l.slot].fd
         if (try std.sys.Poll.deregister(mut poll, fd)) is .Err(_) { close(mut s, l.slot); continue }
@@ -547,7 +547,7 @@ fn see_off(mut s: Server, mut poll: std.sys.Poller) needs { Dial, std.sys.Net, s
 
 /// Takes over connections from other engines, and answers what they came for.
 fn take_over(mut s: Server, mut poll: std.sys.Poller, me: u64) needs { Dial, std.sys.Net, std.sys.Poll, Front, Here, Hall, clot.Store } {
-    for c in Hall.collect(me) {
+    for c in move Hall.collect(me) {
         // It was let in already, so it stays, even if this engine has enough of them.
         let slot = place(mut s, c.fd)
         s.conns[slot].rx = c.rest

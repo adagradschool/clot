@@ -1,0 +1,15 @@
+/// clot as a program.
+Package {
+    name: "program"
+    entry: "program.main"
+    caps: [.Fs, .Clock, .Process, .Env, .Stdio, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "server", caps: [.Fs, .Clock, .Process, .Env, .Stdio, .Net, .Random, .Scheduler] }
+        Dep { name: "clot", caps: [.Fs, .Clock, .Process, .Stdio, .Scheduler] }
+        Dep { name: "courier", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "replica", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

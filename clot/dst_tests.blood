@@ -593,7 +593,7 @@ layer WithSlowSteps: Runs needs { Runs, Store, Shop, Van, Dice, Outside } {
 /// The engine that sent these is gone.
 fn orphan_all() needs { Van, Dice } {
     for d in Van.take_deeds() { if Dice.roll(3) > 0 { Van.put_deed(Away { ticket: d.ticket, deed: d.deed.clone(), me: d.me }) } }
-    for p in Van.unload() { if Dice.roll(3) > 0 { Van.put_back(Parcel { call: p.call, orphan: true, me: p.me }) } }
+    for p in move Van.unload() { if Dice.roll(3) > 0 { Van.put_back(Parcel { call: p.call, orphan: true, me: p.me }) } }
 }
 
 fn get_through(c: Call) needs { Outside, Calendar } {

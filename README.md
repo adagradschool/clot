@@ -74,12 +74,12 @@ The three days can go by with nothing running. A crash, a deploy or a reboot in 
 
 ## The first five minutes
 
-Clot isn't on npm or PyPI yet, so build it. That takes [Blood](https://github.com/anomalyco/blood#readme) 0.0.23 and clang 16 or later, on Linux. It has never been tried on a Mac. The workflows need Node 22.18 or later, Bun, or Python 3.10 or later.
+Clot isn't on npm or PyPI yet, so build it. That takes [Blood](https://github.com/anomalyco/blood#readme) 0.0.27 and clang 16 or later, on Linux. It has never been tried on a Mac. The workflows need Node 22.18 or later, Bun, or Python 3.10 or later.
 
 ```sh
 git clone https://github.com/adagradschool/clot && cd clot
 blood pkg fetch
-mkdir -p bin && blood build server.main --release -o bin/clot
+mkdir -p bin && blood build program.main --release -o bin/clot
 export PATH=$PWD/bin:$PATH
 
 clot dev examples/orders.ts                     # or examples/orders.py, with PYTHONPATH=sdk/python

@@ -24,3 +24,16 @@ test "addresses inside the network and plain http are refused unless allowed" {
         assert try_url("nonsense", Rules { allow_http: true }) == "not a URL: nonsense"
     }
 }
+
+fn is_surely_unsent(kind: http.RequestError) -> bool { what_failed(.Request { method: .Post, url: "https://bank.example/", kind: kind.clone() }) is .NotSent { .. } }
+
+test "only what the server can't have seen counts as not sent" {
+    assert is_surely_unsent(.Insecure)
+    assert is_surely_unsent(.PrivateAddress { host: "bank.example", addr: "10.0.0.1" })
+    assert is_surely_unsent(.Connect { detail: "refused" })
+    assert is_surely_unsent(.Timeout { phase: .Connect })
+    // The request may have arrived before these.
+    assert !is_surely_unsent(.Timeout { phase: .Header })
+    assert !is_surely_unsent(.Timeout { phase: .Total })
+    assert !is_surely_unsent(.BadRedirect { detail: "nowhere" })
+}

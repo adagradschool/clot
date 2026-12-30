@@ -464,7 +464,7 @@ fn is_running(s: State, who: u64) -> bool { s.all[who].status is .Running }
 
 fn has_ended(s: State, who: u64) -> bool { match s.all[who].status { .Done { .. } | .Failed { .. } => true, .Running | .Stuck { .. } => false } }
 
-fn next_in_line(s: State, k: u64) -> Option<u64> { if s.keys[k].line.get(0) is .Some(w) { .Some(w.to_owned()) } else { .None } }
+fn next_in_line(s: State, k: u64) -> Option<u64> { if s.keys[k].line.get(0) is .Some(w) { .Some(w) } else { .None } }
 
 fn first_in_line(s: State, who: u64) -> bool {
     let .Some(k) = s.all[who].key else { return true }

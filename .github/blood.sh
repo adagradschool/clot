@@ -1,8 +1,8 @@
 #!/bin/bash
 # Puts the compiler that clot is written for in the PATH of what comes after, on a machine of GitHub's.
 set -euo pipefail
-version=0.0.23
-sum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+version=0.0.27
+sum=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
 to="$RUNNER_TEMP/blood"
 mkdir -p "$to"
 curl -fsSL --retry 3 -o "$to.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
