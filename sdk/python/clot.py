@@ -64,8 +64,8 @@ import uuid as _uuid
 
 # `id`, `all` and `open` are here too. They aren't in this list, so that `from clot import *` leaves Python's own alone.
 __version__ = "0.1.0"
-__all__ = ["step", "workflow", "signal", "start", "get", "sleep", "now", "key", "log", "progress", "patched", "lock", "race", "serve", "lend",
-           "on_lambda", "on_request", "Client", "Clot", "Cluster", "Handle", "Workflow", "Signal", "Failure", "Cancelled", "Interrupted", "NotDone",
+__all__ = ["step", "workflow", "signal", "start", "get", "sleep", "now", "key", "log", "progress", "patched", "lock", "race", "loop", "done", "serve", "lend",
+           "on_lambda", "on_request", "Client", "Clot", "Cluster", "Handle", "Workflow", "Signal", "Done", "Failure", "Cancelled", "Interrupted", "NotDone",
            "Stuck", "Refused", "Unsure", "TimedOut"]
 
 _I = _t.TypeVar("_I")
@@ -205,8 +205,8 @@ class _Kind:
     def __init__(self, act, once, timeout, tries, limit):
         name = getattr(act, "__name__", "")
         # The engine has steps of its own, and their names have spaces.
-        if not name or name == "now" or name == "<lambda>" or _re.search(r"\s", name):
-            raise ValueError(f"{name or act!r} can't be a step's name. A step is a function made with `def`, and not called `now`")
+        if not name or name in ("now", "loop", "<lambda>") or _re.search(r"\s", name):
+            raise ValueError(f"{name or act!r} can't be a step's name. A step is a function made with `def`, and not called `now` or `loop`")
 
         def count(n, what):
             if n is None:
@@ -570,6 +570,37 @@ def race(*branches):
     return _in_workflow("race()").race(branches)
 
 
+class Done(_t.Generic[_O]):
+    """What `done` gives."""
+    __slots__ = ("result",)
+
+    def __init__(self, result: _O):
+        self.result = result
+
+
+@_t.overload
+def done() -> Done[None]: ...
+@_t.overload
+def done(result: _O) -> Done[_O]: ...
+def done(result=None):
+    """Ends a `loop`, which then returns `result`."""
+    return Done(result)
+
+
+def loop(first: _A, round: _t.Callable[[_A], _A | Done[_O]]) -> _O:
+    """Does `round` again and again, until it gives back `clot.done(…)`. The first one gets `first`, and each of the others what the one before returned:
+
+        def hear(chat: Chat):
+            text = message.wait()
+            return clot.done(chat) if text == "bye" else Chat(chat.heard + [text])
+
+        chat = clot.loop(Chat([]), hear)
+
+    It can go on for years without getting slow: once in a while clot writes down the state, and from then on nothing before that runs again. So whatever
+    a round needs from those before it has to be in there, and it has to be JSON. It comes back as the type that `round` says, or as what `first` is."""
+    return _in_workflow("loop()").loop(first, round)
+
+
 # ---- Where the code is right now
 
 
@@ -669,29 +700,40 @@ _guard()
 
 _FOREVER = 2**63 - 1
 _NOWHERE = 0xFFFFFFFF
-_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED, _PATCHED, _POSTED, _AWAY, _HELD, _FREED = range(12)
+_BEGUN, _DONE, _LOST, _ASKED, _WAITING, _FAILED, _CANCELLED, _PATCHED, _POSTED, _AWAY, _HELD, _FREED, _LOOP = range(13)
 _SUSPENDED, _SAVING, _DIVERGED, _ENDED = range(4)
 
 
 class _Entry:
-    __slots__ = ("what", "answer", "state", "fresh", "tries", "input")
+    __slots__ = ("what", "answer", "state", "fresh", "tries", "input", "branches", "rounds")
 
     def __init__(self, what, answer, state, tries=0, input=None):
         self.what, self.answer, self.state, self.fresh, self.tries, self.input = what, answer, state, False, tries, input
+        # How many it split into. And of a loop: the lane its rounds are in, how many there were at the last checkpoint, how many steps later the
+        # next one comes, and the state.
+        self.branches, self.rounds = 0, None
 
 
 class _Lane:
-    __slots__ = ("history", "last")
+    __slots__ = ("history", "last", "lost")
 
-    def __init__(self, last=0):
-        self.history, self.last = [], last
+    def __init__(self, last=0, lost=False):
+        # It's lost if it was in a race that someone else won.
+        self.history, self.last, self.lost = [], last, lost
+
+
+# What a loop is called in the history, and the beginning of each round when it's about what came before.
+_ROUNDS, _ROUND = "loop", "next round"
+# A checkpoint comes after this many steps unless the engine says otherwise, or once they have this many bytes, and more than the state.
+_CHECKPOINT, _CHECKPOINT_BYTES = 500, 1 << 20
 
 
 class _Desk:
     """One workflow: what the engine said about it, and what happened since."""
 
     def __init__(self):
-        self.lanes, self.inbox = [_Lane()], []
+        # By number, and in that order. Nobody gets a number again that someone had.
+        self.lanes, self.next_lane, self.every, self.inbox = {0: _Lane()}, 1, _CHECKPOINT, []
         # Steps that have room, or wait for it: see *Limits* in PROTOCOL.md.
         self.rooms = {}
         self.said = ""
@@ -723,6 +765,10 @@ class _Desk:
 
     def change(self, tag, lane, step, what, *rest):
         """Applies a record, the way the engine will, and sends it along."""
+        if tag == 68:
+            rounds, every, state = rest
+            self.pending += _struct.pack("<BQIIQQQB", 68, 0, lane, step, rounds, every, 0, state is not None) + (b"" if state is None else _text(state))
+            return self.apply(tag, lane, step, what, *rest)
         self.pending += _entry(tag, lane, step, what)
         if tag == 3:
             self.pending += _text(rest[0]) + bytes([rest[1]])
@@ -745,26 +791,91 @@ class _Desk:
         self.count += 1
         if tag == 3:
             self.write(lane, step, what, rest[0], rest[1])
+            if what.startswith("first "):
+                self.drop_losers(lane, step, int(rest[0]))
         elif tag == 4:
             at = next(i for i, m in enumerate(self.inbox) if m[0] == rest[0])
             _, payload, bad = self.inbox.pop(at)
             self.write(lane, step, what, ("!" if bad else "+") + payload, _DONE)
         elif tag == 8:
-            last = self.lanes[lane].last
-            self.write(lane, step, what, str(len(self.lanes)), _DONE)
-            self.lanes += [_Lane(last) for _ in range(rest[0])]
+            last, lost = self.lanes[lane].last, self.lanes[lane].lost
+            self.write(lane, step, what, str(self.next_lane), _DONE).branches = rest[0]
+            for _ in range(rest[0]):
+                self.add_lane(last, lost)
+        elif tag == 68:
+            history, last, lost = self.lanes[lane].history, self.lanes[lane].last, self.lanes[lane].lost
+            if step <= len(history):
+                # What was before a checkpoint isn't needed any more.
+                for old in self.under(history[step - 1].rounds[0]):
+                    self.lanes.pop(old, None)
+                    for at in [at for at in self.rooms if at[0] == old]:
+                        del self.rooms[at]
+                last = self.count
+            self.write(lane, step, what, "", _LOOP).rounds = self.next_lane, *rest
+            self.add_lane(last, lost)
         elif tag == 13:
-            self.write(lane, step, what, rest[0], _WAITING)
-            self.lanes[lane].history[step - 1].tries = rest[1]
+            self.write(lane, step, what, rest[0], _WAITING).tries = rest[1]
+
+    def add_lane(self, last, lost):
+        self.lanes[self.next_lane] = _Lane(last, lost)
+        self.next_lane += 1
+
+    def drop_losers(self, lane, step, winner):
+        """Whoever didn't win a race never goes on."""
+        split = self.lanes[lane].history[step - 2] if step > 1 else None
+        for i in range(split.branches if split else 0):
+            if i != winner:
+                for no in self.under(int(split.answer) + i):
+                    if no in self.lanes:
+                        self.lanes[no].lost = True
+
+    def under(self, lane):
+        """This lane and all that came from it."""
+        out = [lane]
+        for no in out:
+            for e in self.lanes[no].history if no in self.lanes else ():
+                if e.rounds:
+                    out.append(e.rounds[0])
+                elif e.branches:
+                    out += range(int(e.answer), int(e.answer) + e.branches)
+        return out
+
+    def must_stay(self, lanes):
+        """Whether something in these lanes must not be forgotten. If the workflow was told there that it's cancelled, it would be told again. And
+        whoever has a lock has to give it back first.
+
+        The engine and every run have to come to the same answer here and in `is_long`, because where a checkpoint was is a part of the keys of steps."""
+        for l in (self.lanes[no] for no in lanes if no in self.lanes):
+            for i, e in enumerate(l.history):
+                if e.state == _CANCELLED:
+                    return True
+                if not l.lost and e.state in (_HELD, _POSTED) and e.what.startswith("lock ") \
+                        and not any(later.state == _FREED and later.what == "un" + e.what for later in l.history[i + 1:]):
+                    return True
+        return False
+
+    def is_long(self, lanes, every, size):
+        """Whether these lanes have enough in them for a checkpoint. `size` is how big the state was at the last one."""
+        steps, most, all = 0, max(_CHECKPOINT_BYTES, size), []
+        for l in (self.lanes[no] for no in lanes if no in self.lanes):
+            if not l.lost:
+                steps += len(l.history)
+                for e in l.history:
+                    all += e.what, e.answer if e.state in (_DONE, _FAILED) else "", e.input or ""
+        letters = sum(map(len, all))
+        # A letter has at most four bytes, so most of the time there's no need to look at them.
+        return steps >= every or letters * 4 >= most and sum(_size(text) for text in all) >= most
 
     def write(self, lane, step, what, answer, state):
         history = self.lanes[lane].history
         if step <= len(history):
             was = history[step - 1]
-            history[step - 1] = _Entry(what, answer, state, was.tries, was.input if was.what == what else None)
+            e = history[step - 1] = _Entry(what, answer, state, was.tries, was.input if was.what == what else None)
         else:
-            history.append(_Entry(what, answer, state))
+            e = _Entry(what, answer, state)
+            history.append(e)
         self.lanes[lane].last = self.count
+        return e
 
     def ask(self, tag, lane, step, what, rest):
         self.asked += 1
@@ -774,7 +885,7 @@ class _Desk:
         how, detail, why = self.stop or (_ENDED, 0, None)
         if why is not None:
             status, text = 2, why
-        fresh = [(n, i + 1) for n, l in enumerate(self.lanes) for i, e in enumerate(l.history) if e.fresh and e.state == _BEGUN]
+        fresh = [(n, i + 1) for n, l in self.lanes.items() for i, e in enumerate(l.history) if e.fresh and e.state == _BEGUN]
         out = _struct.pack("<BQ", how, detail) + b"\x06" + _struct.pack("<QB", 0, status) + _text(text)
         out += _struct.pack("<I", len(fresh)) + b"".join(_struct.pack("<II", *p) for p in fresh)
         return out + _struct.pack("<I", self.asked) + self.asks + self.pending
@@ -825,6 +936,8 @@ class _Branch:
         self._knows = parent is not None and parent._knows
         # It has a lock, or had one where it split.
         self._locked = parent is not None and parent._locked
+        # If these are the rounds of a loop: how many there were before this one.
+        self._rounds = None
         # Whoever started this branch has gone on after it ended.
         self._past = parent is not None and (parent._past or len(desk.lanes[parent._lane].history) > parent._step)
 
@@ -1134,6 +1247,60 @@ class _Branch:
             return ended[1]
         self._join(worst, any_knows, first, len(branches))
 
+    def loop(self, first, round):
+        self._ready()
+        if not callable(round):
+            raise self.refuse("loop() takes a state and a function: clot.loop(Chat(), hear)")
+        d, wants = self._desk, self.sure(lambda: _state_of(first, round))
+        if not self._advance(_ROUNDS):
+            d.change(68, self._lane, self._step, _ROUNDS, 0, d.every, None)
+        if not self._entry().rounds:
+            # It's one of the workflow's own steps, and happens to have this name.
+            self._changed()
+        lane, rounds, _, state = self._entry().rounds
+        own = _Branch(d, lane, self)
+        own._rounds = rounds
+
+        def run():
+            now = first if state is None else own._read_state(state, wants)
+            while True:
+                out = round(now)
+                if isinstance(out, Done):
+                    return out.result
+                if out is None:
+                    raise own.refuse("a round of loop() returned nothing: it has to return the state for the next one, or clot.done(…)")
+                if _inspect.isawaitable(out):
+                    if _inspect.iscoroutine(out):
+                        out.close()
+                    raise own.refuse("a round of loop() can't be an `async def`: write it like a workflow, as an ordinary function")
+                own._ready()
+                now = own._round_over(out, wants)
+        ended = own.attempt(run)
+        stop, d.stop = d.stop, None
+        self._join(stop, own._knows, own._lane, 1)
+        if not ended[0]:
+            raise ended[1]
+        return ended[1]
+
+    def _read_state(self, text, wants):
+        return self.sure(lambda: _fit(text, wants, "the state of a loop"))
+
+    def _round_over(self, state, wants):
+        """Gives the state for the next round, which begins in a new lane if there's a checkpoint."""
+        d, up = self._desk, self._parent
+        _, _, every, before = up._entry().rounds
+        self._rounds += 1
+        if self._was_here():
+            return state
+        under = d.under(self._lane)
+        if not d.is_long(under, every, _size(before or "")) or d.must_stay(under):
+            return state
+        text = self.sure(lambda: _to_json(state, "the state of a loop"))
+        d.change(68, up._lane, up._step, _ROUNDS, self._rounds, d.every, text)
+        self._lane, self._step, self._logs, self._gave = d.next_lane - 1, 0, 0, None
+        # As it will be for later runs, in case something gets lost on the way.
+        return self._read_state(text, wants)
+
     def _split(self, branches, called):
         """Gives the number of the first branch's lane."""
         for b in branches:
@@ -1162,7 +1329,7 @@ class _Branch:
         if stop:
             self._halt(*stop)
         self._knows, lanes = knows, self._desk.lanes
-        lanes[self._lane].last = max([lanes[self._lane].last] + [l.last for l in lanes[first:first + count]])
+        lanes[self._lane].last = max(lanes[no].last for no in (self._lane, *range(first, first + count)))
 
     def attempt(self, act):
         """Runs it until it ends, and gives (True, what it returned) or (False, what it raised). `None` if it had to stop."""
@@ -1266,6 +1433,8 @@ class _Branch:
             for e in reversed(self._desk.lanes[at._lane].history[:i]):
                 if e.state != _PATCHED:
                     return e.what
+            if at._rounds is not None:
+                return _ROUND
             at = at._parent
             i = at._step if at else 0
         return None
@@ -1360,6 +1529,10 @@ def _other_input(what, was, now):
 
 def _in_words(what):
     first, *rest = what.split(" ")
+    if what == _ROUNDS:
+        return "a loop"
+    if what == _ROUND:
+        return "the beginning of a round"
     if first == "wait" and rest:
         return f'signal "{" ".join(rest[:-1])}"'
     if first == "sleep":
@@ -1460,6 +1633,17 @@ def _fit(text, type, what):
     except _Unfit as e:
         got = _dump(e.got)
         raise TypeError(f"{what}{': ' + e.at.lstrip('.') if e.at else ''} should be {e.want}, not {got if len(got) <= 100 else got[:100] + '…'}") from None
+
+
+def _state_of(first, round):
+    """What the state of a loop is, as far as anyone says."""
+    if _inspect.isfunction(round) or _inspect.ismethod(round):
+        takes = next(iter(_inspect.signature(round).parameters), None)
+        hints = _hints(round, getattr(round, "__name__", "a round"))
+        if takes in hints:
+            return hints[takes]
+    # `list` says nothing about what's in it, so that stays as JSON has it.
+    return _t.Any if type(first) in (dict, list, str, int, float, bool, type(None)) else type(first)
 
 
 class _Unfit(Exception):
@@ -1743,6 +1927,11 @@ def _text(s):
     return _struct.pack("<I", len(b)) + b
 
 
+def _size(s):
+    """In bytes, once it's written down."""
+    return len(s) if s.isascii() else len(s.encode(errors="replace"))
+
+
 def _entry(tag, lane, step, what):
     return _struct.pack("<BQII", tag, 0, lane, step) + _text(what)
 
@@ -1785,7 +1974,10 @@ class _Reader:
 def _unpack(r):
     d = _Desk()
     fresh, unsaved = r.places(), r.places()
-    if r.take("B") != 1:
+    tag = r.take("B")
+    if tag == 70:
+        d.every, tag = r.take("QB")
+    if tag != 1:
         raise ValueError("a job starts with its workflow")
     d.id, _, d.kind, d.input = r.text(), r.text(), r.text(), r.text()
     while r.at < len(r.data):
@@ -1803,6 +1995,11 @@ def _unpack(r):
         elif tag == 57:
             r.take("Q")
             d.trace = r.text()
+        elif tag == 68:
+            _, lane, step, rounds, every, _, has_state = r.take("QIIQQQB")
+            d.apply(tag, lane, step, _ROUNDS, rounds, every, r.text() if has_state else None)
+        elif tag == 69:
+            _, d.next_lane, _ = r.take("QIQ")
         elif tag == 62:
             _, lane, step = r.take("QII")
             d.lanes[lane].history[step - 1].input = r.text()
@@ -1820,7 +2017,7 @@ def _unpack(r):
                 d.rooms[lane, step] = what, r.take("B") == 1
             else:
                 raise ValueError(f"record {tag} is new to this version")
-    for l in d.lanes:
+    for l in d.lanes.values():
         l.last = 0
     for lane, _ in unsaved:
         d.lanes[lane].last = d.count + 1
@@ -1917,7 +2114,7 @@ class _Hands:
             d = self.desks[place]
             d.pending, d.asks, d.asked, d.stop, d.wrong = bytearray(), bytearray(), 0, None, None
             # The job before may have said that some lanes weren't saved. That's over, even if nothing was added since.
-            for lane in d.lanes:
+            for lane in d.lanes.values():
                 lane.last = 0
         else:
             d = _unpack(r)

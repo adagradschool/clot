@@ -117,7 +117,7 @@ const kinds = new WeakMap<object, Kind>();
 
 function kindOf(name: string, { once = false, timeout = "1m", tries, limit }: StepOptions): Kind {
   // The engine has steps of its own, and their names have spaces.
-  if (!/^[^\s\p{C}]+$/u.test(name) || name === "now") throw new Error(`${JSON.stringify(name)} can't be a step's name: no spaces, and not "now"`);
+  if (!/^[^\s\p{C}]+$/u.test(name) || name === "now" || name === LOOP) throw new Error(`${JSON.stringify(name)} can't be a step's name: no spaces, and not "now" or "loop"`);
   const count = (n: number, what: string) => {
     if (!Number.isSafeInteger(n) || n < 1) throw new Error(`the ${what} of "${name}" has to be a whole number from 1`);
     return BigInt(n);
@@ -435,7 +435,7 @@ type Settled = { ok: true; value: unknown } | { ok: false; error: unknown };
 
 /** What a loop is called in the history, and the beginning of each round when it's about what came before. */
 const LOOP = "loop";
-const NEW_ROUND = "round";
+const NEW_ROUND = "next round";
 /** A checkpoint comes after this many steps, unless the engine says otherwise. */
 const CHECKPOINT = 500n;
 /** Or once they have this many bytes, and more than the state. */

@@ -218,7 +218,7 @@ fn tell_piece(w: Workflow, before: Entry, gone: Vec<Lane>) -> std.bytes.Bytes {
 // In a run.
 
 /// What the first step of a round comes after, if there's nothing in its lane yet.
-const NEW_ROUND: str = "round"
+const NEW_ROUND: str = "next round"
 
 /// Gives the state of the last checkpoint, if there was one.
 fn enter_loop(mut l: Log) -> Option<str> fails { Stop, Failure } {
