@@ -99,11 +99,12 @@ python3 conformance/apart_check.py bin/clot   # clot as a package in a Blood pro
 ```sh
 BLOOD_CPU=generic blood build program.main --release --target x86_64-unknown-linux-musl -o clot-linux-x64       # needs musl-dev
 BLOOD_CPU=generic blood build program.main --release --target aarch64-unknown-linux-musl -o clot-linux-arm64    # needs BLOOD_MUSL_SYSROOT too
-python3 packages/make.py dist tsc linux-x64=clot-linux-x64 linux-arm64=clot-linux-arm64
+BLOOD_CPU=generic MACOSX_DEPLOYMENT_TARGET=15.0 blood build program.main --release -o clot-darwin-arm64         # on a Mac
+python3 packages/make.py dist tsc linux-x64=clot-linux-x64 linux-arm64=clot-linux-arm64 darwin-arm64=clot-darwin-arm64
 python3 packages/check.py dist                  # installs them with npm, Bun, pnpm, pip and uv, and kills what they start
 ```
 
-The first two need musl for that system: `BLOOD_MUSL_SYSROOT` is where Debian's `musl-dev` for arm64 was unpacked. The engine for ARM has only run in an emulator so far, where a workflow survived `kill -9`. What makes HTTP calls for workflows can't start in there, so that's untested on ARM. The one for Macs (`darwin-arm64`) has to be built on a Mac, and nobody has tried yet. `make.py` takes it when it's there. The version is in `server/options.blood` and in `clot.py`, and both have to be the same.
+The first two need musl for that system: `BLOOD_MUSL_SYSROOT` is where Debian's `musl-dev` for arm64 was unpacked. The engine for ARM passes `check.py` with npm and pip on a real CPU, but HTTP calls for workflows are untested there. The one for Macs (`darwin-arm64`) has to be built on a Mac, and passes the same checks. `check.py` itself needs `/proc`, so on a Mac it has to be changed first. The version is in `server/options.blood` and in `clot.py`, and both have to be the same.
 
 ## Benchmark
 

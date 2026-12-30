@@ -122,14 +122,15 @@ order-1  waits for signal "approval", for 3 days at most
 
 Now stop `clot dev` with Ctrl-C, or kill it, and start it again. Then approve the order with `node examples/buy.ts 1 yes`. It goes on where it was, and nobody pays twice.
 
-**In a project of your own**, install `useclot`. It has the engine in it, for Linux on x64 and ARM, so there's nothing to build. It isn't on npm or PyPI yet, but in the [release](https://github.com/adagradschool/clot/releases):
+**In a project of your own**, install `useclot`. It has the engine in it, for Linux on x64 and ARM and for Macs with Apple silicon, so there's nothing to build. It isn't on npm or PyPI yet, but in the [release](https://github.com/adagradschool/clot/releases):
 
 ```sh
 npm install https://github.com/adagradschool/clot/releases/download/v0.1.0/useclot-0.1.0.tgz      # or bun add, or pnpm add
-pip install https://github.com/adagradschool/clot/releases/download/v0.1.0/useclot-0.1.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.musllinux_1_1_x86_64.whl
+pip install https://github.com/adagradschool/clot/releases/download/v0.1.0/useclot-0.1.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.musllinux_1_1_x86_64.whl      # Linux on x64
+pip install https://github.com/adagradschool/clot/releases/download/v0.1.0/useclot-0.1.0-py3-none-macosx_15_0_arm64.whl      # a Mac, with macOS 15 or later
 ```
 
-The `clot` command comes with it, for example as `npx clot dev orders.ts`. For ARM, take the Python package with `aarch64` in its name. Each SDK is also just one file without dependencies, [clot.ts](sdk/typescript/clot.ts) and [clot.py](sdk/python/clot.py), so you can import it by its path instead.
+The `clot` command comes with it, for example as `npx clot dev orders.ts`. For Linux on ARM, take the Python package with `aarch64` in its name. Each SDK is also just one file without dependencies, [clot.ts](sdk/typescript/clot.ts) and [clot.py](sdk/python/clot.py), so you can import it by its path instead.
 
 Any other program can start a workflow. It needs `order` too, so keep `serve` in a file of its own if others import it.
 
