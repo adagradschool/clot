@@ -159,10 +159,10 @@ const BIGGEST: u64 = 67108864
 fn hire(o: CrewOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } { launch(o.command, o.megabytes, o.url)? }
 
 fn launch(command: Vec<str>, megabytes: u64, url: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    // The shell sets the limits and then becomes the worker.
+    // The shell sets the limits and then becomes the worker. A Mac has no /proc, and refuses any limit on memory.
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "ulimit -c 0; ulimit -d ${megabytes * 1024}; ${if url == "" { "" } else { "export CLOT_URL=\"$0\"; " }}export CLOT_STDIO=1; exec \"$@\"")
+    std.sys.arg(mut cmd, "ulimit -c 0; [ ! -e /proc ] || ulimit -d ${megabytes * 1024}; ${if url == "" { "" } else { "export CLOT_URL=\"$0\"; " }}export CLOT_STDIO=1; exec \"$@\"")
     std.sys.arg(mut cmd, url)
     for a in command { std.sys.arg(mut cmd, a) }
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?

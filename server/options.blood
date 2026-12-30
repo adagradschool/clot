@@ -251,11 +251,11 @@ fn start(g: Given) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio
     }
 }
 
-/// Where this program is, to start another one of it. Only Linux has a file that says so.
+/// Where this program is, to start another one of it. Only Linux has a file that says so. On a Mac, `resolve` also takes what isn't there.
 fn own_path() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    if (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(path) { return path }
+    if there("/proc/self/exe") && (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(path) { return path }
     let name = if std.sys.Env.arg0_bytes() is .Some(b) { b.to_str() ?? "clot" } else { "clot" }
     if name.contains("/") { return std.sys.Fs.resolve(name)? }
-    for folder in (std.sys.Env.var("PATH") ?? "").split(":") { if folder != "" && (try std.sys.Fs.resolve("$folder/$name")) is .Ok(path) { return path } }
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") { if folder != "" && there("$folder/$name") && (try std.sys.Fs.resolve("$folder/$name")) is .Ok(path) { return path } }
     fail std.sys.IoError { kind: .NotFound, path: name }
 }
