@@ -84,7 +84,7 @@ fn wait_after(b: Backoff, n: u64, key: str) -> i64 {
     ns - (std.hash.crc32c(std.bytes.of_str("$key $n")).to_u64() % (half.to_u64() + 1)).to_i64()
 }
 
-fn tries_of(l: Log, who: u64, lane: u64, step: u64) -> u64 { if step <= l.state.all[who].lanes[lane].history.len() { l.state.all[who].lanes[lane].history[step - 1].tries } else { 0 } }
+fn tries_of(l: Log, who: u64, lane: u64, step: u64) -> u64 { if step <= l.state.all[who].lanes[slot(l.state, who, lane)].history.len() { l.state.all[who].lanes[slot(l.state, who, lane)].history[step - 1].tries } else { 0 } }
 
 /// Writes down that this step failed and when it's tried again. `false` if it's had all its
 /// attempts. `maybe` says that one of them could have got through all the same.

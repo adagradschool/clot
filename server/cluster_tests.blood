@@ -162,6 +162,72 @@ test "the log stays short, and every new leader starts from a copy without missi
     }
 }
 
+layer Listeners: clot.Workflows needs { clot.Journal, clot.Signals } { fn run(_kind: str, _input: str) -> str fails { clot.Stop, clot.Interrupted, clot.Failure } { listen()? } }
+
+/// Hears numbers for ever, and has all of them in its state.
+fn listen() -> str needs { clot.Journal, clot.Signals } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.rounds<str, str>("") { had =>
+        let n = clot.Signals.wait("n")?
+        if n == "end" { return clot.Round<str, str>.Done { result: had.clone() } }
+        clot.Round<str, str>.Again { state: "$had ${clot.Journal.record("heard", n)?}" }
+    }?
+}
+
+/// Leaders go in the middle of a save, a copy, or while what was before a checkpoint moves into a file.
+test "loops go on at the next leader, which has all that was before their checkpoints" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
+        let g = std.rand.seeded(seed)
+        // Those that were accepted, and all of them. Whoever wasn't told so doesn't know.
+        let sure: Vec<Vec<str>> = Vec.filled<Vec<str>>(3, Vec.new())
+        let next = 0u64
+        let every = 1 + g.below(5)
+        let last = 12u64
+        for term in 1..last + 1 {
+            Puppet.elect(.Some(term))
+            let options = clot.Options { checkpoint: every, history: .All, compact_over: 0, compact_bytes: 1 + g.below(3000), compact_first: g.below(4) == 0, pack_over: g.below(2) * g.below(1500), park_over: g.below(1000), park_after: std.time.Duration { ns: 0 } }
+            let how = try { provide { ClusterClock, ClusterLog(term, "/c.log", options), clot.Ledger(options), clot.DurableSignals, Listeners } {
+                for c in 0..3u64 { let _ = clot.start("c$c", "listen", "")? }
+                if term == last {
+                    for c in 0..3u64 { assert clot.signal("c$c", "n", "end")? }
+                    clot.run_until_idle()?
+                } else {
+                    for _ in 0..g.below(40) {
+                        let c = g.below(3)
+                        next += 1
+                        // From here on nothing gets saved.
+                        if g.below(40) == 0 { Puppet.elect_quietly(.None) }
+                        if clot.signal("c$c", "n", "$next")? { sure[c].push("$next") }
+                        if g.below(2) == 0 { clot.run_until_idle()? }
+                        if g.below(3) == 0 { clot.Store.save()? }
+                    }
+                }
+                clot.Store.save()?
+                for c in 0..3u64 {
+                    let Some(story) = clot.inspect("c$c") else { assert false; return }
+                    let all: Vec<str> = Vec.new()
+                    for n in 1..story.checkpoints + 1 {
+                        let before = clot.inspect_before("c$c", n)
+                        assert before is .Some(_)
+                        if before is .Some(b) { for s in b.steps { if s.what == "heard" { all.push(s.answer.clone()) } } }
+                    }
+                    for s in story.steps { if s.what == "heard" { all.push(s.answer.clone()) } }
+                    // Each one once, and in order.
+                    for i in 1..all.len() { assert (std.num.parse_u64(all[i - 1]) ?? 0) < (std.num.parse_u64(all[i]) ?? 0) }
+                    if all.len() > every { assert story.checkpoints > 0 }
+                    if term == last {
+                        for n in sure[c] { assert all.contains(n) }
+                        let text = ""
+                        for n in all { text = "$text $n" }
+                        assert clot.status("c$c")? == .Some(clot.Status.Done { result: text })
+                    }
+                }
+            } }
+            assert how is .Ok(_) || term < last
+        }
+        assert next > 0
+    }
+}
+
 test "the next leader has everything the last one saved, and the last one can't save any more" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Pretend } {
         for term in 1..6u64 {

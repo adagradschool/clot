@@ -108,6 +108,25 @@ fn saga(ops: str) -> str needs { Bank, Journal, Now, Dice, Store, Calendar, Time
 fn give_up_if(got: Option<str>) -> str fails { Failure } { if got is .Some(v) { v.clone() } else { fail Failure { reason: CANCELLED } } }
 
 fn one_deed(op: str, n: u64, mut bills: Vec<str>) needs { Bank, Journal, Now, Dice, Store, Calendar, Timers, Signals, Workers } fails { Stop, Interrupted, Failure } {
+    if op == "L" { tour(n, mut bills)? } else { small_deed(op, n, mut bills)? }
+}
+
+@derive(std.Json) struct Tab { at: u64, bills: Vec<str>, why: str }
+
+/// A loop that does all sorts of things. What it paid for is in its state.
+fn tour(n: u64, mut bills: Vec<str>) needs { Bank, Journal, Now, Dice, Store, Calendar, Timers, Signals, Workers } fails { Stop, Interrupted, Failure } {
+    let last = rounds<Tab, Tab>(Tab { at: 0, bills: bills.clone(), why: "" }) { t =>
+        if t.at == 6 || t.why != "" { return Round<Tab, Tab>.Done { result: t.clone() } }
+        let mine = t.bills.clone()
+        let why = try { small_deed(["P", "S10", "A", "C", "R", "G"][(t.at + n) % 6], n * 100 + t.at, mut mine)?; "" } catch { Failure { reason } => reason, _ => ? }
+        Round<Tab, Tab>.Again { state: Tab { at: t.at + 1, bills: mine, why } }
+    }?
+    bills.clear()
+    for b in last.bills { bills.push(b.clone()) }
+    if last.why != "" { fail Failure { reason: last.why.clone() } }
+}
+
+fn small_deed(op: str, n: u64, mut bills: Vec<str>) needs { Bank, Journal, Now, Dice, Store, Calendar, Timers, Signals, Workers } fails { Stop, Interrupted, Failure } {
     match op[0..1] {
         "P" => bills.push(pay()?)
         "S" => Timers.sleep(hours(std.num.parse_i64(op[1..op.len()]) ?? 0))?
@@ -160,7 +179,7 @@ fn random_orders() -> Vec<Wish> needs { Dice } {
     let out: Vec<Wish> = Vec.new()
     for _ in 0..5u64 {
         let ops = "P"
-        for _ in 0..1 + Dice.roll(5) { ops = "$ops ${["P", "S10", "S30", "W20", "B", "C", "K", "D", "A", "G", "R", "Y"][Dice.roll(12)]}" }
+        for _ in 0..1 + Dice.roll(5) { ops = "$ops ${["P", "S10", "S30", "W20", "B", "C", "K", "D", "A", "G", "R", "Y", "L"][Dice.roll(13)]}" }
         out.push(Wish { ops, key: if out.len() % 2 == 0 { "k" } else { "" }, after: if Dice.roll(3) == 0 { 5 + Dice.roll(40).to_i64() } else { 0 } })
     }
     out

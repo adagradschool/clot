@@ -21,6 +21,8 @@ layer Guards: Workflows needs { Journal, Timers, Signals, Workers } {
             }
             "nested" => { Journal.lock(input)?; Journal.lock("other")?; "both" }
             "nested deep" => { Journal.lock(input)?; branch_with_lock()?; "both" }
+            // Two branches want the same one.
+            "both sides" => { let how = both_in_line(input)?; let _ = Signals.wait("end")?; how }
             // One after the other is no trouble, and nor are branches that have one each.
             "twice" => { for name in [input.clone(), "other", input.clone()] { Journal.lock(name)?; Journal.unlock(name)? }; "twice" }
             "each" => one_each(input)?
@@ -36,6 +38,20 @@ layer Guards: Workflows needs { Journal, Timers, Signals, Workers } {
             _ => ""
         }
     }
+}
+
+fn in_line_for(name: str) -> str needs { Journal, Signals } fails { Stop, Failure } {
+    try { Journal.lock(name)? } catch { Failure { reason } => return reason, _ => ? }
+    try { let _ = Signals.wait("go")? } catch { Failure { .. } => { }, _ => ? }
+    Journal.unlock(name)?
+    "gave it back"
+}
+
+fn both_in_line(name: str) -> str needs { Journal, Signals } fails { Stop, Failure } {
+    let both = all<str>(2) { _i => try { in_line_for(name)? } }?
+    let out = ""
+    for b in both { out = "$out${b ?? "?"}. " }
+    out
 }
 
 fn with_part(name: str) -> str needs { Journal, Signals } fails { Stop, Interrupted, Failure } { lock<str>(name) { how_it_ends()? }? }
@@ -211,7 +227,7 @@ test "a worker can't take a lock, or give back what it doesn't have" {
         guards_run()?
         let l = Store.swap(empty_log())
         let (a, b) = (l.state.by_id.get_cloned("a") ?? 9, l.state.by_id.get_cloned("b") ?? 9)
-        let ticket = l.state.all[b].lanes[0].history[0].answer.clone()
+        let ticket = l.state.all[b].lanes[slot(l.state, b, 0)].history[0].answer.clone()
         let set = Record.Set { who: 0, lane: 0, step: 1, what: "lock x", answer: ticket.clone(), state: .Held }
         assert admit(l.state, b, set) is .None && admit(l.state, a, set) is .None
         assert admit(l.state, b, .Set { who: 0, lane: 0, step: 1, what: "lock x", answer: "", state: .Freed }) is .None
@@ -253,6 +269,18 @@ test "the same in a worker" {
         assert who_has("y") == "a+1" && who_has("v") == "r+1" && cancel("a")? && signal("r", "go", "")?
         idle_apart()?
         assert who_has("y") == "b+0" && who_has("v") == "s+0" && has_said("a")? == "gave it back"
+    } }
+}
+
+test "a branch gives a lock back and the next one gives up waiting for it, in one go" {
+    provide { std.sys.MemFs, TestTime, Seeded(1), FileLog("/l", Options {}), Ledger(Options {}) } { provide { SameTime, WorkerDesk, DurableTimers, DurableSignals, DurableWorkers, Guards } {
+        begin_all(["a"], "both sides", "x")?
+        idle_apart()?
+        assert who_has("x") == "a+1" && cancel("a")?
+        idle_apart()?
+        assert who_has("x") == "nobody" && signal("a", "end", "")?
+        idle_apart()?
+        assert has_said("a")? == "gave it back. cancelled. "
     } }
 }
 

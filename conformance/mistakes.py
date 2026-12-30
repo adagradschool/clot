@@ -231,4 +231,31 @@ try:
 except TypeError as e:
     assert "plain `def`" in str(e)
 
+
+@flow
+def round_nothing():
+    clot.loop(0, lambda n: None)
+
+
+@flow
+def round_async():
+    async def later(n): return clot.done(n)
+    return clot.loop(0, later)
+
+
+@flow
+def round_not_json():
+    return clot.loop(0, lambda n: {1, 2} if n == 0 else object())
+
+
+@flow
+def round_no_function():
+    return clot.loop(0, 5)
+
+
+@flow
+def rounds():
+    return [clot.loop(0, lambda n: clot.done(n) if n == 3 else n + 1), clot.loop("", lambda s: clot.done())]
+
+
 clot.serve(flows)

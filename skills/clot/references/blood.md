@@ -63,6 +63,19 @@ fn trip(guest: str) -> str needs { clot.Steps, clot.Timers } fails { clot.Stop, 
 
 Both are in the repository in `examples/blood`, with tests.
 
+**For what goes on for ever, use `clot.rounds` instead of `loop`.** Each round gets the state that the one before gave. Everything that it needs from earlier rounds has to be in there, because clot drops the rest at a checkpoint:
+
+```blood
+fn chat(user: str) -> str needs { clot.Steps, clot.Signals } fails { clot.Stop, clot.Failure } {
+    let last = clot.rounds<Chat, Chat>(Chat { user: user.clone(), messages: [] }) { state =>
+        let text = message.wait()?
+        if text == "bye" { return clot.Round<Chat, Chat>.Done { result: state.clone() } }
+        clot.Round<Chat, Chat>.Again { state: Desk.Steps.reply(state.clone(), text)? }
+    }?
+    "${last.messages.len()} messages"
+}
+```
+
 ## Its test
 
 ```blood

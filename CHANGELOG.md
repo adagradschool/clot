@@ -5,6 +5,7 @@
 The first version.
 
 - Workflows in TypeScript, Python and Blood: steps, signals, sleeps, locks, limits, `all` and `race`, workflows that start others, `patched`, and undoing after a failure or a cancel.
+- `loop`, for workflows that go on for ever. It writes down its state every 500 steps, and what was before that goes to disk and never runs again.
 - `simulate` tests them against the real engine. It can crash before and after every step.
 - The program `clot`: one file for its log, an HTTP API, a dashboard, `dev`, `list`, `show`, `retry` and `patches`, metrics and traces.
 - Workers next to the engine, on other machines, in serverless functions, or clot inside your program with `open`.

@@ -56,11 +56,14 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 
 | Tag | Record | What follows | In a job | In a reply |
 |---|---|---|---|---|
-| 1 | the workflow. Always first | id, key, kind, input: texts | yes | |
+| 70 | after how many steps a loop has a checkpoint. It comes before the workflow, and it's 500 if it's not there | `u64` | yes | |
+| 1 | the workflow. Always first, but for that | id, key, kind, input: texts | yes | |
 | 11 | a value of its key | key, name, value: texts | yes | |
 | 3 | set a step | entry, answer: text, state: `u8` | yes | yes |
 | 13 | a step failed, and is tried again | entry, answer: text, attempts so far: `u64` | yes | yes |
 | 8 | a split | entry, number of branches: `u32` | yes | yes |
+| 68 | a loop begins, or has a [checkpoint](#loops) | `u64` 0, lane, step: `u32`, rounds so far, steps between checkpoints: `u64`, `u64` 0 (in a job it can be anything), `u8` 1 if there's a state, and then the state: text | yes | yes |
+| 69 | which number the next new lane gets. Only if some are missing | `u64` 0, lane: `u32`, `u64` that's not for you | yes | |
 | 2, 12 | an unread signal, or a rejection | `u64`, name, payload: texts | yes | |
 | 16 | the workflow is cancelled | `u64` | yes | |
 | 4 | take the first signal with this name | entry, name: text | | yes |
@@ -74,15 +77,16 @@ is. Steps count from 1 in each lane. Lane 0 is the workflow itself, and each bra
 | 58 | how long a step took | lane, step: `u32`, from, to: `u64` | | yes |
 
 States: 0 begun, 1 done, 2 lost, 3 asked, 4 waiting for the next attempt, 5 failed, 6 cancelled, 7 patched, 8 another engine was asked, 9 it goes on
-outside of the run (only in jobs), 10 it has a lock (only in jobs), 11 it gave a lock back.
+outside of the run (only in jobs), 10 it has a lock (only in jobs), 11 it gave a lock back, 12 a loop.
 
 Applying a record, for both sides:
 
 - **3** makes the step what it says. Its attempts stay.
 - **13** makes the state *waiting* and sets the attempts. The answer is when it's due, a space, `-`, and why.
   (In a job it can be `+`: an earlier attempt of a call may have got through.)
-- **8** makes the step done. The answer is the number of the first new lane, which is how many there were.
+- **8** makes the step done. The answer is the number of the first new lane. New ones count on from the last one there ever was, also if that one is gone.
 - **4** takes the signal out and makes the step done. The answer is `+` or, if it was rejected, `!`, and the payload.
+- **68** gives the step the state 12 and one new lane, for the rounds that follow. If the loop was there already, its old lane goes, with every lane that came from that one.
 - **10** makes the step done with an empty answer. Without a key, the value goes nowhere.
 - **45** and **46** make the step done with an empty answer, and remove that value, or all of them.
 
@@ -122,7 +126,7 @@ Say what was there and what's there now, because someone has to find the place. 
 
 Before each comparison, skip any steps in the history that are *patched* (7): the code no longer asks about those changes.
 
-The SDKs here only have effects, sleeps, signals, children, cancelling, results and splits. The rest is for others, and Blood uses it.
+The SDKs here only have effects, sleeps, signals, children, cancelling, results, splits and loops. The rest is for others, and Blood uses it.
 
 | Step | Called | Without an answer |
 |---|---|---|
@@ -135,6 +139,7 @@ The SDKs here only have effects, sleeps, signals, children, cancelling, results 
 | remove a value | `remove NAME` | 45 |
 | remove all values | `clear values` | 46 |
 | split | `split COUNT` | 8 |
+| do something again and again | `loop` | 68, without a state. See [Loops](#loops) |
 | signal another | `send TO NAME PAYLOAD` | ask 1. Then the answer is `sent` or `gone` |
 | start another | `call ID KIND` | ask 2, or 5 to have it begin later, or 8 in another pool |
 | cancel another | `cancel ID` | ask 6. Then the answer is `sent` or `gone` |
@@ -169,6 +174,8 @@ workflow after the last one: as *diverged* if any is, or else *saving* if any is
 for the first that ends well, or `first bad of COUNT` for the first that doesn't. Run the branches in order, and as soon as one wins, set that step
 done, with the number of the winner, from 0. The rest never run again. If the step is there already, run
 only the winner, to get its answer. If they all end and none wins, there's no such step. After a race, the parent has the unsaved records of the winner only.
+
+**Loops** are described [below](#loops). Their rounds are in a lane of their own, like the one branch of a split.
 
 **Patches.** `patched(name)` lets the code ask whether it may do something in a new way. It never stops the run, and isn't compared
 with the history like a step. Look at the next steps in the history:
@@ -270,6 +277,30 @@ A lock is for one workflow at a time. `lock NAME` and `unlock NAME` are steps.
 
 The engine sees to the rest: it hands the lock on, also when the workflow ends or the branch loses a race. It refuses an `unlock` from a lane that doesn't
 have the lock.
+
+## Loops
+
+A loop does rounds, and each gets a state from the one before. Once in a while the state is written down. That's a checkpoint, and a run begins there instead of
+going through everything before it.
+
+1. The step is called `loop`. If it's not there, add a record 68 with 0 rounds, no state, and the steps between checkpoints that the job said. If it's there without
+   the state 12, the code has changed.
+2. Go into its lane, like into a branch. Begin with the state from the record, or the one that the workflow gave if there's none, and count rounds on from the record.
+3. After a round that isn't the last: if there's already a next step in this lane (patches don't count), or a record 61 about it, or if a lane that this one came from has any step after that place, go on without a checkpoint. An
+   earlier run was there and did the same.
+4. Otherwise there's a checkpoint if both are true:
+   - **It's long.** In this lane and all that came from it, there are at least as many steps as the *record of the loop* says, not the job. Or what those steps are called, what
+     went into them and their answers (only in the states 1 and 5) take at least 1 MiB, and at least as much as the state at the last checkpoint. Lanes that lost a race don't count.
+   - **Nothing has to stay.** No step in there is *cancelled* (6). And no `lock NAME` with the state 8 or 10 is without an `unlock NAME` with the state 11 later in the same lane, but for lanes
+     that lost a race.
+5. A checkpoint is a record 68 with the rounds so far, the steps between checkpoints that the *job* said, and the state. Go on in the new lane, from step 1. Everything
+   you did in the old one still has to be saved before the next effect, like after a step.
+6. After the last round, leave the lane like a branch. What comes next in the parent has to wait until everything in there is saved.
+
+This has to come out the same whenever a run gets to that point, because the lane is a part of a step's key. Turn the state into JSON and back at a checkpoint, so that the next round
+gets what a later run would.
+
+A lane of a race that's lost, and all that came from it, never counts again. So note that when `first …` is set.
 
 ## Limits
 

@@ -28,8 +28,8 @@ apart python3 conformance/apart_check.py $C
 sdk-python python3 conformance/sdk_check.py python
 sdk-node python3 conformance/sdk_check.py typescript
 sdk-bun python3 conformance/sdk_check.py bun
-same-python python3 conformance/check.py bin/conformance same python
-same-node python3 conformance/check.py bin/conformance same typescript
+same-python python3 conformance/check.py bin/conformance same python 402 200
+same-node python3 conformance/check.py bin/conformance same typescript 402 200
 kill-bun python3 conformance/check.py bin/conformance kill bun
 simulate-node CLOT_ENGINE=$C node --test conformance/simulate_check.ts
 simulate-bun CLOT_ENGINE=$C bun test ./conformance/simulate_check.ts
@@ -71,6 +71,9 @@ forget python3 conformance/forget_check.py $C
 queue-3 ENGINES=3 python3 conformance/queue_check.py $C 24000 8 41
 queue-cluster CLUSTER=3 python3 conformance/queue_check.py $C 24000 8 42
 park python3 conformance/park_check.py $C 15000 6
+loop-python python3 conformance/loop_check.py $C python
+loop-bun ENGINES=3 python3 conformance/loop_check.py $C bun
+loop-cluster CLUSTER=3 ENGINES=3 python3 conformance/loop_check.py $C typescript 12 150 6 2
 cluster python3 conformance/cluster_check.py $C typescript python 5000 60"
 
 if [ "${1:-}" = quick ]; then all=$quick; else all="$quick

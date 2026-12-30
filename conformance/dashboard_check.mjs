@@ -55,7 +55,20 @@ def breaks(n):
     return "whole again"
 @clot.workflow
 def splits(n): return clot.all(lambda: clot.sleep("2h"), lambda: charge(n))
-clot.serve([asks, quick, retrying, breaks, splits])
+said = clot.signal("said", str)
+@clot.step
+def reply(text): return "you said " + text
+@clot.workflow
+def chat(name):
+    def hear(all):
+        text = said.wait()
+        return clot.done(all) if text == "bye" else all + [reply(text)]
+    return clot.loop([name], hear)
+@clot.workflow
+def long(n):
+    clot.all(*[lambda: charge(1)] * n)
+    return said.wait()
+clot.serve([asks, quick, retrying, breaks, splits, chat, long])
 `);
 
 const running = [];
@@ -66,7 +79,7 @@ async function start(name, token, machines) {
   const members = web.map((w, i) => `127.0.0.1:${peers[i]}=http://127.0.0.1:${w}`).join(",");
   const all = web.map((w, i) => {
     const cluster = machines > 1 ? ["--member", String(i + 1), "--members", members, "--first-time"] : [];
-    const p = spawn(engine, ["--log", join(folder, `${name}${i}`), "--listen", `127.0.0.1:${w}`, "--engines", engines, "--workers", "2", ...cluster, "--", "python3", join(folder, "worker.py")],
+    const p = spawn(engine, ["--log", join(folder, `${name}${i}`), "--listen", `127.0.0.1:${w}`, "--engines", engines, "--workers", "2", "--checkpoint", "4", ...cluster, "--", "python3", join(folder, "worker.py")],
       { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", CLOT_SECRET: "a-secret-that-is-only-for-this-check", ...(token && { CLOT_TOKEN: token }) } });
     running.push(p);
     return p;
@@ -180,6 +193,42 @@ async function use() {
   await until("and then it's done", async () => (await page.text("#facts")).includes("whole again"));
   await page.goto(url + "#splits-1");
   await until("branches are below their split", async () => (await page.locator("#did tr.step").allInnerTexts()).filter(t => t.includes("└")).length >= 2);
+
+  // What was before the checkpoints of a loop. Every second message brings one.
+  const say = async (...texts) => { for (const t of texts) await ask("POST", "/workflows/chat-1/signals/said", JSON.stringify(t)); };
+  const reached = (n, id = "chat-1") => until(`${id} has ${n} checkpoints`, async () => { const h = await ask("GET", `/workflows/${id}/history`); return (h.checkpoints ?? 0) === n && h.doing === "waiting"; });
+  await put("chat-1", "chat", "Ada");
+  await say(NASTY, "b", "c", "d", "e", "f", "g");
+  await reached(3);
+  await page.goto(url + "#chat-1");
+  const steps = async where => (await page.locator(`${where} tr.step`).allInnerTexts()).map(t => t.split("\t")[1].trim());
+  await until("the loop and what came after its last checkpoint", async () => (await steps("#did")).length === 4);
+  await page.click("#did tr.step >> nth=0");
+  fine("its state", /State after 6 rounds[^]*Ada[^]*you said f/.test(await page.text("#did tr.more >> nth=0")), await page.text("#did"));
+  await page.click("#earlier");
+  await until("what was before the third", async () => (await steps("#before")).length === 5 && (await page.text("#before h2")).includes("Before checkpoint 3"));
+  if (process.env.PICTURE) await page.screenshot({ path: process.env.PICTURE, fullPage: true });
+  await page.click("#earlier");
+  await until("before the second", async () => (await page.locator("#before h2").count()) === 2);
+  await page.click("#earlier");
+  await until("before the first", async () => (await page.locator("#before h2").count()) === 3 && !(await page.isVisible("#earlier")));
+  await page.click("#before table >> nth=2 >> tr.step >> nth=2");
+  fine("with what went in and out", (await page.text("#before tr.more:visible")).includes("you said </script>"), await page.text("#before"));
+  await say("h", "i", "j");
+  await reached(5);
+  await until("it says that there are more by now", async () => (await page.text("#since")).includes("were 2 more checkpoints"));
+  fine("and leaves what someone reads", (await page.locator("#before h2").count()) === 3 && (await page.locator("#before tr.more:visible").count()) === 1);
+  await page.goto(url + "#asks-1");
+  await until("nothing of that is with another one", async () => (await page.text("#id")) === "asks-1" && (await page.locator("#before h2").count()) === 0 && !(await page.isVisible("#earlier")) && !(await page.isVisible("#since")));
+  await put("long-1", "long", 2100);
+  await until("a long history", async () => (await ask("GET", "/workflows/long-1/history")).long > 2000);
+  await page.goto(url + "#long-1");
+  await until("says that it's slow", async () => (await page.text("#facts")).includes("steps whenever something happens"));
+  await page.goto(url);
+  await until("also in the list", async () => /long history: 2,\d\d\d steps/.test(await row(page, "long-1").innerText()));
+
+  await page.goto(url + "#splits-1");
+  await until("the one from before", async () => (await page.text("#id")) === "splits-1");
   await page.goto(url + "#nobody");
   await until("one that doesn't exist", async () => !!(await page.text("#news")) && !(await page.isVisible("#one")) && !(await page.isVisible("#list")));
   await page.goBack();
@@ -214,7 +263,7 @@ async function attack() {
   for (const token of ["", "the-token"]) {
     const { urls: [url], ask } = await start("attack" + token, token, 1), its = token ? "with a token: " : "without a token: ";
     for (const id of ["asks-1", "asks-2"]) await ask("PUT", `/workflows/${id}?kind=asks`, "1");
-    await until(its + "they wait", async () => (await ask("GET", "/workflows/asks-2/history")).doing === "waiting");
+    await until(its + "they wait", async () => (await Promise.all(["asks-1", "asks-2"].map(id => ask("GET", `/workflows/${id}/history`)))).every(h => h.doing === "waiting"));
     const before = JSON.stringify([await ask("GET", "/workflows/asks-1/history"), await ask("GET", "/workflows/asks-2/history")]);
     for (const from of [`http://evil.test:${evil.address().port}`, `http://127.0.0.1:${evil.address().port}`, `http://localhost:${evil.address().port}`]) {
       const context = await browser.newContext(), page = await context.newPage();

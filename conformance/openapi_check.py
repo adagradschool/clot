@@ -50,13 +50,24 @@ if sys.argv[1] == "work":
             except clot.Cancelled: clot.sleep("1h")
     @clot.workflow
     def echo(x: typing.Any) -> typing.Any: return x
-    clot.serve([rich, fancy, waits, fails, stuck, echo])
+    @clot.workflow
+    def rounds(n: int) -> int:
+        def once(i: int):
+            if i == n: return clot.done(go.wait())
+            clot.all(*[one] * n)
+            return i + 1
+        return clot.loop(0, once)
+    @clot.workflow
+    def long():
+        clot.all(*[one] * 2100)
+        go.wait()
+    clot.serve([rich, fancy, waits, fails, stuck, echo, rounds, long])
     sys.exit()
 
 with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
 url, env = f"http://127.0.0.1:{port}", {k: v for k, v in os.environ.items() if "proxy" not in k.lower()} | {"CLOT_TOKEN": "t"}
 os.environ["no_proxy"] = "127.0.0.1"
-server = subprocess.Popen([sys.argv[1], "--log", f"{folder}/log", "--listen", f"127.0.0.1:{port}", "--private", "hidden", "--history", "all", "--workers", "2", "--workflow-memory", "1", "--engines", os.environ.get("ENGINES", "1"), "--", sys.executable, os.path.abspath(__file__), "work"],
+server = subprocess.Popen([sys.argv[1], "--log", f"{folder}/log", "--listen", f"127.0.0.1:{port}", "--private", "hidden", "--history", "all", "--checkpoint", "3", "--workers", "2", "--workflow-memory", "1", "--engines", os.environ.get("ENGINES", "1"), "--", sys.executable, os.path.abspath(__file__), "work"],
                           env=env, stderr=open(f"{folder}/said", "w"))
 while server.poll() is None:
     try: socket.create_connection(("127.0.0.1", port)).close(); break
@@ -160,6 +171,18 @@ try:
     call("listWorkflows", 200, status="unfinished"); call("getLock", 200, name="desk"); call("getRoom", 200, step="slow"); [call("listPatches", 200, engine=n) for n in range(int(os.environ.get("ENGINES", "1")))]; call("getProgress", 200, id="has"); call("getHistory", 200, id="slow1")
     call("cancelWorkflow", 200, id="has"); until("has", lambda h: h.get("cancelled"))
     call("signalWorkflow", 400, "", id="has", name="typo"); call("rejectSignal", 400, "", id="has", name="typo")
+    # Checkpoints, and one that would be faster with them.
+    call("startWorkflow", 201, "3", id="rounds", kind="rounds", key="k"); call("startWorkflow", 201, "", id="long", kind="long")
+    end = time.time() + 15
+    while (h := call("getHistory", 200, id="rounds", key="k")).get("checkpoints") != 3 or h["doing"] != "waiting":
+        if time.time() > end: sys.exit(f"rounds is {h}")
+        time.sleep(0.05)
+    for n in (1, 2, 3):
+        before = call("getHistoryBefore", 200, id="rounds", key="k", checkpoint=n)
+        if [s["what"] for s in before["steps"]] != ["loop", "split 3", "one", "one", "one"]: wrong.append(f"before checkpoint {n} it did {before}")
+    call("getHistoryBefore", 404, id="rounds", key="k", checkpoint=4); call("getHistoryBefore", 404, id="nobody", checkpoint=1)
+    until("long", lambda h: h.get("long", 0) > 2000); call("listWorkflows", 200, kind="long")
+    call("startWorkflow", 400, "", id="\1x", kind="echo")
     call("startWorkflow", 201, "", id="rich", kind="rich")
     while len((h := call("getHistory", 200, id="rich")).get("waits_for", [])) < 2:
         if h["status"] != "running": sys.exit(f"rich is {h}")
@@ -201,11 +224,11 @@ try:
     promised = {(o, int(c)) for o, (_, _, about) in ops.items() for c in about["responses"] if c != "default"}
     for x in sorted(promised - seen - rare): wrong.append(f"nobody has seen {x}")
     # `later_ms` needs a crowd, and the rest of Health a cluster.
-    unseen = {f"{n}.{k}" for n, s in strict.items() for k in s["properties"] if k not in fields.get(n, set())} - {"Status.later_ms", "Error.again", "Error.busy", "Health.role", "Health.leader", "Health.engine", "Health.engines", "Version.runs_on", "Listed.paused", "History.version"}
+    unseen = {f"{n}.{k}" for n, s in strict.items() for k in s["properties"] if k not in fields.get(n, set())} - {"Status.later_ms", "Error.again", "Error.busy", "Health.role", "Health.leader", "Health.engine", "Health.engines", "Version.runs_on", "Before.version", "Listed.paused", "History.version"}
     if unseen: wrong.append(f"nobody has seen {sorted(unseen)}")
     # The docs have the same ones.
     readme = open(os.path.join(here, "..", "docs", "http.md")).read()
-    table = {(m, re.sub(r"[A-Z]{2,}", "{}", p.split("?")[0].replace("NEWID", "ID"))) for line in readme.split("\n") if line.startswith("| `") for m, p in re.findall(r"`(PUT|GET|POST|DELETE) (/[^`]*)`", line)}
+    table = {(m, re.sub(r"\b[A-Z]+\b", "{}", p.split("?")[0].replace("NEWID", "ID"))) for line in readme.split("\n") if line.startswith("| `") for m, p in re.findall(r"`(PUT|GET|POST|DELETE) (/[^`]*)`", line)}
     here_too = {(m, re.sub(r"{\w+}", "{}", p)) for m, p, _ in ops.values()}
     for x in sorted(table - here_too): wrong.append(f"only docs/http.md has {x}")
     for x in sorted(here_too - table): wrong.append(f"docs/http.md doesn't have {x}") if x[1] not in ("/health", "/workflows/{}/resume") else None

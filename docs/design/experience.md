@@ -325,7 +325,7 @@ Nothing in the design is in their way, and there's something to do meanwhile.
 | Fuzzing with random trouble from a seed | `crashes: true` goes through all places once, one at a time |
 | `clot replay order-1 orders.ts`: run local code against a real history | A workflow that doesn't fit gets stuck, and `patched` and `retry` fix that |
 | Workflows at fixed times | cron starts one with the date in its id, so twice does no harm |
-| Starting over with an empty history, for workflows that never end | They get slower: one more message took 6 ms after 100, and 43 ms after 6,000 (today's SDK, one run) |
+| Going back to an earlier checkpoint of a `loop`, for example when a bug has spoiled the state | The old steps say what happened |
 | Seeing that a child waits for its parent's lock | `clot list` says who holds it |
 | A schema that checks input in TypeScript | Check it in a step |
 | Limits for each customer, or per second | |

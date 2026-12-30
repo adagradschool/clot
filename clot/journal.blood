@@ -91,6 +91,12 @@ pub service Journal {
     fn patched(name: str) -> bool fails { Stop, Failure }
     /// Ends the run if any branch still has something to wait for.
     fn join() fails { Stop, Failure }
+    /// Begins a loop, and gives the state of its last checkpoint. `rounds` does this for you.
+    fn enter_loop() -> Option<str> fails { Stop, Failure }
+    /// A round has ended. If this is `true`, call `checkpoint` with what the next one gets.
+    fn round_over() -> bool fails { Stop }
+    fn checkpoint(state: str) fails { Stop }
+    fn leave_loop()
     /// Waits until no other workflow has the lock `name`, and then this one has it, also through crashes and while it waits for
     /// something, until `unlock` or its end. There's no lock inside a lock. `Failure` if it's cancelled meanwhile.
     fn lock(name: str) fails { Stop, Failure }
@@ -137,7 +143,9 @@ struct Run {
 /// Where a workflow split, and what its branches have come to so far.
 struct Split { lane: u64, step: u64, first: u64, count: u64, stop: Option<Stop> = .None
     /// Who noticed that it's cancelled: it did before the split, the branch that was left last, or any.
-    locked: bool = false, lines: u64 = 0, knew: bool, last_knows: bool, any_knows: bool }
+    locked: bool = false, lines: u64 = 0, knew: bool, last_knows: bool, any_knows: bool
+    /// Only for a loop: how many rounds it did.
+    rounds: Option<u64> = .None }
 
 /// Ends this run, and every later effect in it, so a workflow can't carry on past a `Stop`.
 fn changed_at(step: u64) -> Stop { .Broken { why: "the code changed at step $step" } }
@@ -169,7 +177,7 @@ fn rest_until<T>(mut l: Log, what: str, until_ns: i64) -> T fails { Stop, Failur
 /// Ends the run until then. The current step already says when that is.
 fn suspend(mut l: Log, until_ns: i64) fails { Stop, Failure } {
     if stopped(l) is .Some(s) { fail s }
-    let what = l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].what.clone()
+    let what = l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[l.run.step - 1].what.clone()
     rest_until<()>(mut l, what, until_ns)?
 }
 
@@ -186,13 +194,13 @@ fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
     let who = l.run.who
     let lane = l.run.lane
     // The code doesn't ask for these changes any more, because it no longer has the old way.
-    while l.run.step <= l.state.all[who].lanes[lane].history.len() && l.state.all[who].lanes[lane].history[l.run.step - 1].state == .Patched { l.run.step += 1 }
-    if l.run.step > l.state.all[who].lanes[lane].history.len() { return false }
-    let was = l.state.all[who].lanes[lane].history[l.run.step - 1].what.clone()
+    while l.run.step <= l.state.all[who].lanes[slot(l.state, who, lane)].history.len() && l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step - 1].state == .Patched { l.run.step += 1 }
+    if l.run.step > l.state.all[who].lanes[slot(l.state, who, lane)].history.len() { return false }
+    let was = l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step - 1].what.clone()
     if was != what {
         halt<()>(mut l, .Broken { why: other_step(step_before(l), was, what) })?
     }
-    if l.state.all[who].lanes[lane].history[l.run.step - 1].input is .Some(before) { if l.run.gave is .Some(now) { if before != now {
+    if l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step - 1].input is .Some(before) { if l.run.gave is .Some(now) { if before != now {
         halt<()>(mut l, .Broken { why: other_input(what, before, now) })?
     } } }
     if state(l) == .Cancelled {
@@ -206,7 +214,7 @@ fn advance(mut l: Log, what: str) -> bool fails { Stop, Failure } {
 fn not_in_step(mut l: Log, what: str) fails { Stop } {
     if stopped(l) is .Some(s) { fail s }
     if l.run.step == 0 { return }
-    let its = l.state.all[l.run.who].lanes[l.run.lane].history
+    let its = l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history
     if l.run.step > its.len() || its[l.run.step - 1].state == .Begun { halt<()>(mut l, .Broken { why: "${beginning(plainly(what), 100)} is inside a step, and there can't be a step in a step" })? }
 }
 
@@ -216,9 +224,10 @@ fn step_before(l: Log) -> Option<str> {
     let i = l.run.step - 1
     let up = l.run.splits.len()
     while true {
-        while i > 0 { i -= 1; let e = l.state.all[l.run.who].lanes[lane].history[i]; if e.state != .Patched { return .Some(e.what.clone()) } }
+        while i > 0 { i -= 1; let e = l.state.all[l.run.who].lanes[slot(l.state, l.run.who, lane)].history[i]; if e.state != .Patched { return .Some(e.what.clone()) } }
         if up == 0 { break }
         up -= 1
+        if l.run.splits[up].rounds is .Some(_) { return .Some(NEW_ROUND) }
         lane = l.run.splits[up].lane
         i = l.run.splits[up].step - 1
     }
@@ -241,10 +250,10 @@ fn say_progress(mut l: Log, value: str) fails { Stop } {
 fn was_here(l: Log) -> bool {
     let (who, lane) = (l.run.who, l.run.lane)
     let at = l.run.step
-    let there = l.state.all[who].lanes[lane].history.len()
-    while at < there && l.state.all[who].lanes[lane].history[at].state == .Patched { at += 1 }
+    let there = l.state.all[who].lanes[slot(l.state, who, lane)].history.len()
+    while at < there && l.state.all[who].lanes[slot(l.state, who, lane)].history[at].state == .Patched { at += 1 }
     if at < there || find_room(l.state, who, lane, at + 1) is .Some(_) { return true }
-    for s in l.run.splits { if l.state.all[who].lanes[s.lane].history.len() > s.step { return true } }
+    for s in l.run.splits { if l.state.all[who].lanes[slot(l.state, who, s.lane)].history.len() > s.step { return true } }
     false
 }
 
@@ -253,8 +262,8 @@ fn new_line(mut l: Log, line: str) -> Option<str> {
     if stopped(l) is .Some(_) { return .None }
     let (who, lane) = (l.run.who, l.run.lane)
     l.run.lines += 1
-    if l.run.lines <= l.state.all[who].lanes[lane].lines { return .None }
-    l.state.all[who].lanes[lane].lines = l.run.lines
+    if l.run.lines <= l.state.all[who].lanes[slot(l.state, who, lane)].lines { return .None }
+    l.state.all[who].lanes[slot(l.state, who, lane)].lines = l.run.lines
     if was_here(l) { .None } else { .Some("[${l.state.all[who].id}] $line") }
 }
 
@@ -267,15 +276,15 @@ fn is_patched(mut l: Log, name: str) -> bool fails { Stop, Failure } {
     if stopped(l) is .Some(s) { fail s }
     let what = "patched $name"
     let at = l.run.step
-    let there = l.state.all[l.run.who].lanes[l.run.lane].history.len()
-    while at < there && l.state.all[l.run.who].lanes[l.run.lane].history[at].state == .Patched {
+    let there = l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history.len()
+    while at < there && l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[at].state == .Patched {
         at += 1
-        if l.state.all[l.run.who].lanes[l.run.lane].history[at - 1].what == what { l.run.step = at; return true }
+        if l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[at - 1].what == what { l.run.step = at; return true }
     }
     // It did something else here, before the change.
     if at < there { return false }
     // Or this branch had ended, and what came after it depends on what it said.
-    for s in l.run.splits { if l.state.all[l.run.who].lanes[s.lane].history.len() > s.step { return false } }
+    for s in l.run.splits { if l.state.all[l.run.who].lanes[slot(l.state, l.run.who, s.lane)].history.len() > s.step { return false } }
     l.run.step = at + 1
     // That was for the step before.
     l.run.gave = .None
@@ -284,8 +293,8 @@ fn is_patched(mut l: Log, name: str) -> bool fails { Stop, Failure } {
 }
 
 /// What's recorded for the current step.
-fn answer(l: Log) -> str { l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].answer.clone() }
-fn state(l: Log) -> StepState { l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].state }
+fn answer(l: Log) -> str { l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[l.run.step - 1].answer.clone() }
+fn state(l: Log) -> StepState { l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[l.run.step - 1].state }
 
 fn set(mut l: Log, what: str, answer: str, state: StepState) {
     commit(mut l, .Set { who: l.run.who, lane: l.run.lane, step: l.run.step, what: what.clone(), answer: answer.clone(), state })
@@ -296,13 +305,13 @@ fn set(mut l: Log, what: str, answer: str, state: StepState) {
 fn note_input(mut l: Log) {
     let Some(input) = l.run.gave.clone() else { return }
     let (who, lane, step) = (l.run.who, l.run.lane, l.run.step)
-    if l.state.all[who].lanes[lane].history[step - 1].input is .None { commit(mut l, .Given { who, lane, step, input }) }
+    if l.state.all[who].lanes[slot(l.state, who, lane)].history[step - 1].input is .None { commit(mut l, .Given { who, lane, step, input }) }
 }
 
 /// Nothing may reach the outside world until everything that led to it is on disk. The log is
 /// in order, so that means everything up to this lane's last record.
 fn settle(mut l: Log) fails { Stop } {
-    if l.state.all[l.run.who].lanes[l.run.lane].last > l.saved { halt<()>(mut l, .Saving)? }
+    if l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].last > l.saved { halt<()>(mut l, .Saving)? }
 }
 
 fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { Stop, Interrupted, Failure } {
@@ -324,11 +333,11 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
             .None
         }
         .Away => halt<Option<str>>(mut l, .Suspended { until_ns: FOREVER })?
-        .Asked | .Posted | .Held | .Freed => halt<Option<str>>(mut l, changed_at(l.run.step))?
+        .Asked | .Posted | .Held | .Freed | .Loop => halt<Option<str>>(mut l, changed_at(l.run.step))?
         .Begun => {
             settle(mut l)?
-            if retry == .Safe || l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh {
-                l.state.all[who].lanes[l.run.lane].history[l.run.step - 1].fresh = false
+            if retry == .Safe || l.state.all[who].lanes[slot(l.state, who, l.run.lane)].history[l.run.step - 1].fresh {
+                l.state.all[who].lanes[slot(l.state, who, l.run.lane)].history[l.run.step - 1].fresh = false
                 return .None
             }
             // Written down, so every later run takes the same path as this one.
@@ -341,7 +350,7 @@ fn begin(mut l: Log, what: str, retry: Retry, now: i64) -> Option<str> fails { S
 /// Begun, but surely not attempted.
 fn set_fresh(mut l: Log, what: str) {
     set(mut l, what, "", .Begun)
-    l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1].fresh = true
+    l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[l.run.step - 1].fresh = true
 }
 
 fn finish(mut l: Log, what: str, answer: str) fails { Stop, Failure } {
@@ -405,7 +414,7 @@ fn send(mut l: Log, to: str, name: str, payload: str) -> bool needs { Paper } fa
 }
 
 /// The state of the current step, if it's written down.
-fn state_of_step(l: Log) -> Option<StepState> { if l.run.step <= l.state.all[l.run.who].lanes[l.run.lane].history.len() { .Some(state(l)) } else { .None } }
+fn state_of_step(l: Log) -> Option<StepState> { if l.run.step <= l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history.len() { .Some(state(l)) } else { .None } }
 
 /// Waits for what another engine says, if this step asked one. On this engine it would have been told at once. So if it's
 /// cancelled, it isn't told here: it might take that for a no.
@@ -417,14 +426,15 @@ fn child_id(l: Log, name: str, key: str, kind: str) -> str {
     // Before a child's key was in its id, it had this one. If that's what's written down, it's still called that.
     let old = child_of(parent, name, "")
     let i = l.run.step
-    let there = l.state.all[l.run.who].lanes[l.run.lane].history.len()
-    while i < there && l.state.all[l.run.who].lanes[l.run.lane].history[i].state == .Patched { i += 1 }
-    if key == "" || i < there && l.state.all[l.run.who].lanes[l.run.lane].history[i].what == "call $old $kind" { old } else { child_of(parent, name, key) }
+    let there = l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history.len()
+    while i < there && l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[i].state == .Patched { i += 1 }
+    if key == "" || i < there && l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[i].what == "call $old $kind" { old } else { child_of(parent, name, key) }
 }
 
 fn call(mut l: Log, id: str, key: str, kind: str, input: str, at_ns: i64, pool: str) needs { Paper } fails { Stop, Failure } {
     let what = "call $id $kind"
     if advance(mut l, what)? { not_taken(mut l, id)?; return }
+    if is_piece(id) { halt<()>(mut l, .Broken { why: BAD_ID.clone() })? }
     // It may be about to wait for this one, and that has to show before it's told.
     if is_cancelled(l) { l.state.all[l.run.who].blind = true }
     if elsewhere(l.state, id) is .Some(e) {
@@ -477,8 +487,9 @@ fn is_child(mut l: Log, id: str, by: str) -> bool needs { Paper } { if fetch(mut
 fn cancel_child(mut l: Log, who: u64, id: str) needs { Paper } {
     let me = l.state.all[who].id.clone()
     if elsewhere(l.state, id) is .Some(to) {
-        // Only the other engine knows whether it was there before.
-        if own_call(l.state, who, id) is .Some(e) && e.state == .Posted { send_errand(mut l, to, .Cancel { asker: NOBODY, id: id.clone(), by: me }) }
+        // Only the other engine knows whether it was there before. In a loop, the step that started it may be gone.
+        let started = if own_call(l.state, who, id) is .Some(e) { e.state == .Posted } else { true }
+        if started { send_errand(mut l, to, .Cancel { asker: NOBODY, id: id.clone(), by: me }) }
     } else if is_child(mut l, id, me) { let _ = cancel_by_id(mut l, id) }
 }
 
@@ -624,8 +635,8 @@ fn winner(mut l: Log, what: str) -> Option<u64> fails { Stop, Failure } {
     if stopped(l) is .Some(s) { fail s }
     let who = l.run.who
     let lane = l.run.lane
-    if l.run.step >= l.state.all[who].lanes[lane].history.len() { return .None }
-    let e = l.state.all[who].lanes[lane].history[l.run.step].clone()
+    if l.run.step >= l.state.all[who].lanes[slot(l.state, who, lane)].history.len() { return .None }
+    let e = l.state.all[who].lanes[slot(l.state, who, lane)].history[l.run.step].clone()
     let count = l.run.splits[l.run.splits.len() - 1].count
     let which: Option<u64> = try std.num.parse_u64(e.answer)
     if e.what == what && which is .Some(i) && i < count { return .Some(i) }
@@ -659,7 +670,7 @@ fn join(mut l: Log) fails { Stop, Failure } {
     // What comes next depends on everything the branches did.
     let who = l.run.who
     for lane in s.first..s.first + s.count {
-        let last = l.state.all[who].lanes[lane].last
-        if last > l.state.all[who].lanes[l.run.lane].last { l.state.all[who].lanes[l.run.lane].last = last }
+        let last = l.state.all[who].lanes[slot(l.state, who, lane)].last
+        if last > l.state.all[who].lanes[slot(l.state, who, l.run.lane)].last { l.state.all[who].lanes[slot(l.state, who, l.run.lane)].last = last }
     }
 }

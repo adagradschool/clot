@@ -41,7 +41,7 @@ fn new_copy(s: State, frames: u64) -> Copying {
 /// Call this before `r` changes anything.
 fn before_change(mut c: Copying, s: State, r: Record) {
     match r {
-        .Start { who, .. } | .Child { who, .. } | .Waits { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Traced { who, .. } | .Pause { who, .. } | .Given { who, .. } | .Progress { who, .. } => copy_workflow(mut c, s, who)
+        .Start { who, .. } | .Round { who, .. } | .Next { who, .. } | .Child { who, .. } | .Waits { who, .. } | .Hold { who, .. } | .Due { who } | .Lined { who, .. } | .Set { who, .. } | .Room { who, .. } | .Spare { who, .. } | .Again { who, .. } | .Take { who, .. } | .Fork { who, .. } | .Pin { who, .. } | .Retry { who } | .Cancel { who } | .Tell { who } | .Pool { who, .. } | .Traced { who, .. } | .Pause { who, .. } | .Given { who, .. } | .Progress { who, .. } => copy_workflow(mut c, s, who)
         .Signal { to, .. } => copy_workflow(mut c, s, to)
         .Watched { who, .. } => copy_workflow(mut c, s, who)
         .Send { who, to, .. } | .Call { who, to, .. } => { copy_workflow(mut c, s, who); copy_workflow(mut c, s, to) }
@@ -68,7 +68,7 @@ fn before_change(mut c: Copying, s: State, r: Record) {
         // Results never change. None goes into a box, and no box is dropped, until the copy is done.
         .Past { .. } | .Recall { .. } | .At { .. } | .Sorted { .. } | .Seal | .Box { .. } | .Emptied | .Unbox { .. } | .Park { .. } | .There { .. } => ()
         // The copy begins with these.
-        .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Split { .. } | .Route { .. } | .Post { .. } | .Got { .. } | .Cleared { .. } | .Took { .. } | .InLock { .. } | .OutOfLock { .. } | .Known { .. } | .PatchUse { .. } => ()
+        .Parked { .. } | .Current { .. } | .Reroute { .. } | .Limit { .. } | .Split { .. } | .Route { .. } | .Post { .. } | .Got { .. } | .Cleared { .. } | .Took { .. } | .InLock { .. } | .OutOfLock { .. } | .Every { .. } | .Known { .. } | .PatchUse { .. } => ()
     }
 }
 

@@ -1,6 +1,6 @@
 /** The programs of `main.blood`, in TypeScript. With EFFECTS set, `never` and `once` steps leave a line in that file. */
 import { appendFileSync } from "node:fs";
-import { all, Failure, get, id, Interrupted, key, lock, NotDone, now, patched, progress, race, serve, signal, sleep, start, step, workflow, type Time } from "../sdk/typescript/clot.ts";
+import { all, done, Failure, get, id, Interrupted, key, lock, loop, NotDone, now, patched, progress, race, serve, signal, sleep, start, step, workflow, type Time } from "../sdk/typescript/clot.ts";
 
 // No time passes, so that everyone says the same.
 if (process.env.FROZEN) performance.now = () => 0;
@@ -109,8 +109,14 @@ async function one(op: string): Promise<string> {
       return caught(get(program, w[1] === "nobody" ? "nobody" : kid()).result());
     case "lock":
       return caught(lock(w[1], () => steps(after(2).replaceAll("_", " ").replaceAll("~", ","), ",")));
+    case "loop": {
+      const its = after(2).replaceAll("+", " ").replaceAll("*", ",");
+      return caught(loop({ at: 0, out: "" }, async ({ at, out }) => (at === Number(w[1]) ? done(out) : { at: at + 1, out: `${out}<${await steps(its, ",")}>` })));
+    }
     case "all":
       return orBroke(all(after(1).split("|").map(mayFail)).then(out => `[${out.join("|")}]`));
+    case "pair":
+      return orBroke(all([`run ${w[1]}`, "sleep 5"].map(mayFail)).then(out => `[${out.join("|")}]`));
     case "race":
       return orBroke(race(after(1).split("|").map(mayFail)));
     case "failwith":

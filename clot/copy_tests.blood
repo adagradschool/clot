@@ -45,10 +45,10 @@ fn describe(s: State, who: u64) -> str {
     let w = s.all[who]
     let key = if w.key is .Some(k) { s.keys[k].name.clone() } else { "" }
     let version = if w.version is .Some(v) { s.versions[v].name.clone() } else { "" }
-    let out = "${w.id} $key ${w.kind} ${w.input} ${w.status} ${w.due_ns} ${w.cancelled} ${w.keep_ns} $version ${w.began_ns}"
+    let out = "${w.id} $key ${w.kind} ${w.input} ${w.status} ${w.due_ns} ${w.cancelled} ${w.keep_ns} $version ${w.began_ns} ${w.next_lane} ${w.pieces}"
     for lane in w.lanes {
         // The engine finds out again which branches lost, so that needn't be the same.
-        out = "$out |"
+        out = "$out |${lane.no}"
         for e in lane.history { out = "$out ${e.what}(${e.input ?? "-"})=${e.answer}:${e.state}:${e.tries}@${e.from_ns}-${e.at_ns}" }
     }
     for r in w.rooms { out = "$out [${r.lane}.${r.step} ${r.name} ${r.ticket} ${r.inside}]" }

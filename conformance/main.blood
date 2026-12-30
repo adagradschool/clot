@@ -63,6 +63,14 @@ fn locked(name: str, program: str) -> str needs { Edition, clot.Journal, clot.Ti
     clot.lock<str>(name) { steps(program, ",")? }?
 }
 
+@derive(std.Json) struct Lap { at: u64, out: str }
+
+fn looped(count: u64, program: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {
+    clot.rounds<Lap, str>(Lap { at: 0, out: "" }) { s =>
+        if s.at == count { clot.Round<Lap, str>.Done { result: s.out.clone() } } else { .Again { state: Lap { at: s.at + 1, out: "${s.out}<${steps(program, ",")?}>" } } }
+    }?
+}
+
 fn side_by_side(branches: Vec<str>) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals, clot.Workers, clot.Now } fails { clot.Stop, clot.Interrupted, clot.Failure } {
     let out: Vec<str> = Vec.new()
     let ended = clot.all<str>(branches.len()) { i => try { may_fail(branches[i])? } }?
@@ -99,7 +107,9 @@ fn step(op: str) -> str needs { Edition, clot.Journal, clot.Timers, clot.Signals
         "cancel" => { let _ = clot.Workers.cancel(kid(w))?; "cancelled" }
         "answer" => try { bare(clot.Workers.answer(if w[1] == "nobody" { "nobody" } else { kid(w) })?) } catch { clot.Failure { reason, data } => caught("failed", if reason == "no such workflow" { "there's no workflow ${w[1]}" } else { reason }, data), _ => ? }
         "lock" => try { locked(w[1], after(op, 2).replace("_", " ").replace("~", ","))? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
+        "loop" => try { looped(number(w[1]), after(op, 2).replace("+", " ").replace("*", ","))? } catch { clot.Failure { reason, data } => caught("failed", reason, data), _ => ? }
         "all" => side_by_side(after(op, 1).split("|"))?
+        "pair" => side_by_side(["run ${w[1]}", "sleep 5"].to_vec())?
         "race" => {
             let branches = after(op, 1).split("|")
             clot.race<str>(branches.len()) { i => try { may_fail(branches[i])? } }?.answer ?? "broke"
@@ -119,10 +129,10 @@ fn courier_command() -> Vec<str> needs { std.sys.Fs } {
 
 /// Runs a file of programs, one on each line: id, key and program, with tabs in between. If it's started
 /// again it carries on. The log is `conformance.log`, here.
-fn run_all(file: str, workers: u64, command: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
+fn run_all(file: str, workers: u64, checkpoint: u64, command: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { clot.LogError, clot.WorkersWontStart, clot.CourierWontStart, std.sys.IoError } {
     let ids: Vec<str> = Vec.new()
     let names: Vec<str> = Vec.new()
-    provide { clot.WallClock, clot.FileLog("conformance.log", clot.Options { compact_over: 100000 }), clot.Ledger(clot.Options { compact_over: 100000 }) } {
+    provide { clot.WallClock, clot.FileLog("conformance.log", clot.Options { compact_over: 100000 }), clot.Ledger(clot.Options { compact_over: 100000, checkpoint }) } {
         for line in (std.sys.Fs.read_text(file) ?? "").split("\n") {
             let part = line.split("\t")
             // From outside: `signal` or `reject`, who, name and text.
@@ -161,7 +171,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std
             let command: Vec<str> = Vec.new()
             let i = 3u64
             while std.sys.Env.arg(i) is .Some(word) { command.push(word); i += 1 }
-            run_all(std.sys.Env.arg(1) ?? "", number(std.sys.Env.arg(2) ?? "1"), command)?
+            run_all(std.sys.Env.arg(1) ?? "", number(std.sys.Env.arg(2) ?? "1"), number(std.sys.Env.var("CHECKPOINT") ?? "500"), command)?
         }
         _ => ()
     }

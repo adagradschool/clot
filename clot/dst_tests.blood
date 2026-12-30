@@ -32,6 +32,8 @@ enum Op {
     Visit { once: bool }
     /// Something with a lock, which is for one at a time.
     Guard { hall: u64, hours: i64, how: Guarding }
+    /// A loop. Each round does something else, beginning with `from`.
+    Loop { rounds: u64, from: u64, to: u64 }
 }
 
 @derive(Copy, Eq)
@@ -55,6 +57,7 @@ fn random_op(programs: u64, i: u64, several: bool) -> Op needs { Dice } {
         let how: Guarding = match Dice.roll(6) { 0 => .Racing, 1 => .Sent, 2 | 3 => .Recalled, 4 => .Asking { of: Dice.roll(programs) }, _ => .Itself }
         return .Guard { hall: Dice.roll(HALLS), hours: Dice.roll(4).to_i64(), how }
     }
+    if Dice.roll(5) == 0 { return .Loop { rounds: 1 + Dice.roll(8), from: Dice.roll(DEEDS), to: Dice.roll(programs) } }
     match Dice.roll(16) {
         0 | 1 => .Charge
         2 => .Email
@@ -101,6 +104,7 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
                 three_calls("$id.$n", trace)?
             }
             .Visit { once } => visit_all(once)?
+            .Loop { rounds, from, to } => walk("$id.$n", n, trace, rounds, from, to)?
             .Guard { hall, hours, how } => match how {
                 .Itself => { go_in(hall, "$id.$n", hours)?; "guarded" }
                 .Racing => race_in(hall, "~$id.$n", hours)?
@@ -117,6 +121,54 @@ fn interpret(id: str, ops: Vec<Op>) -> str needs { DurableShop, Web, Timers, Sig
         Journal.progress("$n of ${ops.len()}")?
     }
     trace
+}
+
+/// How many things a round of a loop can do.
+const DEEDS: u64 = 12
+
+@derive(std.Json) struct Walked { done: u64, saw: str, kid: str }
+
+/// What each round saw goes into its state, and nowhere else.
+fn walk(label: str, n: u64, note: str, count: u64, from: u64, to: u64) -> str needs { DurableShop, Web, Timers, Signals, Workers, Journal } fails { Stop, Interrupted, Failure } {
+    rounds<Walked, str>(Walked { done: 0, saw: "", kid: "" }) { w =>
+        // Someone from the round before.
+        if w.kid != "" {
+            if w.done % 2 == 0 { let _ = Workers.cancel(w.kid)? }
+            let end = match Workers.result(w.kid)? { .Done { result } => result, .Failed { reason } => reason, _ => "nonsense" }
+            return Round<Walked, str>.Again { state: Walked { done: w.done, saw: "${w.saw}$end", kid: "" } }
+        }
+        if w.done == count {
+            // Which lanes come after the loop: that depends on how many checkpoints it had.
+            return Round<Walked, str>.Done { result: "looped ${newest_lane()?}${w.saw}" }
+        }
+        let _ = DurableShop.charge("$note")?
+        let saw = one_deed_of("$label.${w.done}", "$n-${w.done}", note, (from + w.done) % DEEDS, to)?
+        Round<Walked, str>.Again { state: Walked { done: w.done + 1, saw: "${w.saw},${if saw.starts_with("kid ") { "" } else { saw }}", kid: if saw.starts_with("kid ") { saw[4..saw.len()].clone() } else { "" } } }
+    }?
+}
+
+fn newest_lane() -> str needs { Journal } fails { Stop, Failure } {
+    let key = all<str>(1) { _i => .Some(Journal.key()) }?
+    if key[0] is .Some(k) { k.clone() } else { "" }
+}
+
+fn one_deed_of(label: str, name: str, note: str, what: u64, to: u64) -> str needs { DurableShop, Web, Timers, Signals, Workers, Journal } fails { Stop, Interrupted, Failure } {
+    match what {
+        0 => { Timers.sleep(hours(1))?; "slept" }
+        1 | 2 => try { if Signals.wait_for("msg", hours(2))? is .Some(m) { if m.starts_with("no-") { "mixed up" } else { "got $m" } } else { "nothing" } } catch { Failure { reason } => if reason.starts_with("no-") { "got ${reason[3..reason.len()]}" } else { "mixed up" }, _ => ? }
+        3 => {
+            let saw = all<bool>(2) { i => try { let _ = DurableShop.charge(note)?; Timers.sleep(hours(i.to_i64()))?; true } }?
+            if saw[0] is .None || saw[1] is .None { "broken" } else { "split" }
+        }
+        4 => try { DurableShop.email(label)?; "emailed" } catch { Interrupted { .. } => "unsure", _ => ? }
+        5 => { let kid = Workers.start(name, "", "child", "")?; Workers.answer(kid)? }
+        6 => { let kid = Workers.start(name, "total", "count", "")?; if Workers.result(kid)? is .Done { result } { "count $result" } else { "lost" } }
+        7 => if Signals.send(program_id(to), "msg", label)? { "sent" } else { "gone" }
+        8 => { go_in(to % HALLS, label, 1)?; "guarded" }
+        11 => { let kid = Workers.start(name, if to % 2 == 0 { "" } else { "g$to" }, "guard", "${to % HALLS} 1")?; "kid $kid" }
+        10 => race_in(to, "~$label", 1)?
+        _ => rounds<u64, str>(0) { i => let _ = DurableShop.charge(note)?; if i == 2 { Round<u64, str>.Done { result: "inner" } } else { .Again { state: i + 1 } } }?
+    }
 }
 
 const HALLS: u64 = 3
@@ -340,7 +392,8 @@ fn pass_door(mut f: Facts, note: str) {
     let now = f.inside.get_cloned(words[2])
     if f.gone.contains(who) { f.problem = .Some("$who did $note after someone else had the lock"); return }
     if now is .Some(other) && other != who {
-        if words[1] == "out" || !other.starts_with("~") { f.problem = .Some("$who did $note while $other was in there"); return }
+        // Someone who's cancelled before going in only says that they leave.
+        if !other.starts_with("~") { f.problem = .Some("$who did $note while $other was in there"); return }
         let _ = f.gone.insert(other.clone())
         f.taken_over += 1
     }
@@ -678,7 +731,7 @@ fn rough_options() -> Options needs { Dice } {
         compact_over: if Dice.roll(3) > 0 { 0 } else { 1048576 }, compact_bytes: 1 + Dice.roll(3000), compact_first: Dice.roll(3) == 0, pack_over: if Dice.roll(3) == 0 { 4194304 } else { Dice.roll(400) }, round: 1 + Dice.roll(4)
         park_over: if Dice.roll(3) == 0 { 4194304 } else { Dice.roll(3000) }, park_after: std.time.Duration { ns: Dice.roll(4).to_i64() * HOUR / 2 }
         keep: ALWAYS, keep_kinds: if Dice.roll(2) == 0 { Vec.new() } else { [("child", short), ("count", short), ("guard", short)].to_vec() }
-        history: [History.None, .Failed, .All][Dice.roll(3)]
+        history: [History.None, .Failed, .All][Dice.roll(3)], checkpoint: [1u64, 2, 5, 12, CHECKPOINT][Dice.roll(5)]
         queue_over: if Dice.roll(3) == 0 { 16777216 } else { Dice.roll(4000) }, queue_least: Dice.roll(4)
     }
 }
@@ -943,6 +996,34 @@ fn broken(f: Facts, left: Vec<(str, str)>) -> Option<str> {
                     .Sent => { step += 1; if what != "guarded" && what != "killed" { return .Some("$id.$n sent someone who $what") } }
                     .Recalled => { step += 3; slept += HOUR / 2; if what != "guarded" && what != "killed" && what != "cancelled" { return .Some("$id.$n recalled someone who $what") } }
                     .Asking { .. } => { step += 3; slept += HOUR / 2; if what != "asked" && what != "killed" && what != "cancelled" { return .Some("$id.$n recalled someone who $what") } }
+                }
+                .Loop { rounds, from, to: _ } => {
+                    if !what.starts_with("looped $id#") { return .Some("$id.$n looped and $what") }
+                    let words = what.split(",")
+                    if words.len() != rounds + 1 { return .Some("$id.$n skipped or repeated a round: $what") }
+                    lanes = (std.num.parse_u64(words[0].split("#")[1].split(".")[0]) ?? 0) + 1
+                    charges += rounds
+                    for i in 0..rounds {
+                        let deed = (from + i) % DEEDS
+                        let saw = words[i + 1]
+                        let mine = "$id.$n.$i"
+                        let fine = match deed {
+                            0 => saw == "slept"
+                            1 | 2 => saw == "nothing" || saw.starts_with("got ")
+                            3 => { charges += 2; saw == "split" }
+                            4 => { let mails = f.emails.get(mine) ?? 0; mails <= 1 && (saw == "emailed" && mails == 1 || saw == "unsure") }
+                            5 => { charges += 1; saw == "grown" }
+                            6 => { charges += 1; saw.starts_with("count ") && counts.insert(std.num.parse_u64(saw[6..saw.len()]) ?? 0) }
+                            7 => { if saw == "sent" { sent.push(mine.clone()) }; saw == "sent" || saw == "gone" }
+                            8 => saw == "guarded"
+                            10 => saw.starts_with("raced ")
+                            // The step that started it may be gone. Then it's remembered like anyone else, and here that can be no time at all.
+                            11 => saw == "guarded" || saw == "cancelled" || saw == "killed" || saw == "no such workflow"
+                            _ => { charges += 3; saw == "inner" }
+                        }
+                        if !fine { return .Some("$mine did deed $deed and $saw") }
+                        if saw.starts_with("got ") { let m = saw[4..saw.len()]; let _ = places.insert(m.clone(), (places.get(m) ?? 0) + 1) }
+                    }
                 }
                 .Visit { .. } => { lanes += 3; if what != "visited 3" { return .Some("$id.$n visited and $what") } }
                 .Sleep { hours } => slept += hours * HOUR

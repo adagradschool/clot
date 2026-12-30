@@ -15,10 +15,10 @@ def blocks(page, language):
     return [m[2] for m in re.finditer(r"```(\w+)\n(.*?)```", open(os.path.join(root, page)).read(), re.S) if m[1] == language]
 
 ts, py, run_ts = blocks("README.md", "ts"), blocks("README.md", "python"), blocks("docs/run.md", "ts")
-if (len(ts), len(py)) != (11, 11): sys.exit(f"the README has {len(ts)} examples in TypeScript and {len(py)} in Python now. Tell this check what they need")
-intro, begin, wait, handle, money, lock, side, child, patch, testing, inside = range(11)
+if (len(ts), len(py)) != (12, 12): sys.exit(f"the README has {len(ts)} examples in TypeScript and {len(py)} in Python now. Tell this check what they need")
+intro, begin, wait, handle, money, lock, side, chat, child, patch, testing, inside = range(12)
 sdk = os.path.join(root, "sdk/typescript/clot.ts")
-ALL = "all, get, id, Interrupted, key, lock, now, open, patched, race, serve, signal, sleep, start, step, workflow, Client, Failure, onLambda, onRequest"
+ALL = "all, done, get, id, Interrupted, key, lock, loop, now, open, patched, race, serve, signal, sleep, start, step, workflow, Client, Failure, onLambda, onRequest"
 
 # What the examples expect to be there. Everything that happens is in `did`.
 TS = """import { appendFileSync } from "node:fs";
@@ -121,6 +121,40 @@ both("side",
      'const approval = signal<boolean>("approval");\nconst getUser = step("getUser", (id: string) => `user of ${id}`);\nconst getStock = step("getStock", (id: string) => 7);\n' + flow_ts("{ const id = item.id;\n" + short(ts[side]) + "return [user, stock, first ?? null]; }\n") + play_ts(),
      'approval = clot.signal("approval", bool)\n@clot.step\ndef get_user(id: str) -> str: return f"user of {id}"\n@clot.step\ndef get_stock(id: str) -> int: return 7\n@clot.step\ndef charge(item: Item): return None\n' + flow_py(short(py[side]) + "return [user, stock, first]\n", "id, items = item.id, [item, Item('b')]\n") + play_py(),
      [], 'ended ["user of dune",7,null]', 'ended ["user of dune", 7, null]')
+both("chat",
+     """type Chat = { user: string; messages: string[] };
+const message = signal<string>("message");
+const reply = step("reply", ({ user, messages }: Chat, text: string): Chat => ({ user, messages: [...messages, text] }));
+const sendSummary = step("sendSummary", (c: Chat) => did(`${c.user}: ${c.messages.join(" ")}`));
+""" + ts[chat] + flow_ts('return "";\n') + """
+for (const often of ["1", "500"]) {
+  const c = await open(`${process.env.LOG!}${often}`, [chat], { args: ["--checkpoint", often] });
+  const h = await c.start(chat, "c", "Ada");
+  for (const text of ["hello", "again", "bye"]) await h.send(message, text);
+  await h.result("20s");
+  console.log(JSON.stringify((await c.history("c", { checkpoint: 1 }))?.steps.map(s => s.what)));
+  await c.close();
+}
+""",
+     """@dataclass
+class Chat:
+    user: str
+    messages: list[str]
+message = clot.signal("message", str)
+@clot.step
+def reply(c: Chat, text: str) -> Chat: return Chat(c.user, [*c.messages, text])
+@clot.step
+def send_summary(c: Chat): did(f"{c.user}: {' '.join(c.messages)}")
+""" + py[chat] + """
+for often in ("1", "500"):
+    with clot.open(os.environ["LOG"] + often, [chat], args=["--checkpoint", often]) as c:
+        h = c.start(chat, "c", "Ada")
+        for text in ("hello", "again", "bye"): h.send(message, text)
+        h.result("20s")
+        was = c.history("c", checkpoint=1)
+        print(was and [s["what"] for s in was["steps"]])
+""",
+     ["Ada: hello again", "Ada: hello again"], '["loop","wait message","reply"]\nundefined', "['loop', 'wait message', 'reply']\nNone")
 both("child",
      'const mail = step("mail", (item: Item) => did(`mail ${item.id}`));\nconst sendReceipt = workflow("receipt", async (item: Item) => { await mail(item); });\n' + flow_ts(ts[child]) + play_ts("", ", sendReceipt"),
      '@clot.step\ndef mail(item: Item): did(f"mail {item.id}")\n@clot.workflow\ndef send_receipt(item: Item): mail(item)\n' + flow_py(py[child]) + play_py("", ", send_receipt"),

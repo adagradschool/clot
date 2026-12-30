@@ -92,6 +92,8 @@ fn tell_known(s: State) -> Vec<Record> {
 /// A step, in the words of whoever wrote it.
 fn in_words(what: str) -> str {
     let parts = what.split(" ")
+    if what == LOOP { return "a loop" }
+    if what == NEW_ROUND { return "the beginning of a round" }
     if what.starts_with("wait ") { return "signal \"${plainly(what)[5..plainly(what).len()]}\"" }
     if what.starts_with("sleep ") { return "a sleep" }
     if what.starts_with(LOCK) || what.starts_with(UNLOCK) { return "${parts[0]} \"${what[parts[0].len() + 1..what.len()]}\"" }

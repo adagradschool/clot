@@ -171,7 +171,7 @@ fn lock_step(mut l: Log, name: str) fails { Stop, Failure } {
             ask_there(mut l, what, home, asker, .Lock { asker, name: what.clone(), id, most: 1, newest: false })
         }
     }
-    let ticket = ticket_of(l.state.all[l.run.who].lanes[l.run.lane].history[l.run.step - 1])
+    let ticket = ticket_of(l.state.all[l.run.who].lanes[slot(l.state, l.run.who, l.run.lane)].history[l.run.step - 1])
     try { has_lock(mut l, what)? } catch { Failure { reason } => { leave_lock(mut l, what, ticket); fail Failure { reason } }, _ => ? }
     l.run.locked = true
 }
@@ -188,17 +188,17 @@ fn unlock_step(mut l: Log, name: str) -> bool fails { Stop, Failure } {
 
 /// The step in this lane that has the lock `name`.
 fn find_held(s: State, who: u64, lane: u64, name: str) -> Option<u64> {
-    let i = s.all[who].lanes[lane].history.len()
+    let i = s.all[who].lanes[slot(s, who, lane)].history.len()
     while i > 0 {
         i -= 1
-        let e = s.all[who].lanes[lane].history[i]
+        let e = s.all[who].lanes[slot(s, who, lane)].history[i]
         if e.state == .Held && e.what == "$LOCK$name" { return .Some(i + 1) }
     }
     .None
 }
 
 fn free_step(mut l: Log, who: u64, lane: u64, step: u64) {
-    let e = l.state.all[who].lanes[lane].history[step - 1].clone()
+    let e = l.state.all[who].lanes[slot(l.state, who, lane)].history[step - 1].clone()
     commit(mut l, .Set { who, lane, step, what: e.what.clone(), answer: "", state: .Freed })
     leave_lock(mut l, e.what, ticket_of(e))
 }
@@ -208,9 +208,9 @@ fn unlock_here(mut l: Log, who: u64, lane: u64, name: str) { if find_held(l.stat
 /// The branches that lost a race never get to where they'd give them back.
 fn free_lost(mut l: Log, who: u64) {
     if l.state.all[who].locks == 0 { return }
-    for lane in 0..l.state.all[who].lanes.len() {
-        if !l.state.all[who].lanes[lane].lost { continue }
-        for i in 0..l.state.all[who].lanes[lane].history.len() { if in_lock(l.state.all[who].lanes[lane].history[i]) { free_step(mut l, who, lane, i + 1) } }
+    for at in 0..l.state.all[who].lanes.len() { let lane = l.state.all[who].lanes[at].no;
+        if !l.state.all[who].lanes[slot(l.state, who, lane)].lost { continue }
+        for i in 0..l.state.all[who].lanes[slot(l.state, who, lane)].history.len() { if in_lock(l.state.all[who].lanes[slot(l.state, who, lane)].history[i]) { free_step(mut l, who, lane, i + 1) } }
     }
 }
 

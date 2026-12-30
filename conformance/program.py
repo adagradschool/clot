@@ -95,6 +95,14 @@ def waited(name, ms):
     return "nothing" if got is None else f"got {got}"
 
 
+def looped(rounds, program):
+    def one_more(state):
+        if state["at"] == rounds:
+            return clot.done(state["out"])
+        return {"at": state["at"] + 1, "out": f"{state['out']}<{steps(program, ',')}>"}
+    return clot.loop({"at": 0, "out": ""}, one_more)
+
+
 def locked(name, program):
     with clot.lock(name):
         return steps(program, ",")
@@ -154,8 +162,12 @@ def one(op):
             return caught(clot.get(program, "nobody" if w[1] == "nobody" else kid()).result)
         case "lock":
             return caught(lambda: locked(w[1], inner(",")))
+        case "loop":
+            return caught(lambda: looped(int(w[1]), after(2).replace("+", " ").replace("*", ",")))
         case "all":
             return or_broke(lambda: "[" + "|".join(clot.all(*[lambda p=p: may_fail(p) for p in after(1).split("|")])) + "]")
+        case "pair":
+            return or_broke(lambda: "[" + "|".join(clot.all(*[lambda p=p: may_fail(p) for p in (f"run {w[1]}", "sleep 5")])) + "]")
         case "race":
             return or_broke(lambda: clot.race(*[lambda p=p: may_fail(p) for p in after(1).split("|")]))
         case "failwith":

@@ -1,6 +1,7 @@
 """What `simulate` promises to those who test their workflows.
 
     cd conformance && CLOT_ENGINE=../bin/clot PYTHONPATH=../sdk/python python3 -m unittest simulate_check"""
+import dataclasses
 import datetime
 import inspect
 import random
@@ -98,7 +99,58 @@ def mistaken() -> str:
     return charge(str(random.random()))
 
 
-FLOWS = [order, naps, texts, waits, parent, holds, tidy, mistaken]
+@dataclasses.dataclass
+class Chat:
+    heard: list[str]
+
+
+said = clot.signal("said", str)
+
+
+@clot.workflow
+def chat(name: str) -> str:
+    """Goes on for ever, and gets it right."""
+
+    def hear(c: Chat):
+        text = said.wait("30d")
+        if text is None or text == "bye":
+            return clot.done(c)
+        charge(text)
+        return Chat(c.heard + [text])
+    all = clot.loop(Chat([name]), hear)
+    ship("summary")
+    return " ".join(all.heard)
+
+
+@clot.workflow
+def forgets() -> list:
+    """What isn't in the state is gone after a checkpoint."""
+    heard = []
+
+    def hear(n: int):
+        text = said.wait()
+        if text == "bye":
+            return clot.done(n)
+        heard.append(text)
+        return n + 1
+    return [clot.loop(0, hear), heard]
+
+
+@clot.step
+def note(kind: str) -> str:
+    return kind
+
+
+@clot.workflow
+def listed() -> list:
+    """After a checkpoint, a tuple is a list, and it's one for this run as well as for all later ones."""
+    def go(s: dict):
+        kinds = [*s["kinds"], note(type(s["pair"]).__name__)]
+        return clot.done(kinds) if len(kinds) == 4 else {"kinds": kinds, "pair": (1, 2)}
+    return clot.loop({"kinds": [], "pair": []}, go)
+
+
+FLOWS = [chat, forgets, listed, order, naps, texts, waits, parent, holds, tidy, mistaken]
 
 
 def fails(run, *parts):
@@ -247,6 +299,32 @@ class Simulate(unittest.TestCase):
             t.settle()
         self.assertEqual([h.result() for h in hs], [1, 2, 3])
         self.assertEqual(seen, ["1", "2", "3"])
+
+    @clot.simulate(FLOWS, crashes=True)
+    def test_a_loop_goes_on_after_every_checkpoint(self, t):
+        charged = {}
+        t.replace(charge, lambda item: charged.setdefault(clot.key(), item))
+        t.replace(ship, lambda item: None)
+        h = clot.start(chat, "c", "hi")
+        for word in "abc":
+            h.send(said, word)
+            t.sleep("1d")
+        h.send(said, "bye")
+        self.assertEqual(h.result(), "hi a b c")
+        self.assertEqual(sorted(charged.values()), ["a", "b", "c"])
+
+    @clot.simulate(FLOWS)
+    def test_a_loop_that_keeps_something_elsewhere_is_found(self, t):
+        h = clot.start(forgets, "f")
+        for word in ("a", "b", "bye"):
+            h.send(said, word)
+            t.settle()
+        # A test that expects `["a", "b"]` fails here, long before there would be a checkpoint in production.
+        self.assertEqual(h.result(), [2, []])
+
+    @clot.simulate(FLOWS, crashes=True)
+    def test_a_round_gets_what_json_makes_of_its_state(self, t):
+        self.assertEqual(clot.start(listed, "d").result(), ["list"] * 4)
 
     @clot.simulate(FLOWS)
     def test_a_cancel(self, t):
