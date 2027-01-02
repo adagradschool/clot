@@ -73,6 +73,7 @@ python3 conformance/partial_check.py bin/clot python,typescript,bun   # workers 
 python3 conformance/engines_check.py bin/clot 3 typescript   # three engines that need each other, with `kill -9`. Or python, or bun
 python3 conformance/busy_check.py bin/clot   # more work and more clients than there's room for, with both SDKs. Also with ENGINES=3
 python3 conformance/slow_check.py bin/clot python   # slow steps, with `kill -9`. Or typescript, or bun. Also with CLUSTER=3, ENGINES=3 and POLITE=1
+python3 conformance/many_check.py bin/clot python   # more slow steps at once than there's room for threads. Or typescript, or bun
 python3 conformance/crowd_check.py bin/clot   # more connections than it may open files. Also with ENGINES=3 and 2000 files
 python3 conformance/limit_check.py bin/clot   # never more at once than the limits allow, with `kill -9`. Also with CLUSTER=3
 python3 conformance/look_check.py bin/clot   # lists, histories, restarts and metrics, with `kill -9`. Also with CLUSTER=3

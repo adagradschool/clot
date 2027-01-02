@@ -440,7 +440,7 @@ The engine is the program `clot`, which `open` starts in the background and talk
 
 - **A worker is one program that does many slow steps at once.** In TypeScript, a step must not keep the whole program busy, with a long calculation or `readFileSync`. Nothing else gets a turn then. In Python, each slow step has a thread, or use `async def`, which is called without `await`.
 - **A workflow's own code may take 10 s between two waits**, against endless loops. Steps don't count.
-- **Python workflows are plain `def`**, and one can have about 1,000 slow steps side by side.
+- **Python workflows are plain `def`**, and a worker does about 50 slow steps at once, also those that are `async def`. The others wait for their turn. Each has a thread that reserves 8 MB, so `--memory 4096` makes room for about 400.
 - **Without [`loop`](#when-it-grows), a workflow gets slower as its history grows.** One more message, with a step for it, took 6 ms after 1,000 of them in TypeScript, and 36 ms after 6,000. In Python it was 18 ms after 1,000. `clot list` marks those with more than 2,000 steps.
 - **Results are kept for 24 hours**, [unless you say otherwise](docs/run.md#how-long-workflows-are-remembered). After that, starting the same id runs it again.
 - **On Node 22, `node --experimental-async-context-frame` takes about 10% off the CPU time of a worker.**

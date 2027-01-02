@@ -40,9 +40,12 @@ dev-node python3 conformance/dev_check.py $C node
 http python3 conformance/http_check.py $C
 guest python3 conformance/guest_check.py $C
 open-node python3 conformance/open_check.py $C node
-far-python python3 conformance/far_check.py $C python"
+far-python python3 conformance/far_check.py $C python
+many-python python3 conformance/many_check.py $C python"
 rest="far-node python3 conformance/far_check.py $C typescript
 far-bun python3 conformance/far_check.py $C bun
+many-bun python3 conformance/many_check.py $C bun
+slow-python python3 conformance/slow_check.py $C python
 kill-python python3 conformance/check.py bin/conformance kill python
 kill-node python3 conformance/check.py bin/conformance kill typescript
 open-python python3 conformance/open_check.py $C python
